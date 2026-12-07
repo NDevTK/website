@@ -138,6 +138,11 @@ function parseAst(source) {
     ecmaVersion: 'latest',
     locations: true,
     sourceType: 'script',
+    allowImportExportEverywhere: true,
+    allowReturnOutsideFunction: true,
+    allowAwaitOutsideFunction: true,
+    allowSuperOutsideMethod: true,
+    allowHashBang: true,
   });
 }
 

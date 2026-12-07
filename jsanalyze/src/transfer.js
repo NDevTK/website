@@ -876,6 +876,8 @@ async function applyInstruction(ctx, state, instr) {
     case OP.SET_PROP: return await applySetProp(ctx, state, instr);
     case OP.SET_INDEX: return await applySetIndex(ctx, state, instr);
     case OP.SET_GLOBAL: return await applySetGlobal(ctx, state, instr);
+    case OP.DELETE_PROP: return applyDeleteProp(ctx, state, instr);
+    case OP.DELETE_INDEX: return applyDeleteIndex(ctx, state, instr);
     case OP.ALLOC: return applyAlloc(ctx, state, instr);
     case OP.FUNC: return applyFunc(ctx, state, instr);
     case OP.CALL: return await applyCall(ctx, state, instr);
@@ -1510,6 +1512,20 @@ function applyGetGlobal(ctx, state, instr) {
     return D.setReg(state, instr.dest,
       D.opaque([], typeName, loc));
   }
+  // Browser global environment is `Window` (which extends `EventTarget`):
+  // bare calls to Window methods like `addEventListener`, `postMessage`,
+  // `open`, `requestAnimationFrame`, and `queueMicrotask` resolve to the
+  // corresponding TypeDB method descriptor.
+  if (db && dbType(db, 'Window')) {
+    const winMethod = TDB.lookupMethod(db, 'Window', instr.name);
+    if (winMethod) {
+      const v = Object.freeze(Object.assign({},
+        D.opaque([], 'Function', loc),
+        { boundMethod: { ownerType: 'Window', methodName: instr.name } }
+      ));
+      return D.setReg(state, instr.dest, v);
+    }
+  }
   // Truly unknown identifier. Tag `globalName` so built-in JS
   // namespaces (Object, Array, JSON, Promise) can still be
   // recognised at call sites without polluting TypeDB roots or
@@ -1547,12 +1563,78 @@ function applyGetThis(ctx, state, instr) {
 
 function applyGetArgs(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
+  if (ctx._currentEffectiveArgs) {
+    const res = allocArrayFromValues(
+      ctx, state, instr, 'args',
+      ctx._currentEffectiveArgs, ctx._currentEffectiveArgs.length, loc
+    );
+    return D.setReg(res.state, instr.dest, res.ref);
+  }
   const a = ctx.assumptions.raise(
     REASONS.UNIMPLEMENTED,
     'arguments object not yet modeled',
     loc
   );
   return D.setReg(state, instr.dest, D.opaque([a.id], null, loc));
+}
+
+function deletePropFromObjectCell(state, objVal, propName, weak, loc) {
+  if (!objVal || objVal.kind !== D.V.OBJECT || objVal.objId == null) return state;
+  const cell = D.overlayGet(state.heap, objVal.objId);
+  if (!cell || !cell.fields || !Object.prototype.hasOwnProperty.call(cell.fields, propName)) {
+    return state;
+  }
+  const nextFields = Object.assign(Object.create(null), cell.fields);
+  if (weak) {
+    nextFields[propName] = D.join(cell.fields[propName], D.concrete(undefined, undefined, loc));
+  } else {
+    delete nextFields[propName];
+  }
+  const nextCell = Object.freeze(Object.assign({}, cell, {
+    fields: Object.freeze(nextFields),
+  }));
+  return replaceHeapCell(state, objVal.objId, nextCell, false);
+}
+
+function applyDeleteProp(ctx, state, instr) {
+  const loc = instrLoc(ctx, instr);
+  const obj = D.getReg(state, instr.object);
+  if (!obj) return state;
+  const variants = D.disjunctVariants(obj);
+  const weak = variants.length > 1;
+  let nextState = state;
+  for (const v of variants) {
+    if (v && v.kind === D.V.OBJECT) {
+      nextState = deletePropFromObjectCell(nextState, v, instr.propName, weak, loc);
+    }
+  }
+  return nextState;
+}
+
+function applyDeleteIndex(ctx, state, instr) {
+  const loc = instrLoc(ctx, instr);
+  const obj = D.getReg(state, instr.object);
+  const key = D.getReg(state, instr.key);
+  if (!obj || !key) return state;
+  let propNames = null;
+  if (key.kind === D.V.CONCRETE) {
+    propNames = [String(key.value)];
+  } else if (key.kind === D.V.ONE_OF && key.values && key.values.length > 0) {
+    propNames = key.values.map(v => String(v));
+  } else {
+    return state;
+  }
+  const variants = D.disjunctVariants(obj);
+  const weak = variants.length > 1 || propNames.length > 1;
+  let nextState = state;
+  for (const v of variants) {
+    if (v && v.kind === D.V.OBJECT) {
+      for (const pn of propNames) {
+        nextState = deletePropFromObjectCell(nextState, v, pn, weak, loc);
+      }
+    }
+  }
+  return nextState;
 }
 
 // --- GetProp / GetIndex -------------------------------------------------
@@ -1572,6 +1654,26 @@ async function applyGetProp(ctx, state, instr) {
   let obj = D.getReg(state, instr.object);
   if (!obj) {
     return D.setReg(state, instr.dest, D.top(loc));
+  }
+  // `super.method`: walk the parent class object's `__parent__` chain
+  // looking for `__proto_<propName>`, falling back to `this.<propName>`
+  // for properties assigned onto `this` inside an ancestor constructor.
+  if (instr.superProp) {
+    const protoKey = '__proto_' + instr.propName;
+    let cur = obj;
+    const seen = new Set();
+    while (cur && cur.kind === D.V.OBJECT && !seen.has(cur.objId)) {
+      seen.add(cur.objId);
+      const cell = D.overlayGet(state.heap, cur.objId);
+      if (cell && cell.fields && cell.fields[protoKey] !== undefined) {
+        return D.setReg(state, instr.dest, cell.fields[protoKey]);
+      }
+      cur = (cell && cell.fields && cell.fields.__parent__) || null;
+    }
+    if (instr.superFallbackThis != null) {
+      obj = D.getReg(state, instr.superFallbackThis);
+      if (!obj) return D.setReg(state, instr.dest, D.top(loc));
+    }
   }
   if (!PROMISE_METHODS.has(instr.propName)) {
     obj = unwrapPromiseValue(obj);
@@ -2575,31 +2677,67 @@ async function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, ca
 // Records the callback on `ctx._registeredCallbacks` so the
 // whole-program fixpoint driver (src/index.js) can re-walk it
 // against the accumulated post-top heap.
+// Resolve a single closure capture entry against the live caller
+// state (preferring exact call-site `liveBindings[slotKey]`, then
+// live enclosing call-stack `_liveSlots[slotKey]`, then creation-time
+// snapshot `c.value`, and finally direct `c.outerReg` for legacy
+// closures without a `slotKey`).
+function resolveCaptureValue(ctx, state, instr, c) {
+  if (!c || c.innerReg == null) return null;
+  if (c.slotKey) {
+    if (instr && instr.liveBindings && instr.liveBindings[c.slotKey] != null) {
+      const live = D.getReg(state, instr.liveBindings[c.slotKey]);
+      if (live && live.kind !== D.V.BOTTOM) return live;
+    }
+    if (ctx._liveSlots && ctx._liveSlots[c.slotKey] != null) {
+      const ancestorVal = ctx._liveSlots[c.slotKey];
+      if (ancestorVal && ancestorVal.kind !== D.V.BOTTOM) return ancestorVal;
+    }
+    if (c.value && c.value.kind !== D.V.BOTTOM) return c.value;
+    if (c.outerReg != null) {
+      const live = D.getReg(state, c.outerReg);
+      if (live && live.kind !== D.V.BOTTOM) return live;
+    }
+    return null;
+  }
+  if (c.outerReg != null) {
+    const live = D.getReg(state, c.outerReg);
+    if (live && live.kind !== D.V.BOTTOM) return live;
+  }
+  if (c.value && c.value.kind !== D.V.BOTTOM) return c.value;
+  return null;
+}
+
+// Build merged live-slot values map for a call site so nested
+// helper calls inside a closure's defining function still observe
+// the defining function's live mutated bindings.
+function buildMergedLiveSlots(ctx, state, instr) {
+  const prev = ctx._liveSlots || null;
+  if (!instr || !instr.liveBindings) return prev;
+  const merged = prev ? Object.assign(Object.create(null), prev) : Object.create(null);
+  for (const slotKey in instr.liveBindings) {
+    const reg = instr.liveBindings[slotKey];
+    const v = D.getReg(state, reg);
+    if (v && v.kind !== D.V.BOTTOM) merged[slotKey] = v;
+  }
+  return merged;
+}
+
 async function walkCallback(ctx, state, closureValue, loc, firstParamType, handlerContext,
                             firstParamValue) {
   const calleeFn = ctx.module.functions.find(f => f.id === closureValue.functionId);
   if (!calleeFn || !calleeFn.cfg) return;
 
-  // Snapshot captures (resolve outerReg against the current
-  // outer state; fall back to the closure's frozen value).
+  // Snapshot captures (preferring live slot value at registration
+  // time, falling back to the closure's applyFunc-time snapshot).
   const closureCaptures = closureValue.captures || [];
   const resolvedCaptures = [];
   for (const c of closureCaptures) {
     if (!c || c.innerReg == null) continue;
-    let val = null;
-    if (c.outerReg != null) {
-      const live = D.getReg(state, c.outerReg);
-      if (live && live.kind !== D.V.BOTTOM) val = live;
-    }
-    if (!val && c.value && c.value.kind !== D.V.BOTTOM) val = c.value;
+    const val = resolveCaptureValue(ctx, state, ctx._currentCallInstr || null, c);
     if (val) resolvedCaptures.push({ innerReg: c.innerReg, value: val });
   }
 
-  // De-dupe by (fn.id, registration site, event, capture values,
-  // first-param value/type). Including the capture and param
-  // fingerprints ensures a helper that registers a callback in
-  // multiple call contexts (e.g. clean then tainted) keeps both
-  // distinct registrations instead of dropping the second one.
   if (!ctx._registeredCallbacks) ctx._registeredCallbacks = [];
   const capFp = resolvedCaptures.length > 0
     ? resolvedCaptures.map(rc => rc.innerReg + '=' + D.valueFingerprint(rc.value)).join(',')
@@ -2618,30 +2756,34 @@ async function walkCallback(ctx, state, closureValue, loc, firstParamType, handl
   ctx._registeredCallbacks.push({
     fn: calleeFn,
     resolvedCaptures,
+    rawCaptures: closureCaptures,
     firstParamType,
     firstParamValue: firstParamValue || null,
     handlerContext,
     registrationLoc: loc,
-    // Carry the outer path so fixpoint re-walks inherit the
-    // path condition that was live at registration time.
     registrationPath: ctx.currentPath || null,
   });
 }
 
-// buildCallbackInitState — helper used by the fixpoint driver
-// to construct a fresh init state for a registered callback
-// against the currently-persisted heap. The persistedState
-// provides the heap + assumption chain; this helper adds the
-// callback's captures and opaque placeholder params.
-//
-// Note: one UI_INTERACTION assumption is raised per param the
-// FIRST time this helper runs for a given callback (tracked
-// via ctx._calledParamAssumptions so iterations don't spam
-// the assumption list with duplicates).
 function buildCallbackInitState(ctx, cb, persistedState) {
   let init = D.createStateSharingHeap(persistedState);
   for (const rc of cb.resolvedCaptures) {
     init = D.setReg(init, rc.innerReg, rc.value);
+  }
+  // For module-top-level captured variables initialized or updated
+  // after callback registration (e.g. `addEventListener('click', fn);
+  // const s = location.hash; function fn() { innerHTML = s; }`),
+  // pick up the post-top register value from `persistedState`.
+  if (cb.rawCaptures && cb.rawCaptures.length > 0 && persistedState) {
+    for (const c of cb.rawCaptures) {
+      if (!c || c.innerReg == null) continue;
+      if (c.isTopSlot && c.finalOuterReg != null) {
+        const postTopVal = D.getReg(persistedState, c.finalOuterReg);
+        if (postTopVal && postTopVal.kind !== D.V.BOTTOM) {
+          init = D.setReg(init, c.innerReg, postTopVal);
+        }
+      }
+    }
   }
   const params = cb.fn.params || [];
   if (!ctx._calledParamAssumptions) ctx._calledParamAssumptions = new Set();
@@ -3143,7 +3285,10 @@ function applyFunc(ctx, state, instr) {
       const outerVal = D.getReg(state, c.outerReg);
       captureEntries.push({
         innerReg: c.innerReg,
-        outerReg: c.outerReg,           // fallback for hoisted-forward-ref
+        outerReg: c.outerReg,
+        slotKey: c.slotKey || null,
+        finalOuterReg: c.finalOuterReg || c.outerReg || null,
+        isTopSlot: !!c.isTopSlot,
         value: outerVal || null,
       });
     }
@@ -3395,15 +3540,18 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
   const closureCaptures = (calleeVariant && calleeVariant.captures) || [];
   for (const c of closureCaptures) {
     if (!c || c.innerReg == null) continue;
-    let val = null;
-    if (c.outerReg != null) {
-      const live = D.getReg(state, c.outerReg);
-      if (live && live.kind !== D.V.BOTTOM) val = live;
-    }
-    if (!val && c.value && c.value.kind !== D.V.BOTTOM) val = c.value;
+    const val = resolveCaptureValue(ctx, state, instr, c);
     if (val) {
       calleeInit = D.setReg(calleeInit, c.innerReg, val);
     }
+  }
+  // Named FunctionExpression self-reference register.
+  if (calleeFn.selfReg != null && calleeVariant) {
+    calleeInit = D.setReg(calleeInit, calleeFn.selfReg, calleeVariant);
+  }
+  // Lexical `this` register (captured by nested arrow functions).
+  if (calleeFn.thisReg != null) {
+    calleeInit = D.setReg(calleeInit, calleeFn.thisReg, thisValue || D.opaque([], null, loc));
   }
   const restIdx = calleeFn.restParamIndex != null ? calleeFn.restParamIndex : -1;
   const normalParamCount = restIdx >= 0 ? restIdx : calleeFn.params.length;
@@ -3421,6 +3569,15 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
     calleeInit = D.setReg(calleeInit, restParamReg, restObj.ref);
   }
 
+  const mergedLiveSlots = buildMergedLiveSlots(ctx, state, instr);
+  let liveSlotsKey = '';
+  if (mergedLiveSlots) {
+    const ks = Object.keys(mergedLiveSlots).sort();
+    if (ks.length > 0) {
+      liveSlotsKey = ks.map(k => k + '=' + D.valueFingerprint(mergedLiveSlots[k])).join(',');
+    }
+  }
+
   const argsFingerprint = buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, thisValue);
   const recursionFrame = { funcId: calleeFn.id, argsFp: argsFingerprint, callSiteId: instr._id };
   if (D.callStackContains(state, recursionFrame)) {
@@ -3436,17 +3593,12 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
   }
 
   // --- C3 (D7): state-correlated function summary cache ---
-  // Key includes body id, argument/capture/this/heap-version
-  // fingerprint, callerPath (so a call under a refuting branch
-  // cannot suppress an unconditional call), and handler context.
-  // Only side-effect-free (heap-preserving) summaries are cached
-  // so allocating factories keep distinct site-keyed ObjIds.
   const cacheAllowed = ctx.accept == null ||
     ctx.accept.has(REASONS.SUMMARY_REUSED);
   if (!calleeFn._summaryCache) calleeFn._summaryCache = new Map();
   const pathKey = ctx.currentPath ? ctx.currentPath.expr : '';
   const handlerKey = ctx._currentHandlerContext ? (ctx._currentHandlerContext.event || '') : '';
-  const cacheKey = 'b=' + calleeFn.id + '|a=' + argsFingerprint + '|p=' + pathKey + '|e=' + handlerKey;
+  const cacheKey = 'b=' + calleeFn.id + '|a=' + argsFingerprint + '|p=' + pathKey + '|e=' + handlerKey + '|s=' + liveSlotsKey;
   let calleeResult = cacheAllowed
     ? (calleeFn._summaryCache.get(cacheKey) || null)
     : null;
@@ -3464,8 +3616,12 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
   const savedPath = ctx.currentPath;
   const savedBlockId = ctx.currentBlockId;
   const savedThis = ctx._currentThisValue;
+  const savedLiveSlots = ctx._liveSlots;
+  const savedEffArgs = ctx._currentEffectiveArgs;
   if (!cacheHit) {
     ctx._currentThisValue = thisValue || null;
+    ctx._liveSlots = mergedLiveSlots;
+    ctx._currentEffectiveArgs = effectiveArgs;
     const flowsBefore = ctx.taintFlows ? ctx.taintFlows.length : 0;
     const cbsBefore = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
     try {
@@ -3475,6 +3631,8 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
       ctx.currentPath = savedPath;
       ctx.currentBlockId = savedBlockId;
       ctx._currentThisValue = savedThis;
+      ctx._liveSlots = savedLiveSlots;
+      ctx._currentEffectiveArgs = savedEffArgs;
     }
     const flowsAfter = ctx.taintFlows ? ctx.taintFlows.length : 0;
     const cbsAfter = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
@@ -4587,7 +4745,13 @@ async function applyCall(ctx, state, instr) {
   // walk its body with a synthetic initial state. Sinks fired
   // inside land in ctx.taintFlows / ctx.calls / etc. just
   // like any other walked function.
-  await walkCallbackArgs(ctx, state, instr, thisValue, effectiveArgs, loc, callee);
+  const savedCallInstr = ctx._currentCallInstr;
+  ctx._currentCallInstr = instr;
+  try {
+    await walkCallbackArgs(ctx, state, instr, thisValue, effectiveArgs, loc, callee);
+  } finally {
+    ctx._currentCallInstr = savedCallInstr;
+  }
 
   // --- Sink classification for the call site ---
   //
@@ -5470,36 +5634,40 @@ async function applyNew(ctx, state, instr) {
   // instance fields first, then the child overrides/adds its
   // own).
   let classTypeName = null;
-  let ctorChain = null;      // ordered root-first
+  let classChainCells = null;  // class cells ordered root-first
+  let ctorChain = null;        // ctors to invoke ordered root-first
   if (ctorValue && ctorValue.kind === D.V.OBJECT) {
     const cell = D.overlayGet(state.heap, ctorValue.objId);
     if (cell && cell.fields && cell.fields.__ctor__) {
       if (ctorValue.typeName && ctorValue.typeName.startsWith('class:')) {
         classTypeName = ctorValue.typeName.slice('class:'.length);
       }
-      ctorChain = [];
-      // Walk down from the leaf class collecting ctors; we
-      // unshift to build a root-first list so applyNew walks
-      // parents first.
+      classChainCells = [];
       let cur = ctorValue;
       const seen = new Set();
       while (cur && cur.kind === D.V.OBJECT && !seen.has(cur.objId)) {
         seen.add(cur.objId);
         const c = D.overlayGet(state.heap, cur.objId);
         if (!c || !c.fields || !c.fields.__ctor__) break;
-        ctorChain.unshift(c.fields.__ctor__);
+        classChainCells.unshift(c);
         cur = c.fields.__parent__ || null;
+      }
+      // Build ctorChain walking leaf-to-root, stopping as soon as a
+      // constructor contains an explicit `super(...)` call (which will
+      // invoke its parent constructor directly with the exact args).
+      ctorChain = [];
+      for (let i = classChainCells.length - 1; i >= 0; i--) {
+        const cv = classChainCells[i].fields.__ctor__;
+        ctorChain.unshift(cv);
+        const cfn = (cv && cv.kind === D.V.CLOSURE && cv.functionId)
+          ? ctx.module.functions.find(f => f.id === cv.functionId)
+          : null;
+        if (cfn && cfn.hasExplicitSuper) break;
       }
       ctorValue = cell.fields.__ctor__;
     }
   }
 
-  // Resolve the ctor chain. For a non-extends class the chain
-  // contains just the single ctor closure. For `Child extends
-  // Parent extends Grandparent`, the chain is [Grandparent,
-  // Parent, Child] (root-first) so their constructor bodies
-  // run in inheritance order with `this` bound to the same
-  // new object.
   const chainEntries = [];
   if (ctorChain) {
     for (const cv of ctorChain) {
@@ -5510,8 +5678,6 @@ async function applyNew(ctx, state, instr) {
       if (fn && fn.cfg) chainEntries.push({ fn, closure: cv });
     }
   } else {
-    // Non-class ctor (regular `new Foo(args)` where Foo is a
-    // plain function). Fall back to the single-function path.
     let calleeFn = null;
     if (ctorValue && ctorValue.kind === D.V.CLOSURE && ctorValue.functionId) {
       calleeFn = ctx.module.functions.find(f => f.id === ctorValue.functionId);
@@ -5525,11 +5691,6 @@ async function applyNew(ctx, state, instr) {
     if (calleeFn && calleeFn.cfg) chainEntries.push({ fn: calleeFn, closure: ctorValue });
   }
 
-  // TypeDB built-in constructors (`new URL(...)`, `new XMLHttpRequest()`,
-  // `new FileReader()`, `new DOMParser()`, `new URLSearchParams(...)`,
-  // `new WebSocket(...)`, `new Worker(...)`, etc.): when no user
-  // constructor matched, resolve through TypeDB `.construct` so the
-  // instance carries the exact returnType, source labels, and writes.
   if (chainEntries.length === 0) {
     const ctorVariants = ctorValue ? D.disjunctVariants(ctorValue) : [null];
     const tdbValues = [];
@@ -5547,18 +5708,37 @@ async function applyNew(ctx, state, instr) {
     }
   }
 
-  // Allocate a fresh object that will be the `this` inside the
-  // constructor body. The object's typeName is either the class
-  // name recovered above, or the ctor's own typeName (function
-  // name / calleeName hint) so instance property reads and sink
-  // classification can use the TypeDB to walk the prototype
-  // chain.
   const typeName = classTypeName || ctorTypeName(ctx, ctorValue, instr);
   const objId = siteObjId(ctx, state, instr, 'n');
   const thisRef = D.objectRef(objId, typeName, loc);
-  // Initialise an empty heap cell for the new object so
-  // constructor-body SetProps land somewhere.
   let newState = initHeapCell(state, objId, typeName);
+
+  // Install prototype methods (`__proto_<name>`) from the inheritance
+  // chain in root-to-leaf order onto the new instance so methods are
+  // available inside constructors and subclasses override parents.
+  if (classChainCells && classChainCells.length > 0) {
+    const instCell = D.overlayGet(newState.heap, objId);
+    if (instCell) {
+      let protoFields = null;
+      for (const clsCell of classChainCells) {
+        if (!clsCell || !clsCell.fields) continue;
+        for (const k in clsCell.fields) {
+          if (k.startsWith('__proto_')) {
+            if (!protoFields) protoFields = Object.assign(Object.create(null), instCell.fields);
+            protoFields[k.slice('__proto_'.length)] = clsCell.fields[k];
+          }
+        }
+      }
+      if (protoFields) {
+        const updatedCell = Object.freeze(Object.assign({}, instCell, {
+          fields: Object.freeze(protoFields),
+        }));
+        newState = writeHeapCell(newState, objId, updatedCell);
+      }
+    }
+  }
+
+  const mergedLiveSlots = buildMergedLiveSlots(ctx, state, instr);
 
   let lastExitState = null;
   let lastFn = null;
@@ -5569,15 +5749,16 @@ async function applyNew(ctx, state, instr) {
     const closureCaptures = (closure && closure.captures) || fn.captures || [];
     for (const cap of closureCaptures) {
       if (!cap || cap.innerReg == null) continue;
-      let val = null;
-      if (cap.outerReg != null) {
-        const live = D.getReg(state, cap.outerReg);
-        if (live && live.kind !== D.V.BOTTOM) val = live;
-      }
-      if (!val && cap.value && cap.value.kind !== D.V.BOTTOM) val = cap.value;
+      const val = resolveCaptureValue(ctx, state, instr, cap);
       if (val) {
         calleeInit = D.setReg(calleeInit, cap.innerReg, val);
       }
+    }
+    if (fn.selfReg != null && closure) {
+      calleeInit = D.setReg(calleeInit, fn.selfReg, closure);
+    }
+    if (fn.thisReg != null) {
+      calleeInit = D.setReg(calleeInit, fn.thisReg, thisRef);
     }
     const restIdx = fn.restParamIndex != null ? fn.restParamIndex : -1;
     const normalParamCount = restIdx >= 0 ? restIdx : fn.params.length;
@@ -5604,7 +5785,11 @@ async function applyNew(ctx, state, instr) {
     const savedPath = ctx.currentPath;
     const savedBlockId = ctx.currentBlockId;
     const savedThis = ctx._currentThisValue;
+    const savedLiveSlots = ctx._liveSlots;
+    const savedEffArgs = ctx._currentEffectiveArgs;
     ctx._currentThisValue = thisRef;
+    ctx._liveSlots = mergedLiveSlots;
+    ctx._currentEffectiveArgs = effectiveArgs;
     let calleeResult;
     try {
       const analyse = getAnalyseFunction();
@@ -5613,6 +5798,8 @@ async function applyNew(ctx, state, instr) {
       ctx.currentPath = savedPath;
       ctx.currentBlockId = savedBlockId;
       ctx._currentThisValue = savedThis;
+      ctx._liveSlots = savedLiveSlots;
+      ctx._currentEffectiveArgs = savedEffArgs;
     }
     if (calleeResult && calleeResult.exitState) {
       newState = D.withHeap(newState, calleeResult.exitState.heap);

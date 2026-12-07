@@ -307,6 +307,12 @@ async function analyze(input, options) {
       continue;
     }
 
+    if (module && module.assumptions && module.assumptions.length > 0) {
+      for (const a of module.assumptions) {
+        assumptions.raise(a.reason, a.details, a.loc, a.extra || undefined);
+      }
+    }
+
     if (!accept.has(REASONS.SUMMARY_REUSED)) {
       for (const fn of module.functions) {
         if (fn._summaryCache) fn._summaryCache = new Map();

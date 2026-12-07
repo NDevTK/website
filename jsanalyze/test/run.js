@@ -55,6 +55,7 @@ const testFiles = [
   'smt-z3-hardening.test.js',
   'termination-soundness.test.js',
   'transfer-typedb-refine.test.js',
+  'parse-ir-hardening.test.js',
 ];
 
 async function main() {

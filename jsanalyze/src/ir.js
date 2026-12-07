@@ -70,10 +70,27 @@ function createModule(name) {
     functions: [],
     top: null,              // set by the builder to the top-level function
     sourceMap: new Map(),   // InstrId → Location
+    assumptions: [],        // IR-time assumptions replayed into trace.assumptions
     nextInstrId: 1,
     nextBlockId: 1,
     nextFunctionId: 1,
     nextRegister: 1,
+    nextFrameId: 1,
+  };
+}
+
+function createIRAssumptions(module) {
+  return {
+    raise(reason, details, loc, extra) {
+      const entry = {
+        reason,
+        details,
+        loc: loc || { file: module.name, line: 0, col: 0, pos: 0 },
+        extra: extra || null,
+      };
+      module.assumptions.push(entry);
+      return entry;
+    },
   };
 }
 
@@ -85,11 +102,16 @@ function createFunction(module, name, paramNames) {
     params: [],             // registers bound to caller args
     paramNames: paramNames ? paramNames.slice() : [],
     thisReg: null,
+    selfReg: null,          // named FunctionExpression self-reference register
     cfg: null,              // set after buildCFG
     captures: [],           // registers from enclosing scopes
     returns: [],            // registers that flow into `return`
     isGenerator: false,
     isAsync: false,
+    isArrow: false,
+    hasExplicitSuper: false,
+    _superBindingName: null,
+    _funcInstrs: [],
     location: null,         // source location of the function
   };
   module.functions.push(fn);
@@ -144,31 +166,31 @@ function addEdge(src, dst) {
 
 // --- Scope map: source names → current SSA register --------------------
 //
-// Each scope frame is tagged with its lexical kind:
+// Each scope frame is tagged with its lexical kind and unique id:
 //
-//   { kind: 'function', bindings: { name → binding } }
-//   { kind: 'block',    bindings: { name → binding } }
+//   { id, kind: 'function', bindings: { name → binding } }
+//   { id, kind: 'block',    bindings: { name → binding } }
 //
-// A binding records both the current SSA register AND the
-// declaration kind that created it:
+// A binding records the current SSA register, declaration kind,
+// and owning frame id:
 //
-//   { reg, kind: 'var' | 'let' | 'const' | 'function' | 'param' }
+//   { reg, kind: 'var' | 'let' | 'const' | 'function' | 'param', frameId }
 //
 // Declaration kind drives several JS semantics:
 //
-//   * `var` and `function` are FUNCTION-scoped: defineVar walks
+//   * `var` and `function` are FUNCTION-scoped: defineHoisted walks
 //     outward until it finds the nearest 'function' frame, so
 //     `{ var x = 1; } x` is visible.
-//   * `let` and `const` are BLOCK-scoped: defineLet/defineConst
-//     only touch the innermost (block or function) frame. A
-//     post-pop reference becomes unbound.
+//   * `let` and `const` are BLOCK-scoped: defineLexical only touches
+//     the innermost (block or function) frame. A post-pop reference
+//     becomes unbound.
 //   * Reassigning a `const` binding raises an explicit
 //     assumption — the value lattice still updates (we stay
 //     sound) but the imprecision is visible.
-//   * TDZ: let/const declarations seed the binding with a
-//     frozen Opaque(TDZ) sentinel at block entry; a reference
-//     that hits the sentinel instead of a real value carries
-//     the TDZ assumption forward.
+//   * TDZ: let/const/class declarations seed the binding with a
+//     placeholder (`tdz: true`) at block entry so closures declared
+//     before the initializer capture the lexical slot instead of
+//     falling through to GetGlobal.
 
 const BIND = Object.freeze({
   VAR:      'var',
@@ -178,14 +200,21 @@ const BIND = Object.freeze({
   PARAM:    'param',
 });
 
-function createScopeMap() {
-  return { frames: [{ kind: 'function', bindings: Object.create(null) }] };
+let _fallbackFrameId = 1;
+function nextScopeFrameId(module) {
+  return module ? (module.nextFrameId++) : (_fallbackFrameId++);
 }
-function pushFunctionFrame(scope) {
-  scope.frames.push({ kind: 'function', bindings: Object.create(null) });
+
+function createScopeMap(module) {
+  return {
+    frames: [{ id: nextScopeFrameId(module), kind: 'function', bindings: Object.create(null) }],
+  };
 }
-function pushBlockFrame(scope) {
-  scope.frames.push({ kind: 'block', bindings: Object.create(null) });
+function pushFunctionFrame(scope, module) {
+  scope.frames.push({ id: nextScopeFrameId(module), kind: 'function', bindings: Object.create(null) });
+}
+function pushBlockFrame(scope, module) {
+  scope.frames.push({ id: nextScopeFrameId(module), kind: 'block', bindings: Object.create(null) });
 }
 function popFrame(scope) { scope.frames.pop(); }
 
@@ -200,12 +229,24 @@ function nearestFunctionFrame(scope) {
 // var / function / param binding: define in the nearest function frame.
 function defineHoisted(scope, name, reg, kind) {
   const i = nearestFunctionFrame(scope);
-  scope.frames[i].bindings[name] = { reg, kind };
+  const frame = scope.frames[i];
+  frame.bindings[name] = { reg, kind, frameId: frame.id };
 }
 // let / const binding: define in the innermost (block or function) frame.
 function defineLexical(scope, name, reg, kind) {
   const i = scope.frames.length - 1;
-  scope.frames[i].bindings[name] = { reg, kind };
+  const frame = scope.frames[i];
+  frame.bindings[name] = { reg, kind, frameId: frame.id };
+}
+// Pre-bind a lexical declaration in the innermost frame as a TDZ
+// placeholder (without emitting any instruction) so inner closures
+// declared earlier in the same block capture the lexical slot.
+function defineLexicalTDZ(scope, name, reg, kind) {
+  const i = scope.frames.length - 1;
+  const frame = scope.frames[i];
+  if (!frame.bindings[name]) {
+    frame.bindings[name] = { reg, kind, frameId: frame.id, tdz: true };
+  }
 }
 
 // Legacy catch-all. Defaults to var-style (function-scoped).
@@ -222,11 +263,23 @@ function lookupName(scope, name) {
   return null;
 }
 
-// Full lookup: returns the binding record ({reg, kind}) or null.
+// Full lookup: returns the binding record ({reg, kind, frameId}) or null.
 function lookupBinding(scope, name) {
   for (let i = scope.frames.length - 1; i >= 0; i--) {
     const b = scope.frames[i].bindings[name];
     if (b) return b;
+  }
+  return null;
+}
+
+// Look up a specific (frameId, name) slot inside a scope or snapshot.
+function lookupSlotInScope(scope, frameId, name) {
+  if (!scope || !scope.frames) return null;
+  for (let i = scope.frames.length - 1; i >= 0; i--) {
+    const f = scope.frames[i];
+    if (f.id === frameId) {
+      return f.bindings[name] || null;
+    }
   }
   return null;
 }
@@ -243,17 +296,19 @@ function lookupBinding(scope, name) {
 // nearest FUNCTION frame (implicit global in sloppy mode).
 function updateName(scope, name, reg) {
   for (let i = scope.frames.length - 1; i >= 0; i--) {
-    const b = scope.frames[i].bindings[name];
+    const f = scope.frames[i];
+    const b = f.bindings[name];
     if (b) {
-      scope.frames[i].bindings[name] = b.implicitGlobal
-        ? { reg, kind: b.kind, implicitGlobal: true }
-        : { reg, kind: b.kind };
-      return { frameIndex: i, kind: b.kind };
+      f.bindings[name] = b.implicitGlobal
+        ? { reg, kind: b.kind, frameId: f.id, implicitGlobal: true }
+        : { reg, kind: b.kind, frameId: f.id };
+      return { frameIndex: i, kind: b.kind, frameId: f.id };
     }
   }
   const fi = nearestFunctionFrame(scope);
-  scope.frames[fi].bindings[name] = { reg, kind: BIND.VAR, implicitGlobal: true };
-  return { frameIndex: fi, kind: BIND.VAR };
+  const ff = scope.frames[fi];
+  ff.bindings[name] = { reg, kind: BIND.VAR, frameId: ff.id, implicitGlobal: true };
+  return { frameIndex: fi, kind: BIND.VAR, frameId: ff.id };
 }
 
 // --- Iterative AST walker -----------------------------------------------
@@ -278,7 +333,7 @@ function buildModule(source, filename) {
   const topFn = createFunction(module, '<top>', []);
   module.top = topFn;
 
-  const scope = createScopeMap();
+  const scope = createScopeMap(module);
   const entry = createBlock(module);
   topFn.cfg = { entry: entry.id, exit: null, blocks: new Map([[entry.id, entry]]) };
 
@@ -289,10 +344,17 @@ function buildModule(source, filename) {
     scope,
     blocks: topFn.cfg.blocks,
     currentBlock: entry,
+    assumptions: createIRAssumptions(module),
     // Stack of enclosing catch targets: when an instruction inside a
     // try body throws, control transfers to the top of this stack.
     // Empty means "uncaught → module exit".
-    catchStack: [],
+    _catchStack: [],
+    _loopStack: [],
+    _finallyStack: [],
+    _pendingLabels: null,
+    _hoistedFnNodes: new Map(),
+    _callInstrs: [],
+    _nextSuperId: 1,
   };
 
   lowerProgram(ctx, ast);
@@ -331,7 +393,7 @@ function buildProjectModule(files, orderedNames, moduleName) {
   const topFn = createFunction(module, '<top>', []);
   module.top = topFn;
 
-  const scope = createScopeMap();
+  const scope = createScopeMap(module);
   const entry = createBlock(module);
   topFn.cfg = { entry: entry.id, exit: null, blocks: new Map([[entry.id, entry]]) };
 
@@ -342,20 +404,43 @@ function buildProjectModule(files, orderedNames, moduleName) {
     scope,
     blocks: topFn.cfg.blocks,
     currentBlock: entry,
-    catchStack: [],
+    assumptions: createIRAssumptions(module),
+    _catchStack: [],
+    _loopStack: [],
+    _finallyStack: [],
+    _pendingLabels: null,
+    _hoistedFnNodes: new Map(),
+    _callInstrs: [],
+    _nextSuperId: 1,
   };
 
-  // Lower each file into the SAME top function. ctx.filename
-  // is swapped per file so locFromNode stamps each instruction
-  // with its originating file — this is what makes the per-
-  // file trace projection work (every call / innerHTML
-  // assignment / mutation knows which file it came from).
+  // Parse all files first so cross-file top-level declarations
+  // (var, let, const, class, function) share a single hoisted
+  // top-level scope while preserving each file's own `ctx.filename`
+  // for source-location attribution.
+  const parsedFiles = [];
   for (const fname of orderedNames) {
     const src = files[fname];
     if (src == null) continue;
     const ast = parseModule(src, fname, { sourceType: 'script' });
-    ctx.filename = fname;
-    lowerProgram(ctx, ast);
+    parsedFiles.push({ fname, ast });
+  }
+
+  ctx._work = [];
+  for (let fi = parsedFiles.length - 1; fi >= 0; fi--) {
+    const { fname, ast } = parsedFiles[fi];
+    for (let i = ast.body.length - 1; i >= 0; i--) {
+      ctx._work.push({ kind: 'prog_after_stmt' });
+      ctx._work.push({ kind: 'lower_stmt', node: ast.body[i] });
+    }
+    ctx._work.push({ kind: 'set_filename', filename: fname });
+  }
+  ctx._work.push({ kind: 'hoist_project_decls', parsedFiles });
+  drainWork(ctx);
+
+  if (ctx.fn) {
+    recordFinalSlotRegs(ctx.fn, ctx.scope);
+    ctx.fn._finalScope = snapshotFinalBindings(ctx.scope);
   }
 
   return finalizeModule(module, ctx, entry);
@@ -367,6 +452,20 @@ function buildProjectModule(files, orderedNames, moduleName) {
 // module for downstream analysis.
 function finalizeModule(module, ctx, entry) {
   const topFn = module.top;
+
+  // Ensure any hoisted FunctionDeclaration whose body wasn't
+  // reached during statement lowering (e.g. inside a skipped
+  // construct) still has a valid terminated CFG.
+  if (ctx._hoistedFnNodes) {
+    for (const [fnNode, shell] of ctx._hoistedFnNodes) {
+      if (!shell.bodyLowered) {
+        shell.bodyLowered = true;
+        ctx._work = [];
+        enqueueFunctionBody(ctx, shell.fn, fnNode);
+        drainWork(ctx);
+      }
+    }
+  }
 
   // Ensure the top-level function has an exit block: any fall-through
   // at the end of the program becomes an implicit `Return(undefined)`.
@@ -380,50 +479,138 @@ function finalizeModule(module, ctx, entry) {
     }, null);
   }
   topFn.cfg.exit = ctx.currentBlock ? ctx.currentBlock.id : entry.id;
+  recordFinalSlotRegs(topFn, ctx.scope);
+  topFn._finalScope = snapshotFinalBindings(ctx.scope);
 
-  // Fixup closure captures: each capture was recorded with
-  // outerReg = the declaring function's reg for the name at
-  // the moment tryCaptureFromOuterScope ran. That may be an
-  // obsolete register if the outer later reassigned the name.
-  // Walk every function and replace each capture's outerReg
-  // with the FINAL reg the name maps to in the declaring
-  // outer function's scope (captured at leaveFunctionStep
-  // time on fn._finalScope).
-  runCaptureFixup(module);
+  // Ensure every reachable or dead block across every function
+  // has a terminator (blocks created by afterStmtStep after the
+  // last statement of a function/program can be left empty).
+  for (const fn of module.functions) {
+    if (!fn.cfg) continue;
+    for (const [, block] of fn.cfg.blocks) {
+      if (!block.terminator) {
+        emit(module, block, { op: OP.UNREACHABLE }, null);
+      }
+    }
+  }
+
+  // Fixup closure captures and call-site live-slot maps.
+  runCaptureFixup(module, ctx);
 
   validateModule(module);
   return module;
 }
 
-// runCaptureFixup — rewrite each function's capture list
-// (and the FUNC instruction's captures hint on the emitting
-// block) so outerReg points to the FINAL register the
-// declaring function binds to that name. The declaring
-// function snapshots its final scope to `_finalScope` in
-// leaveFunctionStep.
-//
-// For module top-level (no leave_function), we snapshot once
-// after drainWork completes in buildModule above — but
-// actually the top-level is implemented as a function too,
-// and its leave_function runs at the end of program lowering.
-// So _finalScope is populated for every function.
-function runCaptureFixup(module) {
+// Record all non-TDZ slot registers from a single scope frame
+// onto `fn._finalSlotRegs` before that frame is popped.
+function recordDyingFrameSlots(fn, frame) {
+  if (!fn || !frame) return;
+  if (!fn._finalSlotRegs) fn._finalSlotRegs = Object.create(null);
+  for (const k in frame.bindings) {
+    const b = frame.bindings[k];
+    if (b && !b.tdz && b.reg != null) {
+      fn._finalSlotRegs[fn.id + ':' + frame.id + ':' + k] = b.reg;
+    }
+  }
+}
+
+// Record all non-TDZ slot registers across every remaining frame
+// in `scope` onto `fn._finalSlotRegs`.
+function recordFinalSlotRegs(fn, scope) {
+  if (!fn || !scope) return;
+  for (const frame of scope.frames) {
+    recordDyingFrameSlots(fn, frame);
+  }
+}
+
+// runCaptureFixup — populate each OP.FUNC instruction's `captures`
+// using the exact register live for each captured (frameId, name)
+// slot AT THAT OP.FUNC SITE (preserving early-returned closures,
+// pre-reassignment snapshots, and shadowed block-scoped `let`s),
+// AND attach pruned `liveBindings` maps onto OP.CALL / OP.NEW
+// instructions for captured slots so live mutations in the
+// enclosing function are observed at call time without clobbering
+// escaped or pre-mutation snapshots.
+function runCaptureFixup(module, ctx) {
+  const capturedSlots = new Set();
   for (const fn of module.functions) {
     if (!fn.captures || fn.captures.length === 0) continue;
     for (const c of fn.captures) {
-      const declaringFn = c.definingFn;
-      if (!declaringFn || !declaringFn._finalScope) continue;
-      const finalReg = declaringFn._finalScope[c.name];
-      if (finalReg != null) {
-        c.outerReg = finalReg;
+      if (c.slotKey) capturedSlots.add(c.slotKey);
+    }
+  }
+
+  for (const fn of module.functions) {
+    const funcInstrs = fn._funcInstrs || (fn._funcInstr ? [fn._funcInstr] : []);
+    if (fn.captures && fn.captures.length > 0) {
+      for (const funcInstr of funcInstrs) {
+        const emitScope = funcInstr._emitScope || null;
+        funcInstr.captures = fn.captures.map(c => {
+          const declaringFn = c.definingFn;
+          const finalSlotReg = (declaringFn && declaringFn._finalSlotRegs && c.slotKey)
+            ? (declaringFn._finalSlotRegs[c.slotKey] || null)
+            : null;
+          // Prefer the exact register bound to THIS (frameId, name)
+          // slot at the OP.FUNC emission site (when initialized).
+          let creationReg = null;
+          if (emitScope && c.frameId != null) {
+            const slotBinding = lookupSlotInScope(emitScope, c.frameId, c.name);
+            if (slotBinding && !slotBinding.tdz && slotBinding.reg != null) {
+              creationReg = slotBinding.reg;
+            }
+          }
+          if (creationReg == null) {
+            // Hoisted OP.FUNC emitted before a block/TDZ lexical init:
+            // fall back to the slot's final register, or original capture reg.
+            creationReg = finalSlotReg || c.outerReg;
+          }
+          return {
+            slotKey: c.slotKey || null,
+            outerReg: creationReg,
+            finalOuterReg: finalSlotReg || creationReg,
+            isTopSlot: !!(declaringFn && module.top && declaringFn.id === module.top.id),
+            innerReg: c.innerReg,
+          };
+        });
+      }
+      // Update fn.captures metadata for consumers/tests that inspect it.
+      for (const c of fn.captures) {
+        const declaringFn = c.definingFn;
+        const finalSlotReg = (declaringFn && declaringFn._finalSlotRegs && c.slotKey)
+          ? (declaringFn._finalSlotRegs[c.slotKey] || null)
+          : null;
+        if (c.tdzAtCapture && finalSlotReg != null) {
+          c.outerReg = finalSlotReg;
+        }
       }
     }
-    // Also rewrite the FUNC instruction's captures hint.
-    if (fn._funcInstr) {
-      fn._funcInstr.captures = fn.captures.map(c => ({
-        outerReg: c.outerReg,
-        innerReg: c.innerReg,
-      }));
+    for (const funcInstr of funcInstrs) {
+      delete funcInstr._emitScope;
+    }
+  }
+
+  // Prune and attach `liveBindings` onto every recorded OP.CALL /
+  // OP.NEW instruction for slots that are actually captured.
+  const callInstrs = (ctx && ctx._callInstrs) || [];
+  for (const entry of callInstrs) {
+    const instr = entry.instr;
+    if (capturedSlots.size > 0 && entry.scope && entry.fn) {
+      let liveBindings = null;
+      const fnId = entry.fn.id;
+      for (const frame of entry.scope.frames) {
+        for (const name in frame.bindings) {
+          const b = frame.bindings[name];
+          if (!b || b.tdz || b.reg == null) continue;
+          const slotKey = fnId + ':' + frame.id + ':' + name;
+          if (capturedSlots.has(slotKey)) {
+            if (!liveBindings) liveBindings = Object.create(null);
+            liveBindings[slotKey] = b.reg;
+          }
+        }
+      }
+      if (liveBindings) {
+        instr.liveBindings = liveBindings;
+      }
     }
   }
 }
@@ -463,7 +650,10 @@ function lowerProgram(ctx, programNode) {
   drainWork(ctx);
   // Snapshot the top-level function's final scope so the
   // capture fixup pass can resolve module-level names.
-  if (ctx.fn) ctx.fn._finalScope = snapshotFinalBindings(ctx.scope);
+  if (ctx.fn) {
+    recordFinalSlotRegs(ctx.fn, ctx.scope);
+    ctx.fn._finalScope = snapshotFinalBindings(ctx.scope);
+  }
 }
 
 // drainWork — the central dispatch loop. Pops tasks from ctx._work
@@ -478,25 +668,43 @@ function drainWork(ctx) {
 
 function stepStmtTask(ctx, task) {
   switch (task.kind) {
-    case 'lower_stmt':       return lowerStatement(ctx, task.node);
-    case 'block_enter':      pushBlockFrame(ctx.scope); return;
-    case 'block_exit':       popFrame(ctx.scope); return;
-    case 'after_stmt':       return afterStmtStep(ctx);
-    case 'prog_after_stmt':  return progAfterStmtStep(ctx);
-    case 'if_after_then':    return ifAfterThenStep(ctx, task);
-    case 'if_after_else':    return ifAfterElseStep(ctx, task);
-    case 'if_merge':         return ifMergeStep(ctx, task);
-    case 'set_block':        ctx.currentBlock = task.block; return;
-    case 'enter_function':   return enterFunctionStep(ctx, task);
-    case 'leave_function':   return leaveFunctionStep(ctx, task);
-    case 'hoist_decls':      return hoistDeclarationsStep(ctx, task);
-    case 'finish_loop_body': return finishLoopBodyStep(ctx, task);
+    case 'lower_stmt':           return lowerStatement(ctx, task.node);
+    case 'block_enter': {
+      pushBlockFrame(ctx.scope, ctx.module);
+      if (task.bodyNodes) prebindDirectLexicals(ctx, task.bodyNodes);
+      return;
+    }
+    case 'block_exit': {
+      if (ctx.fn && ctx.scope.frames.length > 0) {
+        recordDyingFrameSlots(ctx.fn, ctx.scope.frames[ctx.scope.frames.length - 1]);
+      }
+      popFrame(ctx.scope);
+      return;
+    }
+    case 'set_filename':         ctx.filename = task.filename; return;
+    case 'after_stmt':           return afterStmtStep(ctx);
+    case 'prog_after_stmt':      return progAfterStmtStep(ctx);
+    case 'if_after_then':        return ifAfterThenStep(ctx, task);
+    case 'if_after_else':        return ifAfterElseStep(ctx, task);
+    case 'if_merge':             return ifMergeStep(ctx, task);
+    case 'set_block':            ctx.currentBlock = task.block; return;
+    case 'enter_function':       return enterFunctionStep(ctx, task);
+    case 'leave_function':       return leaveFunctionStep(ctx, task);
+    case 'hoist_decls':          return hoistDeclarationsStep(ctx, task);
+    case 'hoist_project_decls':  return hoistProjectDeclarationsStep(ctx, task);
+    case 'finish_loop_body':     return finishLoopBodyStep(ctx, task);
     case 'finish_do_while_cond': return finishDoWhileCondStep(ctx, task);
-    case 'finish_try_body':    return finishTryBodyStep(ctx, task);
-    case 'finish_try_catch':   return finishTryCatchStep(ctx, task);
-    case 'finish_try_finally': return finishTryFinallyStep(ctx, task);
-    case 'finish_switch':      return finishSwitchStep(ctx, task);
-    case 'finish_switch_case': return finishSwitchCaseStep(ctx, task);
+    case 'finish_labeled_stmt':  return finishLabeledStmtStep(ctx, task);
+    case 'finish_try_body':      return finishTryBodyStep(ctx, task);
+    case 'finish_try_catch':     return finishTryCatchStep(ctx, task);
+    case 'finish_try_finally':   return finishTryFinallyStep(ctx, task);
+    case 'begin_switch_case':    return beginSwitchCaseStep(ctx, task);
+    case 'finish_switch':        return finishSwitchStep(ctx, task);
+    case 'finish_switch_case':   return finishSwitchCaseStep(ctx, task);
+    case 'finish_abrupt_return':   return finishAbruptReturnStep(ctx, task);
+    case 'finish_abrupt_break':    return finishAbruptBreakStep(ctx, task);
+    case 'finish_abrupt_continue': return finishAbruptContinueStep(ctx, task);
+    case 'finish_abrupt_throw':    return finishAbruptThrowStep(ctx, task);
     default:
       throw new Error('ir: unknown statement task ' + task.kind);
   }
@@ -506,22 +714,25 @@ function stepStmtTask(ctx, task) {
 //
 // `hoist_decls` pre-scans a list of statement AST nodes for:
 //
-//   1. FunctionDeclarations at this level (not inside inner
-//      functions): creates each function, emits its Func instr in
-//      the current block, and binds the name in the enclosing
-//      function frame.
+//   1. VariableDeclarations with kind === 'var': pre-binds each
+//      name (including destructuring pattern identifiers) to an
+//      `undefined` concrete in the enclosing function frame.
 //
-//   2. VariableDeclarations with kind === 'var': pre-binds each
-//      name to an `undefined` concrete in the enclosing function
-//      frame. This matches JS var-hoisting: `x` is defined from
-//      the top of the function, with value `undefined` until the
-//      init runs.
+//   2. Direct lexical declarations (`let`, `const`, `class`) in
+//      this statement list: pre-binds each name as a TDZ
+//      placeholder in the current frame so closures declared
+//      earlier in the same block capture the lexical slot instead
+//      of emitting GetGlobal.
 //
-// Recursion: we walk down into nested block-like statements
-// (BlockStatement, IfStatement, TryStatement, etc.) to find
-// hoisted declarations, but STOP at any FunctionDeclaration or
-// FunctionExpression or ArrowFunctionExpression because those
-// start a new function scope.
+//   3. FunctionDeclarations at this level (not inside inner
+//      functions): creates each function shell, emits its hoisted
+//      OP.FUNC in the entry block so earlier reads (e.g.
+//      `addEventListener('click', fn); function fn(){}`) receive
+//      a real Closure, and binds the name in the enclosing
+//      function frame. The function's BODY is lowered when
+//      lowerStatement reaches the FunctionDeclaration at its
+//      source-order position (so enclosing block-scoped let/const
+//      frames are active on _funcStack).
 function hoistDeclarationsStep(ctx, task) {
   const bodyNodes = task.bodyNodes || [];
   // Step 1: pre-scan for var names and hoist them as undefined.
@@ -529,8 +740,6 @@ function hoistDeclarationsStep(ctx, task) {
   collectHoistedVarNames(bodyNodes, varNames);
   for (const name of varNames) {
     // Skip names that are already bound (e.g. parameter names).
-    // Parameter bindings take precedence over a `var` of the
-    // same name; the var just becomes a no-op.
     if (lookupBinding(ctx.scope, name)) continue;
     const reg = newRegister(ctx.module);
     emit(ctx.module, ctx.currentBlock, {
@@ -538,35 +747,152 @@ function hoistDeclarationsStep(ctx, task) {
     }, null);
     defineHoisted(ctx.scope, name, reg, BIND.VAR);
   }
-  // Step 2: pre-scan for FunctionDeclarations. For each:
-  //   1. Create the function shell (fn record + CFG entry).
-  //   2. Reserve a destination register for its closure.
-  //   3. Pre-bind the name in the outer scope so hoisted reads
-  //      resolve to the reserved register (for JS hoisting
-  //      visibility).
-  //   4. Push the body-lowering tasks so the nested function's
-  //      CFG gets populated.
-  //
-  // The Func instruction ITSELF is emitted later, at the
-  // source-order declaration point (via the normal
-  // FunctionDeclaration case in lowerStatement). This means
-  // the closure's capture-snapshot happens AFTER any
-  // preceding var initializers have run, so captures see
-  // their final values. Reads of the function name BEFORE
-  // the source-order declaration point resolve to the
-  // reserved register which at runtime is unassigned —
-  // such reads get undefined, matching the case where a
-  // call "hoists past" the declaration (rare in practice).
+  // Step 2: pre-bind direct lexical (let/const/class) names in the
+  // current frame so earlier closures capture the lexical slot.
+  prebindDirectLexicals(ctx, bodyNodes);
+
+  // Step 3: pre-scan for FunctionDeclarations, create shells, and
+  // emit hoisted OP.FUNC instructions at block entry.
   const fnDecls = [];
   collectHoistedFunctionDecls(bodyNodes, fnDecls);
   for (const fnNode of fnDecls) {
-    if (!ctx._hoistedFnNodes) ctx._hoistedFnNodes = new Map();
-    // Create the shell; reserve a dest reg; queue body tasks.
-    // The Func instr emission is deferred to the source-order
-    // visit in lowerStatement's FunctionDeclaration case.
-    const shell = reserveFunctionShell(ctx, fnNode, locFromNode(fnNode, ctx.filename));
-    ctx._hoistedFnNodes.set(fnNode, shell);
-    if (fnNode.id) defineHoisted(ctx.scope, fnNode.id.name, shell.dest, BIND.FUNCTION);
+    hoistSingleFunctionDecl(ctx, fnNode, locFromNode(fnNode, ctx.filename));
+  }
+}
+
+function hoistProjectDeclarationsStep(ctx, task) {
+  const parsedFiles = task.parsedFiles || [];
+  const savedFile = ctx.filename;
+  // Step 1: hoist all var declarations across all project files.
+  const varNames = new Set();
+  for (const pf of parsedFiles) {
+    collectHoistedVarNames(pf.ast.body, varNames);
+  }
+  for (const name of varNames) {
+    if (lookupBinding(ctx.scope, name)) continue;
+    const reg = newRegister(ctx.module);
+    emit(ctx.module, ctx.currentBlock, {
+      op: OP.CONST, dest: reg, value: undefined,
+    }, null);
+    defineHoisted(ctx.scope, name, reg, BIND.VAR);
+  }
+  // Step 2: pre-bind direct top-level lexical declarations across all files.
+  for (const pf of parsedFiles) {
+    prebindDirectLexicals(ctx, pf.ast.body);
+  }
+  // Step 3: hoist all FunctionDeclarations with per-file locations.
+  for (const pf of parsedFiles) {
+    ctx.filename = pf.fname;
+    const fnDecls = [];
+    collectHoistedFunctionDecls(pf.ast.body, fnDecls);
+    for (const fnNode of fnDecls) {
+      hoistSingleFunctionDecl(ctx, fnNode, locFromNode(fnNode, pf.fname));
+    }
+  }
+  ctx.filename = savedFile;
+}
+
+function hoistSingleFunctionDecl(ctx, fnNode, loc) {
+  if (!ctx._hoistedFnNodes) ctx._hoistedFnNodes = new Map();
+  const shell = createHoistedFunctionShell(ctx, fnNode, loc);
+  ctx._hoistedFnNodes.set(fnNode, shell);
+  // Emit hoisted OP.FUNC at entry so forward references (including
+  // callback registrations like `addEventListener('click', fn)`)
+  // receive a valid Closure immediately.
+  const funcInstr = {
+    op: OP.FUNC,
+    dest: shell.dest,
+    functionId: shell.fn.id,
+    captures: [],
+    _emitScope: snapshotScope(ctx.scope),
+  };
+  emit(ctx.module, ctx.currentBlock, funcInstr, loc);
+  shell.fn._funcInstr = funcInstr;
+  shell.fn._funcInstrs.push(funcInstr);
+  if (fnNode.id) {
+    defineHoisted(ctx.scope, fnNode.id.name, shell.dest, BIND.FUNCTION);
+  }
+}
+
+// Pre-bind direct lexical declarations (let / const / class) in
+// `bodyNodes` into the current innermost frame as TDZ placeholders.
+function prebindDirectLexicals(ctx, bodyNodes) {
+  if (!bodyNodes || bodyNodes.length === 0) return;
+  const lexDecls = [];
+  collectDirectLexicalNames(bodyNodes, lexDecls);
+  for (const d of lexDecls) {
+    const placeholderReg = newRegister(ctx.module);
+    defineLexicalTDZ(ctx.scope, d.name, placeholderReg, d.kind);
+  }
+}
+
+// Iteratively collect every bound Identifier name from a binding
+// or assignment destructuring pattern.
+function collectPatternIdentifiers(pattern, out) {
+  if (!pattern) return;
+  const stack = [pattern];
+  while (stack.length > 0) {
+    const p = stack.pop();
+    if (!p) continue;
+    if (p.type === 'Identifier') {
+      out.add(p.name);
+      continue;
+    }
+    if (p.type === 'AssignmentPattern') {
+      stack.push(p.left);
+      continue;
+    }
+    if (p.type === 'RestElement' || p.type === 'SpreadElement') {
+      stack.push(p.argument);
+      continue;
+    }
+    if (p.type === 'ObjectPattern' || p.type === 'ObjectExpression') {
+      const props = p.properties || [];
+      for (let i = props.length - 1; i >= 0; i--) {
+        const prop = props[i];
+        if (!prop) continue;
+        if (prop.type === 'RestElement' || prop.type === 'SpreadElement') {
+          stack.push(prop.argument);
+        } else if (prop.value) {
+          stack.push(prop.value);
+        }
+      }
+      continue;
+    }
+    if (p.type === 'ArrayPattern' || p.type === 'ArrayExpression') {
+      const elems = p.elements || [];
+      for (let i = elems.length - 1; i >= 0; i--) {
+        if (elems[i]) stack.push(elems[i]);
+      }
+      continue;
+    }
+  }
+}
+
+// Collect direct lexical declarations (let, const, class) in a
+// statement list without descending into nested block scopes.
+function collectDirectLexicalNames(nodes, out) {
+  const seen = new Set();
+  for (const n of nodes) {
+    if (!n) continue;
+    if (n.type === 'VariableDeclaration' && (n.kind === 'let' || n.kind === 'const')) {
+      const kind = n.kind === 'const' ? BIND.CONST : BIND.LET;
+      const names = new Set();
+      for (const d of n.declarations) {
+        if (d && d.id) collectPatternIdentifiers(d.id, names);
+      }
+      for (const name of names) {
+        if (!seen.has(name)) {
+          seen.add(name);
+          out.push({ name, kind });
+        }
+      }
+    } else if (n.type === 'ClassDeclaration' && n.id && n.id.name) {
+      if (!seen.has(n.id.name)) {
+        seen.add(n.id.name);
+        out.push({ name: n.id.name, kind: BIND.LET });
+      }
+    }
   }
 }
 
@@ -581,7 +907,7 @@ function collectHoistedVarNames(nodes, out) {
     if (!n) continue;
     if (n.type === 'VariableDeclaration' && n.kind === 'var') {
       for (const d of n.declarations) {
-        if (d.id && d.id.type === 'Identifier') out.add(d.id.name);
+        if (d && d.id) collectPatternIdentifiers(d.id, out);
       }
       continue;
     }
@@ -598,12 +924,17 @@ function collectHoistedVarNames(nodes, out) {
       stack.push(n.body);
       continue;
     }
+    if (n.type === 'WithStatement') {
+      if (n.body) stack.push(n.body);
+      continue;
+    }
     if (n.type === 'ForStatement' || n.type === 'ForInStatement' ||
         n.type === 'ForOfStatement' || n.type === 'WhileStatement' ||
         n.type === 'DoWhileStatement') {
-      if (n.init && n.init.type === 'VariableDeclaration' && n.init.kind === 'var') {
-        for (const d of n.init.declarations) {
-          if (d.id && d.id.type === 'Identifier') out.add(d.id.name);
+      const initDecl = n.init || n.left;
+      if (initDecl && initDecl.type === 'VariableDeclaration' && initDecl.kind === 'var') {
+        for (const d of initDecl.declarations) {
+          if (d && d.id) collectPatternIdentifiers(d.id, out);
         }
       }
       if (n.body) stack.push(n.body);
@@ -654,6 +985,7 @@ function collectHoistedFunctionDecls(nodes, out) {
       continue;
     }
     if (n.type === 'LabeledStatement') { stack.push(n.body); continue; }
+    if (n.type === 'WithStatement') { if (n.body) stack.push(n.body); continue; }
     if (n.type === 'ForStatement' || n.type === 'ForInStatement' ||
         n.type === 'ForOfStatement' || n.type === 'WhileStatement' ||
         n.type === 'DoWhileStatement') {
@@ -678,6 +1010,7 @@ function collectHoistedFunctionDecls(nodes, out) {
 function afterStmtStep(ctx) {
   if (ctx.currentBlock && ctx.currentBlock.terminator) {
     const dead = createBlock(ctx.module);
+    dead._dead = true;
     ctx.blocks.set(dead.id, dead);
     ctx.currentBlock = dead;
   }
@@ -690,6 +1023,7 @@ function progAfterStmtStep(ctx) {
 // lowerStatement now dispatches one statement and returns without
 // recursing into child statements. Children are queued as tasks.
 function lowerStatement(ctx, node) {
+  if (!node) return;
   const loc = locFromNode(node, ctx.filename);
   switch (node.type) {
     case 'VariableDeclaration': return lowerVarDecl(ctx, node, loc);
@@ -697,20 +1031,20 @@ function lowerStatement(ctx, node) {
       lowerExpression(ctx, node.expression);
       return;
     }
-    case 'BlockStatement': return enqueueBlock(ctx, node);
+    case 'BlockStatement':      return enqueueBlock(ctx, node);
     case 'IfStatement':         return beginIf(ctx, node, loc);
     case 'ReturnStatement':     return lowerReturn(ctx, node, loc);
     case 'FunctionDeclaration': {
-      // Hoist_decls pre-reserved the function shell (fn record,
-      // dest reg, body tasks). At the source-order declaration
-      // point we emit the Func instruction into the current
-      // block so the closure is created after preceding var
-      // initializers have run — ensuring captures see the
-      // correct outer values.
+      // Hoist_decls pre-reserved the function shell (fn record +
+      // hoisted OP.FUNC). At the source-order declaration point
+      // we emit a fresh OP.FUNC capturing post-init outer values
+      // and enqueue the function's body lowering inside the
+      // enclosing lexical block scope.
       return lowerFunctionDecl(ctx, node, loc);
     }
     case 'ClassDeclaration':
     case 'ClassExpression':    return lowerClassDeclaration(ctx, node, loc);
+    case 'LabeledStatement':   return beginLabeled(ctx, node, loc);
     case 'WhileStatement':     return beginWhile(ctx, node, loc);
     case 'DoWhileStatement':   return beginDoWhile(ctx, node, loc);
     case 'ForStatement':       return beginFor(ctx, node, loc);
@@ -739,9 +1073,9 @@ function lowerStatement(ctx, node) {
   }
 }
 
-// Enqueue a BlockStatement's body: push block_enter, then each
-// statement in reverse order (each followed by after_stmt), then
-// block_exit at the bottom.
+// Enqueue a BlockStatement's body: push block_enter (with direct
+// lexical pre-binding), then each statement in reverse order
+// (each followed by after_stmt), then block_exit at the bottom.
 function enqueueBlock(ctx, node) {
   // LIFO order: we want the first body stmt to run first, so push
   // block_exit first, then each stmt in reverse with after_stmt.
@@ -750,7 +1084,7 @@ function enqueueBlock(ctx, node) {
     ctx._work.push({ kind: 'after_stmt' });
     ctx._work.push({ kind: 'lower_stmt', node: node.body[i] });
   }
-  ctx._work.push({ kind: 'block_enter' });
+  ctx._work.push({ kind: 'block_enter', bodyNodes: node.body });
 }
 
 // --- If statement -------------------------------------------------------
@@ -762,40 +1096,37 @@ function enqueueBlock(ctx, node) {
 function beginIf(ctx, node, loc) {
   const condReg = lowerExpression(ctx, node.test);
   const predBlock = ctx.currentBlock;
+  const predLive = isLiveOpenBlock(predBlock);
 
   const thenBlock = createBlock(ctx.module);
   ctx.blocks.set(thenBlock.id, thenBlock);
-  addEdge(predBlock, thenBlock);
 
   const elseBlock = node.alternate ? createBlock(ctx.module) : null;
   if (elseBlock) {
     ctx.blocks.set(elseBlock.id, elseBlock);
-    addEdge(predBlock, elseBlock);
   }
 
   const mergeBlock = createBlock(ctx.module);
   ctx.blocks.set(mergeBlock.id, mergeBlock);
 
-  emit(ctx.module, predBlock, {
-    op: OP.BRANCH,
-    cond: condReg,
-    trueTarget: thenBlock.id,
-    falseTarget: elseBlock ? elseBlock.id : mergeBlock.id,
-  }, loc);
-  if (!elseBlock) addEdge(predBlock, mergeBlock);
+  if (predLive) {
+    addEdge(predBlock, thenBlock);
+    if (elseBlock) addEdge(predBlock, elseBlock);
+    else addEdge(predBlock, mergeBlock);
+    emit(ctx.module, predBlock, {
+      op: OP.BRANCH,
+      cond: condReg,
+      trueTarget: thenBlock.id,
+      falseTarget: elseBlock ? elseBlock.id : mergeBlock.id,
+    }, loc);
+  } else {
+    thenBlock._dead = true;
+    if (elseBlock) elseBlock._dead = true;
+    mergeBlock._dead = true;
+  }
 
   // Snapshot the scope for phi generation at the merge.
   const entryScope = snapshotScope(ctx.scope);
-
-  // Schedule the if's lowering as a sequence of tasks:
-  //   1. (running on currentBlock = thenBlock) lower consequent
-  //   2. if_after_then (records thenExit, restores scope, sets
-  //      currentBlock to elseBlock if present else mergeBlock)
-  //   3. (if elseBlock) lower alternate
-  //   4. if_after_else (records elseExit, restores scope)
-  //   5. if_merge (emits phis on mergeBlock)
-  //
-  // We push in reverse (LIFO) so the first step runs next.
 
   const ifCtx = {
     startLoc: loc,
@@ -810,12 +1141,6 @@ function beginIf(ctx, node, loc) {
     elseScope: null,
   };
 
-  // Push in reverse so they pop in this order:
-  //   set currentBlock = thenBlock
-  //   lower consequent
-  //   if_after_then
-  //   (else branch)
-  //   if_merge
   ctx._work.push({ kind: 'if_merge', ifCtx });
   if (elseBlock) {
     ctx._work.push({ kind: 'if_after_else', ifCtx });
@@ -827,7 +1152,6 @@ function beginIf(ctx, node, loc) {
   }
   ctx._work.push({ kind: 'after_stmt' });
   ctx._work.push({ kind: 'lower_stmt', node: node.consequent });
-  // Set currentBlock to thenBlock before the consequent runs.
   ctx.currentBlock = thenBlock;
 }
 
@@ -836,18 +1160,15 @@ function ifAfterThenStep(ctx, task) {
   c.thenExitBlock = ctx.currentBlock;
   c.thenScope = snapshotScope(ctx.scope);
   restoreScope(ctx.scope, c.entryScope);
-  if (!c.thenExitBlock.terminator) {
+  if (isLiveOpenBlock(c.thenExitBlock)) {
     emit(ctx.module, c.thenExitBlock, {
       op: OP.JUMP, target: c.mergeBlock.id,
     }, null);
     addEdge(c.thenExitBlock, c.mergeBlock);
   }
   if (task.hasElse) {
-    // Set currentBlock to elseBlock; the next task (lower_stmt)
-    // will run on that block.
     ctx.currentBlock = c.elseBlock;
   } else {
-    // No else branch — jump straight to merge block handling.
     ctx.currentBlock = c.mergeBlock;
   }
 }
@@ -857,7 +1178,7 @@ function ifAfterElseStep(ctx, task) {
   c.elseExitBlock = ctx.currentBlock;
   c.elseScope = snapshotScope(ctx.scope);
   restoreScope(ctx.scope, c.entryScope);
-  if (!c.elseExitBlock.terminator) {
+  if (isLiveOpenBlock(c.elseExitBlock)) {
     emit(ctx.module, c.elseExitBlock, {
       op: OP.JUMP, target: c.mergeBlock.id,
     }, null);
@@ -869,10 +1190,18 @@ function ifAfterElseStep(ctx, task) {
 function ifMergeStep(ctx, task) {
   const c = task.ifCtx;
   const loc = c.startLoc;
-  // Determine which predecessor scopes contribute to the merge.
-  const phiBlocks = c.elseExitBlock
+  // Determine which predecessor scopes actually reach the merge block
+  // (excluding branches that terminated via return/throw/break/continue).
+  const rawPhiBlocks = c.elseExitBlock
     ? [[c.thenExitBlock, c.thenScope], [c.elseExitBlock, c.elseScope]]
     : [[c.thenExitBlock, c.thenScope], [c.predBlock, c.entryScope]];
+  const phiBlocks = rawPhiBlocks.filter(
+    ([exitBlock]) => exitBlock && exitBlock.succs.includes(c.mergeBlock.id)
+  );
+  if (phiBlocks.length === 0) {
+    c.mergeBlock._dead = true;
+    return;
+  }
 
   const allNames = new Set();
   for (const [, s] of phiBlocks) {
@@ -901,58 +1230,107 @@ function ifMergeStep(ctx, task) {
 
 // --- Class lowering -----------------------------------------------------
 //
-// A class desugars into a constructor function whose body is:
-//
-//     (original constructor body)
-//     this.method1 = function(...) { ... };
-//     this.method2 = function(...) { ... };
-//     ...
-//     this.field1 = <field-init>;
-//     ...
-//
-// which preserves the observable effects (instance methods are
-// accessible as properties of `this`) using existing IR
-// machinery (FunctionDeclaration + SetProp).
-//
-// Static members become properties of the class identifier:
-//
-//     ClassName.staticMethod = function(...) { ... };
-//
-// emitted OUTSIDE the constructor, after the class declaration.
-//
-// `extends` and `super` are not yet modeled precisely — we
-// raise an unimplemented assumption and otherwise treat the
-// class as standalone.
-//
-// Fields default to `undefined` if no initializer; otherwise
-// we emit the initializer expression in the constructor prolog.
-//
-// Private (`#x`) members and getters/setters are parsed as
-// UnimplementedClassMember nodes in the AST; we raise a
-// soundness assumption and skip them.
-function lowerClassDeclaration(ctx, node, loc) {
-  const className = node.id && node.id.name;
+// A class desugars into:
+//   1. A heap-allocated Class object (`classObjReg`) storing:
+//        __ctor__        — constructor closure
+//        __parent__      — parent class register (when `extends` is present)
+//        __proto_<name>  — instance methods (installed root-to-leaf on
+//                          instances by applyNew and resolved by `super.m`)
+//        <staticName>    — static methods & static fields
+//   2. A constructor function whose body runs instance field
+//      initializers (placed after top-level `super(...)` when
+//      present) and the user constructor body.
+//   3. Static initialization blocks (`static { ... }`) invoked in
+//      source order with `this` bound to `classObjReg`.
 
-  // Extends: lower the parent class expression to a register.
-  // applyNew walks the __parent__ chain automatically so parent
-  // constructors run before the child's.
-  let parentReg = null;
-  if (node.superClass) {
-    parentReg = lowerExpression(ctx, node.superClass);
+// Helper: detect whether a constructor body contains an explicit
+// `super(...)` call (stopping at nested function boundaries),
+// and return the top-level statement index of the first one (or -1).
+function findSuperCallInfo(stmts) {
+  let hasSuper = false;
+  let firstTopIdx = -1;
+  for (let idx = 0; idx < stmts.length; idx++) {
+    const stack = [stmts[idx]];
+    let foundHere = false;
+    while (stack.length > 0) {
+      const n = stack.pop();
+      if (!n || typeof n !== 'object') continue;
+      if (n.type === 'FunctionDeclaration' || n.type === 'FunctionExpression' ||
+          n.type === 'ArrowFunctionExpression' || n.type === 'ClassDeclaration' ||
+          n.type === 'ClassExpression') {
+        continue;
+      }
+      if (n.type === 'CallExpression' && n.callee && n.callee.type === 'Super') {
+        foundHere = true;
+        break;
+      }
+      for (const k in n) {
+        if (k === 'loc' || k === 'type' || k === 'start' || k === 'end') continue;
+        const v = n[k];
+        if (!v || typeof v !== 'object') continue;
+        if (Array.isArray(v)) {
+          for (let i = v.length - 1; i >= 0; i--) {
+            if (v[i] && typeof v[i] === 'object') stack.push(v[i]);
+          }
+        } else {
+          stack.push(v);
+        }
+      }
+    }
+    if (foundHere) {
+      hasSuper = true;
+      if (firstTopIdx === -1) firstTopIdx = idx;
+    }
+  }
+  return { hasSuper, firstTopIdx };
+}
+
+function staticKeyNameOf(m) {
+  if (!m || !m.key || m.computed) return null;
+  if (m.key.type === 'Identifier') return m.key.name;
+  if (m.key.type === 'Literal') return String(m.key.value);
+  return null;
+}
+
+// Lower a class body once its optional `parentReg` has already
+// been evaluated (used by both ClassDeclaration and iterative
+// ClassExpression lowering). Returns `classObjReg`.
+function emitClassFromParent(ctx, node, parentReg, loc) {
+  const className = node.id && node.id.name;
+  const isDecl = node.type === 'ClassDeclaration';
+
+  // If `extends` is present, bind a synthetic local holding the
+  // parent class register so methods and constructor can capture
+  // it for `super(...)` and `super.method(...)`.
+  let superBindingName = null;
+  if (parentReg != null) {
+    superBindingName = '__super_class_' + (ctx._nextSuperId++);
+    defineLexical(ctx.scope, superBindingName, parentReg, BIND.CONST);
   }
 
   const members = (node.body && node.body.body) || [];
   let ctorDef = null;
-  const instanceMembers = [];
-  const staticMembers = [];
+  const instanceMethods = [];
+  const instanceFields = [];
+  const staticItems = [];
   for (const m of members) {
     if (!m) continue;
     if (m.type === 'MethodDefinition' && m.kind === 'constructor') {
       ctorDef = m;
       continue;
     }
-    if (m.type === 'MethodDefinition' || m.type === 'PropertyDefinition') {
-      (m.static ? staticMembers : instanceMembers).push(m);
+    if (m.type === 'StaticBlock') {
+      staticItems.push({ kind: 'block', m });
+      continue;
+    }
+    if (m.type === 'MethodDefinition') {
+      if (m.static) staticItems.push({ kind: 'member', m });
+      else instanceMethods.push(m);
+      continue;
+    }
+    if (m.type === 'PropertyDefinition') {
+      if (m.static) staticItems.push({ kind: 'member', m });
+      else instanceFields.push(m);
       continue;
     }
     if (m.type === 'UnimplementedClassMember') {
@@ -965,22 +1343,25 @@ function lowerClassDeclaration(ctx, node, loc) {
     }
   }
 
-  // Build the synthesised constructor body:
-  //   instance field/method assignments first, then original
-  //   constructor body.
-  const instanceAssigns = [];
-  for (const m of instanceMembers) {
-    const keyName = m.key.type === 'Identifier' ? m.key.name : null;
-    if (!keyName) continue;
-    let valueNode;
-    if (m.type === 'MethodDefinition') {
-      valueNode = m.value;  // FunctionExpression
-    } else {
-      valueNode = m.value || { type: 'Literal', value: undefined };
+  // Build synthetic instance field assignments (`this.field = init`
+  // or `this[computedKey] = init`). Instance methods with static
+  // keys live on `classObjReg` as `__proto_<key>` and are installed
+  // onto instances root-to-leaf by `applyNew` before constructors run.
+  const instanceFieldAssigns = [];
+  for (const m of instanceFields) {
+    const valueNode = m.value || { type: 'Literal', value: undefined };
+    const keyName = staticKeyNameOf(m);
+    if (keyName != null) {
+      instanceFieldAssigns.push(mkExprStmt(mkAssignThis(keyName, valueNode, loc)));
+    } else if (m.computed && m.key) {
+      instanceFieldAssigns.push(mkExprStmt(mkAssignThisComputed(m.key, valueNode)));
     }
-    // Emit `this.keyName = valueNode;` as an ExpressionStatement
-    // containing an AssignmentExpression.
-    instanceAssigns.push(mkExprStmt(mkAssignThis(keyName, valueNode, loc)));
+  }
+  // Computed instance methods fall back to `this[key] = fn` inside ctor.
+  for (const m of instanceMethods) {
+    if (m.computed && m.key && m.value) {
+      instanceFieldAssigns.push(mkExprStmt(mkAssignThisComputed(m.key, m.value)));
+    }
   }
 
   const origCtorBody = ctorDef && ctorDef.value && ctorDef.value.body
@@ -988,10 +1369,23 @@ function lowerClassDeclaration(ctx, node, loc) {
     ? ctorDef.value.body.body
     : [];
   const ctorParams = ctorDef && ctorDef.value ? ctorDef.value.params : [];
+  const superInfo = parentReg != null
+    ? findSuperCallInfo(origCtorBody)
+    : { hasSuper: false, firstTopIdx: -1 };
+
+  let combinedCtorBody;
+  if (superInfo.firstTopIdx >= 0 && instanceFieldAssigns.length > 0) {
+    // JS semantics: instance fields initialize right after `super(...)`.
+    combinedCtorBody = origCtorBody.slice(0, superInfo.firstTopIdx + 1)
+      .concat(instanceFieldAssigns)
+      .concat(origCtorBody.slice(superInfo.firstTopIdx + 1));
+  } else {
+    combinedCtorBody = instanceFieldAssigns.concat(origCtorBody);
+  }
 
   const syntheticBody = {
     type: 'BlockStatement',
-    body: instanceAssigns.concat(origCtorBody),
+    body: combinedCtorBody,
     loc: node.body ? node.body.loc : null,
     start: node.start || 0,
     end: node.end || 0,
@@ -1009,21 +1403,8 @@ function lowerClassDeclaration(ctx, node, loc) {
     end: node.end || 0,
   };
 
-  // Allocate the class object FIRST with an empty fields map
-  // and bind the class name to it immediately. This is
-  // critical for closure captures from inside methods:
-  // when a method references the class name (e.g.
-  // `static getIt() { return Foo.#counter; }` references
-  // `Foo`), the method's inner body captures the class
-  // object register via tryCaptureFromOuterScope. The capture
-  // snapshot at applyFunc time needs the class object
-  // register to be assigned — which requires the Alloc
-  // instruction to run BEFORE the method Func instructions.
-  //
-  // Methods, ctor, and static members are then emitted and
-  // stored on the class object via SetProp (not via the
-  // Alloc's initial fields map). __ctor__ and __parent__ get
-  // the same treatment.
+  // Allocate the class object FIRST and bind `className` immediately
+  // so methods/static blocks inside the class capture `classObjReg`.
   const classObjReg = newRegister(ctx.module);
   emit(ctx.module, ctx.currentBlock, {
     op: OP.ALLOC,
@@ -1032,18 +1413,31 @@ function lowerClassDeclaration(ctx, node, loc) {
     className: className || null,
     fields: new Map(),   // populated via SetProp below
   }, loc);
+
+  // For ClassDeclaration, bind in the current lexical frame (or
+  // update pre-bound TDZ slot). For named ClassExpression, store
+  // the class object under a hidden synthetic binding and inject
+  // `className` only into the class's own methods/ctor/static blocks
+  // so outer scope is never polluted and `const C = class Foo {}`
+  // binds `C` in the right frame.
+  let classExprSelf = null;
   if (className) {
-    defineHoisted(ctx.scope, className, classObjReg, BIND.FUNCTION);
+    if (isDecl) {
+      defineLexical(ctx.scope, className, classObjReg, BIND.LET);
+    } else {
+      const hiddenName = '__class_expr_' + (ctx._nextSuperId++);
+      defineLexical(ctx.scope, hiddenName, classObjReg, BIND.CONST);
+      classExprSelf = { name: className, hiddenName };
+    }
   }
 
-  const ctorReg = lowerFunctionDecl(ctx, syntheticDecl, loc);
-  // lowerFunctionDecl rebinds `className` → ctorReg because the
-  // synthetic decl has id=className. Restore the class-object
-  // binding so references to the class name inside method
-  // bodies capture the class object (not the bare ctor).
-  if (className) {
-    updateName(ctx.scope, className, classObjReg);
-  }
+  const ctorReg = lowerFunctionDecl(ctx, syntheticDecl, loc, {
+    bindOuter: false,
+    superBindingName,
+    hasExplicitSuper: superInfo.hasSuper,
+    classExprSelf,
+  });
+
   emit(ctx.module, ctx.currentBlock, {
     op: OP.SET_PROP,
     object: classObjReg,
@@ -1058,25 +1452,107 @@ function lowerClassDeclaration(ctx, node, loc) {
       value: parentReg,
     }, loc);
   }
-  for (const m of staticMembers) {
-    const keyName = m.key.type === 'Identifier' ? m.key.name : null;
-    if (!keyName) continue;
-    let valueReg;
-    if (m.type === 'MethodDefinition') {
-      valueReg = lowerExpression(ctx, m.value);
-    } else {
-      valueReg = m.value ? lowerExpression(ctx, m.value) : emitUndefinedConst(ctx, loc);
-    }
+
+  // Emit non-computed instance methods onto `classObjReg` under
+  // `__proto_<keyName>` so `applyNew` installs them root-to-leaf
+  // and `super.method()` resolves ancestor methods cleanly.
+  for (const m of instanceMethods) {
+    const keyName = staticKeyNameOf(m);
+    if (keyName == null || !m.value) continue;
+    const methodLoc = locFromNode(m, ctx.filename);
+    const methodReg = lowerFunctionExprNode(ctx, m.value, methodLoc, {
+      superBindingName,
+      classExprSelf,
+    });
     emit(ctx.module, ctx.currentBlock, {
       op: OP.SET_PROP,
       object: classObjReg,
-      propName: keyName,
-      value: valueReg,
-    }, loc);
+      propName: '__proto_' + keyName,
+      value: methodReg,
+    }, methodLoc);
   }
 
-  // ClassExpression case: push the register onto the expression
-  // results stack.
+  // Emit static members and `static { ... }` blocks in source order.
+  for (const item of staticItems) {
+    const m = item.m;
+    const itemLoc = locFromNode(m, ctx.filename);
+    if (item.kind === 'block') {
+      const staticBlockDecl = {
+        type: 'FunctionDeclaration',
+        id: null,
+        params: [],
+        body: {
+          type: 'BlockStatement',
+          body: m.body || [],
+          loc: m.loc || loc,
+          start: m.start || 0,
+          end: m.end || 0,
+        },
+        async: false,
+        generator: false,
+        loc: m.loc || loc,
+        start: m.start || 0,
+        end: m.end || 0,
+      };
+      const blockFnReg = lowerFunctionDecl(ctx, staticBlockDecl, itemLoc, {
+        bindOuter: false,
+        superBindingName,
+        classExprSelf,
+      });
+      const callDest = newRegister(ctx.module);
+      const callInstr = {
+        op: OP.CALL,
+        dest: callDest,
+        callee: blockFnReg,
+        args: [],
+        thisArg: classObjReg,
+        methodName: null,
+        calleeName: null,
+        spreadAt: null,
+      };
+      emit(ctx.module, ctx.currentBlock, callInstr, itemLoc);
+      recordCallInstr(ctx, callInstr);
+      continue;
+    }
+
+    let valueReg;
+    if (m.type === 'MethodDefinition') {
+      valueReg = lowerFunctionExprNode(ctx, m.value, itemLoc, {
+        superBindingName,
+        classExprSelf,
+      });
+    } else {
+      valueReg = m.value ? lowerExpression(ctx, m.value) : emitUndefinedConst(ctx, itemLoc);
+    }
+
+    const keyName = staticKeyNameOf(m);
+    if (keyName != null) {
+      emit(ctx.module, ctx.currentBlock, {
+        op: OP.SET_PROP,
+        object: classObjReg,
+        propName: keyName,
+        value: valueReg,
+      }, itemLoc);
+    } else if (m.computed && m.key) {
+      const keyReg = lowerExpression(ctx, m.key);
+      emit(ctx.module, ctx.currentBlock, {
+        op: OP.SET_INDEX,
+        object: classObjReg,
+        key: keyReg,
+        value: valueReg,
+      }, itemLoc);
+    }
+  }
+
+  return classObjReg;
+}
+
+function lowerClassDeclaration(ctx, node, loc) {
+  let parentReg = null;
+  if (node.superClass) {
+    parentReg = lowerExpression(ctx, node.superClass);
+  }
+  const classObjReg = emitClassFromParent(ctx, node, parentReg, loc);
   if (node.type === 'ClassExpression' && ctx._classExprResult != null) {
     ctx._classExprResult = classObjReg;
   }
@@ -1121,13 +1597,118 @@ function mkAssignThis(key, valueNode /*, loc */) {
   };
 }
 
+function mkAssignThisComputed(keyExpr, valueNode) {
+  return {
+    type: 'AssignmentExpression',
+    operator: '=',
+    left: {
+      type: 'MemberExpression',
+      object: { type: 'ThisExpression', loc: null, start: 0, end: 0 },
+      property: keyExpr,
+      computed: true,
+      optional: false,
+      loc: null, start: 0, end: 0,
+    },
+    right: valueNode,
+    loc: null, start: 0, end: 0,
+  };
+}
+
+// Helper: true iff `block` is live (reachable) and has no terminator yet.
+function isLiveOpenBlock(block) {
+  return !!(block && !block.terminator && !block._dead);
+}
+
+// Trim a scope snapshot down to `depth` frames so block-local
+// `let`/`const` bindings inside exited inner blocks never leak
+// into outer loop/switch/label merge Phis.
+function trimSnapshotToDepth(snap, depth) {
+  if (!snap || !snap.frames) return snap;
+  if (snap.frames.length <= depth) return snap;
+  return { frames: snap.frames.slice(0, depth) };
+}
+
+// --- Labeled statements -------------------------------------------------
+//
+// `a: b: stmt`: collect stacked labels iteratively. If the inner
+// statement is a loop or `switch`, pass the labels to its entry on
+// `ctx._loopStack`. Otherwise push a labeled-block break target
+// onto `ctx._loopStack` and reconcile `break <label>` at its exit.
+function beginLabeled(ctx, node, loc) {
+  const labels = [];
+  let cur = node;
+  while (cur && cur.type === 'LabeledStatement') {
+    if (cur.label && cur.label.name) labels.push(cur.label.name);
+    cur = cur.body;
+  }
+  if (!cur) return;
+  if (cur.type === 'WhileStatement' || cur.type === 'DoWhileStatement' ||
+      cur.type === 'ForStatement' || cur.type === 'ForInStatement' ||
+      cur.type === 'ForOfStatement' || cur.type === 'SwitchStatement') {
+    ctx._pendingLabels = labels;
+    ctx._work.push({ kind: 'lower_stmt', node: cur });
+    return;
+  }
+  const exitBlock = createBlock(ctx.module);
+  ctx.blocks.set(exitBlock.id, exitBlock);
+  const entryScope = snapshotScope(ctx.scope);
+  const exitScopeDepth = ctx.scope.frames.length;
+  if (!ctx._loopStack) ctx._loopStack = [];
+  ctx._loopStack.push({
+    isLabeledBlock: true,
+    labels,
+    exitBlock,
+    continueTarget: null,
+    breakSources: [],
+    exitScopeDepth,
+    finallyDepth: ctx._finallyStack ? ctx._finallyStack.length : 0,
+    catchDepth: ctx._catchStack ? ctx._catchStack.length : 0,
+  });
+  ctx._work.push({
+    kind: 'finish_labeled_stmt',
+    exitBlock,
+    entryScope,
+    exitScopeDepth,
+    loc,
+  });
+  ctx._work.push({ kind: 'after_stmt' });
+  ctx._work.push({ kind: 'lower_stmt', node: cur });
+}
+
+function finishLabeledStmtStep(ctx, task) {
+  const entry = ctx._loopStack.pop();
+  const bodyExitBlock = ctx.currentBlock;
+  const bodyExitScope = trimSnapshotToDepth(snapshotScope(ctx.scope), task.exitScopeDepth);
+  const preds = [];
+  if (isLiveOpenBlock(bodyExitBlock)) {
+    emit(ctx.module, bodyExitBlock, {
+      op: OP.JUMP, target: task.exitBlock.id,
+    }, task.loc);
+    addEdge(bodyExitBlock, task.exitBlock);
+    preds.push({ block: bodyExitBlock, scope: bodyExitScope });
+  }
+  for (const src of entry.breakSources || []) {
+    preds.push({
+      block: src.block,
+      scope: trimSnapshotToDepth(src.scope, task.exitScopeDepth),
+    });
+  }
+  ctx.currentBlock = task.exitBlock;
+  restoreScope(ctx.scope, task.entryScope);
+  if (preds.length > 0) {
+    emitScopePhis(ctx, task.exitBlock, preds, task.loc);
+  } else {
+    task.exitBlock._dead = true;
+  }
+}
+
 // --- Loop lowering ------------------------------------------------------
 //
 // All loop forms share the same CFG backbone:
 //
 //   predBlock (falls through) → headerBlock (branch on cond)
-//     headerBlock.trueTarget  = bodyBlock
-//     headerBlock.falseTarget = exitBlock
+//     condExitBlock.trueTarget  = bodyBlock
+//     condExitBlock.falseTarget = exitBlock
 //   bodyBlock → ... → headerBlock  (back edge)
 //
 // Phi nodes at the header merge the pre-loop values with the
@@ -1138,7 +1719,7 @@ function mkAssignThis(key, valueNode /*, loc */) {
 //
 // `break` and `continue` jump to the loop's exitBlock and
 // continueTarget respectively. We track these on a
-// ctx._loopStack so nested loops work.
+// ctx._loopStack so nested loops and labeled targets work.
 //
 // The worklist's monotone fixpoint handles loop convergence:
 // each back edge re-enqueues the header with the joined state,
@@ -1148,71 +1729,90 @@ function mkAssignThis(key, valueNode /*, loc */) {
 // imprecision.
 
 function beginWhile(ctx, node, loc) {
+  const labels = ctx._pendingLabels || null;
+  ctx._pendingLabels = null;
   const predBlock = ctx.currentBlock;
+  const exitScopeDepth = ctx.scope.frames.length;
 
-  // Pre-scan the body AST for names that get assigned inside
-  // (not counting inner functions). These need phi nodes at
-  // the header so references inside the loop see a register
-  // that joins the pre-loop and body-exit values.
+  // Pre-scan the body AND test AST for names that get assigned inside
+  // (not counting inner functions).
   const loopDefs = new Set();
   collectAssignedNames([node.body], loopDefs);
+  if (node.test) collectAssignedNamesFromExpression(node.test, loopDefs);
 
   // Allocate header, body, and exit blocks.
   const headerBlock = createBlock(ctx.module);
   ctx.blocks.set(headerBlock.id, headerBlock);
-  addEdge(predBlock, headerBlock);
+  if (isLiveOpenBlock(predBlock)) {
+    addEdge(predBlock, headerBlock);
+    emit(ctx.module, predBlock, {
+      op: OP.JUMP, target: headerBlock.id,
+    }, loc);
+  } else {
+    headerBlock._dead = true;
+  }
 
   const bodyBlock = createBlock(ctx.module);
   ctx.blocks.set(bodyBlock.id, bodyBlock);
-  addEdge(headerBlock, bodyBlock);
 
   const exitBlock = createBlock(ctx.module);
   ctx.blocks.set(exitBlock.id, exitBlock);
-  addEdge(headerBlock, exitBlock);
-
-  // Fall through from predBlock to header.
-  emit(ctx.module, predBlock, {
-    op: OP.JUMP, target: headerBlock.id,
-  }, loc);
 
   // Emit a Phi at the header for each loop-def name, with one
-  // incoming entry (from predBlock) for now. The second incoming
-  // (from the body exit) is appended in finishLoopBodyStep.
+  // incoming entry (from predBlock) for now. Back-edge incomings
+  // are appended in finishLoopBodyStep.
   const phis = [];  // { name, destReg, instr }
   for (const name of loopDefs) {
     const currentReg = lookupName(ctx.scope, name);
-    if (currentReg == null) continue;  // hoist should have bound it; skip
+    if (currentReg == null) continue;
     const destReg = newRegister(ctx.module);
     const phiInstr = {
       op: OP.PHI,
       dest: destReg,
-      incoming: [{ pred: predBlock.id, value: currentReg }],
+      incoming: isLiveOpenBlock(predBlock) || predBlock.succs.includes(headerBlock.id)
+        ? [{ pred: predBlock.id, value: currentReg }]
+        : [],
     };
     emit(ctx.module, headerBlock, phiInstr, loc);
     updateName(ctx.scope, name, destReg);
     phis.push({ name, destReg, instr: phiInstr });
   }
 
-  // Now lower the cond in the header block. It reads phi-bound
-  // registers where applicable.
+  // Lower the condition starting at headerBlock. Note that
+  // ternary/logical expressions inside `node.test` may advance
+  // `ctx.currentBlock` to a new merge block (`condExitBlock`).
   ctx.currentBlock = headerBlock;
   const condReg = lowerExpression(ctx, node.test);
-  emit(ctx.module, headerBlock, {
-    op: OP.BRANCH,
-    cond: condReg,
-    trueTarget: bodyBlock.id,
-    falseTarget: exitBlock.id,
-  }, loc);
+  const condExitBlock = ctx.currentBlock;
+  const headerExitScope = snapshotScope(ctx.scope);
+  if (isLiveOpenBlock(condExitBlock)) {
+    emit(ctx.module, condExitBlock, {
+      op: OP.BRANCH,
+      cond: condReg,
+      trueTarget: bodyBlock.id,
+      falseTarget: exitBlock.id,
+    }, loc);
+    addEdge(condExitBlock, bodyBlock);
+    addEdge(condExitBlock, exitBlock);
+  } else {
+    bodyBlock._dead = true;
+  }
 
-  // Push the loop context so break/continue know their targets,
-  // and so finish_loop_body can find the phi list.
   if (!ctx._loopStack) ctx._loopStack = [];
   ctx._loopStack.push({
+    labels,
     headerBlock,
+    condExitBlock,
+    headerExitScope,
     bodyBlock,
     exitBlock,
     continueTarget: headerBlock,
     phis,
+    hasLexicalFrame: false,
+    bodyScopeDepth: exitScopeDepth,
+    exitScopeDepth,
+    finallyDepth: ctx._finallyStack ? ctx._finallyStack.length : 0,
+    catchDepth: ctx._catchStack ? ctx._catchStack.length : 0,
   });
 
   // Switch to the body block and queue body lowering + finish.
@@ -1224,69 +1824,50 @@ function beginWhile(ctx, node, loc) {
 
 // beginForInOf — lower `for (LEFT of RIGHT) BODY` and
 // `for (LEFT in RIGHT) BODY`.
-//
-// The parser used to skip both forms entirely, which dropped the
-// loop body — and every sink inside it — with a single
-// `unimplemented` marker standing in for the whole statement.
-// `for (const el of container.children) el.innerHTML = untrusted`
-// simply did not exist as far as the analysis was concerned.
-//
-// The CFG is the same may-execute shape the other loops use:
-//
-//   pred → header (branch on an unknown trip count)
-//   header → body → header        (back edge)
-//   header → exit
-//
-// so the body runs zero-or-more times and the worklist widens at
-// the header exactly as it does for `while`.
-//
-// What LEFT binds to differs:
-//
-//   for-of — the ELEMENT. We emit a GetIndex with an unknown key,
-//            which `applyGetIndex` resolves by joining every field
-//            of the iterable's heap cell. For `[a, b]` that is
-//            `a ⊔ b`: precisely the set of values the loop can
-//            bind, without unrolling.
-//   for-in — the KEY. Property names are strings the analysis
-//            doesn't enumerate, so the binding is opaque. Bodies
-//            that then read `obj[k]` still resolve through the
-//            same join, so the common shape stays precise.
-//
-// The trip count is deliberately unknown rather than derived from
-// the iterable's length: matching the rest of the engine, loops
-// are analysed by widening rather than unrolling.
 function beginForInOf(ctx, node, loc) {
+  const labels = ctx._pendingLabels || null;
+  ctx._pendingLabels = null;
   const isOf = node.type === 'ForOfStatement';
-  const predBlock = ctx.currentBlock;
+  const exitScopeDepth = ctx.scope.frames.length;
 
   // Evaluate the iterable ONCE, in the pred block.
   const iterReg = lowerExpression(ctx, node.right);
+  const predExitBlock = ctx.currentBlock;
 
-  // Names assigned in the body need header phis, as do bare
-  // (non-declaring) loop targets — `for (x of xs)` reassigns `x`
-  // on every iteration.
+  const isLexicalDecl = !!(node.left && node.left.type === 'VariableDeclaration' &&
+    (node.left.kind === 'let' || node.left.kind === 'const'));
+  if (isLexicalDecl) {
+    pushBlockFrame(ctx.scope, ctx.module);
+  }
+  const bodyScopeDepth = ctx.scope.frames.length;
+
+  // Names assigned in the body (and bare loop targets) need header phis.
   const loopDefs = new Set();
   collectAssignedNames([node.body], loopDefs);
-  const bareTarget = node.left && node.left.type === 'Identifier'
-    ? node.left.name : null;
-  if (bareTarget) loopDefs.add(bareTarget);
+  if (node.left && node.left.type !== 'VariableDeclaration') {
+    collectPatternIdentifiers(node.left, loopDefs);
+  } else if (node.left && node.left.type === 'VariableDeclaration' && node.left.kind === 'var') {
+    for (const d of node.left.declarations) {
+      if (d && d.id) collectPatternIdentifiers(d.id, loopDefs);
+    }
+  }
 
   const headerBlock = createBlock(ctx.module);
   ctx.blocks.set(headerBlock.id, headerBlock);
-  addEdge(ctx.currentBlock, headerBlock);
+  if (isLiveOpenBlock(predExitBlock)) {
+    addEdge(predExitBlock, headerBlock);
+    emit(ctx.module, predExitBlock, {
+      op: OP.JUMP, target: headerBlock.id,
+    }, loc);
+  } else {
+    headerBlock._dead = true;
+  }
 
   const bodyBlock = createBlock(ctx.module);
   ctx.blocks.set(bodyBlock.id, bodyBlock);
-  addEdge(headerBlock, bodyBlock);
 
   const exitBlock = createBlock(ctx.module);
   ctx.blocks.set(exitBlock.id, exitBlock);
-  addEdge(headerBlock, exitBlock);
-
-  emit(ctx.module, ctx.currentBlock, {
-    op: OP.JUMP, target: headerBlock.id,
-  }, loc);
-  const predExitBlock = ctx.currentBlock;
 
   const phis = [];
   for (const name of loopDefs) {
@@ -1296,32 +1877,42 @@ function beginForInOf(ctx, node, loc) {
     const phiInstr = {
       op: OP.PHI,
       dest: destReg,
-      incoming: [{ pred: predExitBlock.id, value: currentReg }],
+      incoming: predExitBlock.succs.includes(headerBlock.id)
+        ? [{ pred: predExitBlock.id, value: currentReg }]
+        : [],
     };
     emit(ctx.module, headerBlock, phiInstr, loc);
     updateName(ctx.scope, name, destReg);
     phis.push({ name, destReg, instr: phiInstr });
   }
 
+  const headerExitScope = snapshotScope(ctx.scope);
+
   // Header: branch on whether another element remains.
   ctx.currentBlock = headerBlock;
-  const condReg = newRegister(ctx.module);
-  emit(ctx.module, headerBlock, {
-    op: OP.OPAQUE,
-    dest: condReg,
-    reason: REASONS.UNIMPLEMENTED,
-    details: 'for-' + (isOf ? 'of' : 'in') +
-      ' trip count is not derived from the iterable; the body is ' +
-      'analysed as may-execute, so the loop is entered and exited ' +
-      'without a bound',
-    affects: null,
-  }, loc);
-  emit(ctx.module, headerBlock, {
-    op: OP.BRANCH,
-    cond: condReg,
-    trueTarget: bodyBlock.id,
-    falseTarget: exitBlock.id,
-  }, loc);
+  if (isLiveOpenBlock(headerBlock)) {
+    const condReg = newRegister(ctx.module);
+    emit(ctx.module, headerBlock, {
+      op: OP.OPAQUE,
+      dest: condReg,
+      reason: REASONS.UNIMPLEMENTED,
+      details: 'for-' + (isOf ? 'of' : 'in') +
+        ' trip count is not derived from the iterable; the body is ' +
+        'analysed as may-execute, so the loop is entered and exited ' +
+        'without a bound',
+      affects: null,
+    }, loc);
+    emit(ctx.module, headerBlock, {
+      op: OP.BRANCH,
+      cond: condReg,
+      trueTarget: bodyBlock.id,
+      falseTarget: exitBlock.id,
+    }, loc);
+    addEdge(headerBlock, bodyBlock);
+    addEdge(headerBlock, exitBlock);
+  } else {
+    bodyBlock._dead = true;
+  }
 
   // Body: bind LEFT, then lower the user's body into the same block.
   ctx.currentBlock = bodyBlock;
@@ -1349,11 +1940,19 @@ function beginForInOf(ctx, node, loc) {
 
   if (!ctx._loopStack) ctx._loopStack = [];
   ctx._loopStack.push({
+    labels,
     headerBlock,
+    condExitBlock: headerBlock,
+    headerExitScope,
     bodyBlock,
     exitBlock,
     continueTarget: headerBlock,
     phis,
+    hasLexicalFrame: isLexicalDecl,
+    bodyScopeDepth,
+    exitScopeDepth,
+    finallyDepth: ctx._finallyStack ? ctx._finallyStack.length : 0,
+    catchDepth: ctx._catchStack ? ctx._catchStack.length : 0,
   });
 
   ctx._work.push({ kind: 'finish_loop_body', loc });
@@ -1362,11 +1961,7 @@ function beginForInOf(ctx, node, loc) {
 }
 
 // bindForTarget — bind a for-in / for-of loop target to the
-// register holding this iteration's value. The declaring form
-// (`for (const x of …)`) introduces a binding; the bare form
-// (`for (x of …)`) assigns to whatever `x` already names, and
-// destructuring targets (`for (const {a} of …)`) go through the
-// same path as a variable declarator.
+// register holding this iteration's value.
 function bindForTarget(ctx, left, valueReg, loc) {
   if (!left) return;
   if (left.type === 'VariableDeclaration') {
@@ -1382,40 +1977,38 @@ function bindForTarget(ctx, left, valueReg, loc) {
     updateName(ctx.scope, left.name, valueReg);
     return;
   }
-  // ObjectPattern / ArrayPattern in the bare form.
-  bindDestructuringTarget(ctx, left, valueReg, BIND.VAR, loc);
+  // ObjectPattern / ArrayPattern / MemberExpression in the bare form.
+  assignDestructuringTarget(ctx, exprToPattern(left), valueReg, loc);
 }
 
 function beginDoWhile(ctx, node, loc) {
+  const labels = ctx._pendingLabels || null;
+  ctx._pendingLabels = null;
   const predBlock = ctx.currentBlock;
+  const exitScopeDepth = ctx.scope.frames.length;
 
   const loopDefs = new Set();
   collectAssignedNames([node.body], loopDefs);
+  if (node.test) collectAssignedNamesFromExpression(node.test, loopDefs);
 
-  // do-while: bodyBlock runs first (always at least once), then
-  // condBlock evaluates the test, branches back to bodyBlock or
-  // forward to exitBlock.
-  //
-  //   predBlock → bodyBlock → condBlock (branch)
-  //     condBlock.trueTarget  = bodyBlock   (back edge)
-  //     condBlock.falseTarget = exitBlock
   const bodyBlock = createBlock(ctx.module);
   ctx.blocks.set(bodyBlock.id, bodyBlock);
-  addEdge(predBlock, bodyBlock);
+  if (isLiveOpenBlock(predBlock)) {
+    addEdge(predBlock, bodyBlock);
+    emit(ctx.module, predBlock, {
+      op: OP.JUMP, target: bodyBlock.id,
+    }, loc);
+  } else {
+    bodyBlock._dead = true;
+  }
 
   const condBlock = createBlock(ctx.module);
   ctx.blocks.set(condBlock.id, condBlock);
-  addEdge(bodyBlock, condBlock);
 
   const exitBlock = createBlock(ctx.module);
   ctx.blocks.set(exitBlock.id, exitBlock);
-  addEdge(condBlock, exitBlock);
 
-  emit(ctx.module, predBlock, {
-    op: OP.JUMP, target: bodyBlock.id,
-  }, loc);
-
-  // Phis at bodyBlock: pre-loop entry + back edge from condBlock.
+  // Phis at bodyBlock: pre-loop entry + back edge from condExitBlock.
   const phis = [];
   for (const name of loopDefs) {
     const currentReg = lookupName(ctx.scope, name);
@@ -1424,23 +2017,33 @@ function beginDoWhile(ctx, node, loc) {
     const phiInstr = {
       op: OP.PHI,
       dest: destReg,
-      incoming: [{ pred: predBlock.id, value: currentReg }],
+      incoming: predBlock.succs.includes(bodyBlock.id)
+        ? [{ pred: predBlock.id, value: currentReg }]
+        : [],
     };
     emit(ctx.module, bodyBlock, phiInstr, loc);
     updateName(ctx.scope, name, destReg);
     phis.push({ name, destReg, instr: phiInstr });
   }
+  const entryScope = snapshotScope(ctx.scope);
 
   if (!ctx._loopStack) ctx._loopStack = [];
   ctx._loopStack.push({
-    headerBlock: bodyBlock,      // phis live here; continue re-enters body
+    labels,
+    headerBlock: bodyBlock,
     bodyBlock,
     exitBlock,
     condBlock,
     continueTarget: condBlock,
+    entryScope,
     phis,
     isDoWhile: true,
     testNode: node.test,
+    hasLexicalFrame: false,
+    bodyScopeDepth: exitScopeDepth,
+    exitScopeDepth,
+    finallyDepth: ctx._finallyStack ? ctx._finallyStack.length : 0,
+    catchDepth: ctx._catchStack ? ctx._catchStack.length : 0,
   });
 
   ctx.currentBlock = bodyBlock;
@@ -1450,23 +2053,18 @@ function beginDoWhile(ctx, node, loc) {
 }
 
 function beginFor(ctx, node, loc) {
-  // For statement: `for (init; test; update) body`
-  //
-  // Any of init, test, update may be null. We desugar to a while
-  // loop by lowering init in the pred block, then building the
-  // same header/body/exit structure, with `update` lowered in a
-  // dedicated updateBlock that sits on the back edge:
-  //
-  //   predBlock → initLowered → headerBlock (branch on test)
-  //   bodyBlock → updateBlock → headerBlock
-  //
-  // If init is a VariableDeclaration, lower it as a regular
-  // statement (it may be var/let/const — for simple for-loops we
-  // don't create a separate lexical block, which is a known
-  // imprecision for `for (let i; ...)` but sound).
-  const predBlock = ctx.currentBlock;
+  const labels = ctx._pendingLabels || null;
+  ctx._pendingLabels = null;
+  const exitScopeDepth = ctx.scope.frames.length;
 
-  // Lower init (if any) directly into the predBlock.
+  const isLexicalInit = !!(node.init && node.init.type === 'VariableDeclaration' &&
+    (node.init.kind === 'let' || node.init.kind === 'const'));
+  if (isLexicalInit) {
+    pushBlockFrame(ctx.scope, ctx.module);
+  }
+  const bodyScopeDepth = ctx.scope.frames.length;
+
+  // Lower init (if any) directly into the current block.
   if (node.init) {
     if (node.init.type === 'VariableDeclaration') {
       lowerVarDecl(ctx, node.init, loc);
@@ -1474,34 +2072,33 @@ function beginFor(ctx, node, loc) {
       lowerExpression(ctx, node.init);
     }
   }
+  const initExitBlock = ctx.currentBlock;
 
-  // Collect names assigned inside body OR update — both need phis
-  // at the header because they flow back through the header on
-  // the next iteration.
+  // Collect names assigned inside body, test, OR update.
   const loopDefs = new Set();
   collectAssignedNames([node.body], loopDefs);
+  if (node.test) collectAssignedNamesFromExpression(node.test, loopDefs);
   if (node.update) collectAssignedNamesFromExpression(node.update, loopDefs);
 
   const headerBlock = createBlock(ctx.module);
   ctx.blocks.set(headerBlock.id, headerBlock);
-  addEdge(ctx.currentBlock, headerBlock);
+  if (isLiveOpenBlock(initExitBlock)) {
+    addEdge(initExitBlock, headerBlock);
+    emit(ctx.module, initExitBlock, {
+      op: OP.JUMP, target: headerBlock.id,
+    }, loc);
+  } else {
+    headerBlock._dead = true;
+  }
 
   const bodyBlock = createBlock(ctx.module);
   ctx.blocks.set(bodyBlock.id, bodyBlock);
-  addEdge(headerBlock, bodyBlock);
 
   const updateBlock = createBlock(ctx.module);
   ctx.blocks.set(updateBlock.id, updateBlock);
-  addEdge(bodyBlock, updateBlock);
 
   const exitBlock = createBlock(ctx.module);
   ctx.blocks.set(exitBlock.id, exitBlock);
-  addEdge(headerBlock, exitBlock);
-
-  emit(ctx.module, ctx.currentBlock, {
-    op: OP.JUMP, target: headerBlock.id,
-  }, loc);
-  const initExitBlock = ctx.currentBlock;
 
   // Phis at header: incoming from init-exit + update-exit.
   const phis = [];
@@ -1512,41 +2109,59 @@ function beginFor(ctx, node, loc) {
     const phiInstr = {
       op: OP.PHI,
       dest: destReg,
-      incoming: [{ pred: initExitBlock.id, value: currentReg }],
+      incoming: initExitBlock.succs.includes(headerBlock.id)
+        ? [{ pred: initExitBlock.id, value: currentReg }]
+        : [],
     };
     emit(ctx.module, headerBlock, phiInstr, loc);
     updateName(ctx.scope, name, destReg);
     phis.push({ name, destReg, instr: phiInstr });
   }
 
-  // Lower test in header (it reads phi-bound regs).
+  // Lower test starting at headerBlock (ternary/logical in test may
+  // advance ctx.currentBlock to a merge block `condExitBlock`).
   ctx.currentBlock = headerBlock;
   let condReg;
   if (node.test) {
     condReg = lowerExpression(ctx, node.test);
   } else {
-    // No test → always true (infinite loop). Emit a constant true.
     condReg = newRegister(ctx.module);
     emit(ctx.module, headerBlock, {
       op: OP.CONST, dest: condReg, value: true,
     }, loc);
   }
-  emit(ctx.module, headerBlock, {
-    op: OP.BRANCH,
-    cond: condReg,
-    trueTarget: bodyBlock.id,
-    falseTarget: exitBlock.id,
-  }, loc);
+  const condExitBlock = ctx.currentBlock;
+  const headerExitScope = snapshotScope(ctx.scope);
+  if (isLiveOpenBlock(condExitBlock)) {
+    emit(ctx.module, condExitBlock, {
+      op: OP.BRANCH,
+      cond: condReg,
+      trueTarget: bodyBlock.id,
+      falseTarget: exitBlock.id,
+    }, loc);
+    addEdge(condExitBlock, bodyBlock);
+    addEdge(condExitBlock, exitBlock);
+  } else {
+    bodyBlock._dead = true;
+  }
 
   if (!ctx._loopStack) ctx._loopStack = [];
   ctx._loopStack.push({
+    labels,
     headerBlock,
+    condExitBlock,
+    headerExitScope,
     bodyBlock,
     updateBlock,       // where `continue` lands (runs update then header)
     exitBlock,
     continueTarget: updateBlock,
     phis,
     updateNode: node.update,
+    hasLexicalFrame: isLexicalInit,
+    bodyScopeDepth,
+    exitScopeDepth,
+    finallyDepth: ctx._finallyStack ? ctx._finallyStack.length : 0,
+    catchDepth: ctx._catchStack ? ctx._catchStack.length : 0,
   });
 
   ctx.currentBlock = bodyBlock;
@@ -1556,60 +2171,80 @@ function beginFor(ctx, node, loc) {
 }
 
 // finish_loop_body — runs after the body has been lowered for
-// while / for loops. Closes the back edge, appends incoming phi
-// entries for the body-exit and any `continue` sources, and
-// adds phi nodes at the exit block for `break`-source values
-// that disagree with the header-normal exit.
+// while / for / for-in / for-of loops. Closes the back edge,
+// merges continue-source Phis (in updateBlock for `for` loops or
+// headerBlock for `while`), completes header Phis, pops any
+// loop-lexical frame, and reconciles exit Phis from `condExitBlock`
+// (headerExitScope) and `breakSources`.
 function finishLoopBodyStep(ctx, task) {
   const loop = ctx._loopStack.pop();
   const bodyExitBlock = ctx.currentBlock;
+  const bodyExitScope = trimSnapshotToDepth(snapshotScope(ctx.scope), loop.bodyScopeDepth);
+  const bodyFellThrough = isLiveOpenBlock(bodyExitBlock);
 
-  // --- Body exit: route through updateBlock (for-loop) or
-  // directly back to the header (while).
   let backEdgeSource = bodyExitBlock;
+  let backEdgeScope = bodyExitScope;
+  let hasBackEdge = false;
+
   if (loop.updateBlock) {
-    if (!bodyExitBlock.terminator) {
+    const updatePreds = [];
+    if (bodyFellThrough) {
       emit(ctx.module, bodyExitBlock, {
         op: OP.JUMP, target: loop.updateBlock.id,
       }, task.loc);
       addEdge(bodyExitBlock, loop.updateBlock);
+      updatePreds.push({ block: bodyExitBlock, scope: bodyExitScope });
     }
-    // `continue` sources also jump to updateBlock, NOT header,
-    // for for-loops. They're already recorded in continueSources
-    // with a Jump to continueTarget (= updateBlock).
+    for (const src of loop.continueSources || []) {
+      updatePreds.push({
+        block: src.block,
+        scope: trimSnapshotToDepth(src.scope, loop.bodyScopeDepth),
+      });
+    }
     ctx.currentBlock = loop.updateBlock;
-    if (loop.updateNode) {
-      lowerExpression(ctx, loop.updateNode);
+    restoreScope(ctx.scope, loop.headerExitScope);
+    if (updatePreds.length > 0) {
+      emitScopePhis(ctx, loop.updateBlock, updatePreds, task.loc);
+      if (loop.updateNode) {
+        lowerExpression(ctx, loop.updateNode);
+      }
+      backEdgeSource = ctx.currentBlock;
+      backEdgeScope = trimSnapshotToDepth(snapshotScope(ctx.scope), loop.bodyScopeDepth);
+      if (isLiveOpenBlock(backEdgeSource)) {
+        emit(ctx.module, backEdgeSource, {
+          op: OP.JUMP, target: loop.headerBlock.id,
+        }, task.loc);
+        addEdge(backEdgeSource, loop.headerBlock);
+        hasBackEdge = true;
+      }
+    } else {
+      loop.updateBlock._dead = true;
+      emit(ctx.module, loop.updateBlock, { op: OP.UNREACHABLE }, task.loc);
     }
-    backEdgeSource = ctx.currentBlock;
+  } else {
+    if (bodyFellThrough) {
+      emit(ctx.module, bodyExitBlock, {
+        op: OP.JUMP, target: loop.headerBlock.id,
+      }, task.loc);
+      addEdge(bodyExitBlock, loop.headerBlock);
+      hasBackEdge = true;
+    }
   }
 
-  if (!backEdgeSource.terminator) {
-    emit(ctx.module, backEdgeSource, {
-      op: OP.JUMP, target: loop.headerBlock.id,
-    }, task.loc);
-    addEdge(backEdgeSource, loop.headerBlock);
-  }
-
-  // --- Header phi completion.
-  //
-  // Each phi gets incoming entries for:
-  //   1. The body-exit path (via backEdgeSource).
-  //   2. For while-loops: each `continue` source block (those
-  //      jump directly to the header).
-  //   3. For for-loops: continue sources jump to updateBlock,
-  //      which then flows to backEdgeSource above, so they're
-  //      already covered.
+  // --- Header phi completion ---
   for (const phi of loop.phis) {
-    const finalReg = lookupName(ctx.scope, phi.name);
-    if (finalReg != null) {
-      phi.instr.incoming.push({ pred: backEdgeSource.id, value: finalReg });
+    if (hasBackEdge) {
+      const finalReg = lookupInSnapshot(backEdgeScope, phi.name);
+      if (finalReg != null) {
+        phi.instr.incoming.push({ pred: backEdgeSource.id, value: finalReg });
+      }
     }
-    // For while-loops (no updateBlock), continue sources bypass
-    // the body-exit and reach the header directly.
     if (!loop.updateBlock && loop.continueSources) {
       for (const src of loop.continueSources) {
-        const reg = lookupInSnapshot(src.scope, phi.name);
+        const reg = lookupInSnapshot(
+          trimSnapshotToDepth(src.scope, loop.bodyScopeDepth),
+          phi.name
+        );
         if (reg != null) {
           phi.instr.incoming.push({ pred: src.block.id, value: reg });
         }
@@ -1617,216 +2252,282 @@ function finishLoopBodyStep(ctx, task) {
     }
   }
 
-  // --- Exit block phi nodes.
-  //
-  // The exit block has at least one predecessor (the header's
-  // false-target edge for while/for loops). For every `break`
-  // source, we also add an incoming edge. If a name's value at
-  // the break source differs from its header-out value, we emit
-  // a phi at the exit block to merge them.
-  //
-  // The header-out value of a name is just the phi dest (names
-  // in loop.phis) or the scope's current reg (names not in the
-  // phi list).
-  const exitPreds = [
-    { block: loop.headerBlock, kind: 'header-normal' },
-  ];
-  if (loop.breakSources) {
-    for (const src of loop.breakSources) {
-      exitPreds.push({ block: src.block, kind: 'break', scope: src.scope });
+  // Restore scope to the header-exit snapshot, then pop any
+  // `for (let/const ...)` lexical frame so outer variables of
+  // the same name are never clobbered.
+  restoreScope(ctx.scope, loop.headerExitScope);
+  if (loop.hasLexicalFrame) {
+    if (ctx.fn && ctx.scope.frames.length > 0) {
+      recordDyingFrameSlots(ctx.fn, ctx.scope.frames[ctx.scope.frames.length - 1]);
     }
+    popFrame(ctx.scope);
   }
 
-  // Collect the set of names to reconcile at the exit block.
-  // For each loop-phi name, we always emit an exit phi if there
-  // are any break sources (the break side carries the body's
-  // assigned value, the header side carries the phi dest).
-  // Also reconcile names that the break sources touch but the
-  // header phis don't (rare in practice but sound).
-  const exitNames = new Set();
-  if (loop.breakSources && loop.breakSources.length > 0) {
-    for (const phi of loop.phis) exitNames.add(phi.name);
-    for (const src of loop.breakSources) {
-      for (const k of allNamesInSnapshot(src.scope)) exitNames.add(k);
-    }
+  // --- Exit block phi nodes ---
+  const exitPreds = [];
+  if (loop.condExitBlock && loop.condExitBlock.succs.includes(loop.exitBlock.id)) {
+    exitPreds.push({
+      block: loop.condExitBlock,
+      scope: trimSnapshotToDepth(loop.headerExitScope, loop.exitScopeDepth),
+    });
   }
-
-  for (const name of exitNames) {
-    const headerReg = lookupName(ctx.scope, name);   // phi dest or unchanged
-    const incomings = [];
-    if (headerReg != null) {
-      incomings.push({ pred: loop.headerBlock.id, value: headerReg });
-    }
-    for (const src of loop.breakSources) {
-      const reg = lookupInSnapshot(src.scope, name);
-      if (reg != null) {
-        incomings.push({ pred: src.block.id, value: reg });
-      }
-    }
-    if (incomings.length === 0) continue;
-    const allSame = incomings.every(i => i.value === incomings[0].value);
-    if (allSame) {
-      updateName(ctx.scope, name, incomings[0].value);
-      continue;
-    }
-    const dest = newRegister(ctx.module);
-    emit(ctx.module, loop.exitBlock, {
-      op: OP.PHI, dest, incoming: incomings,
-    }, task.loc);
-    updateName(ctx.scope, name, dest);
-  }
-
-  // For loops with no break sources, just restore the scope
-  // bindings to the phi dests so post-loop code sees the phi
-  // values.
-  if (!loop.breakSources || loop.breakSources.length === 0) {
-    for (const phi of loop.phis) {
-      updateName(ctx.scope, phi.name, phi.destReg);
-    }
+  for (const src of loop.breakSources || []) {
+    exitPreds.push({
+      block: src.block,
+      scope: trimSnapshotToDepth(src.scope, loop.exitScopeDepth),
+    });
   }
 
   ctx.currentBlock = loop.exitBlock;
+  if (exitPreds.length > 0) {
+    emitScopePhis(ctx, loop.exitBlock, exitPreds, task.loc);
+  } else {
+    loop.exitBlock._dead = true;
+  }
 }
 
 // finish_do_while_cond — runs after a do-while's body has been
-// lowered. Falls through to condBlock, evaluates the test, emits
-// the Branch, and closes phis + break-exit reconciliation.
+// lowered. Merges body-exit + continueSources at condBlock,
+// evaluates the test (handling ternaries/logicals), emits the
+// Branch on condExitBlock, completes header Phis, and reconciles
+// exit Phis from condExitBlock + breakSources.
 function finishDoWhileCondStep(ctx, task) {
   const loop = ctx._loopStack.pop();
   const bodyExitBlock = ctx.currentBlock;
+  const bodyExitScope = trimSnapshotToDepth(snapshotScope(ctx.scope), loop.bodyScopeDepth);
+  const bodyFellThrough = isLiveOpenBlock(bodyExitBlock);
 
-  if (!bodyExitBlock.terminator) {
+  const condPreds = [];
+  if (bodyFellThrough) {
     emit(ctx.module, bodyExitBlock, {
       op: OP.JUMP, target: loop.condBlock.id,
     }, task.loc);
+    addEdge(bodyExitBlock, loop.condBlock);
+    condPreds.push({ block: bodyExitBlock, scope: bodyExitScope });
   }
+  for (const src of loop.continueSources || []) {
+    condPreds.push({
+      block: src.block,
+      scope: trimSnapshotToDepth(src.scope, loop.bodyScopeDepth),
+    });
+  }
+
   ctx.currentBlock = loop.condBlock;
-  const condReg = lowerExpression(ctx, loop.testNode);
-  emit(ctx.module, loop.condBlock, {
-    op: OP.BRANCH,
-    cond: condReg,
-    trueTarget: loop.bodyBlock.id,    // back edge
-    falseTarget: loop.exitBlock.id,
-  }, task.loc);
-  addEdge(loop.condBlock, loop.bodyBlock);
+  restoreScope(ctx.scope, loop.entryScope);
+  let condExitBlock = null;
+  let condExitScope = null;
 
-  // Body-exit phi incomings (via condBlock's back edge). The
-  // register live at condBlock is also what survives into the
-  // exit block, since a do-while can only leave through the
-  // test — remember it for the rebinding at the bottom.
-  const bodyExitRegs = new Map();
-  for (const phi of loop.phis) {
-    const finalReg = lookupName(ctx.scope, phi.name);
-    if (finalReg != null) {
-      phi.instr.incoming.push({ pred: loop.condBlock.id, value: finalReg });
-      bodyExitRegs.set(phi.name, finalReg);
+  if (condPreds.length > 0) {
+    emitScopePhis(ctx, loop.condBlock, condPreds, task.loc);
+    const condReg = lowerExpression(ctx, loop.testNode);
+    condExitBlock = ctx.currentBlock;
+    condExitScope = trimSnapshotToDepth(snapshotScope(ctx.scope), loop.bodyScopeDepth);
+    if (isLiveOpenBlock(condExitBlock)) {
+      emit(ctx.module, condExitBlock, {
+        op: OP.BRANCH,
+        cond: condReg,
+        trueTarget: loop.bodyBlock.id,    // back edge
+        falseTarget: loop.exitBlock.id,
+      }, task.loc);
+      addEdge(condExitBlock, loop.bodyBlock);
+      addEdge(condExitBlock, loop.exitBlock);
+      // Complete bodyBlock header phis with the condExitBlock back edge.
+      for (const phi of loop.phis) {
+        const finalReg = lookupInSnapshot(condExitScope, phi.name);
+        if (finalReg != null) {
+          phi.instr.incoming.push({ pred: condExitBlock.id, value: finalReg });
+        }
+      }
     }
+  } else {
+    loop.condBlock._dead = true;
+    emit(ctx.module, loop.condBlock, { op: OP.UNREACHABLE }, task.loc);
   }
-  // `continue` in do-while jumps to condBlock (the continueTarget),
-  // which then re-tests and may loop back. The condBlock's only
-  // active incoming is the body exit, so continues contribute
-  // values through that path already.
 
-  // Break reconciliation at the exit block (same pattern as
-  // finishLoopBodyStep). Exit preds: condBlock's false path
-  // plus each break source.
-  const exitPreds = [
-    { block: loop.condBlock, kind: 'cond-normal' },
-  ];
-  if (loop.breakSources) {
-    for (const src of loop.breakSources) {
-      exitPreds.push({ block: src.block, kind: 'break', scope: src.scope });
-    }
+  // Exit block phi reconciliation (condExitBlock false edge + breakSources).
+  const exitPreds = [];
+  if (condExitBlock && condExitBlock.succs.includes(loop.exitBlock.id)) {
+    exitPreds.push({
+      block: condExitBlock,
+      scope: trimSnapshotToDepth(condExitScope, loop.exitScopeDepth),
+    });
   }
-  const exitNames = new Set();
-  if (loop.breakSources && loop.breakSources.length > 0) {
-    for (const phi of loop.phis) exitNames.add(phi.name);
-    for (const src of loop.breakSources) {
-      for (const k of allNamesInSnapshot(src.scope)) exitNames.add(k);
-    }
-  }
-  for (const name of exitNames) {
-    const headerReg = lookupName(ctx.scope, name);
-    const incomings = [];
-    if (headerReg != null) {
-      incomings.push({ pred: loop.condBlock.id, value: headerReg });
-    }
-    for (const src of loop.breakSources) {
-      const reg = lookupInSnapshot(src.scope, name);
-      if (reg != null) incomings.push({ pred: src.block.id, value: reg });
-    }
-    if (incomings.length === 0) continue;
-    const allSame = incomings.every(i => i.value === incomings[0].value);
-    if (allSame) { updateName(ctx.scope, name, incomings[0].value); continue; }
-    const dest = newRegister(ctx.module);
-    emit(ctx.module, loop.exitBlock, {
-      op: OP.PHI, dest, incoming: incomings,
-    }, task.loc);
-    updateName(ctx.scope, name, dest);
-  }
-  if (!loop.breakSources || loop.breakSources.length === 0) {
-    for (const phi of loop.phis) {
-      // A do-while body ALWAYS runs, and the only way out is
-      // through the test — so after the loop a name holds what
-      // the body last assigned, not the loop-entry phi. Binding
-      // to `phi.destReg` here is what made
-      //   var h = ""; do { h = location.hash; } while (c);
-      // read back as "" and silently drop the flow. `while` and
-      // `for` differ: they exit from the header, where the phi
-      // IS the live value.
-      const live = bodyExitRegs.has(phi.name)
-        ? bodyExitRegs.get(phi.name)
-        : phi.destReg;
-      updateName(ctx.scope, phi.name, live);
-    }
+  for (const src of loop.breakSources || []) {
+    exitPreds.push({
+      block: src.block,
+      scope: trimSnapshotToDepth(src.scope, loop.exitScopeDepth),
+    });
   }
 
   ctx.currentBlock = loop.exitBlock;
+  restoreScope(ctx.scope, loop.entryScope);
+  if (exitPreds.length > 0) {
+    emitScopePhis(ctx, loop.exitBlock, exitPreds, task.loc);
+  } else {
+    loop.exitBlock._dead = true;
+  }
+}
+
+// Emit a conservative may-throw fork into the innermost enclosing
+// `catch` block before an abrupt completion (`return`, `break`,
+// `continue`) leaves its `try` body. This ensures `try { x = h;
+// foo(); return 1; } catch/e/ { sink(x); }` keeps `catch`
+// reachable and passes pre-return assignments into `catch`.
+function emitPreAbruptCatchFork(ctx, loc, targetCatchDepth) {
+  if (!isLiveOpenBlock(ctx.currentBlock)) return;
+  if (!ctx._catchStack || ctx._catchStack.length <= targetCatchDepth) return;
+  const entry = ctx._catchStack[ctx._catchStack.length - 1];
+  if (!entry || !entry.isCatch || !entry.block) return;
+
+  const preBlock = ctx.currentBlock;
+  const contBlock = createBlock(ctx.module);
+  ctx.blocks.set(contBlock.id, contBlock);
+
+  const condReg = newRegister(ctx.module);
+  emit(ctx.module, preBlock, {
+    op: OP.OPAQUE,
+    dest: condReg,
+    reason: REASONS.UNIMPLEMENTED,
+    details: 'try body may throw before abrupt exit — both catch and exit targets modeled',
+    affects: null,
+  }, loc);
+  emit(ctx.module, preBlock, {
+    op: OP.BRANCH,
+    cond: condReg,
+    trueTarget: entry.block.id,
+    falseTarget: contBlock.id,
+  }, loc);
+  addEdge(preBlock, entry.block);
+  addEdge(preBlock, contBlock);
+  entry.implicitCatchSources.push({
+    block: preBlock,
+    scope: snapshotScope(ctx.scope),
+  });
+  ctx.currentBlock = contBlock;
+}
+
+function findBreakTarget(ctx, labelName) {
+  if (!ctx._loopStack || ctx._loopStack.length === 0) return null;
+  for (let i = ctx._loopStack.length - 1; i >= 0; i--) {
+    const entry = ctx._loopStack[i];
+    if (labelName) {
+      if (entry.labels && entry.labels.includes(labelName)) return entry;
+    } else {
+      if (!entry.isLabeledBlock) return entry;
+    }
+  }
+  return null;
+}
+
+function findContinueTarget(ctx, labelName) {
+  if (!ctx._loopStack || ctx._loopStack.length === 0) return null;
+  for (let i = ctx._loopStack.length - 1; i >= 0; i--) {
+    const entry = ctx._loopStack[i];
+    if (!entry.continueTarget) continue;
+    if (labelName) {
+      if (entry.labels && entry.labels.includes(labelName)) return entry;
+    } else {
+      return entry;
+    }
+  }
+  return null;
 }
 
 function lowerBreak(ctx, node, loc) {
-  if (!ctx._loopStack || ctx._loopStack.length === 0) {
+  const labelName = node.label ? node.label.name : null;
+  const target = findBreakTarget(ctx, labelName);
+  if (!target) {
     lowerUnimplementedStmt(ctx, node, loc);
     return;
   }
-  const loop = ctx._loopStack[ctx._loopStack.length - 1];
+  const targetCatchDepth = target.catchDepth != null ? target.catchDepth : 0;
+  const targetFinallyDepth = target.finallyDepth != null ? target.finallyDepth : 0;
+  emitPreAbruptCatchFork(ctx, loc, targetCatchDepth);
+
+  if (ctx._finallyStack && ctx._finallyStack.length > targetFinallyDepth && isLiveOpenBlock(ctx.currentBlock)) {
+    const poppedFinallies = ctx._finallyStack.splice(targetFinallyDepth);
+    ctx._work.push({
+      kind: 'finish_abrupt_break',
+      target,
+      poppedFinallies,
+      loc,
+    });
+    for (let i = 0; i < poppedFinallies.length; i++) {
+      ctx._work.push({ kind: 'after_stmt' });
+      ctx._work.push({ kind: 'lower_stmt', node: poppedFinallies[i].finalizer });
+    }
+    return;
+  }
+  emitBreakJump(ctx, target, loc);
+}
+
+function emitBreakJump(ctx, target, loc) {
+  if (!isLiveOpenBlock(ctx.currentBlock)) return;
   emit(ctx.module, ctx.currentBlock, {
-    op: OP.JUMP, target: loop.exitBlock.id,
+    op: OP.JUMP, target: target.exitBlock.id,
   }, loc);
-  addEdge(ctx.currentBlock, loop.exitBlock);
-  // Record the break source: the block, and a snapshot of the
-  // current scope bindings. finishLoopBodyStep uses these to add
-  // phi nodes at the exit block for names that differ between the
-  // loop's normal exit path (header-false) and each break point.
-  if (!loop.breakSources) loop.breakSources = [];
-  loop.breakSources.push({
+  addEdge(ctx.currentBlock, target.exitBlock);
+  if (!target.breakSources) target.breakSources = [];
+  target.breakSources.push({
     block: ctx.currentBlock,
     scope: snapshotScope(ctx.scope),
   });
 }
 
+function finishAbruptBreakStep(ctx, task) {
+  if (task.poppedFinallies && task.poppedFinallies.length > 0) {
+    ctx._finallyStack.push(...task.poppedFinallies);
+  }
+  emitBreakJump(ctx, task.target, task.loc);
+}
+
 function lowerContinue(ctx, node, loc) {
-  if (!ctx._loopStack || ctx._loopStack.length === 0) {
+  const labelName = node.label ? node.label.name : null;
+  const target = findContinueTarget(ctx, labelName);
+  if (!target) {
     lowerUnimplementedStmt(ctx, node, loc);
     return;
   }
-  const loop = ctx._loopStack[ctx._loopStack.length - 1];
-  const target = loop.continueTarget;
+  const targetCatchDepth = target.catchDepth != null ? target.catchDepth : 0;
+  const targetFinallyDepth = target.finallyDepth != null ? target.finallyDepth : 0;
+  emitPreAbruptCatchFork(ctx, loc, targetCatchDepth);
+
+  if (ctx._finallyStack && ctx._finallyStack.length > targetFinallyDepth && isLiveOpenBlock(ctx.currentBlock)) {
+    const poppedFinallies = ctx._finallyStack.splice(targetFinallyDepth);
+    ctx._work.push({
+      kind: 'finish_abrupt_continue',
+      target,
+      poppedFinallies,
+      loc,
+    });
+    for (let i = 0; i < poppedFinallies.length; i++) {
+      ctx._work.push({ kind: 'after_stmt' });
+      ctx._work.push({ kind: 'lower_stmt', node: poppedFinallies[i].finalizer });
+    }
+    return;
+  }
+  emitContinueJump(ctx, target, loc);
+}
+
+function emitContinueJump(ctx, target, loc) {
+  if (!isLiveOpenBlock(ctx.currentBlock)) return;
+  const destBlock = target.continueTarget;
   emit(ctx.module, ctx.currentBlock, {
-    op: OP.JUMP, target: target.id,
+    op: OP.JUMP, target: destBlock.id,
   }, loc);
-  addEdge(ctx.currentBlock, target);
-  // Record the continue source the same way. For while/do-while
-  // loops, continueTarget === headerBlock, so the header phi
-  // needs an extra incoming from this source. For for-loops,
-  // continueTarget is the updateBlock; the header phi will
-  // receive the value via the update→header back edge after
-  // update runs.
-  if (!loop.continueSources) loop.continueSources = [];
-  loop.continueSources.push({
+  addEdge(ctx.currentBlock, destBlock);
+  if (!target.continueSources) target.continueSources = [];
+  target.continueSources.push({
     block: ctx.currentBlock,
     scope: snapshotScope(ctx.scope),
   });
+}
+
+function finishAbruptContinueStep(ctx, task) {
+  if (task.poppedFinallies && task.poppedFinallies.length > 0) {
+    ctx._finallyStack.push(...task.poppedFinallies);
+  }
+  emitContinueJump(ctx, task.target, task.loc);
 }
 
 // emitScopePhis — merges a set of predecessor scopes at a merge
@@ -1834,23 +2535,28 @@ function lowerContinue(ctx, node, loc) {
 // between predecessors. Updates ctx.scope to bind each name to
 // either the single common register (if all preds agree) or the
 // newly-emitted phi dest.
-//
-// `preds` is an array of {block, scope} records. Each scope is
-// a snapshot (see snapshotScope). The merge block is where
-// phis get emitted.
-//
-// This is the factored-out version of ifMergeStep's phi logic,
-// used by try/catch/finally merges so the same algorithm handles
-// every 2+-way join. The if-merge still uses its own inline
-// version for now to avoid churning a well-tested code path.
 function emitScopePhis(ctx, mergeBlock, preds, loc) {
+  // Filter to predecessors that actually have an edge to mergeBlock
+  // (avoiding dead/unreachable branches leaking into Phis).
+  const activePreds = preds.filter(
+    p => p && p.block && p.block.succs.includes(mergeBlock.id)
+  );
+  if (activePreds.length === 0) return;
+  // Deduplicate identical predecessor block IDs (keep last seen).
+  const deduped = [];
+  const seenPreds = new Set();
+  for (let i = activePreds.length - 1; i >= 0; i--) {
+    if (seenPreds.has(activePreds[i].block.id)) continue;
+    seenPreds.add(activePreds[i].block.id);
+    deduped.unshift(activePreds[i]);
+  }
   const allNames = new Set();
-  for (const p of preds) {
+  for (const p of deduped) {
     for (const k of allNamesInSnapshot(p.scope)) allNames.add(k);
   }
   for (const name of allNames) {
     const incoming = [];
-    for (const p of preds) {
+    for (const p of deduped) {
       const reg = lookupInSnapshot(p.scope, name);
       if (reg != null) incoming.push({ pred: p.block.id, value: reg });
     }
@@ -1871,47 +2577,35 @@ function emitScopePhis(ctx, mergeBlock, preds, loc) {
 
 // --- try / catch / finally lowering -------------------------------------
 //
-// CFG shape for `try { A } catch/e/ { B } finally { C }`:
-//
-//     predBlock → tryBlock
-//     tryBlock exits (normal)  → finallyBlock (if finally exists)
-//                                 OR mergeBlock
-//     tryBlock "throws"        → catchBlock (if catch exists)
-//                                 OR finallyBlock
-//     catchBlock exits         → finallyBlock (if finally exists)
-//                                 OR mergeBlock
-//     catchBlock "throws"      → finallyBlock / outer handler
-//                                 (re-raised)
-//     finallyBlock exits       → mergeBlock (normal) OR outer
-//                                 handler (re-raised)
-//     mergeBlock               → subsequent code
-//
-// Approximation: we conservatively model every statement in the
-// try block as potentially throwing. Since we can't enumerate
-// per-statement exception edges without exploding the CFG, we
-// add ONE edge from tryBlock's entry to catchBlock (catch sees
-// the pre-try scope) AND one edge from tryBlock's exit to
-// catchBlock (catch sees the post-try scope). The catch block's
-// phis merge both — a safe upper bound on the reachable
-// assignments.
-//
-// Throw routing: ctx._catchStack is a stack of catch targets.
-// `throw` emits a Jump to the top-of-stack catch block, or a
-// THROW terminator if no catch is in scope (uncaught).
-//
-// The catch parameter is bound as an Opaque value at catch
-// entry. For soundness we mark it with an assumption so
-// consumers see the imprecision.
+// Sound exception-flow lowering:
+//   * If `catch` exists, `try` entry may throw immediately (carrying
+//     pre-try `entryScope`), `try` normal exit may throw (carrying
+//     `tryExitScope`), abrupt exits (`return`/`break`/`continue`)
+//     fork a may-throw edge (carrying pre-abrupt scope), and explicit
+//     `throw expr` jumps directly to `catchBlock` (carrying `expr`
+//     and throw-point scope). `catchBlock` emits scope Phis over ALL
+//     active incoming edges AND a catch-param Phi over thrown values.
+//   * If `finally` exists, it is pushed onto `ctx._finallyStack` for
+//     the duration of `try` and `catch`. Normal completion flows into
+//     `finallyBlock -> mergeBlock`. Any abrupt exit (`return`, `break`,
+//     `continue`, uncaught or re-thrown `throw`) inlines the crossed
+//     `finally` body BEFORE completing the abrupt exit — so `finally`
+//     always executes on every path, and `try { throw ... } finally {}`
+//     leaves post-try code cleanly unreachable.
+
+function tryStartsWithPureThrow(blockNode) {
+  if (!blockNode || !blockNode.body || blockNode.body.length === 0) return false;
+  const first = blockNode.body[0];
+  return !!(first && first.type === 'ThrowStatement');
+}
 
 function beginTry(ctx, node, loc) {
+  const predBlock = ctx.currentBlock;
+  const outerScopeDepth = ctx.scope.frames.length;
+  const entryScope = snapshotScope(ctx.scope);
+
   const tryBlock = createBlock(ctx.module);
   ctx.blocks.set(tryBlock.id, tryBlock);
-  addEdge(ctx.currentBlock, tryBlock);
-  emit(ctx.module, ctx.currentBlock, {
-    op: OP.JUMP, target: tryBlock.id,
-  }, loc);
-  const entryScope = snapshotScope(ctx.scope);
-  const predBlock = ctx.currentBlock;
 
   const catchBlock = node.handler ? createBlock(ctx.module) : null;
   if (catchBlock) ctx.blocks.set(catchBlock.id, catchBlock);
@@ -1922,38 +2616,88 @@ function beginTry(ctx, node, loc) {
   const mergeBlock = createBlock(ctx.module);
   ctx.blocks.set(mergeBlock.id, mergeBlock);
 
-  // Add the "any statement in try may throw" edge from predBlock
-  // to catchBlock. The catch sees the pre-try scope through this.
-  if (catchBlock) {
-    addEdge(predBlock, catchBlock);
-  } else if (finallyBlock) {
-    addEdge(predBlock, finallyBlock);
+  // If `catch` is present and the try body doesn't immediately
+  // start with an unconditional `throw`, emit an implicit runtime
+  // error register + may-throw entry branch from predBlock so
+  // pre-try values reach `catch` even if an early statement throws
+  // before a later assignment overwrites them.
+  let implicitErrReg = null;
+  let predBranchedToCatch = false;
+  if (isLiveOpenBlock(predBlock)) {
+    if (catchBlock && !tryStartsWithPureThrow(node.block)) {
+      implicitErrReg = newRegister(ctx.module);
+      emit(ctx.module, predBlock, {
+        op: OP.OPAQUE,
+        dest: implicitErrReg,
+        reason: REASONS.ENVIRONMENTAL,
+        details: 'catch parameter binds an implicit runtime error from the try block',
+        affects: null,
+      }, loc);
+      const entryCondReg = newRegister(ctx.module);
+      emit(ctx.module, predBlock, {
+        op: OP.OPAQUE,
+        dest: entryCondReg,
+        reason: REASONS.UNIMPLEMENTED,
+        details: 'try block may throw on entry — both catch and try targets modeled',
+        affects: null,
+      }, loc);
+      emit(ctx.module, predBlock, {
+        op: OP.BRANCH,
+        cond: entryCondReg,
+        trueTarget: catchBlock.id,
+        falseTarget: tryBlock.id,
+      }, loc);
+      addEdge(predBlock, catchBlock);
+      addEdge(predBlock, tryBlock);
+      predBranchedToCatch = true;
+    } else {
+      emit(ctx.module, predBlock, {
+        op: OP.JUMP, target: tryBlock.id,
+      }, loc);
+      addEdge(predBlock, tryBlock);
+    }
+  } else {
+    tryBlock._dead = true;
   }
 
-  // Push the catch target onto the catch stack so any `throw`
-  // inside the try body routes to it (or to finally if no catch).
-  // Explicit throws record their thrown-expression register
-  // into `throwSources` so the catch parameter can phi over
-  // them.
-  if (!ctx._catchStack) ctx._catchStack = [];
-  const throwTarget = catchBlock || finallyBlock || null;
-  const catchEntry = {
-    block: throwTarget,
-    scope: entryScope,
-    throwSources: [],
-  };
-  ctx._catchStack.push(catchEntry);
+  // Push `finally` BEFORE `catch` so `catchEntry.finallyDepth`
+  // records that throws caught by THIS `catch` do NOT leave this
+  // `try`'s `finally` (the `finally` runs after `catch` instead).
+  if (!ctx._finallyStack) ctx._finallyStack = [];
+  if (node.finalizer) {
+    ctx._finallyStack.push({ finalizer: node.finalizer, loc });
+  }
+  const tryFinallyDepth = ctx._finallyStack.length;
 
-  // Lower the try body in tryBlock.
+  // Only push onto `_catchStack` when there IS a `catch` handler.
+  // For `try { ... } finally { ... }` without `catch`, `throw`
+  // crosses `finally` and propagates to any outer `catch` or
+  // terminates with `OP.THROW`.
+  if (!ctx._catchStack) ctx._catchStack = [];
+  if (catchBlock) {
+    ctx._catchStack.push({
+      block: catchBlock,
+      isCatch: true,
+      scope: entryScope,
+      throwSources: [],
+      implicitCatchSources: [],
+      finallyDepth: tryFinallyDepth,
+    });
+  }
+
   ctx.currentBlock = tryBlock;
   ctx._work.push({
     kind: 'finish_try_body',
     loc,
+    predBlock,
+    predBranchedToCatch,
+    implicitErrReg,
     tryBlock,
     catchBlock,
     finallyBlock,
     mergeBlock,
     entryScope,
+    outerScopeDepth,
     handler: node.handler,
     finalizer: node.finalizer,
   });
@@ -1961,37 +2705,22 @@ function beginTry(ctx, node, loc) {
   ctx._work.push({ kind: 'lower_stmt', node: node.block });
 }
 
-// finish_try_body — runs after the try body has been lowered.
-// Records the try-exit scope, sets up the catch block (binding
-// the catch parameter as an opaque value), and queues the
-// catch body lowering.
 function finishTryBodyStep(ctx, task) {
   const tryExitBlock = ctx.currentBlock;
-  const tryExitScope = snapshotScope(ctx.scope);
+  const tryExitScope = trimSnapshotToDepth(snapshotScope(ctx.scope), task.outerScopeDepth);
+  const tryFellThrough = isLiveOpenBlock(tryExitBlock);
 
-  // Pop the catch-stack entry we pushed at beginTry, capturing
-  // the throw sources it collected.
   let throwSources = [];
-  if (ctx._catchStack && ctx._catchStack.length > 0) {
+  let implicitCatchSources = [];
+  if (task.catchBlock && ctx._catchStack && ctx._catchStack.length > 0) {
     const popped = ctx._catchStack.pop();
     throwSources = popped.throwSources || [];
+    implicitCatchSources = popped.implicitCatchSources || [];
   }
 
-  // Route the try exit: normally we'd Jump to finally/merge,
-  // but we also need the catch block to be reachable by the
-  // worklist (to model the "any stmt may throw" over-
-  // approximation). We emit an Opaque "maybe-threw" cond and
-  // a Branch to { catch, normal-target }. Both successors are
-  // reachable (the cond is opaque), so the catch block gets
-  // visited and its phis see the try-exit state.
-  //
-  // For programs that throw partway through the try body, this
-  // is unsound at the per-statement granularity (catch won't
-  // see partial assignments before the throw point). A precise
-  // model would split the try body into one block per potentially
-  // -throwing statement; we defer that until consumers need it.
-  if (!tryExitBlock.terminator) {
-    const normalTarget = task.finallyBlock || task.mergeBlock;
+  const normalTarget = task.finallyBlock || task.mergeBlock;
+  let tryExitBranchedToCatch = false;
+  if (tryFellThrough) {
     if (task.catchBlock) {
       const condReg = newRegister(ctx.module);
       emit(ctx.module, tryExitBlock, {
@@ -2009,6 +2738,7 @@ function finishTryBodyStep(ctx, task) {
       }, task.loc);
       addEdge(tryExitBlock, task.catchBlock);
       addEdge(tryExitBlock, normalTarget);
+      tryExitBranchedToCatch = true;
     } else {
       emit(ctx.module, tryExitBlock, {
         op: OP.JUMP, target: normalTarget.id,
@@ -2018,52 +2748,93 @@ function finishTryBodyStep(ctx, task) {
   }
 
   if (task.catchBlock && task.handler) {
-    // Switch to the catch block, bind the catch parameter, and
-    // queue the catch body lowering.
-    ctx.currentBlock = task.catchBlock;
-    // Restore the pre-try scope: the catch sees names as they
-    // were before try started. This is the conservative
-    // approximation — precise modeling would phi each name
-    // between the pre-try and try-exit scopes.
-    restoreScope(ctx.scope, task.entryScope);
-    pushBlockFrame(ctx.scope);
+    // Collect ALL predecessors that actually reach catchBlock.
+    const catchPreds = [];
+    const implicitParamPreds = [];
+    if (task.predBranchedToCatch) {
+      catchPreds.push({ block: task.predBlock, scope: task.entryScope });
+      implicitParamPreds.push(task.predBlock);
+    }
+    if (tryExitBranchedToCatch) {
+      catchPreds.push({ block: tryExitBlock, scope: tryExitScope });
+      implicitParamPreds.push(tryExitBlock);
+    }
+    for (const imp of implicitCatchSources) {
+      catchPreds.push({
+        block: imp.block,
+        scope: trimSnapshotToDepth(imp.scope, task.outerScopeDepth),
+      });
+      implicitParamPreds.push(imp.block);
+    }
+    for (const ts of throwSources) {
+      catchPreds.push({
+        block: ts.block,
+        scope: trimSnapshotToDepth(ts.scope, task.outerScopeDepth),
+      });
+    }
 
-    // Bind the catch parameter. The JS semantics are: any
-    // expression thrown in the try body flows into the
-    // catch param. We use a Phi at the catch block entry
-    // that joins every explicit `throw expr` in the try body
-    // PLUS an Opaque fallback for implicit throws (runtime
-    // errors, exceptions from opaque calls, etc.).
-    //
-    // We record throw sources on the ctx._catchStack entry
-    // while walking the try body; finishTryBodyStep gathers
-    // them here. A destructuring pattern on the catch param
-    // recurses through bindDestructuringTarget.
+    ctx.currentBlock = task.catchBlock;
+    restoreScope(ctx.scope, task.entryScope);
+
+    // Emit scope Phis first (all PHIs must precede non-PHI instructions).
+    if (catchPreds.length > 0) {
+      emitScopePhis(ctx, task.catchBlock, catchPreds, task.loc);
+    } else {
+      task.catchBlock._dead = true;
+    }
+
+    // Bind the catch parameter in its own lexical block frame.
+    pushBlockFrame(ctx.scope, ctx.module);
     if (task.handler.param) {
-      // Build the catch-param register. If the try body recorded
-      // throw sources, build a Phi joining them; otherwise use
-      // a single Opaque representing "implicit runtime error".
-      // `throwSources` is the local variable populated from the
-      // catch-stack pop at the top of this function.
       let paramReg;
       if (throwSources.length === 0) {
-        paramReg = newRegister(ctx.module);
-        emit(ctx.module, task.catchBlock, {
-          op: OP.OPAQUE, dest: paramReg,
-          reason: REASONS.ENVIRONMENTAL,
-          details: 'catch parameter binds an implicit runtime error — no explicit throw in try body',
-          affects: null,
-        }, task.loc);
-      } else if (throwSources.length === 1) {
+        if (task.implicitErrReg != null) {
+          paramReg = task.implicitErrReg;
+        } else {
+          paramReg = newRegister(ctx.module);
+          emit(ctx.module, task.catchBlock, {
+            op: OP.OPAQUE, dest: paramReg,
+            reason: REASONS.ENVIRONMENTAL,
+            details: 'catch parameter binds an implicit runtime error — no explicit throw in try body',
+            affects: null,
+          }, task.loc);
+        }
+      } else if (implicitParamPreds.length === 0 && throwSources.length === 1) {
         paramReg = throwSources[0].reg;
       } else {
-        // Multiple explicit throws → phi at catch entry.
-        paramReg = newRegister(ctx.module);
-        emit(ctx.module, task.catchBlock, {
-          op: OP.PHI,
-          dest: paramReg,
-          incoming: throwSources.map(s => ({ pred: s.block.id, value: s.reg })),
-        }, task.loc);
+        // Emit a Phi joining explicit throws and any implicit catch edges.
+        const paramIncoming = [];
+        const seenParamPreds = new Set();
+        for (const ts of throwSources) {
+          if (seenParamPreds.has(ts.block.id)) continue;
+          seenParamPreds.add(ts.block.id);
+          paramIncoming.push({ pred: ts.block.id, value: ts.reg });
+        }
+        if (implicitParamPreds.length > 0) {
+          let errReg = task.implicitErrReg;
+          if (errReg == null) {
+            errReg = newRegister(ctx.module);
+            // Emit on predBlock if open? predBlock already terminated;
+            // use a safe fallback register in catchBlock only if no Phi needed.
+          }
+          if (errReg != null) {
+            for (const impBlock of implicitParamPreds) {
+              if (seenParamPreds.has(impBlock.id)) continue;
+              seenParamPreds.add(impBlock.id);
+              paramIncoming.push({ pred: impBlock.id, value: errReg });
+            }
+          }
+        }
+        if (paramIncoming.length === 1) {
+          paramReg = paramIncoming[0].value;
+        } else {
+          paramReg = newRegister(ctx.module);
+          emit(ctx.module, task.catchBlock, {
+            op: OP.PHI,
+            dest: paramReg,
+            incoming: paramIncoming,
+          }, task.loc);
+        }
       }
       bindDestructuringTarget(ctx, task.handler.param, paramReg, BIND.LET, task.loc);
     }
@@ -2076,19 +2847,36 @@ function finishTryBodyStep(ctx, task) {
       mergeBlock: task.mergeBlock,
       tryExitScope,
       tryExitBlock,
+      tryFellThrough,
       finalizer: task.finalizer,
       entryScope: task.entryScope,
-      throwSources,
+      outerScopeDepth: task.outerScopeDepth,
     });
     ctx._work.push({ kind: 'after_stmt' });
     ctx._work.push({ kind: 'lower_stmt', node: task.handler.body });
     return;
   }
 
-  // No catch — jump straight to finish_try_finally (or merge).
+  // No catch — pop this try's finally from _finallyStack before
+  // lowering the normal finally body (so statements inside finally
+  // don't re-enter this same finally).
+  if (task.finalizer && ctx._finallyStack && ctx._finallyStack.length > 0) {
+    ctx._finallyStack.pop();
+  }
+
   if (task.finallyBlock) {
     ctx.currentBlock = task.finallyBlock;
-    restoreScope(ctx.scope, tryExitScope);
+    restoreScope(ctx.scope, tryFellThrough ? tryExitScope : task.entryScope);
+    if (!tryFellThrough) {
+      // Try never completes normally (e.g. unconditional throw/return
+      // whose abrupt exit already inlined `finally`). Mark normal
+      // finallyBlock & mergeBlock unreachable so post-try code is dead.
+      task.finallyBlock._dead = true;
+      emit(ctx.module, task.finallyBlock, { op: OP.UNREACHABLE }, task.loc);
+      task.mergeBlock._dead = true;
+      ctx.currentBlock = task.mergeBlock;
+      return;
+    }
     ctx._work.push({
       kind: 'finish_try_finally',
       loc: task.loc,
@@ -2099,38 +2887,54 @@ function finishTryBodyStep(ctx, task) {
     ctx._work.push({ kind: 'lower_stmt', node: task.finalizer });
     return;
   }
+
   ctx.currentBlock = task.mergeBlock;
+  if (!tryFellThrough) {
+    task.mergeBlock._dead = true;
+  }
 }
 
 function finishTryCatchStep(ctx, task) {
   const catchExitBlock = ctx.currentBlock;
-  // Snapshot the catch-exit scope BEFORE popping the block frame
-  // so the catch param's register is still visible (if we ever
-  // needed it). We don't currently use param-from-catch-scope
-  // after this point.
-  const catchExitScope = snapshotScope(ctx.scope);
+  const catchFellThrough = isLiveOpenBlock(catchExitBlock);
+  if (ctx.fn && ctx.scope.frames.length > 0) {
+    recordDyingFrameSlots(ctx.fn, ctx.scope.frames[ctx.scope.frames.length - 1]);
+  }
   popFrame(ctx.scope);  // pop the block frame we pushed for catch param
+  const catchExitScope = trimSnapshotToDepth(snapshotScope(ctx.scope), task.outerScopeDepth);
 
-  // Jump from catch exit to finally (or merge).
+  // Pop this try's finally from _finallyStack before entering normal finally.
+  if (task.finalizer && ctx._finallyStack && ctx._finallyStack.length > 0) {
+    ctx._finallyStack.pop();
+  }
+
   const afterCatchTarget = task.finallyBlock || task.mergeBlock;
-  if (!catchExitBlock.terminator) {
+  if (catchFellThrough) {
     emit(ctx.module, catchExitBlock, {
       op: OP.JUMP, target: afterCatchTarget.id,
     }, task.loc);
     addEdge(catchExitBlock, afterCatchTarget);
   }
 
+  const normalPreds = [];
+  if (task.tryFellThrough) {
+    normalPreds.push({ block: task.tryExitBlock, scope: task.tryExitScope });
+  }
+  if (catchFellThrough) {
+    normalPreds.push({ block: catchExitBlock, scope: catchExitScope });
+  }
+
   if (task.finallyBlock) {
-    // Enter the finally block. Finally must run on every
-    // reachable exit path. The finally block's in-state is the
-    // join of try-exit and catch-exit — we model this by
-    // emitting phis at finally-entry for any name that differs
-    // between the two scopes.
     ctx.currentBlock = task.finallyBlock;
-    emitScopePhis(ctx, task.finallyBlock, [
-      { block: task.tryExitBlock,  scope: task.tryExitScope },
-      { block: catchExitBlock,     scope: catchExitScope },
-    ], task.loc);
+    restoreScope(ctx.scope, task.entryScope);
+    if (normalPreds.length === 0) {
+      task.finallyBlock._dead = true;
+      emit(ctx.module, task.finallyBlock, { op: OP.UNREACHABLE }, task.loc);
+      task.mergeBlock._dead = true;
+      ctx.currentBlock = task.mergeBlock;
+      return;
+    }
+    emitScopePhis(ctx, task.finallyBlock, normalPreds, task.loc);
     ctx._work.push({
       kind: 'finish_try_finally',
       loc: task.loc,
@@ -2142,64 +2946,46 @@ function finishTryCatchStep(ctx, task) {
     return;
   }
 
-  // No finally — merge try-exit and catch-exit scopes at
-  // mergeBlock. Emit phis for any name that differs.
   ctx.currentBlock = task.mergeBlock;
-  emitScopePhis(ctx, task.mergeBlock, [
-    { block: task.tryExitBlock, scope: task.tryExitScope },
-    { block: catchExitBlock,    scope: catchExitScope },
-  ], task.loc);
+  restoreScope(ctx.scope, task.entryScope);
+  if (normalPreds.length > 0) {
+    emitScopePhis(ctx, task.mergeBlock, normalPreds, task.loc);
+  } else {
+    task.mergeBlock._dead = true;
+  }
 }
 
 function finishTryFinallyStep(ctx, task) {
   const finallyExitBlock = ctx.currentBlock;
-  if (!finallyExitBlock.terminator) {
+  if (isLiveOpenBlock(finallyExitBlock)) {
     emit(ctx.module, finallyExitBlock, {
       op: OP.JUMP, target: task.mergeBlock.id,
     }, task.loc);
     addEdge(finallyExitBlock, task.mergeBlock);
+  } else {
+    task.mergeBlock._dead = true;
   }
   ctx.currentBlock = task.mergeBlock;
 }
 
-// `with (obj) body` — legacy dynamic scope extension. We
-// evaluate `obj` for its side effects and raise an
-// UNIMPLEMENTED assumption flagging the precision gap
-// (identifier → property lookups through the with-object are
-// not modeled). The body is lowered as a regular statement.
-// Taint flows through explicit statements in the body; only
-// implicit dynamic lookups are imprecise.
 // --- switch statement lowering ----------------------------------------
 //
-// `switch (disc) { case v1: body1; case v2: body2; default: bodyD;
-//  case v3: body3; }` lowers to:
+// `switch (disc) { case v1: body1; case v2: body2; default: bodyD; }`
 //
-//     predBlock: evaluate disc
-//     test1:     if (disc === v1) goto body1 else goto test2
-//     test2:     if (disc === v2) goto body2 else goto testD
-//     testD:                goto bodyD              (default)
-//     (test3 is effectively unreachable if bodyD falls through,
-//      but we still emit it for cases BEFORE default in source
-//      order — their tests come first in the chain.)
-//
-//     body1 → body2 → bodyD → body3 → exitBlock
-//     (each body block falls through to the NEXT body block
-//      unless terminated by break/return.)
-//
-// `break` inside a case jumps to exitBlock via the loop-style
-// _loopStack mechanism — switch is a break target too.
-//
-// Default handling: all cases are tested in source order.
-// If no case matches, control jumps to the default body (or
-// to exitBlock if no default exists). The default's position
-// in the source determines where it sits in the fall-through
-// chain, but NOT where it sits in the test chain: the test
-// for default is implicitly "all cases failed".
+// Each case restores its pre-case dispatch scope (merging via Phis
+// with any fall-through from the preceding case), runs inside a
+// switch-scoped block frame (for `let`/`const`), and `finish_switch`
+// emits exit Phis across all `breakSources`, final fall-through, and
+// the no-default miss edge.
 function beginSwitch(ctx, node, loc) {
+  const labels = ctx._pendingLabels || null;
+  ctx._pendingLabels = null;
+
   const discReg = lowerExpression(ctx, node.discriminant);
   const predBlock = ctx.currentBlock;
+  const outerScopeDepth = ctx.scope.frames.length;
+  const preSwitchScope = snapshotScope(ctx.scope);
 
-  // Allocate one body block per case (including default).
   const bodyBlocks = node.cases.map(() => {
     const b = createBlock(ctx.module);
     ctx.blocks.set(b.id, b);
@@ -2208,17 +2994,11 @@ function beginSwitch(ctx, node, loc) {
   const exitBlock = createBlock(ctx.module);
   ctx.blocks.set(exitBlock.id, exitBlock);
 
-  // Allocate test blocks for each non-default case, chained
-  // together. The last test block falls through to the
-  // default (or exitBlock if no default).
   let defaultIndex = -1;
   for (let i = 0; i < node.cases.length; i++) {
     if (node.cases[i].test == null) { defaultIndex = i; break; }
   }
 
-  // Collect the indices of non-default cases in source order.
-  // The test chain only tests these — the default is reached
-  // when ALL tests fail.
   const testIndices = [];
   for (let i = 0; i < node.cases.length; i++) {
     if (node.cases[i].test != null) testIndices.push(i);
@@ -2227,27 +3007,48 @@ function beginSwitch(ctx, node, loc) {
     ? bodyBlocks[defaultIndex]
     : exitBlock;
 
-  // If the switch has no cases at all, jump directly to exit.
   if (node.cases.length === 0) {
-    emit(ctx.module, predBlock, {
-      op: OP.JUMP, target: exitBlock.id,
-    }, loc);
-    addEdge(predBlock, exitBlock);
+    if (isLiveOpenBlock(predBlock)) {
+      emit(ctx.module, predBlock, {
+        op: OP.JUMP, target: exitBlock.id,
+      }, loc);
+      addEdge(predBlock, exitBlock);
+    } else {
+      exitBlock._dead = true;
+    }
     ctx.currentBlock = exitBlock;
     return;
   }
 
-  // If all cases are default (only default, no case), jump
-  // directly to its body.
-  if (testIndices.length === 0) {
+  // Push a block frame for the switch body so `let`/`const` declared
+  // inside cases are scoped to the switch block.
+  pushBlockFrame(ctx.scope, ctx.module);
+  const switchBodyStmts = [];
+  for (const c of node.cases) {
+    if (c && c.consequent) {
+      for (const s of c.consequent) switchBodyStmts.push(s);
+    }
+  }
+  prebindDirectLexicals(ctx, switchBodyStmts);
+  const switchScopeDepth = ctx.scope.frames.length;
+
+  const testBlocks = new Array(node.cases.length).fill(null);
+  const testScopes = new Array(node.cases.length).fill(null);
+  let missBlock = null;
+  let missScope = null;
+
+  if (!isLiveOpenBlock(predBlock)) {
+    for (const b of bodyBlocks) b._dead = true;
+    exitBlock._dead = true;
+  } else if (testIndices.length === 0) {
+    // Only `default:`
     emit(ctx.module, predBlock, {
       op: OP.JUMP, target: finalFallback.id,
     }, loc);
     addEdge(predBlock, finalFallback);
+    testBlocks[defaultIndex] = predBlock;
+    testScopes[defaultIndex] = snapshotScope(ctx.scope);
   } else {
-    // Emit tests in source order. First test lives in
-    // predBlock; each test on miss jumps to the next test
-    // block, or to finalFallback for the last miss.
     let curTestBlock = predBlock;
     for (let k = 0; k < testIndices.length; k++) {
       const i = testIndices[k];
@@ -2269,49 +3070,64 @@ function beginSwitch(ctx, node, loc) {
             return b;
           })()
         : finalFallback;
-      emit(ctx.module, ctx.currentBlock, {
+      const dispatchBlock = ctx.currentBlock;
+      const dispatchScope = snapshotScope(ctx.scope);
+      emit(ctx.module, dispatchBlock, {
         op: OP.BRANCH,
         cond: eqReg,
         trueTarget: bodyBlocks[i].id,
         falseTarget: nextTestBlock.id,
       }, loc);
-      addEdge(ctx.currentBlock, bodyBlocks[i]);
-      addEdge(ctx.currentBlock, nextTestBlock);
+      addEdge(dispatchBlock, bodyBlocks[i]);
+      addEdge(dispatchBlock, nextTestBlock);
+      testBlocks[i] = dispatchBlock;
+      testScopes[i] = dispatchScope;
+      if (k + 1 === testIndices.length) {
+        if (defaultIndex >= 0) {
+          testBlocks[defaultIndex] = dispatchBlock;
+          testScopes[defaultIndex] = dispatchScope;
+        } else {
+          missBlock = dispatchBlock;
+          missScope = dispatchScope;
+        }
+      }
       curTestBlock = nextTestBlock;
     }
   }
 
-  // Push a "loop" context onto the loop stack so `break`
-  // inside any case body jumps to exitBlock. `continue` is
-  // not valid inside a switch (outside of an enclosing loop),
-  // so we leave continueTarget unset.
   if (!ctx._loopStack) ctx._loopStack = [];
-  ctx._loopStack.push({
+  const loopEntry = {
+    labels,
     headerBlock: predBlock,
     bodyBlock: null,
     exitBlock,
     continueTarget: null,
     phis: [],
     breakSources: [],
-  });
+    exitScopeDepth: outerScopeDepth,
+    finallyDepth: ctx._finallyStack ? ctx._finallyStack.length : 0,
+    catchDepth: ctx._catchStack ? ctx._catchStack.length : 0,
+  };
+  ctx._loopStack.push(loopEntry);
 
-  // Schedule the case bodies. For each case in source order:
-  //   1. Switch to its body block.
-  //   2. Lower its consequent statements.
-  //   3. After the last consequent, fall through to the NEXT
-  //      case body (if any), or to exitBlock.
-  //
-  // We do this via a `finish_switch` task that runs after the
-  // last case body is lowered.
-  ctx._work.push({
-    kind: 'finish_switch',
+  const switchCtx = {
     loc,
     exitBlock,
     bodyBlocks,
     cases: node.cases,
-  });
-  // Queue body statements in REVERSE case order so LIFO
-  // processes them in source order.
+    preSwitchScope,
+    outerScopeDepth,
+    switchScopeDepth,
+    testBlocks,
+    testScopes,
+    missBlock,
+    missScope,
+    prevFallthrough: null,
+    lastFallthrough: null,
+    loopEntry,
+  };
+
+  ctx._work.push({ kind: 'finish_switch', switchCtx });
   for (let i = node.cases.length - 1; i >= 0; i--) {
     const caseNode = node.cases[i];
     const nextBody = (i + 1 < node.cases.length)
@@ -2319,6 +3135,7 @@ function beginSwitch(ctx, node, loc) {
       : exitBlock;
     ctx._work.push({
       kind: 'finish_switch_case',
+      switchCtx,
       caseIdx: i,
       bodyBlock: bodyBlocks[i],
       nextBody,
@@ -2329,37 +3146,99 @@ function beginSwitch(ctx, node, loc) {
       ctx._work.push({ kind: 'after_stmt' });
       ctx._work.push({ kind: 'lower_stmt', node: caseNode.consequent[j] });
     }
-    // Before running the body statements, switch the current
-    // block to this case's body block.
     ctx._work.push({
-      kind: 'set_block',
-      block: bodyBlocks[i],
+      kind: 'begin_switch_case',
+      switchCtx,
+      caseIdx: i,
+      loc,
     });
   }
 }
 
-// finish_switch_case task — after a case body's statements
-// have been lowered, wire its fall-through: if the body's
-// current block isn't terminated, jump to the next body block
-// (or exit).
+function beginSwitchCaseStep(ctx, task) {
+  const sc = task.switchCtx;
+  const i = task.caseIdx;
+  const bodyBlock = sc.bodyBlocks[i];
+  const directBlock = sc.testBlocks[i];
+  const directScope = sc.testScopes[i] || sc.preSwitchScope;
+
+  ctx.currentBlock = bodyBlock;
+  restoreScope(ctx.scope, directScope);
+
+  const preds = [];
+  if (directBlock && directBlock.succs.includes(bodyBlock.id)) {
+    preds.push({ block: directBlock, scope: directScope });
+  }
+  if (sc.prevFallthrough) {
+    preds.push(sc.prevFallthrough);
+  }
+  sc.prevFallthrough = null;
+
+  if (preds.length > 0) {
+    emitScopePhis(ctx, bodyBlock, preds, task.loc);
+  } else {
+    bodyBlock._dead = true;
+  }
+}
+
 function finishSwitchCaseStep(ctx, task) {
+  const sc = task.switchCtx;
   const curBlock = ctx.currentBlock;
-  if (curBlock && !curBlock.terminator) {
+  if (isLiveOpenBlock(curBlock)) {
     emit(ctx.module, curBlock, {
       op: OP.JUMP, target: task.nextBody.id,
     }, task.loc);
     addEdge(curBlock, task.nextBody);
+    const ft = {
+      block: curBlock,
+      scope: trimSnapshotToDepth(snapshotScope(ctx.scope), sc.switchScopeDepth),
+    };
+    sc.prevFallthrough = ft;
+    if (task.caseIdx === sc.cases.length - 1) {
+      sc.lastFallthrough = ft;
+    }
+  } else {
+    sc.prevFallthrough = null;
   }
 }
 
-// finish_switch task — after all case bodies are lowered,
-// pop the loop-stack entry for `break` and switch the current
-// block to the exit block.
 function finishSwitchStep(ctx, task) {
+  const sc = task.switchCtx;
   if (ctx._loopStack && ctx._loopStack.length > 0) {
     ctx._loopStack.pop();
   }
-  ctx.currentBlock = task.exitBlock;
+  if (ctx.fn && ctx.scope.frames.length > 0) {
+    recordDyingFrameSlots(ctx.fn, ctx.scope.frames[ctx.scope.frames.length - 1]);
+  }
+  popFrame(ctx.scope);
+
+  const exitPreds = [];
+  if (sc.missBlock && sc.missBlock.succs.includes(sc.exitBlock.id)) {
+    exitPreds.push({
+      block: sc.missBlock,
+      scope: trimSnapshotToDepth(sc.missScope, sc.outerScopeDepth),
+    });
+  }
+  if (sc.lastFallthrough) {
+    exitPreds.push({
+      block: sc.lastFallthrough.block,
+      scope: trimSnapshotToDepth(sc.lastFallthrough.scope, sc.outerScopeDepth),
+    });
+  }
+  for (const src of sc.loopEntry.breakSources || []) {
+    exitPreds.push({
+      block: src.block,
+      scope: trimSnapshotToDepth(src.scope, sc.outerScopeDepth),
+    });
+  }
+
+  ctx.currentBlock = sc.exitBlock;
+  restoreScope(ctx.scope, sc.preSwitchScope);
+  if (exitPreds.length > 0) {
+    emitScopePhis(ctx, sc.exitBlock, exitPreds, sc.loc);
+  } else {
+    sc.exitBlock._dead = true;
+  }
 }
 
 function lowerWith(ctx, node, loc) {
@@ -2369,16 +3248,12 @@ function lowerWith(ctx, node, loc) {
     'with statement — dynamic scope extension not modeled; identifier-as-property lookups through the with object fall back to the enclosing scope',
     loc
   );
-  // Lower the body inline. It's already a single Statement
-  // (typically a BlockStatement).
   if (node.body) {
     ctx._work.push({ kind: 'lower_stmt', node: node.body });
   }
 }
 
 function lowerThrow(ctx, node, loc) {
-  // Lower the argument expression into a register so the
-  // thrown value is visible to the catch parameter's phi.
   let argReg = null;
   if (node.argument) {
     argReg = lowerExpression(ctx, node.argument);
@@ -2388,25 +3263,58 @@ function lowerThrow(ctx, node, loc) {
       op: OP.CONST, dest: argReg, value: undefined,
     }, loc);
   }
-  // Route to the enclosing catch if any.
-  if (ctx._catchStack && ctx._catchStack.length > 0) {
-    const entry = ctx._catchStack[ctx._catchStack.length - 1];
-    if (entry.block) {
-      // Record the throw source so finishTryBodyStep can
-      // build the catch-parameter phi.
-      entry.throwSources.push({ block: ctx.currentBlock, reg: argReg });
-      emit(ctx.module, ctx.currentBlock, {
-        op: OP.JUMP, target: entry.block.id,
-      }, loc);
-      addEdge(ctx.currentBlock, entry.block);
-      return;
+  const catchEntry = (ctx._catchStack && ctx._catchStack.length > 0)
+    ? ctx._catchStack[ctx._catchStack.length - 1]
+    : null;
+  const targetFinallyDepth = catchEntry && catchEntry.finallyDepth != null
+    ? catchEntry.finallyDepth
+    : 0;
+
+  // If this throw crosses one or more `finally` blocks before
+  // reaching its enclosing `catch` (or uncaught exit), inline
+  // those `finally` bodies first, then complete the throw.
+  if (ctx._finallyStack && ctx._finallyStack.length > targetFinallyDepth && isLiveOpenBlock(ctx.currentBlock)) {
+    const poppedFinallies = ctx._finallyStack.splice(targetFinallyDepth);
+    ctx._work.push({
+      kind: 'finish_abrupt_throw',
+      argReg,
+      catchEntry,
+      poppedFinallies,
+      loc,
+    });
+    for (let i = 0; i < poppedFinallies.length; i++) {
+      ctx._work.push({ kind: 'after_stmt' });
+      ctx._work.push({ kind: 'lower_stmt', node: poppedFinallies[i].finalizer });
     }
+    return;
   }
-  // Uncaught throw: emit a THROW terminator so the worklist
-  // stops walking this path.
+  emitThrowTransfer(ctx, argReg, catchEntry, loc);
+}
+
+function emitThrowTransfer(ctx, argReg, catchEntry, loc) {
+  if (!isLiveOpenBlock(ctx.currentBlock)) return;
+  if (catchEntry && catchEntry.block) {
+    catchEntry.throwSources.push({
+      block: ctx.currentBlock,
+      reg: argReg,
+      scope: snapshotScope(ctx.scope),
+    });
+    emit(ctx.module, ctx.currentBlock, {
+      op: OP.JUMP, target: catchEntry.block.id,
+    }, loc);
+    addEdge(ctx.currentBlock, catchEntry.block);
+    return;
+  }
   emit(ctx.module, ctx.currentBlock, {
     op: OP.THROW, value: argReg,
   }, loc);
+}
+
+function finishAbruptThrowStep(ctx, task) {
+  if (task.poppedFinallies && task.poppedFinallies.length > 0) {
+    ctx._finallyStack.push(...task.poppedFinallies);
+  }
+  emitThrowTransfer(ctx, task.argReg, task.catchEntry, task.loc);
 }
 
 // --- Helpers for loop lowering ------------------------------------------
@@ -2414,10 +3322,9 @@ function lowerThrow(ctx, node, loc) {
 // collectAssignedNames(nodes, out)
 //
 // Walks a list of statement AST nodes and collects the names of
-// all identifiers that are (a) declared via `var` (function-scoped)
-// or (b) the target of an AssignmentExpression. Stops at nested
-// function boundaries. Used by loop lowering to compute which
-// names need phi nodes at the loop header.
+// all identifiers declared or assigned (including destructuring
+// patterns, loop tests, initializers, and updates). Stops at
+// nested function boundaries.
 function collectAssignedNames(nodes, out) {
   const stack = nodes.slice().reverse();
   while (stack.length > 0) {
@@ -2425,7 +3332,9 @@ function collectAssignedNames(nodes, out) {
     if (!n) continue;
     if (n.type === 'VariableDeclaration') {
       for (const d of n.declarations) {
-        if (d.id && d.id.type === 'Identifier') out.add(d.id.name);
+        if (!d) continue;
+        if (d.id) collectPatternIdentifiers(d.id, out);
+        if (d.init) collectAssignedNamesFromExpression(d.init, out);
       }
       continue;
     }
@@ -2433,22 +3342,34 @@ function collectAssignedNames(nodes, out) {
       collectAssignedNamesFromExpression(n.expression, out);
       continue;
     }
+    if (n.type === 'ReturnStatement' || n.type === 'ThrowStatement') {
+      if (n.argument) collectAssignedNamesFromExpression(n.argument, out);
+      continue;
+    }
     if (n.type === 'BlockStatement') {
       for (let i = n.body.length - 1; i >= 0; i--) stack.push(n.body[i]);
       continue;
     }
     if (n.type === 'IfStatement') {
+      if (n.test) collectAssignedNamesFromExpression(n.test, out);
       if (n.consequent) stack.push(n.consequent);
       if (n.alternate) stack.push(n.alternate);
       continue;
     }
     if (n.type === 'ForStatement' || n.type === 'WhileStatement' ||
         n.type === 'DoWhileStatement') {
-      if (n.init && n.init.type === 'VariableDeclaration') {
-        for (const d of n.init.declarations) {
-          if (d.id && d.id.type === 'Identifier') out.add(d.id.name);
+      if (n.init) {
+        if (n.init.type === 'VariableDeclaration') {
+          for (const d of n.init.declarations) {
+            if (!d) continue;
+            if (d.id) collectPatternIdentifiers(d.id, out);
+            if (d.init) collectAssignedNamesFromExpression(d.init, out);
+          }
+        } else {
+          collectAssignedNamesFromExpression(n.init, out);
         }
       }
+      if (n.test) collectAssignedNamesFromExpression(n.test, out);
       if (n.update) collectAssignedNamesFromExpression(n.update, out);
       if (n.body) stack.push(n.body);
       continue;
@@ -2456,15 +3377,21 @@ function collectAssignedNames(nodes, out) {
     if (n.type === 'ForInStatement' || n.type === 'ForOfStatement') {
       if (n.left && n.left.type === 'VariableDeclaration') {
         for (const d of n.left.declarations) {
-          if (d.id && d.id.type === 'Identifier') out.add(d.id.name);
+          if (d && d.id) collectPatternIdentifiers(d.id, out);
         }
-      } else if (n.left && n.left.type === 'Identifier') {
-        out.add(n.left.name);
+      } else if (n.left) {
+        collectPatternIdentifiers(n.left, out);
       }
+      if (n.right) collectAssignedNamesFromExpression(n.right, out);
       if (n.body) stack.push(n.body);
       continue;
     }
     if (n.type === 'LabeledStatement') { stack.push(n.body); continue; }
+    if (n.type === 'WithStatement') {
+      if (n.object) collectAssignedNamesFromExpression(n.object, out);
+      if (n.body) stack.push(n.body);
+      continue;
+    }
     if (n.type === 'TryStatement') {
       if (n.block) stack.push(n.block);
       if (n.handler && n.handler.body) stack.push(n.handler.body);
@@ -2472,36 +3399,43 @@ function collectAssignedNames(nodes, out) {
       continue;
     }
     if (n.type === 'SwitchStatement') {
+      if (n.discriminant) collectAssignedNamesFromExpression(n.discriminant, out);
       for (const c of n.cases) {
+        if (c.test) collectAssignedNamesFromExpression(c.test, out);
         for (let i = c.consequent.length - 1; i >= 0; i--) stack.push(c.consequent[i]);
       }
       continue;
     }
-    // Function boundaries and other statements don't assign
-    // outer names we need to track.
   }
 }
 
 function collectAssignedNamesFromExpression(node, out) {
-  // Recursive walk via stack to stay iterative.
   const stack = [node];
   while (stack.length > 0) {
     const n = stack.pop();
     if (!n) continue;
     if (n.type === 'AssignmentExpression') {
-      if (n.left && n.left.type === 'Identifier') out.add(n.left.name);
+      if (n.left) {
+        collectPatternIdentifiers(n.left, out);
+        if (n.left.type === 'MemberExpression') {
+          stack.push(n.left);
+        }
+      }
       stack.push(n.right);
       continue;
     }
     if (n.type === 'UpdateExpression') {
-      // `i++` / `++i` / `i--` / `--i` all reassign i.
       if (n.argument && n.argument.type === 'Identifier') out.add(n.argument.name);
+      else if (n.argument && n.argument.type === 'MemberExpression') stack.push(n.argument);
       continue;
     }
     if (n.type === 'BinaryExpression' || n.type === 'LogicalExpression') {
       stack.push(n.left); stack.push(n.right); continue;
     }
-    if (n.type === 'UnaryExpression') { stack.push(n.argument); continue; }
+    if (n.type === 'UnaryExpression' || n.type === 'SpreadElement' ||
+        n.type === 'YieldExpression' || n.type === 'AwaitExpression') {
+      stack.push(n.argument); continue;
+    }
     if (n.type === 'ConditionalExpression') {
       stack.push(n.test); stack.push(n.consequent); stack.push(n.alternate);
       continue;
@@ -2520,8 +3454,25 @@ function collectAssignedNamesFromExpression(node, out) {
       for (const e of n.expressions) stack.push(e);
       continue;
     }
-    // Identifiers, literals, function expressions, etc. don't
-    // assign to outer names.
+    if (n.type === 'TemplateLiteral' && n.expressions) {
+      for (const e of n.expressions) stack.push(e);
+      continue;
+    }
+    if (n.type === 'ArrayExpression' && n.elements) {
+      for (const e of n.elements) if (e) stack.push(e);
+      continue;
+    }
+    if (n.type === 'ObjectExpression' && n.properties) {
+      for (const p of n.properties) {
+        if (!p) continue;
+        if (p.type === 'SpreadElement') stack.push(p.argument);
+        else {
+          if (p.computed && p.key) stack.push(p.key);
+          if (p.value) stack.push(p.value);
+        }
+      }
+      continue;
+    }
   }
 }
 
@@ -2545,6 +3496,15 @@ function collectAssignedNamesFromExpression(node, out) {
 // reassigned between closure creation and invocation, which is
 // the dominant case. For correct mutation-across-closure
 // modeling a future refinement would introduce "cell" boxes.
+function recordCallInstr(ctx, instr) {
+  if (!ctx._callInstrs) ctx._callInstrs = [];
+  ctx._callInstrs.push({
+    instr,
+    fn: ctx.fn,
+    scope: snapshotScope(ctx.scope),
+  });
+}
+
 function tryCaptureFromOuterScope(ctx, name, loc) {
   if (!ctx._funcStack || ctx._funcStack.length === 0) return null;
 
@@ -2552,30 +3512,15 @@ function tryCaptureFromOuterScope(ctx, name, loc) {
   // the immediate parent up to the module top).
   let frameIdx = -1;
   for (let i = ctx._funcStack.length - 1; i >= 0; i--) {
-    if (lookupName(ctx._funcStack[i].scope, name) != null) {
+    if (lookupBinding(ctx._funcStack[i].scope, name) != null) {
       frameIdx = i;
       break;
     }
   }
   if (frameIdx === -1) return null;
 
-  // The name is defined at frameIdx. For each function in the
-  // chain between that level and the CURRENT function (ctx.fn),
-  // record a capture so the value flows through:
-  //
-  //   defining fn (at frameIdx) →
-  //     intermediate fn at frameIdx+1 captures from defining fn →
-  //     intermediate fn at frameIdx+2 captures from frameIdx+1 →
-  //     ... →
-  //     ctx.fn captures from _funcStack[len-1]
-  //
-  // Each intermediate gets a fresh inner register keyed by
-  // name, and its capture's outerReg is the PREVIOUS level's
-  // register for that name (which the previous level might
-  // have bound directly or via its own capture).
-  //
-  // We walk outermost-to-innermost so each level can look up
-  // the name in the (now-updated) next-outer frame.
+  // Walk outermost-to-innermost so every intermediate function in
+  // the chain records its own slot-keyed capture.
   for (let level = frameIdx + 1; level <= ctx._funcStack.length; level++) {
     const levelFn = (level === ctx._funcStack.length)
       ? ctx.fn
@@ -2584,20 +3529,16 @@ function tryCaptureFromOuterScope(ctx, name, loc) {
       ? ctx.scope
       : ctx._funcStack[level].scope;
 
-    // Skip if this level already has the name bound (either
-    // directly or from a previous capture).
-    if (lookupName(levelScope, name) != null) continue;
+    if (lookupBinding(levelScope, name) != null) continue;
 
-    // Compute outerReg = the NEXT-OUTER frame's reg for name.
     const parentScope = ctx._funcStack[level - 1].scope;
     const parentFn = ctx._funcStack[level - 1].fn;
-    const outerReg = lookupName(parentScope, name);
-    if (outerReg == null) continue;
+    const parentBinding = lookupBinding(parentScope, name);
+    if (!parentBinding || parentBinding.reg == null) continue;
 
     if (!levelFn._captureMap) levelFn._captureMap = Object.create(null);
     if (levelFn._captureMap[name] != null) {
-      // Already captured — just ensure scope binding exists.
-      if (lookupName(levelScope, name) == null) {
+      if (lookupBinding(levelScope, name) == null) {
         defineHoisted(levelScope, name, levelFn._captureMap[name], BIND.VAR);
       }
       continue;
@@ -2605,103 +3546,123 @@ function tryCaptureFromOuterScope(ctx, name, loc) {
     const innerReg = newRegister(ctx.module);
     levelFn._captureMap[name] = innerReg;
     if (!levelFn.captures) levelFn.captures = [];
+    const slotKey = parentFn.id + ':' + parentBinding.frameId + ':' + name;
     levelFn.captures.push({
       name,
-      outerReg,
+      slotKey,
+      frameId: parentBinding.frameId,
+      outerReg: parentBinding.reg,
       innerReg,
       definingFn: parentFn,
+      tdzAtCapture: !!parentBinding.tdz,
     });
     defineHoisted(levelScope, name, innerReg, BIND.VAR);
   }
 
-  // Return the current function's captured register.
   return lookupName(ctx.scope, name);
 }
 
-// exprToPattern — convert an ArrayExpression / ObjectExpression
-// into an ArrayPattern / ObjectPattern for destructuring
-// assignment. Mirrors the post-hoc "cover grammar" fixup that
-// JS parsers do when `=` follows a paren'd expression list.
-// Leaves already-pattern nodes untouched.
-function exprToPattern(node) {
-  if (!node) return node;
-  if (node.type === 'ArrayPattern' || node.type === 'ObjectPattern' ||
-      node.type === 'Identifier' || node.type === 'MemberExpression' ||
-      node.type === 'RestElement' || node.type === 'AssignmentPattern') {
-    return node;
-  }
-  if (node.type === 'ArrayExpression') {
-    return {
-      type: 'ArrayPattern',
-      elements: node.elements.map(e => {
-        if (e == null) return null;
-        if (e.type === 'SpreadElement') {
-          return { type: 'RestElement', argument: exprToPattern(e.argument),
-            loc: e.loc, start: e.start, end: e.end };
+// exprToPattern — iteratively convert ArrayExpression / ObjectExpression
+// trees into ArrayPattern / ObjectPattern trees for destructuring
+// assignment without growing the JS call stack.
+function exprToPattern(root) {
+  if (!root) return root;
+  const converted = new Map();
+  const stack = [{ node: root, visited: false }];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    const n = item.node;
+    if (!n) continue;
+    if (n.type === 'ArrayPattern' || n.type === 'ObjectPattern' ||
+        n.type === 'Identifier' || n.type === 'MemberExpression' ||
+        n.type === 'RestElement' || n.type === 'AssignmentPattern') {
+      converted.set(n, n);
+      continue;
+    }
+    if (n.type === 'ArrayExpression') {
+      if (!item.visited) {
+        stack.push({ node: n, visited: true });
+        for (let i = n.elements.length - 1; i >= 0; i--) {
+          const e = n.elements[i];
+          if (!e) continue;
+          if (e.type === 'SpreadElement') stack.push({ node: e.argument, visited: false });
+          else stack.push({ node: e, visited: false });
         }
-        return exprToPattern(e);
-      }),
-      loc: node.loc, start: node.start, end: node.end,
-    };
-  }
-  if (node.type === 'ObjectExpression') {
-    return {
-      type: 'ObjectPattern',
-      properties: node.properties.map(p => {
-        if (p.type === 'SpreadElement') {
-          return { type: 'RestElement', argument: exprToPattern(p.argument),
-            loc: p.loc, start: p.start, end: p.end };
+      } else {
+        const elems = n.elements.map(e => {
+          if (e == null) return null;
+          if (e.type === 'SpreadElement') {
+            return {
+              type: 'RestElement',
+              argument: converted.get(e.argument) || e.argument,
+              loc: e.loc, start: e.start, end: e.end,
+            };
+          }
+          return converted.get(e) || e;
+        });
+        converted.set(n, {
+          type: 'ArrayPattern',
+          elements: elems,
+          loc: n.loc, start: n.start, end: n.end,
+        });
+      }
+      continue;
+    }
+    if (n.type === 'ObjectExpression') {
+      if (!item.visited) {
+        stack.push({ node: n, visited: true });
+        for (let i = n.properties.length - 1; i >= 0; i--) {
+          const p = n.properties[i];
+          if (!p) continue;
+          if (p.type === 'SpreadElement') stack.push({ node: p.argument, visited: false });
+          else if (p.value) stack.push({ node: p.value, visited: false });
         }
-        return {
-          type: 'Property',
-          key: p.key,
-          value: exprToPattern(p.value),
-          kind: 'init',
-          shorthand: !!p.shorthand,
-          computed: !!p.computed,
-          method: false,
-          loc: p.loc, start: p.start, end: p.end,
-        };
-      }),
-      loc: node.loc, start: node.start, end: node.end,
-    };
+      } else {
+        const props = n.properties.map(p => {
+          if (p.type === 'SpreadElement') {
+            return {
+              type: 'RestElement',
+              argument: converted.get(p.argument) || p.argument,
+              loc: p.loc, start: p.start, end: p.end,
+            };
+          }
+          return {
+            type: 'Property',
+            key: p.key,
+            value: converted.get(p.value) || p.value,
+            kind: 'init',
+            shorthand: !!p.shorthand,
+            computed: !!p.computed,
+            method: false,
+            loc: p.loc, start: p.start, end: p.end,
+          };
+        });
+        converted.set(n, {
+          type: 'ObjectPattern',
+          properties: props,
+          loc: n.loc, start: n.start, end: n.end,
+        });
+      }
+      continue;
+    }
+    converted.set(n, n);
   }
-  return node;
+  return converted.get(root) || root;
 }
 
-// assignDestructuringTarget — mirror of bindDestructuringTarget
-// for destructuring ASSIGNMENT (not declaration). Walks the
-// pattern tree and calls updateName on each leaf Identifier
-// so the existing binding is rebinned rather than a new one
-// declared. RestElement, AssignmentPattern defaults, and
-// nested ObjectPattern / ArrayPattern are handled the same
-// way as declaration-time destructuring.
-function assignDestructuringTarget(ctx, target, srcReg, loc) {
-  if (!target) return;
-  if (target.type === 'Identifier') {
-    updateName(ctx.scope, target.name, srcReg);
-    return;
-  }
-  if (target.type === 'AssignmentPattern') {
-    const defReg = lowerExpression(ctx, target.right);
-    const mergedReg = newRegister(ctx.module);
-    emit(ctx.module, ctx.currentBlock, {
-      op: OP.BIN_OP, dest: mergedReg, operator: '??',
-      left: srcReg, right: defReg,
-    }, loc);
-    assignDestructuringTarget(ctx, target.left, mergedReg, loc);
-    return;
-  }
-  if (target.type === 'ObjectPattern') {
-    const namedKeys = [];
-    for (const prop of target.properties) {
-      if (prop.type !== 'RestElement' && prop.type === 'Property') {
-        const keyName = prop.key.type === 'Identifier' ? prop.key.name
-          : prop.key.type === 'Literal' ? String(prop.key.value) : null;
-        if (keyName != null) namedKeys.push(keyName);
-      }
-    }
-    for (const prop of target.properties) {
+// Shared iterative destructuring engine used by BOTH
+// `bindDestructuringTarget` (declaration) and
+// `assignDestructuringTarget` (reassignment). Supports arbitrarily
+// deep nested patterns in O(1) JS stack, computed property keys
+// (`const { [k]: v } = o`), rest elements, and defaults.
+function destructureTargetIter(ctx, rootTarget, rootSrcReg, isAssign, bindKind, loc) {
+  if (!rootTarget) return;
+  const work = [{ kind: 'node', target: rootTarget, srcReg: rootSrcReg }];
+
+  while (work.length > 0) {
+    const item = work.pop();
+    if (item.kind === 'obj_prop') {
+      const { prop, srcReg, namedKeys } = item;
       if (prop.type === 'RestElement') {
         const restReg = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
@@ -2712,25 +3673,32 @@ function assignDestructuringTarget(ctx, target, srcReg, loc) {
           restSource: srcReg,
           restOmit: namedKeys.slice(),
         }, loc);
-        assignDestructuringTarget(ctx, prop.argument, restReg, loc);
+        work.push({ kind: 'node', target: prop.argument, srcReg: restReg });
         continue;
       }
       if (prop.type !== 'Property') continue;
-      const keyName = prop.key.type === 'Identifier' ? prop.key.name
-        : prop.key.type === 'Literal' ? String(prop.key.value) : null;
-      if (keyName == null) continue;
-      const elemReg = newRegister(ctx.module);
-      emit(ctx.module, ctx.currentBlock, {
-        op: OP.GET_PROP, dest: elemReg, object: srcReg, propName: keyName,
-      }, loc);
-      assignDestructuringTarget(ctx, prop.value, elemReg, loc);
+      let elemReg;
+      if (prop.computed && prop.key) {
+        const keyReg = lowerExpression(ctx, prop.key);
+        elemReg = newRegister(ctx.module);
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.GET_INDEX, dest: elemReg, object: srcReg, key: keyReg,
+        }, loc);
+      } else {
+        const keyName = prop.key && prop.key.type === 'Identifier' ? prop.key.name
+          : prop.key && prop.key.type === 'Literal' ? String(prop.key.value) : null;
+        if (keyName == null) continue;
+        elemReg = newRegister(ctx.module);
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.GET_PROP, dest: elemReg, object: srcReg, propName: keyName,
+        }, loc);
+      }
+      work.push({ kind: 'node', target: prop.value, srcReg: elemReg });
+      continue;
     }
-    return;
-  }
-  if (target.type === 'ArrayPattern') {
-    for (let i = 0; i < target.elements.length; i++) {
-      const elem = target.elements[i];
-      if (elem == null) continue;
+
+    if (item.kind === 'arr_elem') {
+      const { elem, index, srcReg } = item;
       if (elem.type === 'RestElement') {
         const restReg = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
@@ -2739,50 +3707,140 @@ function assignDestructuringTarget(ctx, target, srcReg, loc) {
           kind: 'Array',
           fields: new Map(),
           restSource: srcReg,
-          restSliceFrom: i,
+          restSliceFrom: index,
         }, loc);
-        assignDestructuringTarget(ctx, elem.argument, restReg, loc);
-        break;
+        work.push({ kind: 'node', target: elem.argument, srcReg: restReg });
+        continue;
       }
       const idxReg = newRegister(ctx.module);
       emit(ctx.module, ctx.currentBlock, {
-        op: OP.CONST, dest: idxReg, value: i,
+        op: OP.CONST, dest: idxReg, value: index,
       }, loc);
       const elemReg = newRegister(ctx.module);
       emit(ctx.module, ctx.currentBlock, {
         op: OP.GET_INDEX, dest: elemReg, object: srcReg, key: idxReg,
       }, loc);
-      assignDestructuringTarget(ctx, elem, elemReg, loc);
+      work.push({ kind: 'node', target: elem, srcReg: elemReg });
+      continue;
     }
-    return;
-  }
-  if (target.type === 'MemberExpression') {
-    // `{x: obj.prop} = rhs` — walk obj first, then write to it.
-    const objReg = lowerExpression(ctx, target.object);
-    if (target.computed) {
-      const keyReg = lowerExpression(ctx, target.property);
+
+    const { target, srcReg } = item;
+    if (!target) continue;
+
+    if (target.type === 'Identifier') {
+      if (isAssign) {
+        const existing = lookupBinding(ctx.scope, target.name);
+        if (!existing || existing.implicitGlobal) {
+          emit(ctx.module, ctx.currentBlock, {
+            op: OP.SET_GLOBAL, name: target.name, value: srcReg,
+          }, loc);
+          if (target.name !== 'location' && target.name !== 'window' && target.name !== 'document') {
+            updateName(ctx.scope, target.name, srcReg);
+          }
+        } else {
+          updateName(ctx.scope, target.name, srcReg);
+        }
+      } else if (bindKind === BIND.VAR || bindKind === BIND.PARAM) {
+        defineHoisted(ctx.scope, target.name, srcReg, bindKind);
+      } else {
+        defineLexical(ctx.scope, target.name, srcReg, bindKind);
+      }
+      continue;
+    }
+
+    if (target.type === 'AssignmentPattern') {
+      const defReg = lowerExpression(ctx, target.right);
+      const mergedReg = newRegister(ctx.module);
       emit(ctx.module, ctx.currentBlock, {
-        op: OP.SET_INDEX, object: objReg, key: keyReg, value: srcReg,
+        op: OP.BIN_OP, dest: mergedReg, operator: '??',
+        left: srcReg, right: defReg,
       }, loc);
-    } else {
+      work.push({ kind: 'node', target: target.left, srcReg: mergedReg });
+      continue;
+    }
+
+    if (target.type === 'ObjectPattern') {
+      const namedKeys = [];
+      for (const prop of target.properties) {
+        if (prop && prop.type === 'Property' && !prop.computed && prop.key) {
+          const keyName = prop.key.type === 'Identifier' ? prop.key.name
+            : prop.key.type === 'Literal' ? String(prop.key.value) : null;
+          if (keyName != null) namedKeys.push(keyName);
+        }
+      }
+      for (let i = target.properties.length - 1; i >= 0; i--) {
+        const prop = target.properties[i];
+        if (!prop) continue;
+        work.push({ kind: 'obj_prop', prop, srcReg, namedKeys });
+      }
+      continue;
+    }
+
+    if (target.type === 'ArrayPattern') {
+      let restPos = -1;
+      for (let i = 0; i < target.elements.length; i++) {
+        if (target.elements[i] && target.elements[i].type === 'RestElement') {
+          restPos = i;
+          break;
+        }
+      }
+      const limit = restPos >= 0 ? restPos : target.elements.length - 1;
+      for (let i = limit; i >= 0; i--) {
+        const elem = target.elements[i];
+        if (elem == null) continue;
+        work.push({ kind: 'arr_elem', elem, index: i, srcReg });
+      }
+      continue;
+    }
+
+    if (isAssign && target.type === 'MemberExpression') {
+      const objReg = lowerExpression(ctx, target.object);
+      if (target.computed) {
+        const keyReg = lowerExpression(ctx, target.property);
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.SET_INDEX, object: objReg, key: keyReg, value: srcReg,
+        }, loc);
+      } else {
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.SET_PROP, object: objReg, propName: target.property.name, value: srcReg,
+        }, loc);
+      }
+      continue;
+    }
+
+    if (!isAssign) {
+      const r = newRegister(ctx.module);
       emit(ctx.module, ctx.currentBlock, {
-        op: OP.SET_PROP, object: objReg, propName: target.property.name, value: srcReg,
+        op: OP.OPAQUE,
+        dest: r,
+        reason: REASONS.UNIMPLEMENTED,
+        details: 'destructuring target shape not yet modeled: ' + target.type,
+        affects: null,
       }, loc);
     }
-    return;
   }
 }
 
+function assignDestructuringTarget(ctx, target, srcReg, loc) {
+  destructureTargetIter(ctx, target, srcReg, true, BIND.VAR, loc);
+}
+
 function lowerVarDecl(ctx, node, loc) {
-  // node.kind is 'var', 'let', or 'const'. The parser sets it to
-  // 'var' by default if not explicitly tagged (historical node
-  // shape).
   const declKind = node.kind || 'var';
   const bindingKind = declKind === 'let' ? BIND.LET
     : declKind === 'const' ? BIND.CONST
     : BIND.VAR;
 
   for (const decl of node.declarations) {
+    if (!decl.init && declKind === 'var' && decl.id && decl.id.type === 'Identifier') {
+      // Bare `var x;` without an initializer is a no-op if `x` is
+      // already bound in the current function frame (e.g. a formal
+      // parameter `function f(x) { var x; return x; }` or a prior
+      // `var x = value; var x;`).
+      const fnIdx = nearestFunctionFrame(ctx.scope);
+      const existing = ctx.scope.frames[fnIdx].bindings[decl.id.name];
+      if (existing && !existing.tdz) continue;
+    }
     let reg;
     if (decl.init) {
       reg = lowerExpression(ctx, decl.init);
@@ -2792,153 +3850,12 @@ function lowerVarDecl(ctx, node, loc) {
         op: OP.CONST, dest: reg, value: undefined,
       }, loc);
     }
-    // Destructure the binding target. For plain identifiers
-    // this just defines the name; for ObjectPattern / ArrayPattern
-    // / AssignmentPattern we recursively emit property reads
-    // and defaults.
     bindDestructuringTarget(ctx, decl.id, reg, bindingKind, loc);
   }
 }
 
-// bindDestructuringTarget — recursively bind a destructuring
-// pattern against a source register. Handles:
-//   Identifier         — plain binding
-//   ObjectPattern      — emit GetProp per property, recurse
-//   ArrayPattern       — emit GetIndex per element, recurse
-//   AssignmentPattern  — default value: `if (src === undefined) src = default`
-//   RestElement        — opaque binding (remaining fields/elements)
-//
-// `srcReg` is the register holding the source value. `kind` is
-// the BIND.* kind (var/let/const/param) so the leaf Identifier
-// bindings end up in the correct scope frame.
 function bindDestructuringTarget(ctx, target, srcReg, kind, loc) {
-  if (!target) return;
-  if (target.type === 'Identifier') {
-    if (kind === BIND.VAR || kind === BIND.PARAM) {
-      defineHoisted(ctx.scope, target.name, srcReg, kind);
-    } else {
-      defineLexical(ctx.scope, target.name, srcReg, kind);
-    }
-    return;
-  }
-  if (target.type === 'AssignmentPattern') {
-    // `target = default`: if srcReg is undefined, use the default.
-    // We produce a new register holding either the src or the
-    // default, then recurse on target.left.
-    //
-    // Emitted shape (conservative, non-branching):
-    //   defaultReg = <default expression>
-    //   resolvedReg = UnOp('??', srcReg, defaultReg)  // if exists
-    //   — but we don't have `??` as a BinOp, so we use the
-    //   transfer-level approximation: just bind to the source
-    //   register AND also lower the default expression so any
-    //   side effects are captured. The lattice-level precision
-    //   loss is tracked via an UNIMPLEMENTED assumption marking
-    //   the default as a fallback value.
-    const defReg = lowerExpression(ctx, target.right);
-    // Emit an opaque "default resolution" marker so consumers
-    // see the imprecision. The resulting register merges src
-    // and def via a Phi-like Disjunct at the Value level, which
-    // we approximate as a new Opaque that inherits labels from
-    // both.
-    const mergedReg = newRegister(ctx.module);
-    emit(ctx.module, ctx.currentBlock, {
-      op: OP.BIN_OP,
-      dest: mergedReg,
-      operator: '??',   // nullish coalescing — transfer falls through to OneOf/join
-      left: srcReg,
-      right: defReg,
-    }, loc);
-    bindDestructuringTarget(ctx, target.left, mergedReg, kind, loc);
-    return;
-  }
-  if (target.type === 'ObjectPattern') {
-    // Collect the explicitly-bound property names so a trailing
-    // `...rest` element can exclude them when allocating the
-    // rest object. Emit the rest binding AFTER the normal props
-    // so the omit set is complete.
-    const namedKeys = [];
-    for (const prop of target.properties) {
-      if (prop.type !== 'RestElement' && prop.type === 'Property') {
-        const keyName = prop.key.type === 'Identifier' ? prop.key.name
-          : prop.key.type === 'Literal' ? String(prop.key.value) : null;
-        if (keyName != null) namedKeys.push(keyName);
-      }
-    }
-    for (const prop of target.properties) {
-      if (prop.type === 'RestElement') {
-        // Allocate a fresh Object that copies all fields from
-        // the source EXCEPT those explicitly named earlier in
-        // the pattern. Emit a dedicated REST_OBJECT instruction
-        // so the transfer function can compute the field set
-        // at runtime from the source cell.
-        const restReg = newRegister(ctx.module);
-        emit(ctx.module, ctx.currentBlock, {
-          op: OP.ALLOC,
-          dest: restReg,
-          kind: 'Object',
-          fields: new Map(),
-          restSource: srcReg,
-          restOmit: namedKeys.slice(),
-        }, loc);
-        bindDestructuringTarget(ctx, prop.argument, restReg, kind, loc);
-        continue;
-      }
-      if (prop.type !== 'Property') continue;
-      const keyName = prop.key.type === 'Identifier' ? prop.key.name
-        : prop.key.type === 'Literal' ? String(prop.key.value) : null;
-      if (keyName == null) continue;  // computed keys: skip
-      const elemReg = newRegister(ctx.module);
-      emit(ctx.module, ctx.currentBlock, {
-        op: OP.GET_PROP, dest: elemReg, object: srcReg, propName: keyName,
-      }, loc);
-      bindDestructuringTarget(ctx, prop.value, elemReg, kind, loc);
-    }
-    return;
-  }
-  if (target.type === 'ArrayPattern') {
-    for (let i = 0; i < target.elements.length; i++) {
-      const elem = target.elements[i];
-      if (elem == null) continue;  // hole
-      if (elem.type === 'RestElement') {
-        // Allocate a fresh Array that holds src[i..src.length].
-        // The transfer function materialises the field set at
-        // runtime by reading the source's integer-keyed fields
-        // starting at `restSliceFrom`.
-        const restReg = newRegister(ctx.module);
-        emit(ctx.module, ctx.currentBlock, {
-          op: OP.ALLOC,
-          dest: restReg,
-          kind: 'Array',
-          fields: new Map(),
-          restSource: srcReg,
-          restSliceFrom: i,
-        }, loc);
-        bindDestructuringTarget(ctx, elem.argument, restReg, kind, loc);
-        break;
-      }
-      // Emit a Const(i) for the index and a GET_INDEX.
-      const idxReg = newRegister(ctx.module);
-      emit(ctx.module, ctx.currentBlock, {
-        op: OP.CONST, dest: idxReg, value: i,
-      }, loc);
-      const elemReg = newRegister(ctx.module);
-      emit(ctx.module, ctx.currentBlock, {
-        op: OP.GET_INDEX, dest: elemReg, object: srcReg, key: idxReg,
-      }, loc);
-      bindDestructuringTarget(ctx, elem, elemReg, kind, loc);
-    }
-    return;
-  }
-  // Unknown target shape — record as unimplemented.
-  const r = newRegister(ctx.module);
-  emit(ctx.module, ctx.currentBlock, {
-    op: OP.OPAQUE,
-    dest: r,
-    reason: REASONS.UNIMPLEMENTED,
-    details: 'destructuring target shape not yet modeled: ' + target.type,
-    affects: null,
-  }, loc);
+  destructureTargetIter(ctx, target, srcReg, false, kind, loc);
 }
 
 function lowerReturn(ctx, node, loc) {
@@ -2950,52 +3867,65 @@ function lowerReturn(ctx, node, loc) {
       op: OP.CONST, dest: reg, value: undefined,
     }, loc);
   }
+  // If inside a `try` with a `catch`, fork a conservative may-throw
+  // edge before returning so pre-return assignments reach `catch`.
+  emitPreAbruptCatchFork(ctx, loc, 0);
+
+  // If inside one or more `finally` blocks, inline them before returning.
+  if (ctx._finallyStack && ctx._finallyStack.length > 0 && isLiveOpenBlock(ctx.currentBlock)) {
+    const poppedFinallies = ctx._finallyStack.splice(0);
+    ctx._work.push({
+      kind: 'finish_abrupt_return',
+      valReg: reg,
+      poppedFinallies,
+      loc,
+    });
+    for (let i = 0; i < poppedFinallies.length; i++) {
+      ctx._work.push({ kind: 'after_stmt' });
+      ctx._work.push({ kind: 'lower_stmt', node: poppedFinallies[i].finalizer });
+    }
+    return;
+  }
+  emitReturnInstr(ctx, reg, loc);
+}
+
+function emitReturnInstr(ctx, reg, loc) {
+  if (!isLiveOpenBlock(ctx.currentBlock)) return;
   emit(ctx.module, ctx.currentBlock, {
     op: OP.RETURN, value: reg,
   }, loc);
   ctx.fn.returns.push(reg);
 }
 
-// lowerFunctionDecl — emit a FUNC instruction in the OUTER block
-// immediately, then defer the body lowering by pushing
-// `enter_function`, body tasks, and `leave_function` onto
-// ctx._work.
-//
-// The function is iterative: no JS recursion. drainWork pops
-// the deferred tasks in order, switching ctx into the function's
-// scope at enter_function and back out at leave_function. Nested
-// function declarations push more tasks the same way, so any
-// depth of nesting works without growing the JS call stack.
-//
-// Returns the FUNC instruction's `dest` register so callers
-// (function declarations and function expressions) can
-// immediately use the closure value.
-// reserveFunctionShell — creates the function record + CFG
-// entry + reserved destination register + pushes body tasks.
-// Does NOT emit the Func instruction. Used by hoist_decls
-// (for hoisted FunctionDeclarations) and by lowerFunctionDecl
-// (for function expressions, which emit the Func right away).
-//
-// Returns { fn, dest } — the caller is responsible for
-// emitting the Func instruction into the current block when
-// appropriate (source-order declaration point for decls, or
-// inline for expressions).
-function reserveFunctionShell(ctx, node, loc) {
-  const params = node.params.map(p =>
-    p.type === 'Identifier' ? p.name : null
+function finishAbruptReturnStep(ctx, task) {
+  if (task.poppedFinallies && task.poppedFinallies.length > 0) {
+    ctx._finallyStack.push(...task.poppedFinallies);
+  }
+  emitReturnInstr(ctx, task.valReg, task.loc);
+}
+
+// createHoistedFunctionShell — creates the function record + CFG
+// entry + reserved destination register WITHOUT pushing body tasks.
+// Used by hoist_decls so FunctionDeclaration bodies are lowered
+// later at their source-order declaration point (inside enclosing
+// block-scoped let/const frames).
+function createHoistedFunctionShell(ctx, node, loc) {
+  const params = (node.params || []).map(p =>
+    p && p.type === 'Identifier' ? p.name : null
   );
   const fn = createFunction(ctx.module, node.id && node.id.name, params);
-  fn.parentId = ctx.currentFn ? ctx.currentFn.id : null;
-  fn.paramNodes = node.params.slice();
+  fn.parentId = ctx.fn ? ctx.fn.id : null;
+  fn.paramNodes = (node.params || []).slice();
   fn.isAsync = !!node.async;
   fn.isGenerator = !!node.generator;
   fn.location = loc;
   const fnEntry = createBlock(ctx.module);
   fn.cfg = { entry: fnEntry.id, exit: null, blocks: new Map([[fnEntry.id, fnEntry]]) };
   const dest = newRegister(ctx.module);
-  // Push the body-lowering tasks onto _work. They run after
-  // the outer's current statement completes (or after
-  // hoist_decls, for hoisted decls).
+  return { fn, dest, bodyLowered: false };
+}
+
+function enqueueFunctionBody(ctx, fn, node) {
   ctx._work.push({ kind: 'leave_function', fn });
   if (node.body && node.body.type === 'BlockStatement') {
     for (let i = node.body.body.length - 1; i >= 0; i--) {
@@ -3005,43 +3935,110 @@ function reserveFunctionShell(ctx, node, loc) {
     ctx._work.push({ kind: 'hoist_decls', bodyNodes: node.body.body });
   }
   ctx._work.push({ kind: 'enter_function', fn });
-  return { fn, dest };
 }
 
-function lowerFunctionDecl(ctx, node, loc) {
-  // For hoisted function declarations, hoist_decls already
-  // reserved the shell (fn + dest + body tasks) and pre-bound
-  // the name. We just emit the Func instruction here — at
-  // source-order position — so captures snapshot the outer
-  // state AFTER any preceding var initializers have run.
+function reserveFunctionShell(ctx, node, loc) {
+  const shell = createHoistedFunctionShell(ctx, node, loc);
+  shell.bodyLowered = true;
+  enqueueFunctionBody(ctx, shell.fn, node);
+  return shell;
+}
+
+function lowerFunctionDecl(ctx, node, loc, opts) {
   let fn, dest;
-  if (ctx._hoistedFnNodes && ctx._hoistedFnNodes.has(node)) {
+  if (!opts && ctx._hoistedFnNodes && ctx._hoistedFnNodes.has(node)) {
     const shell = ctx._hoistedFnNodes.get(node);
     fn = shell.fn;
-    dest = shell.dest;
-  } else {
-    // Function expression (or non-hoisted context). Reserve
-    // shell inline, emit Func now, bind name if the
-    // expression has one (named function expressions bind
-    // inside their own scope, not the outer).
-    const shell = reserveFunctionShell(ctx, node, loc);
-    fn = shell.fn;
-    dest = shell.dest;
+    // Emit a fresh OP.FUNC register at the source-order position
+    // (preserving SSA single-assignment alongside the hoisted
+    // OP.FUNC emitted at block entry) so post-init captures
+    // snapshot initialized outer bindings.
+    dest = newRegister(ctx.module);
+    const funcInstr = {
+      op: OP.FUNC,
+      dest,
+      functionId: fn.id,
+      captures: [],
+      _emitScope: snapshotScope(ctx.scope),
+    };
+    emit(ctx.module, ctx.currentBlock, funcInstr, loc);
+    fn._funcInstr = funcInstr;
+    fn._funcInstrs.push(funcInstr);
     if (node.id) defineHoisted(ctx.scope, node.id.name, dest, BIND.FUNCTION);
+    if (!shell.bodyLowered) {
+      shell.bodyLowered = true;
+      enqueueFunctionBody(ctx, fn, node);
+    }
+    return dest;
+  }
+
+  const shell = createHoistedFunctionShell(ctx, node, loc);
+  fn = shell.fn;
+  dest = shell.dest;
+  if (opts) {
+    if (opts.isArrow) fn.isArrow = true;
+    if (opts.isNamedExpr) fn._isNamedExpr = true;
+    if (opts.superBindingName) fn._superBindingName = opts.superBindingName;
+    if (opts.hasExplicitSuper) fn.hasExplicitSuper = true;
+    if (opts.classExprSelf) fn._classExprSelf = opts.classExprSelf;
   }
   const funcInstr = {
-    op: OP.FUNC, dest, functionId: fn.id, captures: [],
+    op: OP.FUNC,
+    dest,
+    functionId: fn.id,
+    captures: [],
+    _emitScope: snapshotScope(ctx.scope),
   };
   emit(ctx.module, ctx.currentBlock, funcInstr, loc);
   fn._funcInstr = funcInstr;
+  fn._funcInstrs.push(funcInstr);
+  if (node.id && (!opts || opts.bindOuter !== false)) {
+    defineHoisted(ctx.scope, node.id.name, dest, BIND.FUNCTION);
+  }
+  shell.bodyLowered = true;
+  enqueueFunctionBody(ctx, fn, node);
   return dest;
 }
 
-// enter_function — called when the deferred function-body
-// tasks reach the top of the work stack. Snapshots the outer
-// ctx state, installs the function's own state (fresh scope,
-// the function's blocks Map, currentBlock = entry), and binds
-// the parameters as fresh registers in the new scope.
+function lowerFunctionExprNode(ctx, node, loc, extraOpts) {
+  const isArrow = node.type === 'ArrowFunctionExpression';
+  const isNamedExpr = node.type === 'FunctionExpression' && !!(node.id && node.id.name);
+  const syntheticDecl = {
+    type: 'FunctionDeclaration',
+    id: isNamedExpr ? node.id : null,
+    params: node.params || [],
+    body: node.body && node.body.type === 'BlockStatement'
+      ? node.body
+      : {
+          type: 'BlockStatement',
+          body: [{
+            type: 'ReturnStatement',
+            argument: node.body,
+            loc: node.loc,
+            start: node.start,
+            end: node.end,
+          }],
+          loc: node.loc,
+          start: node.start,
+          end: node.end,
+        },
+    async: !!node.async,
+    generator: !!node.generator,
+    loc: node.loc,
+    start: node.start,
+    end: node.end,
+  };
+  const opts = Object.assign({
+    bindOuter: false,
+    isArrow,
+    isNamedExpr,
+  }, extraOpts || {});
+  return lowerFunctionDecl(ctx, syntheticDecl, loc, opts);
+}
+
+// enter_function — snapshots ALL per-function ctx state (including
+// _catchStack, _loopStack, _finallyStack, _pendingLabels) and
+// installs the new function's scope and formal parameter bindings.
 function enterFunctionStep(ctx, task) {
   if (!ctx._funcStack) ctx._funcStack = [];
   ctx._funcStack.push({
@@ -3049,26 +4046,39 @@ function enterFunctionStep(ctx, task) {
     scope: ctx.scope,
     blocks: ctx.blocks,
     currentBlock: ctx.currentBlock,
-    catchStack: ctx.catchStack,
+    _catchStack: ctx._catchStack,
+    _loopStack: ctx._loopStack,
+    _finallyStack: ctx._finallyStack,
+    _pendingLabels: ctx._pendingLabels,
   });
   const fn = task.fn;
   ctx.fn = fn;
-  ctx.scope = createScopeMap();
+  ctx.scope = createScopeMap(ctx.module);
   ctx.blocks = fn.cfg.blocks;
   ctx.currentBlock = fn.cfg.blocks.get(fn.cfg.entry);
-  ctx.catchStack = [];
-  // Bind params in the new scope. For each formal parameter:
-  //   1. Allocate a fresh `paramReg` — this is the register the
-  //      caller binds to when applyCall passes an argument.
-  //   2. If the parameter is a plain Identifier, bind its name
-  //      directly to paramReg.
-  //   3. Otherwise (ObjectPattern / ArrayPattern / AssignmentPattern
-  //      / RestElement) recursively destructure paramReg into
-  //      the leaf identifier names via bindDestructuringTarget.
-  //
-  // Params live in the function frame (kind='function') so
-  // later `var` declarations with the same name rebind them
-  // rather than shadow.
+  ctx._catchStack = [];
+  ctx._loopStack = [];
+  ctx._finallyStack = [];
+  ctx._pendingLabels = null;
+
+  // Named FunctionExpression: bind its own name inside its own
+  // scope (BEFORE formal params so params shadow it per JS spec).
+  if (fn._isNamedExpr && fn.name) {
+    const selfReg = newRegister(ctx.module);
+    fn.selfReg = selfReg;
+    defineHoisted(ctx.scope, fn.name, selfReg, BIND.CONST);
+  }
+
+  // Named ClassExpression method/ctor/static-block: capture the
+  // hidden outer class binding and expose it under the class name.
+  if (fn._classExprSelf) {
+    const capReg = tryCaptureFromOuterScope(ctx, fn._classExprSelf.hiddenName, fn.location);
+    if (capReg != null) {
+      defineHoisted(ctx.scope, fn._classExprSelf.name, capReg, BIND.CONST);
+    }
+  }
+
+  // Bind formal parameters in the function frame.
   const paramNodes = fn.paramNodes || [];
   for (let i = 0; i < paramNodes.length; i++) {
     const p = paramNodes[i];
@@ -3080,27 +4090,20 @@ function enterFunctionStep(ctx, task) {
       continue;
     }
     if (p.type === 'RestElement') {
-      // Rest param: bind the argument to an Array object whose
-      // fields will be filled in at call time (applyCall reads
-      // fn.restParamIndex and collects args[restIndex..] into
-      // the alloc's fields). At IR build time we emit an
-      // ALLOC-with-no-fields placeholder; applyCall replaces
-      // the cell contents before walking the callee's body.
       fn.restParamIndex = i;
       bindDestructuringTarget(ctx, p.argument, paramReg, BIND.PARAM, fn.location);
       continue;
     }
-    // Default / destructuring param: recursively bind.
     bindDestructuringTarget(ctx, p, paramReg, BIND.PARAM, fn.location);
   }
 }
 
-// leave_function — adds the implicit `return undefined` at end
-// of body, sets fn.cfg.exit, then restores the outer ctx state
-// from the snapshot pushed at enter_function time.
+// leave_function — adds the implicit `return undefined` if control
+// can fall off the end of the body, snapshots final slot registers,
+// and restores the outer function's ctx state.
 function leaveFunctionStep(ctx, task) {
   const fn = task.fn;
-  if (ctx.currentBlock && !ctx.currentBlock.terminator) {
+  if (isLiveOpenBlock(ctx.currentBlock)) {
     const undefReg = newRegister(ctx.module);
     emit(ctx.module, ctx.currentBlock, {
       op: OP.CONST, dest: undefReg, value: undefined,
@@ -3111,10 +4114,7 @@ function leaveFunctionStep(ctx, task) {
     fn.returns.push(undefReg);
   }
   fn.cfg.exit = ctx.currentBlock ? ctx.currentBlock.id : fn.cfg.entry;
-  // Snapshot the function's FINAL scope (name → final reg)
-  // so the post-build runCaptureFixup can resolve captures
-  // against the register the outer assigned LAST, not the
-  // register that was current at capture-creation time.
+  recordFinalSlotRegs(fn, ctx.scope);
   fn._finalScope = snapshotFinalBindings(ctx.scope);
   if (!ctx._funcStack || ctx._funcStack.length === 0) {
     throw new Error('ir: leave_function with empty _funcStack');
@@ -3124,16 +4124,21 @@ function leaveFunctionStep(ctx, task) {
   ctx.scope = saved.scope;
   ctx.blocks = saved.blocks;
   ctx.currentBlock = saved.currentBlock;
-  ctx.catchStack = saved.catchStack;
+  ctx._catchStack = saved._catchStack;
+  ctx._loopStack = saved._loopStack;
+  ctx._finallyStack = saved._finallyStack;
+  ctx._pendingLabels = saved._pendingLabels;
 }
 
 // snapshotFinalBindings — flatten a scope's frames into a
-// name→reg map. Used by runCaptureFixup to look up the final
-// register a name was bound to in the outer function.
+// name→reg map (excluding uninitialized TDZ placeholders).
 function snapshotFinalBindings(scope) {
   const out = Object.create(null);
   for (const f of scope.frames) {
-    for (const k in f.bindings) out[k] = f.bindings[k].reg;
+    for (const k in f.bindings) {
+      const b = f.bindings[k];
+      if (b && !b.tdz) out[k] = b.reg;
+    }
   }
   return out;
 }
@@ -3232,46 +4237,22 @@ function lowerExpressionIter(ctx, root) {
         if (task.hasThis) thisReg = results.pop();
         const calleeReg = results.pop();
         const dest = newRegister(ctx.module);
-        emit(ctx.module, ctx.currentBlock, {
+        const callInstr = {
           op: OP.CALL,
           dest,
           callee: calleeReg,
           args: argRegs,
           thisArg: thisReg,
-          // Syntactic hints for sink classification:
-          //
-          //   methodName — when lowered from `obj.method(args)`,
-          //     names the method so the transfer function can
-          //     look up `thisType.methods[methodName].sink`
-          //     without re-walking the IR.
-          //
-          //   calleeName — when lowered from a bare-identifier
-          //     call like `eval(x)`, names the global so the
-          //     transfer function can resolve it through
-          //     `db.roots[calleeName]` and then check
-          //     `.call.sink` on the resulting type.
-          //
-          // These are optional and only used for classification;
-          // the call's runtime semantics still go through the
-          // callee register's Value as before.
           methodName: task.methodName || null,
           calleeName: task.calleeName || null,
-          // spreadAt: indices into `args` whose values are spread
-          // sources (the register holds an ObjectRef whose
-          // integer-keyed fields should be expanded into
-          // positional arguments at call time). applyCall's
-          // expandSpreadArgs handles the fan-out.
           spreadAt: task.spreadAt && task.spreadAt.length > 0 ? task.spreadAt.slice() : null,
-        }, task.loc);
-        results.push(dest);
+        };
+        emit(ctx.module, ctx.currentBlock, callInstr, task.loc);
+        recordCallInstr(ctx, callInstr);
+        results.push(task.isSuperCtorCall && thisReg != null ? thisReg : dest);
         break;
       }
       case 'emit_call_member_index': {
-        // `obj[key](args)` — pop key, peek obj (keep as `this`),
-        // emit GET_INDEX to get the method closure, then swap
-        // the results stack into [..., callee, this] order for
-        // emit_call. Mirrors emit_call_member_prop but for the
-        // computed-property form.
         const keyReg = results.pop();
         const objReg = results[results.length - 1];
         const dest = newRegister(ctx.module);
@@ -3284,13 +4265,6 @@ function lowerExpressionIter(ctx, root) {
         break;
       }
       case 'emit_call_member_prop': {
-        // After-thought: before emit_call runs, we needed to fetch
-        // the method on `this`. We do that here: pop `this`, emit
-        // GetProp, push the method register, and push `this` back.
-        //
-        // This is used by the CallExpression lowering below: when
-        // the callee is `obj.method(args)`, the IR needs GetProp to
-        // produce the method register before the args are evaluated.
         const objReg = results[results.length - 1];  // peek (leave `this` on stack)
         const dest = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
@@ -3307,29 +4281,248 @@ function lowerExpressionIter(ctx, root) {
         for (let i = 0; i < task.nArgs; i++) argRegs.unshift(results.pop());
         const ctorReg = results.pop();
         const dest = newRegister(ctx.module);
-        emit(ctx.module, ctx.currentBlock, {
+        const newInstr = {
           op: OP.NEW, dest, ctor: ctorReg, args: argRegs,
           calleeName: task.calleeName || null,
           spreadAt: task.spreadAt && task.spreadAt.length > 0 ? task.spreadAt.slice() : null,
+        };
+        emit(ctx.module, ctx.currentBlock, newInstr, task.loc);
+        recordCallInstr(ctx, newInstr);
+        results.push(dest);
+        break;
+      }
+      case 'emit_delete_prop': {
+        const objReg = results.pop();
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.DELETE_PROP,
+          object: objReg,
+          propName: task.propName,
+        }, task.loc);
+        const dest = newRegister(ctx.module);
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.CONST, dest, value: true,
         }, task.loc);
         results.push(dest);
         break;
       }
+      case 'emit_delete_index': {
+        const keyReg = results.pop();
+        const objReg = results.pop();
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.DELETE_INDEX,
+          object: objReg,
+          key: keyReg,
+        }, task.loc);
+        const dest = newRegister(ctx.module);
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.CONST, dest, value: true,
+        }, task.loc);
+        results.push(dest);
+        break;
+      }
+      case 'emit_delete_discard': {
+        results.pop();
+        const dest = newRegister(ctx.module);
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.CONST, dest, value: true,
+        }, task.loc);
+        results.push(dest);
+        break;
+      }
+      case 'emit_class_expr': {
+        const parentReg = task.hasSuper ? results.pop() : null;
+        const classObjReg = emitClassFromParent(ctx, task.node, parentReg, task.loc);
+        results.push(classObjReg);
+        break;
+      }
+      case 'cond_after_test': {
+        const c = task.condCtx;
+        const condReg = results.pop();
+        c.predBlock = ctx.currentBlock;
+        const predLive = isLiveOpenBlock(c.predBlock);
+        c.thenBlock = createBlock(ctx.module);
+        ctx.blocks.set(c.thenBlock.id, c.thenBlock);
+        c.elseBlock = createBlock(ctx.module);
+        ctx.blocks.set(c.elseBlock.id, c.elseBlock);
+        c.mergeBlock = createBlock(ctx.module);
+        ctx.blocks.set(c.mergeBlock.id, c.mergeBlock);
+        if (predLive) {
+          emit(ctx.module, c.predBlock, {
+            op: OP.BRANCH,
+            cond: condReg,
+            trueTarget: c.thenBlock.id,
+            falseTarget: c.elseBlock.id,
+          }, task.loc);
+          addEdge(c.predBlock, c.thenBlock);
+          addEdge(c.predBlock, c.elseBlock);
+        } else {
+          c.thenBlock._dead = true;
+          c.elseBlock._dead = true;
+          c.mergeBlock._dead = true;
+        }
+        c.entryScope = snapshotScope(ctx.scope);
+        ctx.currentBlock = c.thenBlock;
+        break;
+      }
+      case 'cond_after_then': {
+        const c = task.condCtx;
+        c.thenReg = results.pop();
+        c.thenExitBlock = ctx.currentBlock;
+        c.thenScope = snapshotScope(ctx.scope);
+        if (isLiveOpenBlock(c.thenExitBlock)) {
+          emit(ctx.module, c.thenExitBlock, {
+            op: OP.JUMP, target: c.mergeBlock.id,
+          }, task.loc);
+          addEdge(c.thenExitBlock, c.mergeBlock);
+        }
+        restoreScope(ctx.scope, c.entryScope);
+        ctx.currentBlock = c.elseBlock;
+        break;
+      }
+      case 'cond_merge': {
+        const c = task.condCtx;
+        const elseReg = results.pop();
+        const elseExitBlock = ctx.currentBlock;
+        const elseScope = snapshotScope(ctx.scope);
+        if (isLiveOpenBlock(elseExitBlock)) {
+          emit(ctx.module, elseExitBlock, {
+            op: OP.JUMP, target: c.mergeBlock.id,
+          }, task.loc);
+          addEdge(elseExitBlock, c.mergeBlock);
+        }
+        ctx.currentBlock = c.mergeBlock;
+        restoreScope(ctx.scope, c.entryScope);
+        const preds = [];
+        const resIncoming = [];
+        if (c.thenExitBlock.succs.includes(c.mergeBlock.id)) {
+          preds.push({ block: c.thenExitBlock, scope: c.thenScope });
+          resIncoming.push({ pred: c.thenExitBlock.id, value: c.thenReg });
+        }
+        if (elseExitBlock.succs.includes(c.mergeBlock.id)) {
+          preds.push({ block: elseExitBlock, scope: elseScope });
+          resIncoming.push({ pred: elseExitBlock.id, value: elseReg });
+        }
+        if (preds.length > 0) {
+          emitScopePhis(ctx, c.mergeBlock, preds, task.loc);
+          if (resIncoming.length === 1) {
+            results.push(resIncoming[0].value);
+          } else {
+            const resultReg = newRegister(ctx.module);
+            emit(ctx.module, c.mergeBlock, {
+              op: OP.PHI, dest: resultReg, incoming: resIncoming,
+            }, task.loc);
+            results.push(resultReg);
+          }
+        } else {
+          c.mergeBlock._dead = true;
+          const undefReg = newRegister(ctx.module);
+          emit(ctx.module, c.mergeBlock, {
+            op: OP.CONST, dest: undefReg, value: undefined,
+          }, task.loc);
+          results.push(undefReg);
+        }
+        break;
+      }
+      case 'logic_after_left': {
+        const l = task.logicCtx;
+        l.leftReg = results.pop();
+        l.predBlock = ctx.currentBlock;
+        l.entryScope = snapshotScope(ctx.scope);
+        const predLive = isLiveOpenBlock(l.predBlock);
+        l.rhsBlock = createBlock(ctx.module);
+        ctx.blocks.set(l.rhsBlock.id, l.rhsBlock);
+        l.mergeBlock = createBlock(ctx.module);
+        ctx.blocks.set(l.mergeBlock.id, l.mergeBlock);
+        if (predLive) {
+          if (l.operator === '&&') {
+            emit(ctx.module, l.predBlock, {
+              op: OP.BRANCH,
+              cond: l.leftReg,
+              trueTarget: l.rhsBlock.id,
+              falseTarget: l.mergeBlock.id,
+            }, task.loc);
+            addEdge(l.predBlock, l.rhsBlock);
+            addEdge(l.predBlock, l.mergeBlock);
+          } else if (l.operator === '||') {
+            emit(ctx.module, l.predBlock, {
+              op: OP.BRANCH,
+              cond: l.leftReg,
+              trueTarget: l.mergeBlock.id,
+              falseTarget: l.rhsBlock.id,
+            }, task.loc);
+            addEdge(l.predBlock, l.mergeBlock);
+            addEdge(l.predBlock, l.rhsBlock);
+          } else {
+            // `??`: evaluate RHS iff left == null (null or undefined).
+            const nullReg = newRegister(ctx.module);
+            emit(ctx.module, l.predBlock, {
+              op: OP.CONST, dest: nullReg, value: null,
+            }, task.loc);
+            const isNullishReg = newRegister(ctx.module);
+            emit(ctx.module, l.predBlock, {
+              op: OP.BIN_OP,
+              dest: isNullishReg,
+              operator: '==',
+              left: l.leftReg,
+              right: nullReg,
+            }, task.loc);
+            emit(ctx.module, l.predBlock, {
+              op: OP.BRANCH,
+              cond: isNullishReg,
+              trueTarget: l.rhsBlock.id,
+              falseTarget: l.mergeBlock.id,
+            }, task.loc);
+            addEdge(l.predBlock, l.rhsBlock);
+            addEdge(l.predBlock, l.mergeBlock);
+          }
+        } else {
+          l.rhsBlock._dead = true;
+          l.mergeBlock._dead = true;
+        }
+        ctx.currentBlock = l.rhsBlock;
+        break;
+      }
+      case 'logic_merge': {
+        const l = task.logicCtx;
+        const rightReg = results.pop();
+        const rhsExitBlock = ctx.currentBlock;
+        const rhsScope = snapshotScope(ctx.scope);
+        if (isLiveOpenBlock(rhsExitBlock)) {
+          emit(ctx.module, rhsExitBlock, {
+            op: OP.JUMP, target: l.mergeBlock.id,
+          }, task.loc);
+          addEdge(rhsExitBlock, l.mergeBlock);
+        }
+        ctx.currentBlock = l.mergeBlock;
+        restoreScope(ctx.scope, l.entryScope);
+        const preds = [];
+        const resIncoming = [];
+        if (l.predBlock.succs.includes(l.mergeBlock.id)) {
+          preds.push({ block: l.predBlock, scope: l.entryScope });
+          resIncoming.push({ pred: l.predBlock.id, value: l.leftReg });
+        }
+        if (rhsExitBlock.succs.includes(l.mergeBlock.id)) {
+          preds.push({ block: rhsExitBlock, scope: rhsScope });
+          resIncoming.push({ pred: rhsExitBlock.id, value: rightReg });
+        }
+        if (preds.length > 0) {
+          emitScopePhis(ctx, l.mergeBlock, preds, task.loc);
+          if (resIncoming.length === 1) {
+            results.push(resIncoming[0].value);
+          } else {
+            const resultReg = newRegister(ctx.module);
+            emit(ctx.module, l.mergeBlock, {
+              op: OP.PHI, dest: resultReg, incoming: resIncoming,
+            }, task.loc);
+            results.push(resultReg);
+          }
+        } else {
+          l.mergeBlock._dead = true;
+          results.push(l.leftReg);
+        }
+        break;
+      }
       case 'emit_template': {
-        // Pop nExprs expression regs (pushed in source order),
-        // then emit literal Consts for the quasi pieces and
-        // alternate BinOp('+') to build the final string.
-        //
-        // Pattern for N expressions (quasis = q0..qN):
-        //   acc = q0
-        //   acc = acc + e0
-        //   acc = acc + q1
-        //   acc = acc + e1
-        //   ... until acc = acc + qN
-        //
-        // If all operands are concrete strings, the BinOp
-        // transfer const-folds the whole thing to a single
-        // Concrete at the lattice level.
         const exprRegs = [];
         for (let i = 0; i < task.nExprs; i++) exprRegs.unshift(results.pop());
         const quasiRegs = task.quasiValues.map(v => {
@@ -3341,13 +4534,11 @@ function lowerExpressionIter(ctx, root) {
         });
         let acc = quasiRegs[0];
         for (let i = 0; i < task.nExprs; i++) {
-          // acc = acc + exprRegs[i]
           let dest = newRegister(ctx.module);
           emit(ctx.module, ctx.currentBlock, {
             op: OP.BIN_OP, dest, operator: '+', left: acc, right: exprRegs[i],
           }, task.loc);
           acc = dest;
-          // acc = acc + quasiRegs[i+1]
           dest = newRegister(ctx.module);
           emit(ctx.module, ctx.currentBlock, {
             op: OP.BIN_OP, dest, operator: '+', left: acc, right: quasiRegs[i + 1],
@@ -3366,10 +4557,6 @@ function lowerExpressionIter(ctx, root) {
         break;
       }
       case 'emit_array_alloc': {
-        // Build an Array-kind ALLOC from the `kinds` sequence.
-        // Non-hole, non-spread elements consume one register
-        // from `results` each (popped in reverse of push order,
-        // so we collect the total visit count first).
         const visitCount = task.kinds.filter(k => k !== 'hole').length;
         const popped = [];
         for (let i = 0; i < visitCount; i++) popped.unshift(results.pop());
@@ -3382,13 +4569,6 @@ function lowerExpressionIter(ctx, root) {
           const reg = popped[pIdx++];
           if (k === 'spread') {
             spreadSources.push({ position: index, reg });
-            // Spread's contribution to the index advances by
-            // the source's length at runtime. Since we can't
-            // know it statically we stop filling subsequent
-            // static indices and mark the array as "dynamic
-            // after this point" via a flag on the ALLOC.
-            // Subsequent elements still get emitted but their
-            // index is relative-to-runtime-length.
             index++;
           } else {
             fields.set(String(index), reg);
@@ -3403,24 +4583,12 @@ function lowerExpressionIter(ctx, root) {
         const dest = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
           op: OP.ALLOC, dest, kind: 'Array', fields,
-          // Runtime fields from spread sources will be copied
-          // into this cell by applyAlloc when `spreads` is
-          // non-empty. Each entry names a register whose
-          // fields (integer-keyed) should be merged into
-          // `dest` at the given position offset.
           spreads: spreadSources.length > 0 ? spreadSources : null,
         }, task.loc);
         results.push(dest);
         break;
       }
       case 'emit_object_alloc': {
-        // Build an Object-kind ALLOC supporting plain prop
-        // values, computed-key pairs (each contributes TWO
-        // visited nodes: key then value), and spread sources.
-        //
-        // `kinds` + `staticKeys` align; visitNodes were pushed
-        // in source order so the pop stack mirrors that order.
-        // For a computed prop we pop TWO regs (key, value).
         const totalPops = task.kinds.reduce((n, k) => {
           if (k === 'computed') return n + 2;
           return n + 1;
@@ -3468,10 +4636,6 @@ function lowerExpressionIter(ctx, root) {
         break;
       }
       case 'emit_assign': {
-        // Simple identifier assignment: `x = expr`. The RHS register
-        // is on top of results. Bind x to it, and emit OP.SET_GLOBAL
-        // when the target is an undeclared / implicit global (e.g.
-        // `location = url`, `onmessage = fn`).
         const rhsReg = results[results.length - 1];  // leave as final result
         const existingBinding = lookupBinding(ctx.scope, task.name);
         if (!existingBinding || existingBinding.implicitGlobal) {
@@ -3489,21 +4653,9 @@ function lowerExpressionIter(ctx, root) {
         break;
       }
       case 'emit_assign_compound': {
-        // Compound: `x += rhs`. Pop rhs, lookup current x, emit
-        // BinOp, bind new reg to x.
-        //
-        // Unresolved lhs: in sloppy mode JS this is an implicit
-        // global declaration. We bind the new register to the
-        // name in the top function frame so subsequent reads
-        // see it, and raise an ENVIRONMENTAL assumption
-        // (implicit global creation is legal but outside the
-        // analyzer's input surface).
         const rhsReg = results.pop();
         let lhsReg = lookupName(ctx.scope, task.name);
         if (lhsReg == null) {
-          // Synthesize a fresh `undefined` as the prior value
-          // (the compound BinOp will coerce it via normal
-          // semantics) and continue as if the var was declared.
           lhsReg = newRegister(ctx.module);
           emit(ctx.module, ctx.currentBlock, {
             op: OP.CONST, dest: lhsReg, value: undefined,
@@ -3528,11 +4680,6 @@ function lowerExpressionIter(ctx, root) {
         break;
       }
       case 'emit_update_ident': {
-        // `x++` / `++x` / `x--` / `--x` on an Identifier target.
-        // Desugar: emit a Const(1), BinOp(+/-), bind result to x.
-        //
-        // Unresolved lhs: implicit global creation. Synthesize
-        // the prior value as undefined and bind the name.
         let lhsReg = lookupName(ctx.scope, task.name);
         if (lhsReg == null) {
           lhsReg = newRegister(ctx.module);
@@ -3559,14 +4706,11 @@ function lowerExpressionIter(ctx, root) {
           right: oneReg,
         }, task.loc);
         updateName(ctx.scope, task.name, newReg);
-        // Push the new value (prefix semantics). A post-increment
-        // would ideally push the old value; we approximate.
-        results.push(newReg);
+        // Prefix returns the updated value; postfix returns the prior value.
+        results.push(task.prefix ? newReg : lhsReg);
         break;
       }
       case 'emit_yield': {
-        // Drop the operand's register — it has been evaluated —
-        // and produce the opaque resumption value.
         results.pop();
         const dest = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
@@ -3580,11 +4724,6 @@ function lowerExpressionIter(ctx, root) {
         break;
       }
       case 'emit_sequence': {
-        // Every operand has been lowered and left a register on
-        // the stack. The comma operator's value is the last one;
-        // the earlier registers stay exactly where they are (the
-        // instructions that produced their side effects are
-        // already emitted), we just discard the values.
         const last = results.pop();
         for (let i = 1; i < task.count; i++) results.pop();
         results.push(last);
@@ -3602,12 +4741,6 @@ function lowerExpressionIter(ctx, root) {
         break;
       }
       case 'emit_set_prop': {
-        // `obj.prop = val` → tasks pushed: visit obj, visit val
-        // (in that order). When emit_set_prop runs, results holds
-        // [..., objReg, valReg]. Pop val, pop obj, emit SET_PROP.
-        // The expression's value is the RHS (JS semantics:
-        // assignment expressions evaluate to the assigned value),
-        // so we re-push the val register as the result.
         const valReg = results.pop();
         const objReg = results.pop();
         emit(ctx.module, ctx.currentBlock, {
@@ -3620,8 +4753,6 @@ function lowerExpressionIter(ctx, root) {
         break;
       }
       case 'emit_set_index': {
-        // `obj[key] = val` → tasks pushed: visit obj, visit key,
-        // visit val. Results: [..., objReg, keyReg, valReg].
         const valReg = results.pop();
         const keyReg = results.pop();
         const objReg = results.pop();
@@ -3635,7 +4766,6 @@ function lowerExpressionIter(ctx, root) {
         break;
       }
       case 'emit_set_prop_compound': {
-        // `obj.prop op= rhs`. Read old value, apply BinOp, write back.
         const rhsReg = results.pop();
         const objReg = results.pop();
         const oldReg = newRegister(ctx.module);
@@ -3687,7 +4817,6 @@ function lowerExpressionIter(ctx, root) {
         emit(ctx.module, ctx.currentBlock, {
           op: OP.SET_PROP, object: objReg, propName: task.propName, value: newReg,
         }, task.loc);
-        // Prefix returns new; postfix returns old.
         results.push(task.prefix ? newReg : oldReg);
         break;
       }
@@ -3713,12 +4842,6 @@ function lowerExpressionIter(ctx, root) {
         break;
       }
       case 'emit_destructure_assign': {
-        // `[a, b] = arr` or `({a, b} = obj)`. The RHS register
-        // is on the results stack. Recursively walk the
-        // pattern emitting GetProp / GetIndex for each leaf
-        // and updateName (not defineHoisted / defineLexical)
-        // since destructuring assignment to existing names
-        // rebinds rather than declares.
         const srcReg = results.pop();
         assignDestructuringTarget(ctx, task.target, srcReg, task.loc);
         results.push(srcReg);
@@ -3730,7 +4853,6 @@ function lowerExpressionIter(ctx, root) {
   }
 
   if (results.length !== 1) {
-    // Should not happen if visitNode is correct. Fall back gracefully.
     if (results.length === 0) {
       const dest = newRegister(ctx.module);
       emit(ctx.module, ctx.currentBlock, {
@@ -3743,11 +4865,66 @@ function lowerExpressionIter(ctx, root) {
   return results[0];
 }
 
+// Resolve `this` inside a regular function (OP.GET_THIS) or an
+// arrow function (lexical `this` captured from the nearest
+// enclosing non-arrow function's `thisReg`).
+function emitThisExpr(ctx, loc) {
+  if (ctx.fn && ctx.fn.isArrow && ctx._funcStack && ctx._funcStack.length > 0) {
+    let hostIdx = -1;
+    for (let i = ctx._funcStack.length - 1; i >= 0; i--) {
+      if (!ctx._funcStack[i].fn.isArrow) {
+        hostIdx = i;
+        break;
+      }
+    }
+    if (hostIdx >= 0 && ctx._funcStack[hostIdx].fn !== ctx.module.top) {
+      const hostFn = ctx._funcStack[hostIdx].fn;
+      const hostScope = ctx._funcStack[hostIdx].scope;
+      if (hostFn.thisReg == null) {
+        hostFn.thisReg = newRegister(ctx.module);
+      }
+      if (lookupBinding(hostScope, '__lexical_this__') == null) {
+        defineHoisted(hostScope, '__lexical_this__', hostFn.thisReg, BIND.CONST);
+      }
+      const capReg = tryCaptureFromOuterScope(ctx, '__lexical_this__', loc);
+      if (capReg != null) return capReg;
+    }
+  }
+  const dest = newRegister(ctx.module);
+  emit(ctx.module, ctx.currentBlock, { op: OP.GET_THIS, dest }, loc);
+  return dest;
+}
+
+// Resolve the parent class register for `super` / `super.method`
+// inside a class constructor or method (walking enclosing arrow
+// functions if `super` is referenced inside an arrow inside a method).
+function resolveSuperClassReg(ctx, loc) {
+  let superName = ctx.fn ? ctx.fn._superBindingName : null;
+  if (!superName && ctx._funcStack) {
+    for (let i = ctx._funcStack.length - 1; i >= 0; i--) {
+      const f = ctx._funcStack[i].fn;
+      if (f && f._superBindingName) {
+        superName = f._superBindingName;
+        break;
+      }
+      if (f && !f.isArrow) break;
+    }
+  }
+  if (!superName) return null;
+  const existing = lookupName(ctx.scope, superName);
+  if (existing != null) return existing;
+  return tryCaptureFromOuterScope(ctx, superName, loc);
+}
+
 // visitNode: first-visit dispatch for an AST node. Pushes follow-up
 // tasks onto `tasks` (in reverse order, because tasks is a stack)
 // and either pushes immediate results or leaves them to be produced
 // by the follow-up tasks.
 function visitNode(ctx, node, tasks, results) {
+  if (!node) {
+    tasks.push({ kind: 'emit_const', value: undefined, loc: null });
+    return;
+  }
   const loc = locFromNode(node, ctx.filename);
   switch (node.type) {
     case 'Literal': {
@@ -3761,10 +4938,12 @@ function visitNode(ctx, node, tasks, results) {
     case 'Identifier': {
       const existing = lookupName(ctx.scope, node.name);
       if (existing != null) { results.push(existing); return; }
-      // Not found in the current function's scope — check
-      // whether the name is bound in an enclosing function via
-      // _funcStack. If yes, record a capture so applyCall binds
-      // it at call time from the caller's state.
+      if (node.name === 'arguments' && ctx.fn && !ctx.fn.isArrow && ctx.fn !== ctx.module.top) {
+        const dest = newRegister(ctx.module);
+        emit(ctx.module, ctx.currentBlock, { op: OP.GET_ARGS, dest }, loc);
+        results.push(dest);
+        return;
+      }
       const captured = tryCaptureFromOuterScope(ctx, node.name, loc);
       if (captured != null) { results.push(captured); return; }
       const dest = newRegister(ctx.module);
@@ -3775,64 +4954,63 @@ function visitNode(ctx, node, tasks, results) {
       return;
     }
     case 'Super': {
-      // `super` in expression position refers to the parent
-      // class object of the enclosing class. applyNew handles
-      // automatic parent-ctor chain walking so an explicit
-      // `super()` call in a child constructor is effectively a
-      // no-op that passes taint through. For method-level
-      // `super.method(args)` references, the parent's method is
-      // stored on `this` during construction (parent ctor runs
-      // first, setting its methods; child ctor may override).
-      // The common read pattern `super.x` can therefore be
-      // rewritten to `this.x` since both classes store their
-      // members on the instance.
-      //
-      // We emit a GET_THIS so downstream MemberExpression /
-      // CallExpression access resolves through the instance.
-      // This is sound: a super lookup always hits a method
-      // defined in an ancestor, which the ctor chain walk
-      // installed on the instance.
-      const dest = newRegister(ctx.module);
-      emit(ctx.module, ctx.currentBlock, { op: OP.GET_THIS, dest }, loc);
-      results.push(dest);
+      const superReg = resolveSuperClassReg(ctx, loc);
+      if (superReg != null) {
+        results.push(superReg);
+        return;
+      }
+      results.push(emitThisExpr(ctx, loc));
       return;
     }
     case 'ThisExpression': {
-      const dest = newRegister(ctx.module);
-      emit(ctx.module, ctx.currentBlock, { op: OP.GET_THIS, dest }, loc);
-      results.push(dest);
+      results.push(emitThisExpr(ctx, loc));
       return;
     }
-    case 'BinaryExpression':
-    case 'LogicalExpression': {
-      // Queue the emit, then the operands in reverse order so the
-      // stack pops them left, right (LIFO: right pushed last = popped first? no;
-      // tasks is a stack, we push right first then left so left is on top and
-      // processed first, producing left result first, then right).
+    case 'AwaitExpression': {
+      tasks.push({ kind: 'visit', node: node.argument });
+      return;
+    }
+    case 'BinaryExpression': {
       tasks.push({ kind: 'emit_binop', operator: node.operator, loc });
       tasks.push({ kind: 'visit', node: node.right });
       tasks.push({ kind: 'visit', node: node.left });
       return;
     }
+    case 'LogicalExpression': {
+      // Short-circuit CFG lowering for `&&`, `||`, `??` (iterative).
+      const logicCtx = { operator: node.operator };
+      tasks.push({ kind: 'logic_merge', logicCtx, loc });
+      tasks.push({ kind: 'visit', node: node.right });
+      tasks.push({ kind: 'logic_after_left', logicCtx, loc });
+      tasks.push({ kind: 'visit', node: node.left });
+      return;
+    }
     case 'UnaryExpression': {
+      if (node.operator === 'delete') {
+        if (node.argument && node.argument.type === 'MemberExpression') {
+          if (node.argument.computed) {
+            tasks.push({ kind: 'emit_delete_index', loc });
+            tasks.push({ kind: 'visit', node: node.argument.property });
+            tasks.push({ kind: 'visit', node: node.argument.object });
+          } else {
+            tasks.push({ kind: 'emit_delete_prop', propName: node.argument.property.name, loc });
+            tasks.push({ kind: 'visit', node: node.argument.object });
+          }
+          return;
+        }
+        if (node.argument && node.argument.type !== 'Identifier') {
+          tasks.push({ kind: 'emit_delete_discard', loc });
+          tasks.push({ kind: 'visit', node: node.argument });
+          return;
+        }
+        tasks.push({ kind: 'emit_const', value: true, loc });
+        return;
+      }
       tasks.push({ kind: 'emit_unop', operator: node.operator, loc });
       tasks.push({ kind: 'visit', node: node.argument });
       return;
     }
     case 'UpdateExpression': {
-      // `x++` / `++x` / `x--` / `--x`: desugar to an assignment.
-      // The semantics are:
-      //   prefix:  x = x + 1; return x
-      //   postfix: tmp = x; x = x + 1; return tmp
-      // For precision we only track the updated value of x. The
-      // return-value distinction between prefix and postfix is
-      // approximated — a future refinement can model it exactly
-      // by keeping a pre-update snapshot.
-      //
-      // The AST argument is usually an Identifier or a
-      // MemberExpression. For identifiers we emit a Const(1),
-      // a BinOp(+/-), and an assign-name. For member targets we
-      // currently fall through to unimplemented.
       const op = node.operator === '++' ? '+' : '-';
       if (node.argument.type === 'Identifier') {
         tasks.push({ kind: 'emit_update_ident',
@@ -3840,11 +5018,6 @@ function visitNode(ctx, node, tasks, results) {
         return;
       }
       if (node.argument.type === 'MemberExpression') {
-        // `obj.prop++` or `obj[i]++`. Desugar to:
-        //   old = obj.prop
-        //   new = old + 1 (or - 1)
-        //   obj.prop = new
-        //   result = prefix ? new : old
         if (node.argument.computed) {
           tasks.push({
             kind: 'emit_update_member_index',
@@ -3867,10 +5040,6 @@ function visitNode(ctx, node, tasks, results) {
       return;
     }
     case 'YieldExpression': {
-      // Evaluate the operand for its side effects and sinks;
-      // the yield expression's own value comes from whatever
-      // the consumer passes to `next()`, which is outside the
-      // analysed program.
       if (node.argument) {
         tasks.push({ kind: 'emit_yield', loc });
         tasks.push({ kind: 'visit', node: node.argument });
@@ -3882,17 +5051,6 @@ function visitNode(ctx, node, tasks, results) {
       return;
     }
     case 'SequenceExpression': {
-      // The comma operator: evaluate every operand left to right
-      // for its side effects, and take the LAST one's value as
-      // the result. Falling through to `unimplemented` meant
-      // `var h = (0, location.hash)` — and, more importantly,
-      // every minified bundle's comma-chained statements — lost
-      // both the side effects and the value.
-      //
-      // The visit stack pops in reverse, so pushing the operands
-      // back-to-front evaluates them front-to-back. Each visit
-      // leaves its register on the operand stack;
-      // `emit_sequence` drops all but the last.
       const exprs = node.expressions || [];
       if (exprs.length === 0) {
         tasks.push({ kind: 'emit_unimplemented_expr',
@@ -3906,6 +5064,23 @@ function visitNode(ctx, node, tasks, results) {
       return;
     }
     case 'MemberExpression': {
+      if (node.object && node.object.type === 'Super' && !node.computed && node.property) {
+        const superReg = resolveSuperClassReg(ctx, loc);
+        const thisReg = emitThisExpr(ctx, loc);
+        if (superReg != null) {
+          const dest = newRegister(ctx.module);
+          emit(ctx.module, ctx.currentBlock, {
+            op: OP.GET_PROP,
+            dest,
+            object: superReg,
+            propName: node.property.name,
+            superProp: true,
+            superFallbackThis: thisReg,
+          }, loc);
+          results.push(dest);
+          return;
+        }
+      }
       if (node.computed) {
         tasks.push({ kind: 'emit_member_index', loc });
         tasks.push({ kind: 'visit', node: node.property });
@@ -3917,7 +5092,6 @@ function visitNode(ctx, node, tasks, results) {
       return;
     }
     case 'AssignmentExpression': {
-      // Identifier target: plain or compound var reassignment.
       if (node.left.type === 'Identifier') {
         if (node.operator === '=') {
           tasks.push({ kind: 'emit_assign', name: node.left.name, loc });
@@ -3933,13 +5107,10 @@ function visitNode(ctx, node, tasks, results) {
         }
         return;
       }
-      // Member target: `obj.prop = val`, `obj.prop += val`,
-      // `obj[key] = val`, `obj[key] += val`.
       if (node.left.type === 'MemberExpression') {
         const isCompound = node.operator !== '=';
         const op = isCompound ? node.operator.slice(0, -1) : null;
         if (node.left.computed) {
-          // obj[key] = val or obj[key] op= val
           if (isCompound) {
             tasks.push({ kind: 'emit_set_index_compound', op, loc });
           } else {
@@ -3968,12 +5139,6 @@ function visitNode(ctx, node, tasks, results) {
         }
         return;
       }
-      // Destructuring assignment: `[a, b] = arr` or
-      // `({a, b} = obj)`. The parser produces ArrayExpression /
-      // ObjectExpression on the left (not ArrayPattern /
-      // ObjectPattern) because the grammar only distinguishes
-      // them post-hoc when `=` follows. We accept either shape
-      // and reinterpret the expression as a pattern on the fly.
       if (node.left.type === 'ObjectPattern' || node.left.type === 'ArrayPattern' ||
           node.left.type === 'ObjectExpression' || node.left.type === 'ArrayExpression') {
         const pattern = exprToPattern(node.left);
@@ -3985,18 +5150,12 @@ function visitNode(ctx, node, tasks, results) {
         tasks.push({ kind: 'visit', node: node.right });
         return;
       }
-      // Truly unrecognised shape — fall through to opaque.
       const dest = lowerUnimplementedExpr(ctx, node, loc);
       results.push(dest);
       return;
     }
     case 'CallExpression': {
       const nArgs = node.arguments.length;
-      // Spread in arguments: `f(a, ...b, c)`. Each spread
-      // position is recorded in `spreadAt` on the emit_call
-      // task so applyCall's expandSpreadArgs helper can pull
-      // each spread source's fields out of the heap at call
-      // time and pass them as positional args to the callee.
       const spreadAt = [];
       const argNodes = node.arguments.map((arg, i) => {
         if (arg && arg.type === 'SpreadElement') {
@@ -4005,14 +5164,60 @@ function visitNode(ctx, node, tasks, results) {
         }
         return arg;
       });
+      // `super(args)` inside a subclass constructor: invoke parent's
+      // `__ctor__` with `this` and the exact `super` arguments.
+      if (node.callee.type === 'Super') {
+        const superReg = resolveSuperClassReg(ctx, loc);
+        const thisReg = emitThisExpr(ctx, loc);
+        if (superReg != null) {
+          const ctorReg = newRegister(ctx.module);
+          emit(ctx.module, ctx.currentBlock, {
+            op: OP.GET_PROP, dest: ctorReg, object: superReg, propName: '__ctor__',
+          }, loc);
+          results.push(ctorReg);
+          results.push(thisReg);
+          tasks.push({
+            kind: 'emit_call', nArgs, hasThis: true, loc,
+            methodName: null, calleeName: null, spreadAt, isSuperCtorCall: true,
+          });
+          for (let i = nArgs - 1; i >= 0; i--) {
+            tasks.push({ kind: 'visit', node: argNodes[i] });
+          }
+          return;
+        }
+      }
+      // `super.method(args)`: look up parent's `__proto_<method>`
+      // (falling back to `this.<method>`) and call with `thisArg = this`.
+      if (node.callee.type === 'MemberExpression' &&
+          node.callee.object && node.callee.object.type === 'Super' &&
+          !node.callee.computed && node.callee.property) {
+        const superReg = resolveSuperClassReg(ctx, loc);
+        const thisReg = emitThisExpr(ctx, loc);
+        if (superReg != null) {
+          const propName = node.callee.property.name;
+          const methodReg = newRegister(ctx.module);
+          emit(ctx.module, ctx.currentBlock, {
+            op: OP.GET_PROP,
+            dest: methodReg,
+            object: superReg,
+            propName,
+            superProp: true,
+            superFallbackThis: thisReg,
+          }, loc);
+          results.push(methodReg);
+          results.push(thisReg);
+          tasks.push({
+            kind: 'emit_call', nArgs, hasThis: true, loc,
+            methodName: propName, spreadAt,
+          });
+          for (let i = nArgs - 1; i >= 0; i--) {
+            tasks.push({ kind: 'visit', node: argNodes[i] });
+          }
+          return;
+        }
+      }
       const hasMemberCallee = node.callee.type === 'MemberExpression';
       if (hasMemberCallee) {
-        // obj.method(args) / obj[key](args) — method call.
-        // Thread the method name through when it's a static
-        // property access so sink classification can resolve
-        // the receiver type's method. For computed access
-        // (`obj[key](args)`) we don't pre-know the method name;
-        // we still dispatch but the TypeDB lookup falls back.
         const methodName = !node.callee.computed && node.callee.property
           ? node.callee.property.name
           : null;
@@ -4024,9 +5229,6 @@ function visitNode(ctx, node, tasks, results) {
           tasks.push({ kind: 'visit', node: argNodes[i] });
         }
         if (node.callee.computed) {
-          // obj[key](args) — emit_call_member_index preserves
-          // `this` (obj) on the stack and computes the callee
-          // via a GET_INDEX on the key expression.
           tasks.push({ kind: 'emit_call_member_index', loc });
           tasks.push({ kind: 'visit', node: node.callee.property });
         } else {
@@ -4038,10 +5240,6 @@ function visitNode(ctx, node, tasks, results) {
         }
         tasks.push({ kind: 'visit', node: node.callee.object });
       } else {
-        // plain call — visit callee, visit args, emit_call.
-        // For a bare-identifier callee we capture the name so
-        // sink classification can resolve the global through
-        // the TypeDB (e.g. `eval(x)` → GlobalEval.call.sink).
         const calleeName = node.callee.type === 'Identifier'
           ? node.callee.name
           : null;
@@ -4058,10 +5256,6 @@ function visitNode(ctx, node, tasks, results) {
     }
     case 'NewExpression': {
       const nArgs = node.arguments.length;
-      // Capture the ctor's identifier name when it's a bare
-      // `new X(…)` or `new a.b.X(…)` so consumers
-      // (fetch-trace, csp-derive) can filter trace.calls by
-      // ctor name without resolving the ctor register.
       let calleeName = null;
       if (node.callee.type === 'Identifier') {
         calleeName = node.callee.name;
@@ -4087,166 +5281,40 @@ function visitNode(ctx, node, tasks, results) {
       return;
     }
     case 'ClassExpression': {
-      // `var C = class { … }`. The class desugaring already
-      // knows how to build the constructor and its members —
-      // it just needed somewhere to hand the resulting register
-      // back to the expression stack. Without this case the
-      // node fell through to `unimplemented` and the class
-      // (methods, fields, accessors and all) evaluated to an
-      // opaque value.
-      const savedSlot = ctx._classExprResult;
-      ctx._classExprResult = -1;          // non-null: "please report"
-      lowerClassDeclaration(ctx, node, loc);
-      const reg = ctx._classExprResult;
-      ctx._classExprResult = savedSlot;
-      if (reg != null && reg !== -1) {
-        results.push(reg);
+      // Iterative: evaluate optional superClass on the task stack first,
+      // then build the class object in `emit_class_expr`.
+      if (node.superClass) {
+        tasks.push({ kind: 'emit_class_expr', node, hasSuper: true, loc });
+        tasks.push({ kind: 'visit', node: node.superClass });
       } else {
-        const dest = newRegister(ctx.module);
-        emit(ctx.module, ctx.currentBlock, {
-          op: OP.OPAQUE, dest,
-          reason: REASONS.UNIMPLEMENTED,
-          details: 'class expression produced no constructor register',
-          affects: null,
-        }, loc);
-        results.push(dest);
+        tasks.push({ kind: 'emit_class_expr', node, hasSuper: false, loc });
       }
       return;
     }
     case 'FunctionExpression':
     case 'ArrowFunctionExpression': {
-      // Function expressions reuse the same lowering path as
-      // function declarations: lowerFunctionDecl emits the FUNC
-      // instruction in the CURRENT (outer) block immediately
-      // and returns its dest register, then defers the body
-      // lowering by pushing enter_function / body / leave_function
-      // tasks onto ctx._work. The deferred body runs later when
-      // drainWork pops those tasks; the expression iterator just
-      // needs the dest register, which is valid right now.
-      //
-      // Iterative: no recursive drainWork call. Nested function
-      // expressions push more deferred tasks the same way; any
-      // nesting depth is supported without growing the JS call
-      // stack.
-      const syntheticDecl = {
-        type: 'FunctionDeclaration',
-        id: null,
-        params: node.params,
-        body: node.body && node.body.type === 'BlockStatement'
-          ? node.body
-          : { type: 'BlockStatement', body: [{ type: 'ReturnStatement', argument: node.body, loc: node.loc, start: node.start, end: node.end }], loc: node.loc, start: node.start, end: node.end },
-        async: !!node.async,
-        generator: !!node.generator,
-        loc: node.loc,
-        start: node.start,
-        end: node.end,
-      };
-      const dest = lowerFunctionDecl(ctx, syntheticDecl, loc);
+      const dest = lowerFunctionExprNode(ctx, node, loc);
       results.push(dest);
       return;
     }
     case 'ConditionalExpression': {
-      // `cond ? consequent : alternate`. Desugar into
-      // branching IR with a phi at the merge block so the
-      // result register reflects both sides with the same
-      // path-sensitivity as a regular if-statement.
-      //
-      // We handle this inline in the expression visitor (not
-      // via emit_* tasks) because we need to mutate
-      // ctx.currentBlock and ctx.scope between lowering the
-      // two branches. That's what beginIf does for statements;
-      // we use a direct call here for simplicity.
-      const condReg = lowerExpression(ctx, node.test);
-      const predBlock = ctx.currentBlock;
-      const thenBlock = createBlock(ctx.module);
-      ctx.blocks.set(thenBlock.id, thenBlock);
-      addEdge(predBlock, thenBlock);
-      const elseBlock = createBlock(ctx.module);
-      ctx.blocks.set(elseBlock.id, elseBlock);
-      addEdge(predBlock, elseBlock);
-      const mergeBlock = createBlock(ctx.module);
-      ctx.blocks.set(mergeBlock.id, mergeBlock);
-      emit(ctx.module, predBlock, {
-        op: OP.BRANCH,
-        cond: condReg,
-        trueTarget: thenBlock.id,
-        falseTarget: elseBlock.id,
-      }, loc);
-      // Lower consequent in thenBlock.
-      ctx.currentBlock = thenBlock;
-      const entryScope = snapshotScope(ctx.scope);
-      const thenReg = lowerExpression(ctx, node.consequent);
-      const thenExitBlock = ctx.currentBlock;
-      const thenScope = snapshotScope(ctx.scope);
-      if (!thenExitBlock.terminator) {
-        emit(ctx.module, thenExitBlock, {
-          op: OP.JUMP, target: mergeBlock.id,
-        }, loc);
-        addEdge(thenExitBlock, mergeBlock);
-      }
-      // Lower alternate in elseBlock, starting from the entry scope.
-      restoreScope(ctx.scope, entryScope);
-      ctx.currentBlock = elseBlock;
-      const elseReg = lowerExpression(ctx, node.alternate);
-      const elseExitBlock = ctx.currentBlock;
-      const elseScope = snapshotScope(ctx.scope);
-      if (!elseExitBlock.terminator) {
-        emit(ctx.module, elseExitBlock, {
-          op: OP.JUMP, target: mergeBlock.id,
-        }, loc);
-        addEdge(elseExitBlock, mergeBlock);
-      }
-      // Merge: emit phis for any names that differ between the
-      // two branches, AND a phi for the result register itself.
-      ctx.currentBlock = mergeBlock;
-      restoreScope(ctx.scope, entryScope);
-      emitScopePhis(ctx, mergeBlock, [
-        { block: thenExitBlock, scope: thenScope },
-        { block: elseExitBlock, scope: elseScope },
-      ], loc);
-      // Result phi.
-      const resultReg = newRegister(ctx.module);
-      emit(ctx.module, mergeBlock, {
-        op: OP.PHI,
-        dest: resultReg,
-        incoming: [
-          { pred: thenExitBlock.id, value: thenReg },
-          { pred: elseExitBlock.id, value: elseReg },
-        ],
-      }, loc);
-      results.push(resultReg);
+      // Iterative lowering via cond_after_test / cond_after_then / cond_merge.
+      const condCtx = {};
+      tasks.push({ kind: 'cond_merge', condCtx, loc });
+      tasks.push({ kind: 'visit', node: node.alternate });
+      tasks.push({ kind: 'cond_after_then', condCtx, loc });
+      tasks.push({ kind: 'visit', node: node.consequent });
+      tasks.push({ kind: 'cond_after_test', condCtx, loc });
+      tasks.push({ kind: 'visit', node: node.test });
       return;
     }
     case 'TemplateLiteral': {
-      // Desugar `` `a ${x} b ${y} c` `` into:
-      //   "a" + x + "b" + y + "c"
-      // This routes through the existing BinOp('+') transfer
-      // which handles string concatenation + taint propagation
-      // + SMT formula construction (str.++ with per-operand
-      // formulas). Purely concrete pieces fold away via the
-      // normal const-fold path.
-      //
-      // Empty template `` `` `` lowers to a single Const string.
       const quasis = node.quasis || [];
       const exprs = node.expressions || [];
       if (quasis.length === 0) {
         tasks.push({ kind: 'emit_const', value: '', loc });
         return;
       }
-      // Build a post-order task sequence:
-      //   visit e0, emit_concat(quasi0, ...) — but we need left-
-      //   associative string concat with alternating literals and
-      //   expressions.
-      //
-      // Simpler approach: emit the first quasi as a Const, then
-      // for each (expr_i, quasi_{i+1}) pair, emit:
-      //   tmp = accum + expr_i     (BinOp +)
-      //   accum = tmp + quasi_{i+1}
-      //
-      // We express this on the task stack via an emit_template
-      // finish task that pops the expression regs and the quasi
-      // values (pre-materialized as const regs) and builds the
-      // concat chain.
       tasks.push({
         kind: 'emit_template',
         quasiValues: quasis.map(q => q.value.cooked || ''),
@@ -4259,18 +5327,6 @@ function visitNode(ctx, node, tasks, results) {
       return;
     }
     case 'ArrayExpression': {
-      // Lower `[a, b, ...c, d]` to an ALLOC with known elements
-      // plus an MERGE_ARRAY for each spread source. The
-      // emit_array_alloc task builds a fields map from the
-      // non-spread elements, then follow-up merge tasks copy
-      // spread sources' elements into the array.
-      //
-      // Each element is marked in the `kinds` array as 'elem'
-      // (a plain value), 'spread' (a SpreadElement whose
-      // argument is visited separately), or 'hole' (a missing
-      // element in an array literal like `[,x]`). The ordering
-      // is preserved so the emitted array's numeric indices
-      // match the source's.
       const elements = node.elements || [];
       const kinds = [];
       const visitNodes = [];
@@ -4292,24 +5348,9 @@ function visitNode(ctx, node, tasks, results) {
       return;
     }
     case 'ObjectExpression': {
-      // Lower `{a: 1, [key]: 2, ...c, d}` to an ALLOC plus
-      // follow-up merge operations for spread sources. The
-      // emit_object_alloc task builds the static-key fields
-      // map, evaluates computed keys at runtime, and merges
-      // spread sources one by one.
-      //
-      // Kinds per property:
-      //   'prop'     — plain init with static key
-      //   'shorthand'— {a} shorthand (value = identifier)
-      //   'computed' — computed key `[expr]: value`
-      //   'spread'   — `...expr`
-      //
-      // Getters / setters (kind !== 'init') still fall back
-      // to an opaque object — those require per-property
-      // accessor handling which is outside Wave 8 scope.
       const properties = node.properties || [];
       const kinds = [];
-      const staticKeys = [];         // per-property static key name or null
+      const staticKeys = [];
       const visitNodes = [];
       for (const p of properties) {
         if (p.type === 'SpreadElement') {
@@ -4318,15 +5359,6 @@ function visitNode(ctx, node, tasks, results) {
           visitNodes.push(p.argument);
           continue;
         }
-        // Getters / setters: lower the function expression and
-        // store it under a mangled key so taint through the
-        // accessor is still tracked. A `get foo()` becomes
-        // `__get_foo__` and a `set foo(v)` becomes `__set_foo__`.
-        // The normal property read `o.foo` won't invoke the
-        // getter (we'd need a GetProp that checks for the
-        // __get_<name>__ field) — but this change makes the
-        // accessor code at least reachable and tainted values
-        // inside accessor bodies flow normally.
         if (p.kind === 'get' || p.kind === 'set') {
           kinds.push('prop');
           const base = p.key.type === 'Identifier' ? p.key.name
@@ -4377,11 +5409,11 @@ function lowerUnimplementedExpr(ctx, node, loc) {
 // --- Scope snapshots for phi generation ---------------------------------
 
 // Shallow-clone each frame so the snapshot captures the current
-// binding registers without aliasing future mutations. Frames
-// are now {kind, bindings}; we copy both.
+// binding registers and frame IDs without aliasing future mutations.
 function snapshotScope(scope) {
   return {
     frames: scope.frames.map(f => ({
+      id: f.id,
       kind: f.kind,
       bindings: Object.assign(Object.create(null), f.bindings),
     })),
@@ -4389,13 +5421,11 @@ function snapshotScope(scope) {
 }
 function restoreScope(scope, snap) {
   scope.frames = snap.frames.map(f => ({
+    id: f.id,
     kind: f.kind,
     bindings: Object.assign(Object.create(null), f.bindings),
   }));
 }
-// Walk a snapshot (innermost first) and return the register for
-// `name`, or null. Mirrors lookupName but operates on a frozen
-// snapshot captured at a specific program point.
 function lookupInSnapshot(snap, name) {
   for (let i = snap.frames.length - 1; i >= 0; i--) {
     const b = snap.frames[i].bindings[name];
@@ -4403,8 +5433,6 @@ function lookupInSnapshot(snap, name) {
   }
   return null;
 }
-// Iterate all bound names in a snapshot. Used by if-merge to
-// compute the set of names that need phi merging.
 function allNamesInSnapshot(snap) {
   const out = new Set();
   for (const f of snap.frames) {
@@ -4414,18 +5442,89 @@ function allNamesInSnapshot(snap) {
 }
 
 // --- Module validation --------------------------------------------------
-
+//
+// Verifies all structural SSA & CFG invariants across every function:
+//   1. module.top exists and is registered in module.functions.
+//   2. Every function has a CFG with valid entry and exit blocks.
+//   3. Every block has a valid terminator and no mid-block terminators.
+//   4. All OP.PHI instructions appear before non-PHI instructions.
+//   5. SSA single-assignment: each dest register is written at most once.
+//   6. Every terminator target exists within the owning function's CFG.
+//   7. Block preds/succs are symmetric and all PHI incoming preds exist.
 function validateModule(module) {
+  if (!module || !module.top) {
+    throw new Error('ir: module has no top function');
+  }
+  const writtenRegs = new Set();
   for (const fn of module.functions) {
     if (!fn.cfg) throw new Error('ir: function ' + fn.id + ' has no cfg');
+    if (!fn.cfg.blocks.has(fn.cfg.entry)) {
+      throw new Error('ir: function ' + fn.id + ' entry block missing: ' + fn.cfg.entry);
+    }
+    if (fn.cfg.exit && !fn.cfg.blocks.has(fn.cfg.exit)) {
+      throw new Error('ir: function ' + fn.id + ' exit block missing: ' + fn.cfg.exit);
+    }
     for (const [blockId, block] of fn.cfg.blocks) {
-      if (!block.terminator) {
-        throw new Error('ir: block ' + blockId + ' in ' + fn.id + ' has no terminator');
+      if (!block.terminator || !TERMINATOR_KINDS.has(block.terminator.op)) {
+        throw new Error('ir: block ' + blockId + ' in ' + fn.id + ' has no valid terminator');
       }
+      let sawNonPhi = false;
       for (const instr of block.instructions) {
         if (!instr.op) throw new Error('ir: instr missing op in ' + blockId);
         if (TERMINATOR_KINDS.has(instr.op)) {
           throw new Error('ir: terminator ' + instr.op + ' in middle of block ' + blockId);
+        }
+        if (instr.op === OP.PHI) {
+          if (sawNonPhi) {
+            throw new Error('ir: PHI after non-PHI instruction in ' + blockId + ' of ' + fn.id);
+          }
+          for (const inc of instr.incoming || []) {
+            if (!fn.cfg.blocks.has(inc.pred)) {
+              throw new Error('ir: PHI incoming pred ' + inc.pred + ' not in ' + fn.id);
+            }
+          }
+        } else {
+          sawNonPhi = true;
+        }
+        if (instr.dest != null) {
+          if (writtenRegs.has(instr.dest)) {
+            throw new Error('ir: SSA violation — register ' + instr.dest + ' written more than once');
+          }
+          writtenRegs.add(instr.dest);
+        }
+      }
+      const term = block.terminator;
+      const targets = [];
+      if (term.op === OP.JUMP && term.target) targets.push(term.target);
+      if (term.op === OP.BRANCH) {
+        if (term.trueTarget) targets.push(term.trueTarget);
+        if (term.falseTarget) targets.push(term.falseTarget);
+      }
+      if (term.op === OP.SWITCH) {
+        if (term.defaultTarget) targets.push(term.defaultTarget);
+        for (const c of term.cases || []) if (c.target) targets.push(c.target);
+      }
+      for (const t of targets) {
+        if (!fn.cfg.blocks.has(t)) {
+          throw new Error('ir: terminator target ' + t + ' in ' + blockId + ' not in ' + fn.id);
+        }
+      }
+      for (const sId of block.succs) {
+        const succ = fn.cfg.blocks.get(sId);
+        if (!succ) {
+          throw new Error('ir: succ ' + sId + ' of ' + blockId + ' not in ' + fn.id);
+        }
+        if (!succ.preds.includes(blockId)) {
+          throw new Error('ir: asymmetric edge ' + blockId + ' -> ' + sId + ' in ' + fn.id);
+        }
+      }
+      for (const pId of block.preds) {
+        const pred = fn.cfg.blocks.get(pId);
+        if (!pred) {
+          throw new Error('ir: pred ' + pId + ' of ' + blockId + ' not in ' + fn.id);
+        }
+        if (!pred.succs.includes(blockId)) {
+          throw new Error('ir: asymmetric pred ' + pId + ' -> ' + blockId + ' in ' + fn.id);
         }
       }
     }

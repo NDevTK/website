@@ -559,8 +559,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         // propagation): refineEq/refineNeq on the branch
         // operand when one side is a literal. Collapses
         // contradictory sides to Bottom.
-        const trueState = refineForBranch(state, term.cond, defs, true, ctx.typeDB);
-        const falseState = refineForBranch(state, term.cond, defs, false, ctx.typeDB);
+        const trueState = refineForBranch(state, term.cond, defs, true, ctx.typeDB, inState.fromBlock);
+        const falseState = refineForBranch(state, term.cond, defs, false, ctx.typeDB, inState.fromBlock);
         let trueDead = refinementContradicts(state, trueState);
         let falseDead = refinementContradicts(state, falseState);
 
@@ -706,10 +706,44 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
 //
 // Returns a fresh State (the input is untouched) so the caller
 // can pass refined states to each successor independently.
-function refineForBranch(state, condReg, defs, taken, db) {
-  const def = defs.get(condReg);
+function refineForBranch(state, condReg, defs, taken, db, fromBlock) {
+  let curReg = condReg;
+  let curTaken = taken;
+  // Narrow Bool-typed Opaque condition register itself so
+  // short-circuit `&&` / `||` merge Phis fold immediately on Layer 2.
+  const condVal = D.getReg(state, condReg);
+  if (condVal && condVal.kind === D.V.OPAQUE && condVal.typeName === 'Bool') {
+    const narrowed = D.withFormula(
+      D.concrete(curTaken, undefined, condVal.provenance, condVal.labels, condVal.assumptionIds),
+      SMT.mkConst(curTaken)
+    );
+    state = D.setReg(state, condReg, narrowed);
+  }
+  const seen = new Set();
+  while (curReg != null && !seen.has(curReg)) {
+    seen.add(curReg);
+    const d = defs.get(curReg);
+    if (!d) return state;
+    if (d.op === OP.PHI && fromBlock != null) {
+      let matched = null;
+      for (const inc of d.incoming || []) {
+        if (inc.pred === fromBlock) { matched = inc.value; break; }
+      }
+      if (matched == null) return state;
+      curReg = matched;
+      continue;
+    }
+    if (d.op === OP.UN_OP && d.operator === '!') {
+      curReg = d.operand;
+      curTaken = !curTaken;
+      continue;
+    }
+    break;
+  }
+  const def = defs.get(curReg);
   if (!def) return state;
   if (def.op !== OP.BIN_OP) return state;
+  taken = curTaken;
   const op = def.operator;
 
   // --- instanceof refinement ---
