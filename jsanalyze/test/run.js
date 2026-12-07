@@ -73,6 +73,7 @@ const testFiles = [
   'iterables-decodeuri-collections.test.js',
   'nested-json-srcdoc-convert.test.js',
   'normalizers-escapers-fetchjson.test.js',
+  'regex-guards-join-raw.test.js',
 ];
 
 async function main() {

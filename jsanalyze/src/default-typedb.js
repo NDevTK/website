@@ -1036,6 +1036,19 @@ const DEFAULT_TYPE_DB = {
     GlobalMessageChannelCtor: {
       construct: { returnType: 'MessageChannel' },
     },
+    TextEncoder: {
+      methods: {
+        encode: { returnType: 'Uint8Array', preservesLabelsFromArg: 0, smtOp: 'identityArg0' },
+      },
+    },
+    TextDecoder: {
+      methods: {
+        decode: { returnType: 'String', preservesLabelsFromArg: 0, smtOp: 'identityArg0' },
+      },
+    },
+    GlobalTextEncoderCtor: { construct: { returnType: 'TextEncoder' } },
+    GlobalTextDecoderCtor: { construct: { returnType: 'TextDecoder' } },
+    Uint8Array: {},
   },
 
   // Root name → type. Applied when the name is not shadowed by an
@@ -1082,6 +1095,8 @@ const DEFAULT_TYPE_DB = {
     MessageChannel:   'GlobalMessageChannelCtor',
     Worker:            'GlobalWorkerCtor',
     SharedWorker:      'GlobalSharedWorkerCtor',
+    TextEncoder:       'GlobalTextEncoderCtor',
+    TextDecoder:       'GlobalTextDecoderCtor',
     caches:         'CacheStorage',
     decodeURIComponent: 'GlobalDecodeURIComponent',
     decodeURI:          'GlobalDecodeURI',
@@ -1206,8 +1221,9 @@ const DEFAULT_TYPE_DB = {
     // that disallow javascript:.
     'url-javascript-scheme': {
       attempts: [
-        { name: 'javascript-url', trigger: 'equals', payload: 'javascript:alert(1)' },
-        { name: 'data-html',      trigger: 'equals', payload: 'data:text/html,<script>alert(1)</script>' },
+        { name: 'javascript-url',         trigger: 'equals',   payload: 'javascript:alert(1)' },
+        { name: 'javascript-url-comment', trigger: 'prefixof', payload: 'javascript:alert(1)//' },
+        { name: 'data-html',              trigger: 'equals',   payload: 'data:text/html,<script>alert(1)</script>' },
       ],
     },
     // script.src loads external JavaScript. The value must be

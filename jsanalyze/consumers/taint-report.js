@@ -256,8 +256,9 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     }
     if (val && val.expr &&
         (attempt.trigger === 'contains' || attempt.trigger === 'equals' || attempt.trigger === 'prefixof') &&
-        replaceAllEliminatesSubstr(val.expr, attempt.payload)) {
-      notes.push(attempt.name + ': UNSAT (eliminated by replace_all)');
+        (replaceAllEliminatesSubstr(val.expr, attempt.payload) ||
+         pathForbidsPayloadSubstr(basePath, val.expr, attempt.payload))) {
+      notes.push(attempt.name + ': UNSAT (eliminated by path/replace_all)');
       continue;
     }
     let formula = basePath;
@@ -316,12 +317,15 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       return await solveCandidate(candFormula);
     };
     let res = null;
-    if (splitGuards && val && attempt.trigger === 'contains') {
+    const hasNegContainsGuard = !!(splitGuards ||
+      (solveFormula.expr && solveFormula.expr.indexOf('(not ') !== -1 &&
+       solveFormula.expr.indexOf('(str.contains ') !== -1));
+    if (hasNegContainsGuard && val && attempt.trigger === 'contains') {
       const eqC = TRIGGERS.equals(val, attempt.payload);
       if (eqC) {
         let eqFormula = basePath ? SMT.mkAnd(basePath, eqC) : eqC;
         if (eqFormula && !eqFormula.incompatible) {
-          eqFormula = SMT.mkAnd(eqFormula, splitGuards);
+          if (splitGuards) eqFormula = SMT.mkAnd(eqFormula, splitGuards);
           if (eqFormula && !eqFormula.incompatible) {
             const eqRes = await solveWithPreferredBrowserInv(eqFormula);
             if (eqRes && eqRes.status === 'sat' && eqRes.model) {
@@ -601,6 +605,82 @@ function replaceAllEliminatesSubstr(expr, payload) {
     cur = a1.expr.trim();
   }
   return false;
+}
+
+// Sound mathematical check: inspect top-level conjuncts of `basePath` for
+// `(not (str.contains valExpr lit))` or `(not (or ... (str.contains valExpr lit) ...))`
+// (De Morgan: ¬(A ∨ B) ⟹ ¬A ∧ ¬B). Since substring containment is transitive,
+// any payload containing `lit` is provably UNSAT against `contains`/`equals`/`prefixof`.
+function pathForbidsPayloadSubstr(basePath, valExpr, payload) {
+  if (!basePath || typeof basePath.expr !== 'string' ||
+      typeof valExpr !== 'string' || typeof payload !== 'string' || !payload) {
+    return false;
+  }
+  const target = valExpr.trim();
+  const targetLowerExpr = '(js.toLowerCase ' + target + ')';
+  const payloadLower = payload.toLowerCase();
+
+  const readArgs = (s, start) => {
+    const out = [];
+    let pos = start;
+    while (pos < s.length) {
+      while (pos < s.length && s[pos] === ' ') pos++;
+      if (pos >= s.length || s[pos] === ')') return { args: out, end: pos };
+      const item = readSmtSexp(s, pos);
+      if (!item) return null;
+      out.push(item.expr);
+      pos = item.next;
+    }
+    return null;
+  };
+
+  const checkNegatedTerm = (term) => {
+    const t = term.trim();
+    if (t.startsWith('(or ')) {
+      const parsed = readArgs(t, 4);
+      if (parsed && parsed.end === t.length - 1) {
+        for (const d of parsed.args) {
+          if (checkNegatedTerm(d)) return true;
+        }
+      }
+      return false;
+    }
+    if (t.startsWith('(str.contains ')) {
+      const parsed = readArgs(t, 14);
+      if (parsed && parsed.end === t.length - 1 && parsed.args.length === 2) {
+        const hay = parsed.args[0].trim();
+        const lit = parseSmtStringLit(parsed.args[1].trim());
+        if (lit && lit.length > 0) {
+          if (hay === target && payload.indexOf(lit) !== -1) return true;
+          if (hay === targetLowerExpr && lit === lit.toLowerCase() &&
+              payloadLower.indexOf(lit) !== -1) return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const checkConjunct = (conj) => {
+    const c = conj.trim();
+    if (c.startsWith('(and ')) {
+      const parsed = readArgs(c, 5);
+      if (parsed && parsed.end === c.length - 1) {
+        for (const sub of parsed.args) {
+          if (checkConjunct(sub)) return true;
+        }
+      }
+      return false;
+    }
+    if (c.startsWith('(not ')) {
+      const parsed = readArgs(c, 5);
+      if (parsed && parsed.end === c.length - 1 && parsed.args.length === 1) {
+        return checkNegatedTerm(parsed.args[0]);
+      }
+    }
+    return false;
+  };
+
+  return checkConjunct(basePath.expr);
 }
 
 const SYMBOLIC_NORMALIZER_TAGS = [

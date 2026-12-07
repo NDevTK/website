@@ -806,6 +806,36 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock) {
   }
   const def = defs.get(curReg);
   if (!def) return state;
+
+  // --- Anchored validation regex refinement (`re.test(s)` / `s.match(re)`) ---
+  // On the true branch of a single-line fully anchored validation regex
+  // (e.g. `/^[a-z0-9_-]+$/i.test(s)`, `/^\d+$/.test(s)`, `/^[^<>"']+$/`),
+  // narrow `s.sanitizedFor` to the sink classes whose metacharacters are
+  // provably excluded. Rejects `m` (multiline) flag so newline bypasses
+  // are never suppressed.
+  if (def.op === OP.CALL && curTaken === true) {
+    let reVal = null;
+    let targetReg = null;
+    if (def.methodName === 'test' && def.thisArg != null && def.args && def.args.length >= 1) {
+      reVal = D.getReg(state, def.thisArg);
+      targetReg = def.args[0];
+    } else if (def.methodName === 'match' && def.thisArg != null && def.args && def.args.length >= 1) {
+      reVal = D.getReg(state, def.args[0]);
+      targetReg = def.thisArg;
+    }
+    if (reVal && targetReg != null) {
+      const sanClasses = sanitizesForAnchoredRegex(reVal);
+      if (sanClasses && sanClasses.length > 0) {
+        const targetVal = D.getReg(state, targetReg);
+        if (targetVal && targetVal.labels && targetVal.labels.size > 0) {
+          const merged = new Set(targetVal.sanitizedFor || []);
+          for (let i = 0; i < sanClasses.length; i++) merged.add(sanClasses[i]);
+          return D.setReg(state, targetReg, D.withSanitizedFor(targetVal, merged));
+        }
+      }
+    }
+  }
+
   if (def.op !== OP.BIN_OP) return state;
   taken = curTaken;
   const op = def.operator;
@@ -938,6 +968,112 @@ function resolveCtorName(state, defs, ctorReg) {
   if (ctorDef.op === OP.GET_GLOBAL) return ctorDef.name;
   if (ctorDef.op === OP.GET_PROP)   return ctorDef.propName;
   return null;
+}
+
+// Inspect a regex literal value for single-line fully anchored (`^...$`, no `m`)
+// character-class validation (e.g. `/^[a-z0-9_-]+$/i`, `/^\d+$/`, `/^[a-f0-9]{8,64}$/`,
+// `/^[^<>"']+$/`). Returns the sink classes provably neutralized, or null.
+function sanitizesForAnchoredRegex(reVal) {
+  if (!reVal || reVal.kind !== D.V.CONCRETE || !reVal.value) return null;
+  let pattern = null;
+  let flags = '';
+  if (reVal.value instanceof RegExp) {
+    pattern = reVal.value.source;
+    flags = reVal.value.flags;
+  } else if (typeof reVal.value.pattern === 'string') {
+    pattern = reVal.value.pattern;
+    flags = typeof reVal.value.flags === 'string' ? reVal.value.flags : '';
+  } else if (reVal.value.value instanceof RegExp) {
+    pattern = reVal.value.value.source;
+    flags = reVal.value.value.flags;
+  }
+  if (!pattern || flags.indexOf('m') !== -1) return null;
+  if (pattern.length < 3 || pattern[0] !== '^' || pattern[pattern.length - 1] !== '$') return null;
+  let body = pattern.slice(1, -1);
+  // Strip single trailing quantifier: `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}` (optional lazy `?`).
+  body = body.replace(/(?:[*+?]|(?:\{\d+(?:,\d*)?\}))\??$/, '');
+  if (!body) return null;
+
+  const HTML_META = ['<', '>', '"', "'"];
+  const URL_META = [':', '/', '\\', '\t', '\n', '\r'];
+
+  // Shorthand `\d` (digits only) or `\w` (ASCII word chars [A-Za-z0-9_]).
+  if (body === '\\d') return ['html', 'url', 'navigation', 'code'];
+  if (body === '\\w') return ['html', 'url', 'navigation'];
+
+  if (body[0] !== '[' || body[body.length - 1] !== ']') return null;
+  const inner = body.slice(1, -1);
+  if (!inner) return null;
+
+  // Negated character class `[^...]`: safe for HTML iff all 4 HTML metachars are excluded.
+  if (inner[0] === '^') {
+    const excluded = new Set();
+    for (let i = 1; i < inner.length; i++) {
+      let ch = inner[i];
+      if (ch === '\\') {
+        if (i + 1 >= inner.length) return null;
+        const nx = inner[++i];
+        if ('dDwWsSbBpPk0123456789cu'.indexOf(nx) !== -1) return null;
+        ch = nx;
+      } else if (ch === '[' || ch === ']') {
+        return null;
+      } else if (ch === '-' && i > 1 && i < inner.length - 1) {
+        return null;
+      }
+      excluded.add(ch);
+    }
+    const out = [];
+    if (HTML_META.every(mc => excluded.has(mc))) out.push('html');
+    return out.length > 0 ? out : null;
+  }
+
+  // Positive character class `[...]`: collect exact allowed ASCII character set.
+  let hasHtmlMeta = false;
+  let hasUrlMeta = false;
+  let nonDigit = false;
+  const markChar = (ch) => {
+    if (HTML_META.indexOf(ch) !== -1) hasHtmlMeta = true;
+    if (URL_META.indexOf(ch) !== -1) hasUrlMeta = true;
+    if (ch < '0' || ch > '9') nonDigit = true;
+  };
+  let i = 0;
+  while (i < inner.length) {
+    let ch = inner[i];
+    if (ch === '\\') {
+      if (i + 1 >= inner.length) return null;
+      const nx = inner[++i];
+      if (nx === 'd') { i++; continue; }
+      if (nx === 'w') { nonDigit = true; i++; continue; }
+      if (nx === 's') { hasUrlMeta = true; nonDigit = true; i++; continue; }
+      if ('DWSbBpPk0123456789cu'.indexOf(nx) !== -1) return null;
+      ch = nx;
+    } else if (ch === '[' || ch === ']') {
+      return null;
+    }
+    // Check character range `a-z`, `A-Z`, `0-9`.
+    if (i + 2 < inner.length && inner[i + 1] === '-') {
+      let endCh = inner[i + 2];
+      let step = 3;
+      if (endCh === '\\') {
+        if (i + 3 >= inner.length) return null;
+        endCh = inner[i + 3];
+        step = 4;
+      }
+      const lo = ch.charCodeAt(0);
+      const hi = endCh.charCodeAt(0);
+      if (hi < lo || hi > 127) return null;
+      for (let c = lo; c <= hi; c++) markChar(String.fromCharCode(c));
+      i += step;
+      continue;
+    }
+    markChar(ch);
+    i++;
+  }
+  const out = [];
+  if (!hasHtmlMeta) out.push('html');
+  if (!hasUrlMeta) { out.push('url'); out.push('navigation'); }
+  if (!nonDigit) out.push('code');
+  return out.length > 0 ? out : null;
 }
 
 function isPrimitive(v) {

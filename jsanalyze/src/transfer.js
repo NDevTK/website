@@ -4966,11 +4966,11 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
             let allFormulas = true;
             for (let i = 0; i < info.exactLen; i++) {
               const ev = info.fields[String(i)];
-              let ef = ev && ev.formula ? ev.formula : null;
+              let ef = extractValueFormula(ev);
               if (!ef && ev && ev.kind === D.V.CONCRETE) {
                 ef = SMT.mkConst(ev.value == null ? '' : String(ev.value));
               }
-              if (!ef || ef.sort !== 'String') { allFormulas = false; break; }
+              if (!ef || !ef.stringResult) { allFormulas = false; break; }
               if (i > 0 && sepF) curF = SMT.mkConcat(curF, sepF);
               curF = curF ? SMT.mkConcat(curF, ef) : ef;
             }
@@ -7079,6 +7079,317 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     }
   }
 
+  // --- 9c. RegExp.prototype.test(str): concrete eval + sound SMT string-theory predicates ---
+  if (m === 'test' && tv && tv.kind === D.V.CONCRETE && tv.value) {
+    let rePat = null;
+    let reFlags = '';
+    let reObj = null;
+    if (tv.value instanceof RegExp) {
+      reObj = tv.value;
+      rePat = reObj.source;
+      reFlags = reObj.flags;
+    } else if (typeof tv.value.pattern === 'string') {
+      rePat = tv.value.pattern;
+      reFlags = typeof tv.value.flags === 'string' ? tv.value.flags : '';
+      if (tv.value.value instanceof RegExp) reObj = tv.value.value;
+    }
+    if (rePat !== null) {
+      const strArg = unwrapPromiseValue(effectiveArgs[0]);
+      if (strArg && strArg.kind === D.V.CONCRETE && typeof strArg.value === 'string' &&
+          reObj && reFlags.indexOf('g') === -1 && reFlags.indexOf('y') === -1) {
+        return { state, value: D.concrete(reObj.test(strArg.value), 'boolean', loc, strArg.labels) };
+      }
+      const strF = strArg ? formulaForValue(ctx, strArg, loc) : null;
+      if (strF && strF.expr && strF.stringResult &&
+          reFlags.indexOf('m') === -1 && reFlags.indexOf('y') === -1) {
+        const ci = reFlags.indexOf('i') !== -1;
+        const targetF = ci
+          ? { expr: '(js.toLowerCase ' + strF.expr + ')', sorts: strF.sorts || Object.create(null), isBool: false, stringResult: true }
+          : strF;
+
+        const expandLiteralAlts = (pat) => {
+          if (typeof pat !== 'string' || pat.length === 0) return null;
+          // Split top-level `|` branches outside `(...)`.
+          const splitTop = (s) => {
+            const parts = [];
+            let depth = 0;
+            let start = 0;
+            for (let i = 0; i < s.length; i++) {
+              const c = s[i];
+              if (c === '\\') { i++; continue; }
+              if (c === '(') depth++;
+              else if (c === ')') { depth--; if (depth < 0) return null; }
+              else if (c === '|' && depth === 0) {
+                parts.push(s.slice(start, i));
+                start = i + 1;
+              }
+            }
+            if (depth !== 0) return null;
+            parts.push(s.slice(start));
+            return parts;
+          };
+          const expandSeq = (s) => {
+            let acc = [''];
+            let i = 0;
+            while (i < s.length) {
+              if (acc.length > 8) return null;
+              const c = s[i];
+              if (c === '(') {
+                let depth = 1;
+                let j = i + 1;
+                while (j < s.length && depth > 0) {
+                  if (s[j] === '\\') { j += 2; continue; }
+                  if (s[j] === '(') depth++;
+                  else if (s[j] === ')') depth--;
+                  j++;
+                }
+                if (depth !== 0) return null;
+                let inner = s.slice(i + 1, j - 1);
+                if (inner.startsWith('?:')) inner = inner.slice(2);
+                else if (inner.startsWith('?')) return null; // lookahead/lookbehind unsupported
+                const subAlts = expandAlts(inner);
+                if (!subAlts) return null;
+                const isOpt = j < s.length && s[j] === '?';
+                if (isOpt) j++;
+                const nextAcc = [];
+                for (const a of acc) {
+                  for (const sub of subAlts) nextAcc.push(a + sub);
+                  if (isOpt) nextAcc.push(a);
+                }
+                if (nextAcc.length > 8) return null;
+                acc = nextAcc;
+                i = j;
+                continue;
+              }
+              let ch = null;
+              let nextIdx = i + 1;
+              if (c === '\\') {
+                if (i + 1 >= s.length) return null;
+                const nx = s[i + 1];
+                if ('dDwWsSbBpPk0123456789c'.indexOf(nx) !== -1) return null;
+                if (nx === 'n') { ch = '\n'; nextIdx = i + 2; }
+                else if (nx === 'r') { ch = '\r'; nextIdx = i + 2; }
+                else if (nx === 't') { ch = '\t'; nextIdx = i + 2; }
+                else if (nx === 'x') {
+                  if (i + 3 >= s.length) return null;
+                  const h1 = hexNibble(s.charCodeAt(i + 2));
+                  const h2 = hexNibble(s.charCodeAt(i + 3));
+                  if (h1 < 0 || h2 < 0) return null;
+                  ch = String.fromCharCode((h1 << 4) | h2);
+                  nextIdx = i + 4;
+                } else {
+                  ch = nx;
+                  nextIdx = i + 2;
+                }
+              } else if ('^$*+?.()|[]{}'.indexOf(c) !== -1) {
+                return null;
+              } else {
+                ch = c;
+              }
+              const isOpt = nextIdx < s.length && s[nextIdx] === '?';
+              if (isOpt) nextIdx++;
+              const nextAcc = [];
+              for (const a of acc) {
+                if (isOpt) nextAcc.push(a);
+                nextAcc.push(a + ch);
+              }
+              if (nextAcc.length > 8) return null;
+              acc = nextAcc;
+              i = nextIdx;
+            }
+            return acc;
+          };
+          const expandAlts = (s) => {
+            const branches = splitTop(s);
+            if (!branches) return null;
+            const out = [];
+            for (const br of branches) {
+              const vals = expandSeq(br);
+              if (!vals) return null;
+              for (const v of vals) {
+                if (out.length >= 8) return null;
+                out.push(v);
+              }
+            }
+            return out;
+          };
+          const res = expandAlts(pat);
+          if (!res || res.length === 0) return null;
+          return ci ? res.map(x => x.toLowerCase()) : res;
+        };
+
+        const mkOrList = (items) => {
+          let acc = null;
+          for (const it of items) {
+            if (!it || it.incompatible) return null;
+            acc = acc ? SMT.mkOr(acc, it) : it;
+          }
+          return acc;
+        };
+
+        let predF = null;
+        // 1. Anchored negated character class `/^[^<>]+$/` or `/^[^<>]*$/`
+        const negMatch = rePat.match(/^\^\[\^([^\[\]]+)\]([*+])\$$/);
+        if (negMatch) {
+          const rawChars = negMatch[1];
+          const isPlus = negMatch[2] === '+';
+          const forb = [];
+          let ok = true;
+          for (let i = 0; i < rawChars.length; i++) {
+            let ch = rawChars[i];
+            if (ch === '\\') {
+              if (i + 1 >= rawChars.length) { ok = false; break; }
+              const nx = rawChars[++i];
+              if ('dDwWsSbBpPk0123456789cu'.indexOf(nx) !== -1) { ok = false; break; }
+              ch = nx;
+            } else if (ch === '-' && i > 0 && i < rawChars.length - 1) {
+              ok = false; break;
+            }
+            forb.push(ch);
+            if (ci && ch.toLowerCase() !== ch.toUpperCase()) {
+              forb.push(ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase());
+            }
+          }
+          if (ok && forb.length > 0) {
+            let acc = isPlus ? SMT.mkCmp('>', SMT.mkLength(strF), SMT.mkConst(0)) : null;
+            const seenF = new Set();
+            for (const ch of forb) {
+              if (seenF.has(ch)) continue;
+              seenF.add(ch);
+              const nc = SMT.mkNot(SMT.mkContains(strF, SMT.mkConst(ch)));
+              if (!nc || nc.incompatible) { acc = null; break; }
+              acc = acc ? SMT.mkAnd(acc, nc) : nc;
+            }
+            predF = acc;
+          }
+        }
+        // 2. Fully anchored literal(s) `/^(?:a|b)$/`
+        if (!predF && rePat.startsWith('^') && rePat.endsWith('$') && rePat.length >= 3) {
+          const alts = expandLiteralAlts(rePat.slice(1, -1));
+          if (alts) {
+            predF = mkOrList(alts.map(a => SMT.mkEq(targetF, SMT.mkConst(a))));
+          }
+        }
+        // 3. Anchored prefix `/^https?:\/\//i` or `/^http:\/\/|^https:\/\//i`
+        if (!predF && rePat.startsWith('^') && !rePat.endsWith('$')) {
+          const topParts = rePat.split('|');
+          const allPref = topParts.every(p => p.startsWith('^') && !p.endsWith('$'));
+          let alts = null;
+          if (allPref && topParts.length > 1) {
+            alts = [];
+            for (const p of topParts) {
+              const sub = expandLiteralAlts(p.slice(1));
+              if (!sub) { alts = null; break; }
+              for (const s of sub) alts.push(s);
+            }
+          } else {
+            alts = expandLiteralAlts(rePat.slice(1));
+          }
+          if (alts && alts.length > 0) {
+            predF = mkOrList(alts.map(a => SMT.mkPrefixOf(SMT.mkConst(a), targetF)));
+          }
+        }
+        // 4. Anchored suffix `/\.html$/`
+        if (!predF && !rePat.startsWith('^') && rePat.endsWith('$') && rePat.length >= 2) {
+          const alts = expandLiteralAlts(rePat.slice(0, -1));
+          if (alts) {
+            predF = mkOrList(alts.map(a => SMT.mkSuffixOf(SMT.mkConst(a), targetF)));
+          }
+        }
+        // 5. Unanchored literal or alternation `/https:\/\//`, `/<|>/`
+        if (!predF && rePat.indexOf('^') === -1 && rePat.indexOf('$') === -1) {
+          const alts = expandLiteralAlts(rePat);
+          if (alts) {
+            predF = mkOrList(alts.map(a => SMT.mkContains(targetF, SMT.mkConst(a))));
+          }
+        }
+        if (predF && !predF.incompatible) {
+          return {
+            state,
+            value: D.withFormula(D.opaque(strArg.assumptionIds || [], 'Bool', loc), predF),
+          };
+        }
+      }
+    }
+  }
+
+  // --- 9d. String.raw(template, ...substitutions) tagged template builtin ---
+  if (tv.globalName === 'String' && m === 'raw') {
+    const tplArg = unwrapPromiseValue(effectiveArgs[0]);
+    if (tplArg && tplArg.kind === D.V.OBJECT && tplArg.objId) {
+      const tplCell = D.overlayGet(state.heap, tplArg.objId);
+      let rawCell = tplCell;
+      if (tplCell && tplCell.fields && tplCell.fields.raw &&
+          tplCell.fields.raw.kind === D.V.OBJECT && tplCell.fields.raw.objId) {
+        rawCell = D.overlayGet(state.heap, tplCell.fields.raw.objId) || tplCell;
+      }
+      if (rawCell && rawCell.fields) {
+        const info = inspectArrayCell(rawCell);
+        if (info.exactLen !== null && info.numKeys.length === info.exactLen) {
+          const seq = [];
+          for (let i = 0; i < info.exactLen; i++) {
+            seq.push(info.fields[String(i)] || D.concrete('', 'string', loc));
+            if (i + 1 < info.exactLen && i + 1 < effectiveArgs.length) {
+              seq.push(unwrapPromiseValue(effectiveArgs[i + 1]) || D.concrete('', 'string', loc));
+            }
+          }
+          let labels = D.EMPTY_LABELS;
+          const chainIds = [];
+          let sanCarrier = null;
+          let allConcrete = true;
+          const concreteParts = [];
+          let curF = null;
+          let allFormulas = true;
+          for (const item of seq) {
+            if (item && item.labels && item.labels.size > 0) {
+              labels = mergeLabelSets(labels, item.labels);
+              if (!sanCarrier) sanCarrier = item;
+              else {
+                const ms = D.mergeSanitizedFor(sanCarrier, item);
+                sanCarrier = ms
+                  ? D.withSanitizedFor(D.opaque([], 'String', loc, labels), ms)
+                  : D.opaque([], 'String', loc, labels);
+              }
+            }
+            if (item && item.assumptionIds) {
+              for (const id of item.assumptionIds) chainIds.push(id);
+            }
+            if (item && item.kind === D.V.CONCRETE) {
+              const s = item.value == null ? '' : String(item.value);
+              concreteParts.push(s);
+              if (allFormulas) {
+                const sf = SMT.mkConst(s);
+                curF = curF ? SMT.mkConcat(curF, sf) : sf;
+              }
+            } else {
+              allConcrete = false;
+              const ef = extractValueFormula(item);
+              if (ef && ef.stringResult) {
+                curF = curF ? SMT.mkConcat(curF, ef) : ef;
+              } else {
+                allFormulas = false;
+              }
+            }
+          }
+          if (allConcrete) {
+            let out = D.concrete(concreteParts.join(''), 'string', loc, labels);
+            if (chainIds.length > 0) out = D.withAssumptionIds(out, chainIds);
+            if (sanCarrier && sanCarrier.sanitizedFor && labels.size > 0) {
+              out = D.withSanitizedFor(out, sanCarrier.sanitizedFor);
+            }
+            return { state, value: out };
+          }
+          let out = D.opaque(chainIds, 'String', loc, labels);
+          if (allFormulas && curF) out = D.withFormula(out, curF);
+          if (sanCarrier && sanCarrier.sanitizedFor && labels.size > 0) {
+            out = D.withSanitizedFor(out, sanCarrier.sanitizedFor);
+          }
+          return { state, value: out };
+        }
+      }
+    }
+  }
+
   // --- 10. Cookie-name extraction from `document.cookie.match(/name=(...)/)` & `/name=(...)/.exec(document.cookie)` ---
   const regexPatternOf = (v) => {
     if (!v || v.kind !== D.V.CONCRETE || !v.value) return null;
@@ -7827,6 +8138,8 @@ function applySmtCallOp(op, recv, args) {
   switch (op) {
     case 'identity':
       return recv || null;
+    case 'identityArg0':
+      return (args && args[0]) || null;
     case 'length':
       return SMT.mkLength(recv);
     case 'toLowerCase':
