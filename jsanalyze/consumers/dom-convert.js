@@ -226,6 +226,98 @@ function splitTopLevelCallArgs(argText) {
   return args;
 }
 
+// Split a top-level simple assignment (`lhs = rhs;`) without being fooled by
+// parentheses inside the LHS (e.g. `document.querySelector("a").href = x`),
+// comparisons (`==`, `===`, `!=`, `<=`, `>=`), or arrow functions (`=>`).
+function splitTopLevelAssign(stmtText) {
+  const s = stmtText.replace(/;\s*$/, '').trim();
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
+    if (ch === '/' && s[i + 1] === '/') {
+      const nl = s.indexOf('\n', i + 2);
+      i = nl < 0 ? s.length : nl;
+      continue;
+    }
+    if (ch === '/' && s[i + 1] === '*') {
+      const end = s.indexOf('*/', i + 2);
+      i = end < 0 ? s.length : end + 1;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') { depth++; continue; }
+    if (ch === ')' || ch === ']' || ch === '}') { if (depth > 0) depth--; continue; }
+    if (ch === '=' && depth === 0) {
+      const prev = i > 0 ? s[i - 1] : '';
+      const next = i + 1 < s.length ? s[i + 1] : '';
+      if (next === '=' || next === '>' || prev === '!' || prev === '=' || prev === '<' || prev === '>') {
+        continue;
+      }
+      // Skip compound assignment operators (+=, -=, etc.)
+      if (/[+\-*/%&|^~?]/.test(prev)) continue;
+      const target = s.slice(0, i).trim();
+      const rhs = s.slice(i + 1).trim();
+      if (target && rhs) return { target, rhs };
+      return null;
+    }
+  }
+  return null;
+}
+
+// Split a top-level call expression (`callee(args);`) by matching the opening
+// `(` that pairs with the trailing `)`, so `a(b).c(d)` splits at `.c(` rather
+// than `a(`.
+function splitTopLevelCall(stmtText) {
+  const s = stmtText.replace(/;\s*$/, '').trim();
+  if (!s.endsWith(')')) return null;
+  // Walk forward tracking paren pairs at depth 0 -> 1 so we find the opening
+  // `(` that matches the very last `)`.
+  let depth = 0;
+  let quote = null;
+  let openForFinal = -1;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
+    if (ch === '/' && s[i + 1] === '/') {
+      const nl = s.indexOf('\n', i + 2);
+      i = nl < 0 ? s.length : nl;
+      continue;
+    }
+    if (ch === '/' && s[i + 1] === '*') {
+      const end = s.indexOf('*/', i + 2);
+      i = end < 0 ? s.length : end + 1;
+      continue;
+    }
+    if (ch === '(') {
+      if (depth === 0) openForFinal = i;
+      depth++;
+    } else if (ch === ')') {
+      depth--;
+      if (depth === 0 && i !== s.length - 1) openForFinal = -1;
+    } else if (ch === '[' || ch === '{') {
+      depth++;
+    } else if (ch === ']' || ch === '}') {
+      if (depth > 0) depth--;
+    }
+  }
+  if (openForFinal <= 0 || depth !== 0) return null;
+  const calleeText = s.slice(0, openForFinal).trim();
+  const argText = s.slice(openForFinal + 1, -1);
+  if (!calleeText) return null;
+  return { calleeText, argText, args: splitTopLevelCallArgs(argText) };
+}
+
 // --- CSS declaration parser ---------------------------------------------
 //
 // Port of the legacy `parseStyleDecls`. Splits a style
@@ -1222,7 +1314,7 @@ function convertJsFile(jsSource, trace, filename) {
     if (rewrite) replacements.push(rewrite);
   }
 
-  // --- 2. Tainted navigation / URL / setAttribute sinks → __safeNav / block -
+  // --- 2. Tainted navigation / URL / setAttribute / srcdoc / script sinks -
   const handledSinkSpans = new Set();
   for (const flow of trace.taintFlows || []) {
     if (!matchesFile(flow.sink && flow.sink.location)) continue;
@@ -1233,55 +1325,78 @@ function convertJsFile(jsSource, trace, filename) {
     const sinkKind = flow.sink.kind;
     const sinkProp = flow.sink.prop || '';
     const isSetAttrSink = sinkProp === 'setAttribute' || sinkProp.startsWith('setAttribute(');
+    const isSetAttrNSSink = sinkProp === 'setAttributeNS' || sinkProp.startsWith('setAttributeNS(');
+    const isAnySetAttr = isSetAttrSink || isSetAttrNSSink;
     const isNav = sinkKind === 'navigation' ||
       (sinkKind === 'url' && (
         sinkProp === 'src' || sinkProp === 'href' ||
         sinkProp === 'action' || sinkProp === 'formaction' ||
-        sinkProp === 'data' || isSetAttrSink
+        sinkProp === 'formAction' || sinkProp === 'data' || isAnySetAttr
       ));
-    const isEventSetAttr = sinkKind === 'code' && isSetAttrSink;
-    if (!isNav && !isEventSetAttr) continue;
+    const isEventSetAttr = sinkKind === 'code' && isAnySetAttr;
+    const isTaintedSrcdoc = sinkKind === 'html' && sinkProp === 'srcdoc';
+    const isTaintedScriptBody = sinkKind === 'code' &&
+      (sinkProp === 'textContent' || sinkProp === 'text' || sinkProp === 'innerText');
+    if (!isNav && !isEventSetAttr && !isTaintedSrcdoc && !isTaintedScriptBody) continue;
 
     const stmtText = sliceStatement(jsSource, flow.sink.location);
     if (!stmtText) continue;
 
-    // Case 2a: `el.setAttribute(attr, val)`
-    const setAttrMatch = stmtText.match(/^([\s\S]+?)\.setAttribute\s*\(([\s\S]*)\)\s*;?$/);
-    if (setAttrMatch) {
-      const recv = setAttrMatch[1].trim();
-      const args = splitTopLevelCallArgs(setAttrMatch[2]);
-      if (args.length >= 2) {
-        if (isEventSetAttr) {
+    const parsedAssign = splitTopLevelAssign(stmtText);
+    const parsedCall = !parsedAssign ? splitTopLevelCall(stmtText) : null;
+
+    // Case 2a-block: tainted `iframe.srcdoc = expr` or `script.textContent = expr`.
+    if ((isTaintedSrcdoc || isTaintedScriptBody) && parsedAssign) {
+      handledSinkSpans.add(spanKey);
+      replacements.push({
+        start: flow.sink.location.pos,
+        end: flow.sink.location.endPos,
+        replacement: isTaintedSrcdoc
+          ? '/* [blocked: unsafe dynamic srcdoc] */ void 0'
+          : '/* [blocked: unsafe dynamic script body] */ void 0',
+      });
+      continue;
+    }
+
+    // Case 2a: `el.setAttribute(attr, val)` / `el.setAttributeNS(ns, attr, val)`
+    if (parsedCall && /\.(setAttribute|setAttributeNS)$/.test(parsedCall.calleeText)) {
+      const mSet = parsedCall.calleeText.match(/^([\s\S]+?)\.(setAttribute|setAttributeNS)$/);
+      if (mSet) {
+        const recv = mSet[1].trim();
+        const method = mSet[2];
+        const isNS = method === 'setAttributeNS';
+        const args = parsedCall.args;
+        const valIdx = isNS ? 2 : 1;
+        if (args.length > valIdx) {
+          if (isEventSetAttr) {
+            handledSinkSpans.add(spanKey);
+            replacements.push({
+              start: flow.sink.location.pos,
+              end: flow.sink.location.endPos,
+              replacement: '/* [blocked: unsafe ' + method + ' event handler] */ void 0',
+            });
+            continue;
+          }
+          const prefixArgs = args.slice(0, valIdx).join(', ');
+          const valExpr = args[valIdx];
+          const restArgs = args.length > valIdx + 1 ? ', ' + args.slice(valIdx + 1).join(', ') : '';
           handledSinkSpans.add(spanKey);
           replacements.push({
             start: flow.sink.location.pos,
             end: flow.sink.location.endPos,
-            replacement: '/* [blocked: unsafe setAttribute event handler] */ void 0',
+            replacement: '(function(){var __u=__safeNav(' + valExpr +
+              ');if(__u!==undefined)' + recv + '.' + method + '(' + prefixArgs +
+              ',__u' + restArgs + ')}())',
           });
           continue;
         }
-        const attrExpr = args[0];
-        const valExpr = args[1];
-        const restArgs = args.length > 2 ? ', ' + args.slice(2).join(', ') : '';
-        handledSinkSpans.add(spanKey);
-        replacements.push({
-          start: flow.sink.location.pos,
-          end: flow.sink.location.endPos,
-          replacement: '(function(){var __u=__safeNav(' + valExpr +
-            ');if(__u!==undefined)' + recv + '.setAttribute(' + attrExpr +
-            ',__u' + restArgs + ')}())',
-        });
-        continue;
       }
     }
 
     // Case 2b: call-based navigation (`location.assign(x)`, `location.replace(x)`,
     // `navigation.navigate(x)`, `window.open(x, ...)`, `open(x, ...)`).
-    const navCallMatch = stmtText.match(/^([\s\S]+?)\(([\s\S]*)\)\s*;?$/);
-    const assignMatch = stmtText.match(/^([^=()]+?)\s*=\s*([\s\S]+?);?$/);
-    if (isNav && !assignMatch && navCallMatch) {
-      const calleeText = navCallMatch[1].trim();
-      const args = splitTopLevelCallArgs(navCallMatch[2]);
+    if (isNav && parsedCall) {
+      const args = parsedCall.args;
       if (args.length >= 1) {
         const urlArg = args[0];
         const tailArgs = args.length > 1 ? ', ' + args.slice(1).join(', ') : '';
@@ -1290,16 +1405,17 @@ function convertJsFile(jsSource, trace, filename) {
           start: flow.sink.location.pos,
           end: flow.sink.location.endPos,
           replacement: '(function(){var __u=__safeNav(' + urlArg +
-            ');if(__u!==undefined)' + calleeText + '(__u' + tailArgs + ')}())',
+            ');if(__u!==undefined)' + parsedCall.calleeText + '(__u' + tailArgs + ')}())',
         });
         continue;
       }
     }
 
-    // Case 2c: assignment (`location.href = rhs`, `el.src = rhs`, `window.location = rhs`, etc.).
-    if (isNav && assignMatch) {
-      const target = assignMatch[1].trim();
-      const rhs = assignMatch[2].trim();
+    // Case 2c: assignment (`location.href = rhs`, `document.querySelector("a").href = rhs`,
+    // `el.src = rhs`, `window.location = rhs`, etc.).
+    if (isNav && parsedAssign) {
+      const target = parsedAssign.target;
+      const rhs = parsedAssign.rhs;
       // Only skip if RHS is a pure single safe string literal (NEVER fooled
       // by `"javascript:" + location.hash + ""`).
       if (isPureStringLiteralExpr(rhs) && !isDangerousStaticUrl(rhs.slice(1, -1))) {
@@ -1350,6 +1466,7 @@ function convertJsFile(jsSource, trace, filename) {
     const isDocWriteln =
       text === 'Document.writeln' || text === 'document.writeln';
     const isSetAttr = c.callee.methodName === 'setAttribute';
+    const isSetAttrNS = c.callee.methodName === 'setAttributeNS';
 
     if (isEval) {
       const arg0 = c.args[0];
@@ -1431,25 +1548,25 @@ function convertJsFile(jsSource, trace, filename) {
       }
       // Bare dynamic/tainted document.write(expr) → safe createTextNode.
       const callSlice = sliceStatement(jsSource, c.site);
-      const callMatch = callSlice && callSlice.match(/^[\s\S]+?\(([\s\S]*)\)\s*;?$/);
-      if (callMatch) {
-        const rawArgs = splitTopLevelCallArgs(callMatch[1]);
-        if (rawArgs.length >= 1) {
-          const textExpr = rawArgs.length === 1
-            ? 'String(' + rawArgs[0] + ')' + (isDocWriteln ? ' + "\\n"' : '')
-            : '[' + rawArgs.join(', ') + '].join("")' + (isDocWriteln ? ' + "\\n"' : '');
-          replacements.push({
-            start: c.site.pos,
-            end: c.site.endPos,
-            replacement: 'document.body.appendChild(document.createTextNode(' + textExpr + '))',
-          });
-        }
+      const parsedDocWrite = callSlice && splitTopLevelCall(callSlice);
+      if (parsedDocWrite && parsedDocWrite.args.length >= 1) {
+        const rawArgs = parsedDocWrite.args;
+        const textExpr = rawArgs.length === 1
+          ? 'String(' + rawArgs[0] + ')' + (isDocWriteln ? ' + "\\n"' : '')
+          : '[' + rawArgs.join(', ') + '].join("")' + (isDocWriteln ? ' + "\\n"' : '');
+        replacements.push({
+          start: c.site.pos,
+          end: c.site.endPos,
+          replacement: 'document.body.appendChild(document.createTextNode(' + textExpr + '))',
+        });
       }
       continue;
     }
-    if (isSetAttr) {
-      const attrArg = c.args[0];
-      const valArg = c.args[1];
+    if (isSetAttr || isSetAttrNS) {
+      const attrArg = isSetAttrNS ? c.args[1] : c.args[0];
+      const valArg = isSetAttrNS ? c.args[2] : c.args[1];
+      const valIdx = isSetAttrNS ? 2 : 1;
+      const method = isSetAttrNS ? 'setAttributeNS' : 'setAttribute';
       const spanKey = c.site.pos + ':' + c.site.endPos;
       if (handledSinkSpans.has(spanKey)) continue;
       if (attrArg && attrArg.kind === 'concrete' && typeof attrArg.value === 'string') {
@@ -1459,7 +1576,7 @@ function convertJsFile(jsSource, trace, filename) {
           replacements.push({
             start: c.site.pos,
             end: c.site.endPos,
-            replacement: '/* [blocked: unsafe setAttribute event handler] */ void 0',
+            replacement: '/* [blocked: unsafe ' + method + ' event handler] */ void 0',
           });
           continue;
         }
@@ -1471,7 +1588,7 @@ function convertJsFile(jsSource, trace, filename) {
               replacements.push({
                 start: c.site.pos,
                 end: c.site.endPos,
-                replacement: '/* [blocked: unsafe URL setAttribute] */ void 0',
+                replacement: '/* [blocked: unsafe URL ' + method + '] */ void 0',
               });
             }
             continue;
@@ -1482,18 +1599,21 @@ function convertJsFile(jsSource, trace, filename) {
              (Array.isArray(valArg.labels) && valArg.labels.length > 0)));
           if (hasTaint) {
             const stmtText = sliceStatement(jsSource, c.site);
-            const setAttrMatch = stmtText && stmtText.match(/^([\s\S]+?)\.setAttribute\s*\(([\s\S]*)\)\s*;?$/);
-            if (setAttrMatch) {
-              const recv = setAttrMatch[1].trim();
-              const args = splitTopLevelCallArgs(setAttrMatch[2]);
-              if (args.length >= 2) {
-                const restArgs = args.length > 2 ? ', ' + args.slice(2).join(', ') : '';
+            const parsedSet = stmtText && splitTopLevelCall(stmtText);
+            if (parsedSet && parsedSet.args.length > valIdx) {
+              const mSet = parsedSet.calleeText.match(/^([\s\S]+?)\.(setAttribute|setAttributeNS)$/);
+              if (mSet) {
+                const recv = mSet[1].trim();
+                const prefixArgs = parsedSet.args.slice(0, valIdx).join(', ');
+                const restArgs = parsedSet.args.length > valIdx + 1
+                  ? ', ' + parsedSet.args.slice(valIdx + 1).join(', ')
+                  : '';
                 handledSinkSpans.add(spanKey);
                 replacements.push({
                   start: c.site.pos,
                   end: c.site.endPos,
-                  replacement: '(function(){var __u=__safeNav(' + args[1] +
-                    ');if(__u!==undefined)' + recv + '.setAttribute(' + args[0] +
+                  replacement: '(function(){var __u=__safeNav(' + parsedSet.args[valIdx] +
+                    ');if(__u!==undefined)' + recv + '.' + method + '(' + prefixArgs +
                     ',__u' + restArgs + ')}())',
                 });
                 continue;
@@ -1505,21 +1625,89 @@ function convertJsFile(jsSource, trace, filename) {
     }
   }
 
-  // --- 5. insertAdjacentHTML → createElement + insertBefore/appendChild -
+  // --- 5. insertAdjacentHTML / setHTMLUnsafe / createContextualFragment -
   for (const c of trace.calls || []) {
     if (!matchesFile(c.site)) continue;
-    if (!c.callee || c.callee.methodName !== 'insertAdjacentHTML') continue;
+    const methodName = c.callee && c.callee.methodName;
+    if (methodName !== 'insertAdjacentHTML' &&
+        methodName !== 'setHTMLUnsafe' &&
+        methodName !== 'createContextualFragment') {
+      continue;
+    }
+
+    const stmtText = jsSource.slice(c.site.pos, c.site.endPos);
+    const parsedCall = splitTopLevelCall(stmtText);
+    if (!parsedCall) continue;
+    const mRecv = parsedCall.calleeText.match(/^([\s\S]+?)\.(insertAdjacentHTML|setHTMLUnsafe|createContextualFragment)$/);
+    if (!mRecv) continue;
+    const recv = mRecv[1].trim();
+
+    if (methodName === 'setHTMLUnsafe') {
+      const htmlArg = c.args[0];
+      let body = null;
+      if (htmlArg && htmlArg.kind === 'concrete' && typeof htmlArg.value === 'string') {
+        const parsed = html.parse(htmlArg.value);
+        body = emitDomCalls(parsed, recv);
+      } else if (typeof HtmlTemplates.extractCallArgTemplate === 'function') {
+        const tpl = HtmlTemplates.extractCallArgTemplate(
+          jsSource, c.site.pos, 0, filename || '<input>.js', astCache
+        );
+        if (tpl && tpl.kind === 'concrete' && tpl.nodes) {
+          body = emitDomCalls(tpl.nodes, recv);
+        } else if (tpl && tpl.kind === 'child' && tpl.child) {
+          body = emitChildBlock(tpl.child, recv, jsSource).join('\n');
+        }
+      }
+      if (body === null) continue;
+      const rawRewrite = {
+        start: c.site.pos,
+        end: c.site.endPos,
+        replacement: body ? (recv + '.replaceChildren();\n' + body) : (recv + '.replaceChildren();'),
+        isMultiStmt: !!body,
+        singleSite: true,
+      };
+      const siteCtx = siteContextByPos[c.site.pos + ':' + c.site.endPos] || null;
+      replacements.push(wrapReplacementForContext(rawRewrite, siteCtx));
+      continue;
+    }
+
+    if (methodName === 'createContextualFragment') {
+      const htmlArg = c.args[0];
+      let body = null;
+      if (htmlArg && htmlArg.kind === 'concrete' && typeof htmlArg.value === 'string') {
+        const parsed = html.parse(htmlArg.value);
+        body = emitDomCalls(parsed, '__f');
+      } else if (typeof HtmlTemplates.extractCallArgTemplate === 'function') {
+        const tpl = HtmlTemplates.extractCallArgTemplate(
+          jsSource, c.site.pos, 0, filename || '<input>.js', astCache
+        );
+        if (tpl && tpl.kind === 'concrete' && tpl.nodes) {
+          body = emitDomCalls(tpl.nodes, '__f');
+        } else if (tpl && tpl.kind === 'child' && tpl.child) {
+          body = emitChildBlock(tpl.child, '__f', jsSource).join('\n');
+        }
+      }
+      if (body === null) continue;
+      const lines = ['(function(){', '  var __f = document.createDocumentFragment();'];
+      if (body) {
+        for (const l of body.split('\n')) lines.push('  ' + l);
+      }
+      lines.push('  return __f;', '})()');
+      replacements.push({
+        start: c.site.pos,
+        end: c.site.endPos,
+        replacement: lines.join('\n'),
+      });
+      continue;
+    }
+
+    // insertAdjacentHTML(position, html)
     const pos = c.args[0];
     const htmlArg = c.args[1];
     if (!pos || pos.kind !== 'concrete' || typeof pos.value !== 'string') continue;
     const position = pos.value;
     const known = ['beforebegin', 'afterbegin', 'beforeend', 'afterend'];
     if (known.indexOf(position) < 0) continue;
-
-    const stmtText = jsSource.slice(c.site.pos, c.site.endPos);
-    const m = stmtText.match(/^(.+?)\.insertAdjacentHTML\s*\(/);
-    if (!m) continue;
-    const recv = m[1];
 
     let body = null;
     if (htmlArg && htmlArg.kind === 'concrete' && typeof htmlArg.value === 'string') {

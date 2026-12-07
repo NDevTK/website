@@ -63,6 +63,7 @@ const testFiles = [
   'async-gen-url-request.test.js',
   'esm-proxy-storage.test.js',
   'selector-dom-sarif.test.js',
+  'crossframe-svg-es2024.test.js',
 ];
 
 async function main() {
