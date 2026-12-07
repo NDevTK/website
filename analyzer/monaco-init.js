@@ -1017,11 +1017,20 @@
       return btn;
     }
 
+    function setEmptyPanelMessage(container, text) {
+      container.replaceChildren();
+      var hint = document.createElement('div');
+      hint.className = 'empty-hint';
+      hint.style.cssText = 'padding: 0.8rem 0.9rem; color: #555; font-style: italic;';
+      hint.textContent = text;
+      container.appendChild(hint);
+    }
+
     function renderTaint() {
       var container = document.getElementById('panelTaint');
       var banner = buildPartialBanner();
       if (!taintResults || !taintResults.findings.length) {
-        container.innerHTML = '';
+        container.replaceChildren();
         if (banner) {
           container.appendChild(banner);
           return;
@@ -1043,7 +1052,7 @@
         container.appendChild(hint);
         return;
       }
-      container.innerHTML = '';
+      container.replaceChildren();
       if (banner) container.appendChild(banner);
 
       var allFindings = taintResults.findings;
@@ -1375,10 +1384,10 @@
     function renderCsp() {
       var container = document.getElementById('panelCsp');
       if (!cspResults) {
-        container.innerHTML = '<div class="empty-hint" style="padding: 0.8rem 0.9rem; color: #555; font-style: italic;">CSP derivation pending</div>';
+        setEmptyPanelMessage(container, 'CSP derivation pending');
         return;
       }
-      container.innerHTML = '';
+      container.replaceChildren();
       var headerStr = formatCspHeader(cspResults);
       if (headerStr) {
         var bar = document.createElement('div');
@@ -1444,7 +1453,7 @@
         hasAny = true;
       }
       if (!hasAny) {
-        container.innerHTML = '<div class="empty-hint" style="padding: 0.8rem 0.9rem; color: #555; font-style: italic;">No directives derived</div>';
+        setEmptyPanelMessage(container, 'No directives derived');
       }
     }
 
@@ -1591,10 +1600,10 @@
     function renderRejected() {
       var container = document.getElementById('panelRejected');
       if (!rejectedAssumptions || !rejectedAssumptions.length) {
-        container.innerHTML = '<div class="empty-hint" style="padding: 0.8rem 0.9rem; color: #555; font-style: italic;">None — the accept set covered every raised assumption</div>';
+        setEmptyPanelMessage(container, 'None — the accept set covered every raised assumption');
         return;
       }
-      container.innerHTML = '';
+      container.replaceChildren();
       for (var i = 0; i < rejectedAssumptions.length; i++) {
         var a = rejectedAssumptions[i];
         var el = document.createElement('div');
@@ -1653,30 +1662,52 @@
       return fence + pad + s + pad + fence;
     }
 
+    function monacoSeverityForFinding(severity) {
+      if (severity === 'critical' || severity === 'high') return monaco.MarkerSeverity.Error;
+      if (severity === 'medium') return monaco.MarkerSeverity.Warning;
+      return monaco.MarkerSeverity.Info;
+    }
+
+    function overviewColorForSeverity(severity) {
+      if (severity === 'critical' || severity === 'high') return '#ff5a5f';
+      if (severity === 'medium') return '#f5a623';
+      return '#317efb';
+    }
+
     function updateEditorDecorations() {
-      if (!taintResults || !activeFile) {
+      var model = editor.getModel();
+      if (!taintResults || !activeFile || activeFile.source === 'output') {
         editorDecorations = editor.deltaDecorations(editorDecorations, []);
-        return;
-      }
-      if (activeFile.source === 'output') {
-        // Decorations are keyed to input-file line numbers; the
-        // converted view's line mapping is different, so skip.
-        editorDecorations = editor.deltaDecorations(editorDecorations, []);
+        if (model) monaco.editor.setModelMarkers(model, 'jsanalyze', []);
         return;
       }
       var file = activeFile.path;
       var decorations = [];
+      var markers = [];
+      var lineCount = model ? model.getLineCount() : 0;
       for (var i = 0; i < taintResults.findings.length; i++) {
         var f = taintResults.findings[i];
         if (f.file !== file || !f.location || !f.location.line) continue;
         var line = f.location.line;
+        if (lineCount > 0 && line > lineCount) line = lineCount;
         var cls = 'taint-decoration-' + f.severity;
         var sinkLabel = (f.sink.kind ? f.sink.kind + ':' : '') + f.sink.prop +
           (f.sink.elementTag ? ' on <' + f.sink.elementTag + '>' : '');
+        var summaryMsg = String(f.severity || '').toUpperCase() + ': ' +
+          f.sources.join(', ') + ' \u2192 ' + sinkLabel;
         var hoverLines = [
           '**' + escapeMarkdownText(String(f.severity || '').toUpperCase()) + '**: ' +
             escapeMarkdownText(f.sources.join(', ')) + ' \u2192 ' + escapeMarkdownText(sinkLabel),
         ];
+        if (f.poc && f.poc.verdict === 'synthesised' && f.poc.bindings) {
+          var bKeys = Object.keys(f.poc.bindings);
+          if (bKeys.length) {
+            var previewKey = bKeys[0];
+            var previewVal = f.poc.bindings[previewKey];
+            var previewStr = typeof previewVal === 'string' ? previewVal : JSON.stringify(previewVal);
+            hoverLines.push('', '_PoC (' + escapeMarkdownText(previewKey) + '):_ ' + markdownCodeSpan(previewStr));
+          }
+        }
         if (f.poc && f.poc.payload != null) {
           hoverLines.push('', '_payload:_ ' + markdownCodeSpan(f.poc.payload));
         }
@@ -1697,11 +1728,33 @@
           options: {
             isWholeLine: true,
             className: cls,
+            overviewRuler: {
+              color: overviewColorForSeverity(f.severity),
+              position: monaco.editor.OverviewRulerLane.Right,
+            },
             hoverMessage: { value: hoverLines.join('\n') },
           }
         });
+        if (model) {
+          var firstCol = model.getLineFirstNonWhitespaceColumn(line) || 1;
+          var lastCol = model.getLineLastNonWhitespaceColumn(line) || (firstCol + 1);
+          var startCol = (typeof f.location.col === 'number' && f.location.col >= 0)
+            ? Math.max(1, f.location.col + 1)
+            : firstCol;
+          var endCol = Math.max(startCol + 1, lastCol);
+          markers.push({
+            severity: monacoSeverityForFinding(f.severity),
+            source: 'jsanalyze',
+            message: summaryMsg + (f.poc && f.poc.verdict === 'synthesised' ? ' [PoC ready]' : ''),
+            startLineNumber: line,
+            startColumn: startCol,
+            endLineNumber: line,
+            endColumn: endCol,
+          });
+        }
       }
       editorDecorations = editor.deltaDecorations(editorDecorations, decorations);
+      if (model) monaco.editor.setModelMarkers(model, 'jsanalyze', markers);
     }
 
     // --- Mode + custom accept modal -------------------------------------
@@ -1714,7 +1767,7 @@
 
     function populateModal() {
       var hint = modalBody.querySelector('.modal-hint');
-      modalBody.innerHTML = '';
+      modalBody.replaceChildren();
       if (hint) modalBody.appendChild(hint);
       var catalog = globalThis.__assumptionCatalog || [];
       if (!catalog.length || !globalThis.Jsanalyze) {

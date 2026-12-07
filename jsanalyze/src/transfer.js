@@ -912,6 +912,10 @@ function allocChildSym(ctx, fullName, parentName, prop, scope, meta) {
     label:      parentMeta ? parentMeta.label : null,
     delivery:   parentMeta ? parentMeta.delivery : null,
     discriminator: parentMeta ? parentMeta.discriminator : null,
+    storageKey: parentMeta ? (parentMeta.storageKey || null) : null,
+    queryParam: parentMeta ? (parentMeta.queryParam || null) : null,
+    cookieKey:  parentMeta ? (parentMeta.cookieKey || null) : null,
+    jsonEncoded: !!(parentMeta && parentMeta.jsonEncoded),
     scope:      scope || 'page',
     parent:     parentName,
     prop,
@@ -2189,7 +2193,10 @@ function propLookupForVariant(ctx, state, obj, instr, loc) {
       const childName = parentName + '.' + instr.propName;
       const childMeta = obj.jsonDecoded ? { jsonEncoded: true } : undefined;
       const childSym = allocChildSym(ctx, childName, parentName, instr.propName, scope, childMeta);
-      const v = D.opaque(chainIds, null, loc, obj.labels);
+      let v = D.opaque(chainIds, null, loc, obj.labels);
+      if (obj.jsonDecoded) {
+        v = Object.freeze(Object.assign({}, v, { jsonDecoded: true }));
+      }
       return D.withFormula(v, childSym);
     }
     if (obj.formula) {

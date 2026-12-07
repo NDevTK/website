@@ -71,6 +71,7 @@ const testFiles = [
   'composed-decoders-precision.test.js',
   'html-dom-schema.test.js',
   'iterables-decodeuri-collections.test.js',
+  'nested-json-srcdoc-convert.test.js',
 ];
 
 async function main() {

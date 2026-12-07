@@ -1334,7 +1334,8 @@ function convertJsFile(jsSource, trace, filename) {
         sinkProp === 'formAction' || sinkProp === 'data' || isAnySetAttr
       ));
     const isEventSetAttr = sinkKind === 'code' && isAnySetAttr;
-    const isTaintedSrcdoc = sinkKind === 'html' && sinkProp === 'srcdoc';
+    const isTaintedSrcdoc = sinkKind === 'html' &&
+      (sinkProp === 'srcdoc' || sinkProp === 'setAttribute(srcdoc)' || sinkProp === 'setAttributeNS(srcdoc)');
     const isTaintedScriptBody = sinkKind === 'code' &&
       (sinkProp === 'textContent' || sinkProp === 'text' || sinkProp === 'innerText');
     if (!isNav && !isEventSetAttr && !isTaintedSrcdoc && !isTaintedScriptBody) continue;
@@ -1345,8 +1346,9 @@ function convertJsFile(jsSource, trace, filename) {
     const parsedAssign = splitTopLevelAssign(stmtText);
     const parsedCall = !parsedAssign ? splitTopLevelCall(stmtText) : null;
 
-    // Case 2a-block: tainted `iframe.srcdoc = expr` or `script.textContent = expr`.
-    if ((isTaintedSrcdoc || isTaintedScriptBody) && parsedAssign) {
+    // Case 2a-block: tainted `iframe.srcdoc = expr`, `iframe.setAttribute("srcdoc", expr)`,
+    // or `script.textContent = expr`.
+    if ((isTaintedSrcdoc && (parsedAssign || parsedCall)) || (isTaintedScriptBody && parsedAssign)) {
       handledSinkSpans.add(spanKey);
       replacements.push({
         start: flow.sink.location.pos,
@@ -1571,12 +1573,14 @@ function convertJsFile(jsSource, trace, filename) {
       if (handledSinkSpans.has(spanKey)) continue;
       if (attrArg && attrArg.kind === 'concrete' && typeof attrArg.value === 'string') {
         const attrName = attrArg.value.toLowerCase();
-        if (isEventAttr(attrName)) {
+        if (isEventAttr(attrName) || attrName === 'srcdoc') {
           handledSinkSpans.add(spanKey);
           replacements.push({
             start: c.site.pos,
             end: c.site.endPos,
-            replacement: '/* [blocked: unsafe ' + method + ' event handler] */ void 0',
+            replacement: attrName === 'srcdoc'
+              ? '/* [blocked: unsafe ' + method + ' srcdoc] */ void 0'
+              : '/* [blocked: unsafe ' + method + ' event handler] */ void 0',
           });
           continue;
         }

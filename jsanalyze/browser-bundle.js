@@ -19751,6 +19751,10 @@ function allocChildSym(ctx, fullName, parentName, prop, scope, meta) {
     label:      parentMeta ? parentMeta.label : null,
     delivery:   parentMeta ? parentMeta.delivery : null,
     discriminator: parentMeta ? parentMeta.discriminator : null,
+    storageKey: parentMeta ? (parentMeta.storageKey || null) : null,
+    queryParam: parentMeta ? (parentMeta.queryParam || null) : null,
+    cookieKey:  parentMeta ? (parentMeta.cookieKey || null) : null,
+    jsonEncoded: !!(parentMeta && parentMeta.jsonEncoded),
     scope:      scope || 'page',
     parent:     parentName,
     prop,
@@ -21028,7 +21032,10 @@ function propLookupForVariant(ctx, state, obj, instr, loc) {
       const childName = parentName + '.' + instr.propName;
       const childMeta = obj.jsonDecoded ? { jsonEncoded: true } : undefined;
       const childSym = allocChildSym(ctx, childName, parentName, instr.propName, scope, childMeta);
-      const v = D.opaque(chainIds, null, loc, obj.labels);
+      let v = D.opaque(chainIds, null, loc, obj.labels);
+      if (obj.jsonDecoded) {
+        v = Object.freeze(Object.assign({}, v, { jsonDecoded: true }));
+      }
       return D.withFormula(v, childSym);
     }
     if (obj.formula) {
@@ -32800,7 +32807,8 @@ function convertJsFile(jsSource, trace, filename) {
         sinkProp === 'formAction' || sinkProp === 'data' || isAnySetAttr
       ));
     const isEventSetAttr = sinkKind === 'code' && isAnySetAttr;
-    const isTaintedSrcdoc = sinkKind === 'html' && sinkProp === 'srcdoc';
+    const isTaintedSrcdoc = sinkKind === 'html' &&
+      (sinkProp === 'srcdoc' || sinkProp === 'setAttribute(srcdoc)' || sinkProp === 'setAttributeNS(srcdoc)');
     const isTaintedScriptBody = sinkKind === 'code' &&
       (sinkProp === 'textContent' || sinkProp === 'text' || sinkProp === 'innerText');
     if (!isNav && !isEventSetAttr && !isTaintedSrcdoc && !isTaintedScriptBody) continue;
@@ -32811,8 +32819,9 @@ function convertJsFile(jsSource, trace, filename) {
     const parsedAssign = splitTopLevelAssign(stmtText);
     const parsedCall = !parsedAssign ? splitTopLevelCall(stmtText) : null;
 
-    // Case 2a-block: tainted `iframe.srcdoc = expr` or `script.textContent = expr`.
-    if ((isTaintedSrcdoc || isTaintedScriptBody) && parsedAssign) {
+    // Case 2a-block: tainted `iframe.srcdoc = expr`, `iframe.setAttribute("srcdoc", expr)`,
+    // or `script.textContent = expr`.
+    if ((isTaintedSrcdoc && (parsedAssign || parsedCall)) || (isTaintedScriptBody && parsedAssign)) {
       handledSinkSpans.add(spanKey);
       replacements.push({
         start: flow.sink.location.pos,
@@ -33037,12 +33046,14 @@ function convertJsFile(jsSource, trace, filename) {
       if (handledSinkSpans.has(spanKey)) continue;
       if (attrArg && attrArg.kind === 'concrete' && typeof attrArg.value === 'string') {
         const attrName = attrArg.value.toLowerCase();
-        if (isEventAttr(attrName)) {
+        if (isEventAttr(attrName) || attrName === 'srcdoc') {
           handledSinkSpans.add(spanKey);
           replacements.push({
             start: c.site.pos,
             end: c.site.endPos,
-            replacement: '/* [blocked: unsafe ' + method + ' event handler] */ void 0',
+            replacement: attrName === 'srcdoc'
+              ? '/* [blocked: unsafe ' + method + ' srcdoc] */ void 0'
+              : '/* [blocked: unsafe ' + method + ' event handler] */ void 0',
           });
           continue;
         }
@@ -34552,39 +34563,137 @@ function addSplitDelimiterGuards(formula, symbolTable) {
   return acc;
 }
 
+function buildChildToParentMap(schema, symbolTable) {
+  const map = Object.create(null);
+  if (schema) {
+    for (const parent in schema) {
+      const list = schema[parent];
+      if (!Array.isArray(list)) continue;
+      for (const c of list) {
+        if (c && c.name && c.prop !== undefined) {
+          map[c.name] = { parent, prop: String(c.prop) };
+        }
+      }
+    }
+  }
+  if (symbolTable) {
+    for (const sym of Object.keys(symbolTable)) {
+      if (map[sym]) continue;
+      const meta = symbolTable[sym];
+      if (meta && meta.parent && meta.prop !== undefined) {
+        map[sym] = { parent: meta.parent, prop: String(meta.prop) };
+      }
+    }
+  }
+  return map;
+}
+
+// Walk parent links from `sym` to its root symbol, returning `{ root, path }`
+// where `path` is the property sequence from `root` down to `sym`
+// (e.g. `['user', 'profile', 'bio']`). Protected against cycles.
+function walkSymbolAncestry(sym, childToParent) {
+  const path = [];
+  let cur = sym;
+  const seen = new Set();
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    const link = childToParent[cur];
+    if (!link || !link.parent) break;
+    path.unshift(link.prop);
+    cur = link.parent;
+  }
+  return { root: cur, path };
+}
+
+const CANONICAL_ARRAY_IDX_RE = /^(?:0|[1-9]\d*)$/;
+
+// Materialize an array of `{ path: string[], value }` leaf/intermediate entries
+// into a nested JS object/array structure. Deeper structured children cleanly
+// override intermediate truthiness scalars (`if (cfg.user) sink(cfg.user.bio)`),
+// and containers whose keys are purely canonical non-negative integers (0..32)
+// materialize as real JS Arrays (`cfg.items[0].html` -> `[{ html: ... }]`).
+function materializeNestedTree(entries) {
+  const root = { hasValue: false, value: undefined, children: new Map() };
+  for (const ent of entries) {
+    if (!ent || !Array.isArray(ent.path) || ent.path.length === 0) continue;
+    let node = root;
+    for (let i = 0; i < ent.path.length; i++) {
+      const seg = String(ent.path[i]);
+      let next = node.children.get(seg);
+      if (!next) {
+        next = { hasValue: false, value: undefined, children: new Map() };
+        node.children.set(seg, next);
+      }
+      node = next;
+    }
+    node.hasValue = true;
+    node.value = ent.value;
+  }
+  const toJs = (node) => {
+    if (node.children.size === 0) return node.value;
+    let allIdx = true;
+    let maxIdx = -1;
+    for (const k of node.children.keys()) {
+      if (!CANONICAL_ARRAY_IDX_RE.test(k)) { allIdx = false; break; }
+      const n = Number(k);
+      if (!Number.isSafeInteger(n) || n > 32) { allIdx = false; break; }
+      if (n > maxIdx) maxIdx = n;
+    }
+    if (allIdx && maxIdx >= 0) {
+      const arr = new Array(maxIdx + 1).fill(null);
+      for (const [k, child] of node.children.entries()) {
+        arr[Number(k)] = toJs(child);
+      }
+      return arr;
+    }
+    const obj = {};
+    for (const [k, child] of node.children.entries()) {
+      obj[k] = toJs(child);
+    }
+    return obj;
+  };
+  return toJs(root);
+}
+
 // Resolve virtual decoder roots (`__json_*` from `JSON.parse(derivedExpr)` and
 // `__split_*` from `derivedExpr.split(sep)`) back into concrete source-symbol
-// witnesses by serializing the solved child fields and solving
-// `(= sourceExpr serialized)` alongside all remaining constraints (composing
-// seamlessly with `#` browser prefix invariants and two-step `atob` solving).
+// witnesses by serializing the solved (possibly deeply nested) child fields
+// and solving `(= sourceExpr serialized)` alongside all remaining constraints
+// (composing seamlessly with `#` browser prefix invariants and two-step
+// `atob` / `decodeURIComponent` / `decodeURI` solving).
 async function resolveVirtualDecoderRoots(witness, solveFormula, symbolTable, solveFn, depth) {
   depth = depth || 0;
   if (!witness || !symbolTable || depth > 4) return null;
 
+  const childToParent = buildChildToParentMap(null, symbolTable);
   const jsonGroups = Object.create(null);
   const splitGroups = Object.create(null);
   const virtualSyms = new Set();
+  const symToVirtualRoot = Object.create(null);
 
   for (const sym of Object.keys(witness)) {
-    const meta = symbolTable[sym];
-    if (!meta || !meta.parent) continue;
-    const pMeta = symbolTable[meta.parent];
-    if (!pMeta) continue;
-    if (pMeta.jsonRoot && pMeta.jsonSourceExpr) {
+    const anc = walkSymbolAncestry(sym, childToParent);
+    if (!anc.path.length) continue;
+    const rMeta = symbolTable[anc.root];
+    if (!rMeta) continue;
+    if (rMeta.jsonRoot && rMeta.jsonSourceExpr) {
       virtualSyms.add(sym);
-      if (!jsonGroups[meta.parent]) {
-        jsonGroups[meta.parent] = { meta: pMeta, obj: Object.create(null) };
+      symToVirtualRoot[sym] = anc.root;
+      if (!jsonGroups[anc.root]) {
+        jsonGroups[anc.root] = { meta: rMeta, entries: [] };
       }
-      if (meta.prop) jsonGroups[meta.parent].obj[meta.prop] = witness[sym];
-    } else if (pMeta.splitRoot && pMeta.splitSourceExpr) {
+      jsonGroups[anc.root].entries.push({ path: anc.path, value: witness[sym] });
+    } else if (rMeta.splitRoot && rMeta.splitSourceExpr) {
       virtualSyms.add(sym);
-      if (!splitGroups[meta.parent]) {
-        splitGroups[meta.parent] = { meta: pMeta, parts: Object.create(null), maxIdx: -1 };
+      symToVirtualRoot[sym] = anc.root;
+      if (!splitGroups[anc.root]) {
+        splitGroups[anc.root] = { meta: rMeta, parts: Object.create(null), maxIdx: -1 };
       }
-      const idx = typeof meta.splitIndex === 'number' ? meta.splitIndex : Number(meta.prop);
+      const meta = symbolTable[sym];
+      const idx = (meta && typeof meta.splitIndex === 'number') ? meta.splitIndex : Number(anc.path[0]);
       if (Number.isInteger(idx) && idx >= 0) {
-        splitGroups[meta.parent].parts[idx] = String(witness[sym]);
-        if (idx > splitGroups[meta.parent].maxIdx) splitGroups[meta.parent].maxIdx = idx;
+        splitGroups[anc.root].parts[idx] = String(witness[sym]);
+        if (idx > splitGroups[anc.root].maxIdx) splitGroups[anc.root].maxIdx = idx;
       }
     }
   }
@@ -34594,11 +34703,12 @@ async function resolveVirtualDecoderRoots(witness, solveFormula, symbolTable, so
   if (solveFormula && solveFormula.sorts) {
     for (const sym of Object.keys(solveFormula.sorts)) {
       if (virtualSyms.has(sym)) continue;
-      const meta = symbolTable[sym];
-      if (!meta || !meta.parent) continue;
-      const pMeta = symbolTable[meta.parent];
-      if (pMeta && ((pMeta.jsonRoot && pMeta.jsonSourceExpr) || (pMeta.splitRoot && pMeta.splitSourceExpr))) {
+      const anc = walkSymbolAncestry(sym, childToParent);
+      if (!anc.path.length) continue;
+      const rMeta = symbolTable[anc.root];
+      if (rMeta && ((rMeta.jsonRoot && rMeta.jsonSourceExpr) || (rMeta.splitRoot && rMeta.splitSourceExpr))) {
         virtualSyms.add(sym);
+        symToVirtualRoot[sym] = anc.root;
       }
     }
   }
@@ -34615,9 +34725,9 @@ async function resolveVirtualDecoderRoots(witness, solveFormula, symbolTable, so
   const markDeps = (srcSorts) => {
     if (!srcSorts) return;
     for (const s of Object.keys(srcSorts)) {
-      const m = symbolTable[s];
-      if (m && m.parent && (jsonGroups[m.parent] || splitGroups[m.parent])) {
-        dependedRoots.add(m.parent);
+      const anc = walkSymbolAncestry(s, childToParent);
+      if (anc.path.length && (jsonGroups[anc.root] || splitGroups[anc.root])) {
+        dependedRoots.add(anc.root);
       }
     }
   };
@@ -34635,8 +34745,8 @@ async function resolveVirtualDecoderRoots(witness, solveFormula, symbolTable, so
 
   const activeVirtualSyms = new Set();
   for (const sym of virtualSyms) {
-    const meta = symbolTable[sym];
-    if (meta && meta.parent && activeRootSet.has(meta.parent)) {
+    const vr = symToVirtualRoot[sym];
+    if (vr && activeRootSet.has(vr)) {
       activeVirtualSyms.add(sym);
     }
   }
@@ -34658,7 +34768,8 @@ async function resolveVirtualDecoderRoots(witness, solveFormula, symbolTable, so
   const eqs = [];
   for (const root of jsonRoots) {
     const g = jsonGroups[root];
-    const encoded = JSON.stringify(g.obj);
+    const materialized = materializeNestedTree(g.entries);
+    const encoded = JSON.stringify(materialized);
     const lit = SMT.mkConst(encoded).expr;
     eqs.push('(= ' + g.meta.jsonSourceExpr + ' ' + lit + ')');
     const srcSorts = g.meta.jsonSourceSorts || {};
@@ -34837,40 +34948,43 @@ function buildDirectBindings(flow, payload) {
   return { bindings, deliveries };
 }
 
-// Group a Z3 witness by its source-schema parents. Handles BOTH parent-before-child
-// and child-before-parent key orders (e.g. `if (ev.data) eval(ev.data.cmd)` puts
-// both `ev.data_1` and `ev.data_1.cmd_2` in the same witness without crashing).
+// Group a Z3 witness by its source-schema roots, reconstructing arbitrarily
+// nested objects and arrays (e.g. `ev.data.meta.type` + `ev.data.payload.user.bio`,
+// `JSON.parse(localStorage.getItem("cfg")).items[0].html`). Handles both
+// parent-before-child and child-before-parent key orders cleanly.
 function groupWitnessByParent(witness, flow, schema, symbolTable) {
   if (!witness) return {};
   schema = schema || {};
   symbolTable = symbolTable || {};
   const groups = Object.create(null);
-  const childToParent = Object.create(null);
-  for (const parent in schema) {
-    for (const c of schema[parent]) {
-      childToParent[c.name] = { parent, prop: c.prop };
-    }
-  }
+  const childToParent = buildChildToParentMap(schema, symbolTable);
   for (const sym of Object.keys(witness)) {
-    const pc = childToParent[sym];
-    if (pc) {
-      if (!groups[pc.parent]) {
-        groups[pc.parent] = { object: {}, members: [] };
-      } else if (!groups[pc.parent].object) {
-        // Parent appeared earlier as a scalar truthiness check (`if (ev.data)`):
-        // upgrade cleanly to the structured object so child fields populate it.
-        groups[pc.parent].object = {};
-        delete groups[pc.parent].scalar;
+    const anc = walkSymbolAncestry(sym, childToParent);
+    if (anc.path.length > 0) {
+      if (!groups[anc.root]) {
+        groups[anc.root] = { entries: [], members: [] };
+      } else if (!groups[anc.root].entries) {
+        // Root appeared earlier as a scalar truthiness check (`if (ev.data)`):
+        // upgrade cleanly to the structured container so child fields populate it.
+        groups[anc.root].entries = [];
+        delete groups[anc.root].scalar;
       }
-      groups[pc.parent].object[pc.prop] = witness[sym];
-      groups[pc.parent].members.push(sym);
+      groups[anc.root].entries.push({ path: anc.path, value: witness[sym] });
+      groups[anc.root].members.push(sym);
     } else {
       if (!groups[sym]) {
         groups[sym] = { scalar: witness[sym], members: [sym] };
       } else {
-        // Already upgraded to an object by a child property — just record membership.
+        // Already upgraded to a structured container by a descendant — just record membership.
         groups[sym].members.push(sym);
       }
+    }
+  }
+  for (const parent in groups) {
+    const g = groups[parent];
+    if (g.entries) {
+      g.object = materializeNestedTree(g.entries);
+      delete g.entries;
     }
   }
 
