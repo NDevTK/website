@@ -68,6 +68,20 @@ function unwrapPromiseVariant(v) {
       cur = cur._promiseBox.value;
       continue;
     }
+    if (cur.kind === D.V.OPAQUE && cur.typeName === 'Promise' && cur.innerType) {
+      let unwrapped = D.opaque(
+        cur.assumptionIds || [], cur.innerType,
+        cur.provenance && cur.provenance[0], cur.labels
+      );
+      if (cur.formula) unwrapped = D.withFormula(unwrapped, cur.formula);
+      if (cur.sanitizedFor && cur.labels && cur.labels.size > 0) {
+        unwrapped = D.withSanitizedFor(unwrapped, cur.sanitizedFor);
+      }
+      if (cur.jsonDecoded) {
+        unwrapped = Object.freeze(Object.assign({}, unwrapped, { jsonDecoded: true }));
+      }
+      return unwrapped;
+    }
     break;
   }
   return cur;
@@ -690,6 +704,29 @@ function sourceLabelToReason(label) {
 // human-readable strings) and is left empty for now. The
 // machine-readable formulas live on `pathFormula` (current
 // block) and `valueFormula` (the value at the sink).
+// Extract a usable SMT formula from a Value, including DISJUNCT values created
+// by destructuring defaults (`const { x = "ok" } = ...`) or fallback operators
+// (`h || "default"`, `h ?? ""`), where one tainted branch carries an exact
+// formula and untainted defaults carry concrete fallback literals.
+function extractValueFormula(value) {
+  if (!value) return null;
+  if (value.formula) return value.formula;
+  if (value.kind === D.V.DISJUNCT && Array.isArray(value.variants)) {
+    let found = null;
+    for (const v of value.variants) {
+      if (!v || !v.labels || v.labels.size === 0) continue;
+      if (!v.formula) return null;
+      if (!found) {
+        found = v.formula;
+      } else if (found.expr !== v.formula.expr) {
+        return null;
+      }
+    }
+    return found;
+  }
+  return null;
+}
+
 function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
   if (!ctx.taintFlows) return;
   if (ctx.taintEnabled === false) return;
@@ -716,6 +753,7 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
   // `value.assumptionIds` (NOT `ctx._stateAssumptionIds`, which belong to
   // control-flow guards) so reading `location.hash` later in the file never
   // clobbers an earlier `location.search` flow whose formula was widened.
+  const valueFormula = extractValueFormula(value);
   const deliveriesByLabel = Object.create(null);
   function addLabelDelivery(lbl, deliv, queryParam) {
     if (!lbl || !deliv) return;
@@ -725,8 +763,8 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
       deliveriesByLabel[lbl].push({ delivery: deliv, queryParam: qp });
     }
   }
-  if (value.formula && value.formula.sorts && ctx._symbolTable) {
-    for (const symName in value.formula.sorts) {
+  if (valueFormula && valueFormula.sorts && ctx._symbolTable) {
+    for (const symName in valueFormula.sorts) {
       if (symName === '__conflict') continue;
       const meta = ctx._symbolTable[symName];
       if (meta && meta.label && meta.delivery) {
@@ -747,8 +785,8 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
   if (existingFlow) {
     const newPath = ctx.currentPath || null;
     existingFlow.pathFormula = D.joinPaths(existingFlow.pathFormula, newPath);
-    if (!existingFlow.valueFormula && value.formula) {
-      existingFlow.valueFormula = value.formula;
+    if (!existingFlow.valueFormula && valueFormula) {
+      existingFlow.valueFormula = valueFormula;
     }
     const idSet = new Set(existingFlow.assumptionIds || []);
     if (value.assumptionIds) for (const id of value.assumptionIds) idSet.add(id);
@@ -846,7 +884,7 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
     severity: sinkInfo.severity,
     pathConditions: [],            // legacy human-readable list — unused in B3
     pathFormula: ctx.currentPath || null,  // SMT formula for the block's reachability
-    valueFormula: (value.formula) || null,     // SMT formula for the value at the sink
+    valueFormula: valueFormula || null,    // SMT formula for the value at the sink
     assumptionIds: flowIds,
   };
   ctx._emittedFlowsByKey.set(sinkKey, flow);
@@ -3150,6 +3188,13 @@ async function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, ca
         firstParamType = inner;
         firstParamValue = D.opaque(tv.assumptionIds || [], inner, loc,
           tv.labels);
+        if (tv.formula) firstParamValue = D.withFormula(firstParamValue, tv.formula);
+        if (tv.sanitizedFor && tv.labels && tv.labels.size > 0) {
+          firstParamValue = D.withSanitizedFor(firstParamValue, tv.sanitizedFor);
+        }
+        if (tv.jsonDecoded) {
+          firstParamValue = Object.freeze(Object.assign({}, firstParamValue, { jsonDecoded: true }));
+        }
       } else if (!firstParamValue && tv.kind !== D.V.BOTTOM) {
         firstParamValue = tv;
         if (!firstParamType && tv.typeName) firstParamType = tv.typeName;
@@ -4632,6 +4677,13 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     } else if (tv.innerType) {
       const validType = db && dbType(db, tv.innerType) ? tv.innerType : null;
       resolvedParam = D.opaque(tv.assumptionIds || [], validType, loc, tv.labels);
+      if (tv.formula) resolvedParam = D.withFormula(resolvedParam, tv.formula);
+      if (tv.sanitizedFor && tv.labels && tv.labels.size > 0) {
+        resolvedParam = D.withSanitizedFor(resolvedParam, tv.sanitizedFor);
+      }
+      if (tv.jsonDecoded) {
+        resolvedParam = Object.freeze(Object.assign({}, resolvedParam, { jsonDecoded: true }));
+      }
     } else if (!curRej) {
       resolvedParam = D.opaque(tv.assumptionIds || [], null, loc, tv.labels);
       if (tv.formula) resolvedParam = D.withFormula(resolvedParam, tv.formula);
@@ -6829,6 +6881,204 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     }
   }
 
+  // --- 9b. String.prototype.replace / replaceAll: global literal regexes -> SMT str.replace_all + sound HTML escaper tracking ---
+  if ((m === 'replace' || m === 'replaceAll') &&
+      (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) {
+    const HTML_META_CHARS = ['<', '>', '"', "'"];
+    const patArg = unwrapPromiseValue(effectiveArgs[0]);
+    const replArg = unwrapPromiseValue(effectiveArgs[1]);
+    const parseRegexInfo = (v) => {
+      if (!v || v.kind !== D.V.CONCRETE || !v.value) return null;
+      if (v.value instanceof RegExp) return { pattern: v.value.source, flags: v.value.flags };
+      if (typeof v.value.pattern === 'string') {
+        return { pattern: v.value.pattern, flags: typeof v.value.flags === 'string' ? v.value.flags : '' };
+      }
+      if (v.value.value instanceof RegExp) return { pattern: v.value.value.source, flags: v.value.value.flags };
+      return null;
+    };
+    const extractExactRegexLiteral = (pattern) => {
+      if (typeof pattern !== 'string' || pattern.length === 0) return null;
+      let out = '';
+      for (let i = 0; i < pattern.length; i++) {
+        const ch = pattern[i];
+        if (ch === '\\') {
+          if (i + 1 >= pattern.length) return null;
+          const nx = pattern[++i];
+          if ('dDwWsSbBpPk0123456789c'.indexOf(nx) !== -1) return null;
+          if (nx === 'n') { out += '\n'; continue; }
+          if (nx === 'r') { out += '\r'; continue; }
+          if (nx === 't') { out += '\t'; continue; }
+          if (nx === 'x') {
+            if (i + 2 >= pattern.length) return null;
+            const h1 = hexNibble(pattern.charCodeAt(i + 1));
+            const h2 = hexNibble(pattern.charCodeAt(i + 2));
+            if (h1 < 0 || h2 < 0) return null;
+            out += String.fromCharCode((h1 << 4) | h2);
+            i += 2;
+            continue;
+          }
+          if (nx === 'u') {
+            if (i + 4 >= pattern.length) return null;
+            let code = 0;
+            for (let k = 1; k <= 4; k++) {
+              const nib = hexNibble(pattern.charCodeAt(i + k));
+              if (nib < 0) return null;
+              code = (code << 4) | nib;
+            }
+            out += String.fromCharCode(code);
+            i += 4;
+            continue;
+          }
+          out += nx;
+          continue;
+        }
+        if ('^$*+?.()|[]{}'.indexOf(ch) !== -1) return null;
+        out += ch;
+      }
+      return out;
+    };
+    const extractSimpleCharClass = (pattern) => {
+      if (typeof pattern !== 'string' || pattern.length < 3 ||
+          pattern[0] !== '[' || pattern[pattern.length - 1] !== ']' ||
+          pattern[1] === '^') return null;
+      const chars = new Set();
+      for (let i = 1; i < pattern.length - 1; i++) {
+        const ch = pattern[i];
+        if (ch === '\\') {
+          if (i + 1 >= pattern.length - 1) return null;
+          const nx = pattern[++i];
+          if ('dDwWsSbBpPk0123456789cu'.indexOf(nx) !== -1) return null;
+          chars.add(nx);
+          continue;
+        }
+        if (ch === '[' || ch === ']') return null;
+        if (ch === '-' && i > 1 && i < pattern.length - 2) return null;
+        chars.add(ch);
+      }
+      return chars.size > 0 ? chars : null;
+    };
+    const isSafeHtmlReplStr = (s) =>
+      typeof s === 'string' &&
+      s.indexOf('<') === -1 && s.indexOf('>') === -1 &&
+      s.indexOf('"') === -1 && s.indexOf("'") === -1;
+
+    const reInfo = parseRegexInfo(patArg);
+    const isGlobalReplace = (m === 'replaceAll' && patArg && patArg.kind === D.V.CONCRETE && typeof patArg.value === 'string') ||
+      (reInfo && reInfo.flags.indexOf('g') !== -1);
+    const isCaseSensitiveOrAsciiPunct = !reInfo || reInfo.flags.indexOf('i') === -1;
+
+    if (isGlobalReplace && replArg && replArg.kind !== D.V.BOTTOM) {
+      const literalNeedle = (m === 'replaceAll' && patArg.kind === D.V.CONCRETE && typeof patArg.value === 'string')
+        ? patArg.value
+        : (reInfo ? extractExactRegexLiteral(reInfo.pattern) : null);
+      const classChars = (reInfo && literalNeedle === null)
+        ? extractSimpleCharClass(reInfo.pattern)
+        : null;
+      const replIsConcreteSafeStr = replArg.kind === D.V.CONCRETE &&
+        typeof replArg.value === 'string' &&
+        replArg.value.indexOf('$') === -1 &&
+        (!replArg.labels || replArg.labels.size === 0);
+
+      // Branch A: global single literal (`s.replace(/</g, "&lt;")` or `s.replaceAll("<", "&lt;")`).
+      if (literalNeedle !== null && literalNeedle.length > 0 &&
+          (isCaseSensitiveOrAsciiPunct || literalNeedle.toLowerCase() === literalNeedle.toUpperCase()) &&
+          replIsConcreteSafeStr) {
+        const replStr = replArg.value;
+        const labels = tv.labels || D.EMPTY_LABELS;
+        const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+        let outVal = null;
+        if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string') {
+          outVal = D.concrete(tv.value.split(literalNeedle).join(replStr), 'string', loc, labels);
+          if (chainIds.length > 0) outVal = D.withAssumptionIds(outVal, chainIds);
+        } else {
+          outVal = D.opaque(chainIds, 'String', loc, labels);
+          const recvF = formulaForValue(ctx, tv, loc);
+          if (recvF && recvF.expr && recvF.stringResult) {
+            const repF = SMT.mkReplaceAll(recvF, SMT.mkConst(literalNeedle), SMT.mkConst(replStr));
+            if (repF && !repF.incompatible) outVal = D.withFormula(outVal, repF);
+          }
+        }
+        const escaped = new Set(tv.htmlEscaped || []);
+        for (const mc of HTML_META_CHARS) {
+          if (replStr.indexOf(mc) !== -1) escaped.delete(mc);
+        }
+        if (literalNeedle.length === 1 && HTML_META_CHARS.indexOf(literalNeedle) !== -1 &&
+            replStr.indexOf(literalNeedle) === -1) {
+          escaped.add(literalNeedle);
+        }
+        if (tv.sanitizedFor && labels.size > 0) {
+          outVal = D.withSanitizedFor(outVal, tv.sanitizedFor);
+        }
+        if (escaped.size > 0) {
+          const allFour = HTML_META_CHARS.every(mc => escaped.has(mc));
+          if (allFour && labels.size > 0) {
+            const mergedSan = new Set(outVal.sanitizedFor || []);
+            mergedSan.add('html');
+            outVal = D.withSanitizedFor(outVal, mergedSan);
+          }
+          outVal = Object.freeze(Object.assign({}, outVal, { htmlEscaped: Object.freeze(escaped) }));
+        }
+        return { state, value: outVal };
+      }
+
+      // Branch B: global character-class HTML escaper (`s.replace(/[<>&"']/g, c => map[c])` or safe string).
+      if (classChars && HTML_META_CHARS.some(mc => classChars.has(mc))) {
+        const coveredNow = [];
+        let replTaint = D.EMPTY_LABELS;
+        let allSafe = false;
+        if (replIsConcreteSafeStr && isSafeHtmlReplStr(replArg.value)) {
+          allSafe = true;
+          for (const mc of HTML_META_CHARS) {
+            if (classChars.has(mc)) coveredNow.push(mc);
+          }
+        } else if (replArg.kind === D.V.CLOSURE) {
+          allSafe = true;
+          let curState = state;
+          for (const mc of HTML_META_CHARS) {
+            if (!classChars.has(mc)) continue;
+            const r = await invokeCalleeValue(
+              ctx, curState, instr, replArg, D.concrete(undefined, undefined, loc),
+              [D.concrete(mc, 'string', loc)], loc
+            );
+            curState = r.state;
+            const rv = r.value;
+            if (!rv || rv.kind === D.V.BOTTOM) { allSafe = false; break; }
+            if (rv.labels && rv.labels.size > 0) {
+              replTaint = mergeLabelSets(replTaint, rv.labels);
+              allSafe = false;
+              break;
+            }
+            const variants = D.disjunctVariants(rv);
+            const charSafe = variants.length > 0 && variants.every(v =>
+              v && v.kind === D.V.CONCRETE && typeof v.value === 'string' && isSafeHtmlReplStr(v.value)
+            );
+            if (!charSafe) { allSafe = false; break; }
+            coveredNow.push(mc);
+          }
+          state = curState;
+        }
+        if (allSafe && coveredNow.length > 0) {
+          const labels = mergeLabelSets(tv.labels || D.EMPTY_LABELS, replTaint);
+          const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+          let outVal = D.opaque(chainIds, 'String', loc, labels);
+          const escaped = new Set(tv.htmlEscaped || []);
+          for (const mc of coveredNow) escaped.add(mc);
+          if (tv.sanitizedFor && labels.size > 0) {
+            outVal = D.withSanitizedFor(outVal, tv.sanitizedFor);
+          }
+          const allFour = HTML_META_CHARS.every(mc => escaped.has(mc));
+          if (allFour && labels.size > 0 && replTaint.size === 0) {
+            const mergedSan = new Set(outVal.sanitizedFor || []);
+            mergedSan.add('html');
+            outVal = D.withSanitizedFor(outVal, mergedSan);
+          }
+          outVal = Object.freeze(Object.assign({}, outVal, { htmlEscaped: Object.freeze(escaped) }));
+          return { state, value: outVal };
+        }
+      }
+    }
+  }
+
   // --- 10. Cookie-name extraction from `document.cookie.match(/name=(...)/)` & `/name=(...)/.exec(document.cookie)` ---
   const regexPatternOf = (v) => {
     if (!v || v.kind !== D.V.CONCRETE || !v.value) return null;
@@ -7583,6 +7833,23 @@ function applySmtCallOp(op, recv, args) {
       return SMT.mkToLower(recv);
     case 'toUpperCase':
       return SMT.mkToUpper(recv);
+    case 'jsToLowerCase':
+    case 'jsToUpperCase':
+    case 'jsTrim':
+    case 'jsTrimStart':
+    case 'jsTrimEnd': {
+      if (!recv || !recv.expr || !recv.stringResult) return null;
+      const fnName = op === 'jsToLowerCase' ? 'js.toLowerCase'
+        : (op === 'jsToUpperCase' ? 'js.toUpperCase'
+          : (op === 'jsTrim' ? 'js.trim'
+            : (op === 'jsTrimStart' ? 'js.trimStart' : 'js.trimEnd')));
+      return {
+        expr: '(' + fnName + ' ' + recv.expr + ')',
+        sorts: recv.sorts || Object.create(null),
+        isBool: false,
+        stringResult: true,
+      };
+    }
     case 'charAt':
       return SMT.mkAt(recv, args[0] || SMT.mkConst(0));
     case 'at': {
@@ -8130,6 +8397,9 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
         argStrings && argStrings[0]) {
       symMeta.storageKey = argStrings[0];
     }
+    if (desc.jsonDecoded) {
+      symMeta.jsonEncoded = true;
+    }
     sourceSym = allocSourceSym(
       ctx, desc.source, loc, disc,
       readTypeToSort(returnType), scope, symMeta
@@ -8151,8 +8421,11 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
   // can type the callback's parameter. Without it the promise
   // is just an opaque tagged `Promise` and its payload type is
   // lost at the first call boundary.
-  if (desc.innerType) {
-    result = Object.freeze(Object.assign({}, result, { innerType: desc.innerType }));
+  if (desc.innerType || desc.jsonDecoded) {
+    const extra = {};
+    if (desc.innerType) extra.innerType = desc.innerType;
+    if (desc.jsonDecoded) extra.jsonDecoded = true;
+    result = Object.freeze(Object.assign({}, result, extra));
   }
 
   // DOM identity: a query whose arguments pin down which element
@@ -8325,7 +8598,8 @@ function applyCallWrites(ctx, state, thisValue, argValues, desc, loc) {
 // fresh sym reallocated so symbolic propagation keeps working.
 function formulaForValue(ctx, value, loc) {
   if (!value) return null;
-  if (value.formula) return value.formula;
+  const directF = extractValueFormula(value);
+  if (directF) return directF;
   const concrete = formulaOf(value);
   if (concrete) return concrete;
   if (value.kind === D.V.OPAQUE && value.labels && value.labels.size > 0) {

@@ -72,6 +72,7 @@ const testFiles = [
   'html-dom-schema.test.js',
   'iterables-decodeuri-collections.test.js',
   'nested-json-srcdoc-convert.test.js',
+  'normalizers-escapers-fetchjson.test.js',
 ];
 
 async function main() {

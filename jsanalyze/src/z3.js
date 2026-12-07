@@ -204,13 +204,34 @@ function _recordDecls(formula) {
   }
 }
 
+const JS_UNARY_STR_OPS = [
+  'js.atob',
+  'js.decodeURIComponent',
+  'js.decodeURI',
+  'js.trim',
+  'js.trimStart',
+  'js.trimEnd',
+  'js.toLowerCase',
+  'js.toUpperCase',
+];
+const JS_UNARY_STR_PREAMBLE = JS_UNARY_STR_OPS
+  .map(op => '(declare-fun ' + op + ' (String) String)\n')
+  .join('');
+const JS_CUSTOM_OP_RE = /\(js\.(?:atob|decodeURIComponent|decodeURI|trim|trimStart|trimEnd|toLowerCase|toUpperCase) /;
+
+function _createSharedSolver(z3) {
+  const s = new z3.Solver();
+  s.fromString(JS_UNARY_STR_PREAMBLE);
+  return s;
+}
+
 // Install missing declarations and per-check timeout on
 // `_sharedSolver`. Must be called inside `_withSolverLock`.
 function _prepareSharedSolver(z3, formula, timeoutMs) {
-  if (!_sharedSolver) _sharedSolver = new z3.Solver();
+  if (!_sharedSolver) _sharedSolver = _createSharedSolver(z3);
   let pending = computePendingDecls(formula);
   if (pending === null) {
-    _sharedSolver = new z3.Solver();
+    _sharedSolver = _createSharedSolver(z3);
     _declaredSorts.clear();
     pending = computePendingDecls(formula);
   }
@@ -318,6 +339,11 @@ async function getModelWithStatus(formula, timeoutMs) {
     : SMT._internals.toBool(formula);
   if (asserted === 'true') return { status: 'sat', model: Object.create(null) };
   if (asserted === 'false') return { status: 'unsat', model: null };
+  // Never return an uninterpreted-function witness for custom JS ops —
+  // callers (taint-report.js) must reduce them with exact JS semantics first.
+  if (JS_CUSTOM_OP_RE.test(asserted)) {
+    return { status: 'unknown', model: null };
+  }
 
   const assertText = '(assert ' + asserted + ')\n';
   const z3 = await _initZ3();

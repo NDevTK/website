@@ -254,6 +254,12 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       hadUnknownOrIncompatible = true;
       continue;
     }
+    if (val && val.expr &&
+        (attempt.trigger === 'contains' || attempt.trigger === 'equals' || attempt.trigger === 'prefixof') &&
+        replaceAllEliminatesSubstr(val.expr, attempt.payload)) {
+      notes.push(attempt.name + ': UNSAT (eliminated by replace_all)');
+      continue;
+    }
     let formula = basePath;
     if (val) {
       const c = trig(val, attempt.payload);
@@ -282,6 +288,10 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       continue;
     }
     const solveCandidate = async (candFormula) => {
+      if (candFormula.expr && hasSymbolicNormalizer(candFormula.expr) &&
+          typeof Z3.getModelWithStatus === 'function') {
+        return await solveWithStringNormalizers(candFormula, timeoutMs, solveCandidate);
+      }
       if (candFormula.expr && hasSymbolicDecoder(candFormula.expr) &&
           typeof Z3.getModelWithStatus === 'function') {
         return await solveWithDecoderReduction(candFormula, timeoutMs, 0);
@@ -358,7 +368,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
           if (baseReduced) rf = SMT.mkAnd(baseReduced, rf);
           if (cand) rf = SMT.mkAnd(rf, cand);
           if (!rf || rf.incompatible) continue;
-          const r2 = await Z3.getModelWithStatus(rf, timeoutMs);
+          const r2 = await solveWithPreferredBrowserInv(rf);
           if (r2 && r2.status === 'sat' && r2.model) {
             witness = r2.model;
             status = 'sat';
@@ -526,6 +536,274 @@ function reduceReplaceAllNoOp(formula) {
     },
     guards,
   };
+}
+
+// Parse an SMT-LIB double-quoted string literal (`"..."` with `""` and `\u{...}`
+// escapes) into a raw JS string, or return null if not a string literal.
+function parseSmtStringLit(tok) {
+  if (typeof tok !== 'string' || tok.length < 2 || tok[0] !== '"' || tok[tok.length - 1] !== '"') {
+    return null;
+  }
+  let out = '';
+  for (let i = 1; i < tok.length - 1; i++) {
+    const ch = tok[i];
+    if (ch === '"' && i + 1 < tok.length - 1 && tok[i + 1] === '"') {
+      out += '"';
+      i++;
+      continue;
+    }
+    if (ch === '\\' && tok[i + 1] === 'u' && tok[i + 2] === '{') {
+      const end = tok.indexOf('}', i + 3);
+      if (end > i + 3 && end < tok.length - 1) {
+        const cp = parseInt(tok.slice(i + 3, end), 16);
+        if (Number.isFinite(cp) && cp >= 0 && cp <= 0x10FFFF) {
+          out += String.fromCodePoint(cp);
+          i = end;
+          continue;
+        }
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+// Sound mathematical check: if `expr` is a direct `(str.replace_all ...)` chain
+// (with no outer concatenation re-introducing the character) where an elimination
+// replaces single character `c` with a replacement string not containing `c`,
+// and no outer replacement in the chain introduces `c`, then the output string
+// can NEVER contain `c`, so any exploit payload containing `c` is provably UNSAT.
+function replaceAllEliminatesSubstr(expr, payload) {
+  if (typeof expr !== 'string' || typeof payload !== 'string' || !payload) return false;
+  const TAG = '(str.replace_all ';
+  const outerRepls = [];
+  let cur = expr.trim();
+  while (cur.startsWith(TAG)) {
+    const a1 = readSmtSexp(cur, TAG.length);
+    if (!a1) break;
+    const a2 = readSmtSexp(cur, a1.next);
+    if (!a2) break;
+    const a3 = readSmtSexp(cur, a2.next);
+    if (!a3) break;
+    let close = a3.next;
+    while (close < cur.length && cur[close] === ' ') close++;
+    if (close !== cur.length - 1 || cur[close] !== ')') break;
+    const needle = parseSmtStringLit(a2.expr);
+    const repl = parseSmtStringLit(a3.expr);
+    if (needle === null || repl === null) break;
+    if (needle.length === 1 &&
+        repl.indexOf(needle) === -1 &&
+        payload.indexOf(needle) !== -1 &&
+        outerRepls.every(r => r.indexOf(needle) === -1)) {
+      return true;
+    }
+    outerRepls.push(repl);
+    cur = a1.expr.trim();
+  }
+  return false;
+}
+
+const SYMBOLIC_NORMALIZER_TAGS = [
+  { tag: '(js.trim ', op: 'trim' },
+  { tag: '(js.trimStart ', op: 'trimStart' },
+  { tag: '(js.trimEnd ', op: 'trimEnd' },
+  { tag: '(js.toLowerCase ', op: 'toLowerCase' },
+  { tag: '(js.toUpperCase ', op: 'toUpperCase' },
+];
+
+function hasSymbolicNormalizer(expr) {
+  if (typeof expr !== 'string') return false;
+  for (let i = 0; i < SYMBOLIC_NORMALIZER_TAGS.length; i++) {
+    if (expr.indexOf(SYMBOLIC_NORMALIZER_TAGS[i].tag) !== -1) return true;
+  }
+  return false;
+}
+
+function applyJsNormalizer(op, str) {
+  const s = typeof str === 'string' ? str : '';
+  if (op === 'trim') return s.trim();
+  if (op === 'trimStart') return s.trimStart();
+  if (op === 'trimEnd') return s.trimEnd();
+  if (op === 'toLowerCase') return s.toLowerCase();
+  if (op === 'toUpperCase') return s.toUpperCase();
+  return s;
+}
+
+function findRightmostNormalizerTag(expr) {
+  let last = null;
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (ch === '"') {
+      i++;
+      while (i < expr.length) {
+        if (expr[i] === '"') {
+          if (i + 1 < expr.length && expr[i + 1] === '"') { i += 2; continue; }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '|') {
+      i++;
+      while (i < expr.length && expr[i] !== '|') i++;
+      if (i < expr.length) i++;
+      continue;
+    }
+    if (ch === '(') {
+      for (let t = 0; t < SYMBOLIC_NORMALIZER_TAGS.length; t++) {
+        if (expr.startsWith(SYMBOLIC_NORMALIZER_TAGS[t].tag, i)) {
+          last = { idx: i, tag: SYMBOLIC_NORMALIZER_TAGS[t].tag, op: SYMBOLIC_NORMALIZER_TAGS[t].op };
+          break;
+        }
+      }
+    }
+    i++;
+  }
+  return last;
+}
+
+function replaceInnermostNormalizers(expr) {
+  let cur = expr;
+  const keyToSym = new Map();
+  const entries = [];
+  while (true) {
+    const hit = findRightmostNormalizerTag(cur);
+    if (!hit) break;
+    const arg = readSmtSexp(cur, hit.idx + hit.tag.length);
+    if (!arg) break;
+    let close = arg.next;
+    while (close < cur.length && cur[close] === ' ') close++;
+    if (close >= cur.length || cur[close] !== ')') break;
+    const dedupKey = hit.op + '\0' + arg.expr;
+    let symName = keyToSym.get(dedupKey);
+    if (!symName) {
+      symName = '__norm_' + entries.length;
+      keyToSym.set(dedupKey, symName);
+      entries.push({ symName, op: hit.op, innerExpr: arg.expr });
+    }
+    cur = cur.slice(0, hit.idx) + '|' + symName + '|' + cur.slice(close + 1);
+  }
+  return { expr: cur, entries };
+}
+
+// Sound CEGAR solver for `(js.trim*)`, `(js.toLowerCase)`, and `(js.toUpperCase)`:
+//   1. Replace each normalizer call innermost-first with `|__norm_k|` constrained
+//      by `(= |__norm_k| INNER)`.
+//   2. Evaluate the real JS normalizer on Z3's witness for each `|__norm_k|`.
+//      If `actual === witness` for every entry, the model is immediately verified.
+//   3. Otherwise, plug each concrete `actual` into the formula with original
+//      source symbols pinned to Z3's witness and verify in Z3 (handles mixed-case
+//      inputs like `if (h.toUpperCase().startsWith("GO:")) el.innerHTML = h.slice(3)`).
+//   4. If verification fails, add a targeted CEGAR blocking clause forbidding the
+//      violating whitespace or letter case and retry (proving impossible guards
+//      like `s.toLowerCase() === "ADMIN"` UNSAT).
+async function solveWithStringNormalizers(formula, timeoutMs, solveInner) {
+  const rep = replaceInnermostNormalizers(formula.expr);
+  if (rep.entries.length === 0) {
+    return await Z3.getModelWithStatus(formula, timeoutMs);
+  }
+  const origSorts = formula.sorts || Object.create(null);
+  const baseSorts = Object.assign(Object.create(null), origSorts);
+  const eqGuards = [];
+  for (const e of rep.entries) {
+    baseSorts[e.symName] = 'String';
+    eqGuards.push('(= |' + e.symName + '| ' + e.innerExpr + ')');
+  }
+  const stripNorms = (model) => {
+    const clean = Object.create(null);
+    for (const k of Object.keys(model)) {
+      if (k.startsWith('__norm_')) continue;
+      clean[k] = model[k];
+    }
+    return clean;
+  };
+
+  const cegarGuards = [];
+  const seenCegar = new Set();
+  for (let round = 0; round < 4; round++) {
+    const allGuards = eqGuards.concat(cegarGuards);
+    const roundExpr = '(and ' + rep.expr + ' ' + allGuards.join(' ') + ')';
+    const res = await solveInner({ expr: roundExpr, sorts: baseSorts, isBool: true });
+    if (!res || res.status !== 'sat' || !res.model) {
+      return res;
+    }
+    const actualBySym = Object.create(null);
+    const mismatched = [];
+    for (const e of rep.entries) {
+      let rawVal = typeof res.model[e.symName] === 'string' ? res.model[e.symName] : '';
+      if (e.innerExpr.startsWith('|__norm_') && e.innerExpr.endsWith('|')) {
+        const refSym = e.innerExpr.slice(1, -1);
+        if (Object.prototype.hasOwnProperty.call(actualBySym, refSym)) {
+          rawVal = actualBySym[refSym];
+        }
+      }
+      const actual = applyJsNormalizer(e.op, rawVal);
+      actualBySym[e.symName] = actual;
+      if (actual !== res.model[e.symName]) {
+        mismatched.push({ entry: e, rawVal, actual });
+      }
+    }
+    if (mismatched.length === 0) {
+      return { status: 'sat', model: stripNorms(res.model) };
+    }
+
+    // Concrete verification: substitute exact JS-normalized outputs into `rep.expr`
+    // and pin all original source symbols to the candidate witness.
+    let verifyExpr = rep.expr;
+    for (const e of rep.entries) {
+      verifyExpr = verifyExpr.split('|' + e.symName + '|').join(SMT.mkConst(actualBySym[e.symName]).expr);
+    }
+    const pinEqs = [];
+    for (const s of Object.keys(origSorts)) {
+      if (!Object.prototype.hasOwnProperty.call(res.model, s)) continue;
+      const symTok = SMT.mkSym(s, origSorts[s]).expr;
+      pinEqs.push('(= ' + symTok + ' ' + SMT.mkConst(res.model[s]).expr + ')');
+    }
+    const fullVerifyExpr = pinEqs.length > 0
+      ? '(and ' + verifyExpr + ' ' + pinEqs.join(' ') + ')'
+      : verifyExpr;
+    const verifyRes = await solveInner({ expr: fullVerifyExpr, sorts: origSorts, isBool: true });
+    if (verifyRes && verifyRes.status === 'sat' && verifyRes.model) {
+      return { status: 'sat', model: stripNorms(res.model) };
+    }
+
+    let addedGuard = false;
+    for (const m of mismatched) {
+      const symTok = '|' + m.entry.symName + '|';
+      const op = m.entry.op;
+      const rv = m.rawVal;
+      let g = null;
+      if ((op === 'trim' || op === 'trimStart') && rv.length > 0 && rv.trimStart() !== rv) {
+        g = '(not (str.prefixof ' + SMT.mkConst(rv[0]).expr + ' ' + symTok + '))';
+      } else if ((op === 'trim' || op === 'trimEnd') && rv.length > 0 && rv.trimEnd() !== rv) {
+        g = '(not (str.suffixof ' + SMT.mkConst(rv[rv.length - 1]).expr + ' ' + symTok + '))';
+      } else if (op === 'toLowerCase') {
+        for (let ci = 0; ci < rv.length; ci++) {
+          if (rv[ci] !== rv[ci].toLowerCase()) {
+            g = '(not (str.contains ' + symTok + ' ' + SMT.mkConst(rv[ci]).expr + '))';
+            break;
+          }
+        }
+      } else if (op === 'toUpperCase') {
+        for (let ci = 0; ci < rv.length; ci++) {
+          if (rv[ci] !== rv[ci].toUpperCase()) {
+            g = '(not (str.contains ' + symTok + ' ' + SMT.mkConst(rv[ci]).expr + '))';
+            break;
+          }
+        }
+      }
+      if (g && !seenCegar.has(g)) {
+        seenCegar.add(g);
+        cegarGuards.push(g);
+        addedGuard = true;
+      }
+    }
+    if (!addedGuard) break;
+  }
+  return { status: 'unknown', model: null };
 }
 
 const POC_B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';

@@ -315,6 +315,15 @@ async function derive(input, options) {
       continue;
     }
 
+    if (text === 'importScripts' || text === 'Window.importScripts' ||
+        calleeName === 'importScripts' ||
+        (methodName === 'importScripts' && (!typeName || typeName === 'Window'))) {
+      for (const sArg of c.args || []) {
+        addOrigins(sArg, scriptSrc, sources['script-src'], c.site);
+      }
+      continue;
+    }
+
     if (text === 'Document.write' || text === 'Document.writeln' ||
         text === 'document.write' || text === 'document.writeln' ||
         methodName === 'insertAdjacentHTML' ||

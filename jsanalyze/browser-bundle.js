@@ -1119,8 +1119,8 @@ const DEFAULT_TYPE_DB = {
         // walker reads `innerType` when it sees a `.then(cb)`
         // or `await` on the result chain so `cb` / the awaited
         // value is typed correctly.
-        json:        { source: 'network', returnType: 'Promise', innerType: 'Object' },
-        text:        { source: 'network', returnType: 'Promise', innerType: 'String' },
+        json:        { source: 'network', delivery: 'network-response', returnType: 'Promise', innerType: 'Object', jsonDecoded: true },
+        text:        { source: 'network', delivery: 'network-response', returnType: 'Promise', innerType: 'String' },
         blob:        { source: 'network', returnType: 'Promise', innerType: 'Blob' },
         arrayBuffer: { source: 'network', returnType: 'Promise', innerType: 'ArrayBuffer' },
         formData:    { source: 'network', returnType: 'Promise', innerType: 'FormData' },
@@ -1202,15 +1202,13 @@ const DEFAULT_TYPE_DB = {
         slice:       { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'slice'       },
         substring:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'substring'   },
         substr:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'substr'      },
-        // to_lower / to_upper aren't universally supported across
-        // Z3 WASM builds; keep the helpers in smt.js but route
-        // the TypeDB through the unmodelled fallback so the
-        // direct-flow demo payload fires instead of a parse error.
-        toLowerCase: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:toLowerCase' },
-        toUpperCase: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:toUpperCase' },
-        trim:        { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:trim'      },
-        trimStart:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:trimStart' },
-        trimEnd:     { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:trimEnd'   },
+        toLowerCase: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsToLowerCase' },
+        toUpperCase: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsToUpperCase' },
+        trim:        { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrim'        },
+        trimStart:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimStart'   },
+        trimLeft:    { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimStart'   },
+        trimEnd:     { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimEnd'     },
+        trimRight:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimEnd'     },
         charAt:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'charAt'      },
         at:          { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'at'          },
         concat:      { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'concat'      },
@@ -18907,6 +18905,20 @@ function unwrapPromiseVariant(v) {
       cur = cur._promiseBox.value;
       continue;
     }
+    if (cur.kind === D.V.OPAQUE && cur.typeName === 'Promise' && cur.innerType) {
+      let unwrapped = D.opaque(
+        cur.assumptionIds || [], cur.innerType,
+        cur.provenance && cur.provenance[0], cur.labels
+      );
+      if (cur.formula) unwrapped = D.withFormula(unwrapped, cur.formula);
+      if (cur.sanitizedFor && cur.labels && cur.labels.size > 0) {
+        unwrapped = D.withSanitizedFor(unwrapped, cur.sanitizedFor);
+      }
+      if (cur.jsonDecoded) {
+        unwrapped = Object.freeze(Object.assign({}, unwrapped, { jsonDecoded: true }));
+      }
+      return unwrapped;
+    }
     break;
   }
   return cur;
@@ -19529,6 +19541,29 @@ function sourceLabelToReason(label) {
 // human-readable strings) and is left empty for now. The
 // machine-readable formulas live on `pathFormula` (current
 // block) and `valueFormula` (the value at the sink).
+// Extract a usable SMT formula from a Value, including DISJUNCT values created
+// by destructuring defaults (`const { x = "ok" } = ...`) or fallback operators
+// (`h || "default"`, `h ?? ""`), where one tainted branch carries an exact
+// formula and untainted defaults carry concrete fallback literals.
+function extractValueFormula(value) {
+  if (!value) return null;
+  if (value.formula) return value.formula;
+  if (value.kind === D.V.DISJUNCT && Array.isArray(value.variants)) {
+    let found = null;
+    for (const v of value.variants) {
+      if (!v || !v.labels || v.labels.size === 0) continue;
+      if (!v.formula) return null;
+      if (!found) {
+        found = v.formula;
+      } else if (found.expr !== v.formula.expr) {
+        return null;
+      }
+    }
+    return found;
+  }
+  return null;
+}
+
 function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
   if (!ctx.taintFlows) return;
   if (ctx.taintEnabled === false) return;
@@ -19555,6 +19590,7 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
   // `value.assumptionIds` (NOT `ctx._stateAssumptionIds`, which belong to
   // control-flow guards) so reading `location.hash` later in the file never
   // clobbers an earlier `location.search` flow whose formula was widened.
+  const valueFormula = extractValueFormula(value);
   const deliveriesByLabel = Object.create(null);
   function addLabelDelivery(lbl, deliv, queryParam) {
     if (!lbl || !deliv) return;
@@ -19564,8 +19600,8 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
       deliveriesByLabel[lbl].push({ delivery: deliv, queryParam: qp });
     }
   }
-  if (value.formula && value.formula.sorts && ctx._symbolTable) {
-    for (const symName in value.formula.sorts) {
+  if (valueFormula && valueFormula.sorts && ctx._symbolTable) {
+    for (const symName in valueFormula.sorts) {
       if (symName === '__conflict') continue;
       const meta = ctx._symbolTable[symName];
       if (meta && meta.label && meta.delivery) {
@@ -19586,8 +19622,8 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
   if (existingFlow) {
     const newPath = ctx.currentPath || null;
     existingFlow.pathFormula = D.joinPaths(existingFlow.pathFormula, newPath);
-    if (!existingFlow.valueFormula && value.formula) {
-      existingFlow.valueFormula = value.formula;
+    if (!existingFlow.valueFormula && valueFormula) {
+      existingFlow.valueFormula = valueFormula;
     }
     const idSet = new Set(existingFlow.assumptionIds || []);
     if (value.assumptionIds) for (const id of value.assumptionIds) idSet.add(id);
@@ -19685,7 +19721,7 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
     severity: sinkInfo.severity,
     pathConditions: [],            // legacy human-readable list — unused in B3
     pathFormula: ctx.currentPath || null,  // SMT formula for the block's reachability
-    valueFormula: (value.formula) || null,     // SMT formula for the value at the sink
+    valueFormula: valueFormula || null,    // SMT formula for the value at the sink
     assumptionIds: flowIds,
   };
   ctx._emittedFlowsByKey.set(sinkKey, flow);
@@ -21989,6 +22025,13 @@ async function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, ca
         firstParamType = inner;
         firstParamValue = D.opaque(tv.assumptionIds || [], inner, loc,
           tv.labels);
+        if (tv.formula) firstParamValue = D.withFormula(firstParamValue, tv.formula);
+        if (tv.sanitizedFor && tv.labels && tv.labels.size > 0) {
+          firstParamValue = D.withSanitizedFor(firstParamValue, tv.sanitizedFor);
+        }
+        if (tv.jsonDecoded) {
+          firstParamValue = Object.freeze(Object.assign({}, firstParamValue, { jsonDecoded: true }));
+        }
       } else if (!firstParamValue && tv.kind !== D.V.BOTTOM) {
         firstParamValue = tv;
         if (!firstParamType && tv.typeName) firstParamType = tv.typeName;
@@ -23471,6 +23514,13 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     } else if (tv.innerType) {
       const validType = db && dbType(db, tv.innerType) ? tv.innerType : null;
       resolvedParam = D.opaque(tv.assumptionIds || [], validType, loc, tv.labels);
+      if (tv.formula) resolvedParam = D.withFormula(resolvedParam, tv.formula);
+      if (tv.sanitizedFor && tv.labels && tv.labels.size > 0) {
+        resolvedParam = D.withSanitizedFor(resolvedParam, tv.sanitizedFor);
+      }
+      if (tv.jsonDecoded) {
+        resolvedParam = Object.freeze(Object.assign({}, resolvedParam, { jsonDecoded: true }));
+      }
     } else if (!curRej) {
       resolvedParam = D.opaque(tv.assumptionIds || [], null, loc, tv.labels);
       if (tv.formula) resolvedParam = D.withFormula(resolvedParam, tv.formula);
@@ -25668,6 +25718,204 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     }
   }
 
+  // --- 9b. String.prototype.replace / replaceAll: global literal regexes -> SMT str.replace_all + sound HTML escaper tracking ---
+  if ((m === 'replace' || m === 'replaceAll') &&
+      (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) {
+    const HTML_META_CHARS = ['<', '>', '"', "'"];
+    const patArg = unwrapPromiseValue(effectiveArgs[0]);
+    const replArg = unwrapPromiseValue(effectiveArgs[1]);
+    const parseRegexInfo = (v) => {
+      if (!v || v.kind !== D.V.CONCRETE || !v.value) return null;
+      if (v.value instanceof RegExp) return { pattern: v.value.source, flags: v.value.flags };
+      if (typeof v.value.pattern === 'string') {
+        return { pattern: v.value.pattern, flags: typeof v.value.flags === 'string' ? v.value.flags : '' };
+      }
+      if (v.value.value instanceof RegExp) return { pattern: v.value.value.source, flags: v.value.value.flags };
+      return null;
+    };
+    const extractExactRegexLiteral = (pattern) => {
+      if (typeof pattern !== 'string' || pattern.length === 0) return null;
+      let out = '';
+      for (let i = 0; i < pattern.length; i++) {
+        const ch = pattern[i];
+        if (ch === '\\') {
+          if (i + 1 >= pattern.length) return null;
+          const nx = pattern[++i];
+          if ('dDwWsSbBpPk0123456789c'.indexOf(nx) !== -1) return null;
+          if (nx === 'n') { out += '\n'; continue; }
+          if (nx === 'r') { out += '\r'; continue; }
+          if (nx === 't') { out += '\t'; continue; }
+          if (nx === 'x') {
+            if (i + 2 >= pattern.length) return null;
+            const h1 = hexNibble(pattern.charCodeAt(i + 1));
+            const h2 = hexNibble(pattern.charCodeAt(i + 2));
+            if (h1 < 0 || h2 < 0) return null;
+            out += String.fromCharCode((h1 << 4) | h2);
+            i += 2;
+            continue;
+          }
+          if (nx === 'u') {
+            if (i + 4 >= pattern.length) return null;
+            let code = 0;
+            for (let k = 1; k <= 4; k++) {
+              const nib = hexNibble(pattern.charCodeAt(i + k));
+              if (nib < 0) return null;
+              code = (code << 4) | nib;
+            }
+            out += String.fromCharCode(code);
+            i += 4;
+            continue;
+          }
+          out += nx;
+          continue;
+        }
+        if ('^$*+?.()|[]{}'.indexOf(ch) !== -1) return null;
+        out += ch;
+      }
+      return out;
+    };
+    const extractSimpleCharClass = (pattern) => {
+      if (typeof pattern !== 'string' || pattern.length < 3 ||
+          pattern[0] !== '[' || pattern[pattern.length - 1] !== ']' ||
+          pattern[1] === '^') return null;
+      const chars = new Set();
+      for (let i = 1; i < pattern.length - 1; i++) {
+        const ch = pattern[i];
+        if (ch === '\\') {
+          if (i + 1 >= pattern.length - 1) return null;
+          const nx = pattern[++i];
+          if ('dDwWsSbBpPk0123456789cu'.indexOf(nx) !== -1) return null;
+          chars.add(nx);
+          continue;
+        }
+        if (ch === '[' || ch === ']') return null;
+        if (ch === '-' && i > 1 && i < pattern.length - 2) return null;
+        chars.add(ch);
+      }
+      return chars.size > 0 ? chars : null;
+    };
+    const isSafeHtmlReplStr = (s) =>
+      typeof s === 'string' &&
+      s.indexOf('<') === -1 && s.indexOf('>') === -1 &&
+      s.indexOf('"') === -1 && s.indexOf("'") === -1;
+
+    const reInfo = parseRegexInfo(patArg);
+    const isGlobalReplace = (m === 'replaceAll' && patArg && patArg.kind === D.V.CONCRETE && typeof patArg.value === 'string') ||
+      (reInfo && reInfo.flags.indexOf('g') !== -1);
+    const isCaseSensitiveOrAsciiPunct = !reInfo || reInfo.flags.indexOf('i') === -1;
+
+    if (isGlobalReplace && replArg && replArg.kind !== D.V.BOTTOM) {
+      const literalNeedle = (m === 'replaceAll' && patArg.kind === D.V.CONCRETE && typeof patArg.value === 'string')
+        ? patArg.value
+        : (reInfo ? extractExactRegexLiteral(reInfo.pattern) : null);
+      const classChars = (reInfo && literalNeedle === null)
+        ? extractSimpleCharClass(reInfo.pattern)
+        : null;
+      const replIsConcreteSafeStr = replArg.kind === D.V.CONCRETE &&
+        typeof replArg.value === 'string' &&
+        replArg.value.indexOf('$') === -1 &&
+        (!replArg.labels || replArg.labels.size === 0);
+
+      // Branch A: global single literal (`s.replace(/</g, "&lt;")` or `s.replaceAll("<", "&lt;")`).
+      if (literalNeedle !== null && literalNeedle.length > 0 &&
+          (isCaseSensitiveOrAsciiPunct || literalNeedle.toLowerCase() === literalNeedle.toUpperCase()) &&
+          replIsConcreteSafeStr) {
+        const replStr = replArg.value;
+        const labels = tv.labels || D.EMPTY_LABELS;
+        const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+        let outVal = null;
+        if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string') {
+          outVal = D.concrete(tv.value.split(literalNeedle).join(replStr), 'string', loc, labels);
+          if (chainIds.length > 0) outVal = D.withAssumptionIds(outVal, chainIds);
+        } else {
+          outVal = D.opaque(chainIds, 'String', loc, labels);
+          const recvF = formulaForValue(ctx, tv, loc);
+          if (recvF && recvF.expr && recvF.stringResult) {
+            const repF = SMT.mkReplaceAll(recvF, SMT.mkConst(literalNeedle), SMT.mkConst(replStr));
+            if (repF && !repF.incompatible) outVal = D.withFormula(outVal, repF);
+          }
+        }
+        const escaped = new Set(tv.htmlEscaped || []);
+        for (const mc of HTML_META_CHARS) {
+          if (replStr.indexOf(mc) !== -1) escaped.delete(mc);
+        }
+        if (literalNeedle.length === 1 && HTML_META_CHARS.indexOf(literalNeedle) !== -1 &&
+            replStr.indexOf(literalNeedle) === -1) {
+          escaped.add(literalNeedle);
+        }
+        if (tv.sanitizedFor && labels.size > 0) {
+          outVal = D.withSanitizedFor(outVal, tv.sanitizedFor);
+        }
+        if (escaped.size > 0) {
+          const allFour = HTML_META_CHARS.every(mc => escaped.has(mc));
+          if (allFour && labels.size > 0) {
+            const mergedSan = new Set(outVal.sanitizedFor || []);
+            mergedSan.add('html');
+            outVal = D.withSanitizedFor(outVal, mergedSan);
+          }
+          outVal = Object.freeze(Object.assign({}, outVal, { htmlEscaped: Object.freeze(escaped) }));
+        }
+        return { state, value: outVal };
+      }
+
+      // Branch B: global character-class HTML escaper (`s.replace(/[<>&"']/g, c => map[c])` or safe string).
+      if (classChars && HTML_META_CHARS.some(mc => classChars.has(mc))) {
+        const coveredNow = [];
+        let replTaint = D.EMPTY_LABELS;
+        let allSafe = false;
+        if (replIsConcreteSafeStr && isSafeHtmlReplStr(replArg.value)) {
+          allSafe = true;
+          for (const mc of HTML_META_CHARS) {
+            if (classChars.has(mc)) coveredNow.push(mc);
+          }
+        } else if (replArg.kind === D.V.CLOSURE) {
+          allSafe = true;
+          let curState = state;
+          for (const mc of HTML_META_CHARS) {
+            if (!classChars.has(mc)) continue;
+            const r = await invokeCalleeValue(
+              ctx, curState, instr, replArg, D.concrete(undefined, undefined, loc),
+              [D.concrete(mc, 'string', loc)], loc
+            );
+            curState = r.state;
+            const rv = r.value;
+            if (!rv || rv.kind === D.V.BOTTOM) { allSafe = false; break; }
+            if (rv.labels && rv.labels.size > 0) {
+              replTaint = mergeLabelSets(replTaint, rv.labels);
+              allSafe = false;
+              break;
+            }
+            const variants = D.disjunctVariants(rv);
+            const charSafe = variants.length > 0 && variants.every(v =>
+              v && v.kind === D.V.CONCRETE && typeof v.value === 'string' && isSafeHtmlReplStr(v.value)
+            );
+            if (!charSafe) { allSafe = false; break; }
+            coveredNow.push(mc);
+          }
+          state = curState;
+        }
+        if (allSafe && coveredNow.length > 0) {
+          const labels = mergeLabelSets(tv.labels || D.EMPTY_LABELS, replTaint);
+          const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+          let outVal = D.opaque(chainIds, 'String', loc, labels);
+          const escaped = new Set(tv.htmlEscaped || []);
+          for (const mc of coveredNow) escaped.add(mc);
+          if (tv.sanitizedFor && labels.size > 0) {
+            outVal = D.withSanitizedFor(outVal, tv.sanitizedFor);
+          }
+          const allFour = HTML_META_CHARS.every(mc => escaped.has(mc));
+          if (allFour && labels.size > 0 && replTaint.size === 0) {
+            const mergedSan = new Set(outVal.sanitizedFor || []);
+            mergedSan.add('html');
+            outVal = D.withSanitizedFor(outVal, mergedSan);
+          }
+          outVal = Object.freeze(Object.assign({}, outVal, { htmlEscaped: Object.freeze(escaped) }));
+          return { state, value: outVal };
+        }
+      }
+    }
+  }
+
   // --- 10. Cookie-name extraction from `document.cookie.match(/name=(...)/)` & `/name=(...)/.exec(document.cookie)` ---
   const regexPatternOf = (v) => {
     if (!v || v.kind !== D.V.CONCRETE || !v.value) return null;
@@ -26422,6 +26670,23 @@ function applySmtCallOp(op, recv, args) {
       return SMT.mkToLower(recv);
     case 'toUpperCase':
       return SMT.mkToUpper(recv);
+    case 'jsToLowerCase':
+    case 'jsToUpperCase':
+    case 'jsTrim':
+    case 'jsTrimStart':
+    case 'jsTrimEnd': {
+      if (!recv || !recv.expr || !recv.stringResult) return null;
+      const fnName = op === 'jsToLowerCase' ? 'js.toLowerCase'
+        : (op === 'jsToUpperCase' ? 'js.toUpperCase'
+          : (op === 'jsTrim' ? 'js.trim'
+            : (op === 'jsTrimStart' ? 'js.trimStart' : 'js.trimEnd')));
+      return {
+        expr: '(' + fnName + ' ' + recv.expr + ')',
+        sorts: recv.sorts || Object.create(null),
+        isBool: false,
+        stringResult: true,
+      };
+    }
     case 'charAt':
       return SMT.mkAt(recv, args[0] || SMT.mkConst(0));
     case 'at': {
@@ -26969,6 +27234,9 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
         argStrings && argStrings[0]) {
       symMeta.storageKey = argStrings[0];
     }
+    if (desc.jsonDecoded) {
+      symMeta.jsonEncoded = true;
+    }
     sourceSym = allocSourceSym(
       ctx, desc.source, loc, disc,
       readTypeToSort(returnType), scope, symMeta
@@ -26990,8 +27258,11 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
   // can type the callback's parameter. Without it the promise
   // is just an opaque tagged `Promise` and its payload type is
   // lost at the first call boundary.
-  if (desc.innerType) {
-    result = Object.freeze(Object.assign({}, result, { innerType: desc.innerType }));
+  if (desc.innerType || desc.jsonDecoded) {
+    const extra = {};
+    if (desc.innerType) extra.innerType = desc.innerType;
+    if (desc.jsonDecoded) extra.jsonDecoded = true;
+    result = Object.freeze(Object.assign({}, result, extra));
   }
 
   // DOM identity: a query whose arguments pin down which element
@@ -27164,7 +27435,8 @@ function applyCallWrites(ctx, state, thisValue, argValues, desc, loc) {
 // fresh sym reallocated so symbolic propagation keeps working.
 function formulaForValue(ctx, value, loc) {
   if (!value) return null;
-  if (value.formula) return value.formula;
+  const directF = extractValueFormula(value);
+  if (directF) return directF;
   const concrete = formulaOf(value);
   if (concrete) return concrete;
   if (value.kind === D.V.OPAQUE && value.labels && value.labels.size > 0) {
@@ -30415,13 +30687,34 @@ function _recordDecls(formula) {
   }
 }
 
+const JS_UNARY_STR_OPS = [
+  'js.atob',
+  'js.decodeURIComponent',
+  'js.decodeURI',
+  'js.trim',
+  'js.trimStart',
+  'js.trimEnd',
+  'js.toLowerCase',
+  'js.toUpperCase',
+];
+const JS_UNARY_STR_PREAMBLE = JS_UNARY_STR_OPS
+  .map(op => '(declare-fun ' + op + ' (String) String)\n')
+  .join('');
+const JS_CUSTOM_OP_RE = /\(js\.(?:atob|decodeURIComponent|decodeURI|trim|trimStart|trimEnd|toLowerCase|toUpperCase) /;
+
+function _createSharedSolver(z3) {
+  const s = new z3.Solver();
+  s.fromString(JS_UNARY_STR_PREAMBLE);
+  return s;
+}
+
 // Install missing declarations and per-check timeout on
 // `_sharedSolver`. Must be called inside `_withSolverLock`.
 function _prepareSharedSolver(z3, formula, timeoutMs) {
-  if (!_sharedSolver) _sharedSolver = new z3.Solver();
+  if (!_sharedSolver) _sharedSolver = _createSharedSolver(z3);
   let pending = computePendingDecls(formula);
   if (pending === null) {
-    _sharedSolver = new z3.Solver();
+    _sharedSolver = _createSharedSolver(z3);
     _declaredSorts.clear();
     pending = computePendingDecls(formula);
   }
@@ -30529,6 +30822,11 @@ async function getModelWithStatus(formula, timeoutMs) {
     : SMT._internals.toBool(formula);
   if (asserted === 'true') return { status: 'sat', model: Object.create(null) };
   if (asserted === 'false') return { status: 'unsat', model: null };
+  // Never return an uninterpreted-function witness for custom JS ops —
+  // callers (taint-report.js) must reduce them with exact JS semantics first.
+  if (JS_CUSTOM_OP_RE.test(asserted)) {
+    return { status: 'unknown', model: null };
+  }
 
   const assertText = '(assert ' + asserted + ')\n';
   const z3 = await _initZ3();
@@ -31002,6 +31300,15 @@ async function derive(input, options) {
 
     if (isDynamicImportCall(callee)) {
       addOrigins(c.args[0], scriptSrc, sources['script-src'], c.site);
+      continue;
+    }
+
+    if (text === 'importScripts' || text === 'Window.importScripts' ||
+        calleeName === 'importScripts' ||
+        (methodName === 'importScripts' && (!typeName || typeName === 'Window'))) {
+      for (const sArg of c.args || []) {
+        addOrigins(sArg, scriptSrc, sources['script-src'], c.site);
+      }
       continue;
     }
 
@@ -34113,6 +34420,12 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       hadUnknownOrIncompatible = true;
       continue;
     }
+    if (val && val.expr &&
+        (attempt.trigger === 'contains' || attempt.trigger === 'equals' || attempt.trigger === 'prefixof') &&
+        replaceAllEliminatesSubstr(val.expr, attempt.payload)) {
+      notes.push(attempt.name + ': UNSAT (eliminated by replace_all)');
+      continue;
+    }
     let formula = basePath;
     if (val) {
       const c = trig(val, attempt.payload);
@@ -34141,6 +34454,10 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       continue;
     }
     const solveCandidate = async (candFormula) => {
+      if (candFormula.expr && hasSymbolicNormalizer(candFormula.expr) &&
+          typeof Z3.getModelWithStatus === 'function') {
+        return await solveWithStringNormalizers(candFormula, timeoutMs, solveCandidate);
+      }
       if (candFormula.expr && hasSymbolicDecoder(candFormula.expr) &&
           typeof Z3.getModelWithStatus === 'function') {
         return await solveWithDecoderReduction(candFormula, timeoutMs, 0);
@@ -34217,7 +34534,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
           if (baseReduced) rf = SMT.mkAnd(baseReduced, rf);
           if (cand) rf = SMT.mkAnd(rf, cand);
           if (!rf || rf.incompatible) continue;
-          const r2 = await Z3.getModelWithStatus(rf, timeoutMs);
+          const r2 = await solveWithPreferredBrowserInv(rf);
           if (r2 && r2.status === 'sat' && r2.model) {
             witness = r2.model;
             status = 'sat';
@@ -34385,6 +34702,274 @@ function reduceReplaceAllNoOp(formula) {
     },
     guards,
   };
+}
+
+// Parse an SMT-LIB double-quoted string literal (`"..."` with `""` and `\u{...}`
+// escapes) into a raw JS string, or return null if not a string literal.
+function parseSmtStringLit(tok) {
+  if (typeof tok !== 'string' || tok.length < 2 || tok[0] !== '"' || tok[tok.length - 1] !== '"') {
+    return null;
+  }
+  let out = '';
+  for (let i = 1; i < tok.length - 1; i++) {
+    const ch = tok[i];
+    if (ch === '"' && i + 1 < tok.length - 1 && tok[i + 1] === '"') {
+      out += '"';
+      i++;
+      continue;
+    }
+    if (ch === '\\' && tok[i + 1] === 'u' && tok[i + 2] === '{') {
+      const end = tok.indexOf('}', i + 3);
+      if (end > i + 3 && end < tok.length - 1) {
+        const cp = parseInt(tok.slice(i + 3, end), 16);
+        if (Number.isFinite(cp) && cp >= 0 && cp <= 0x10FFFF) {
+          out += String.fromCodePoint(cp);
+          i = end;
+          continue;
+        }
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+// Sound mathematical check: if `expr` is a direct `(str.replace_all ...)` chain
+// (with no outer concatenation re-introducing the character) where an elimination
+// replaces single character `c` with a replacement string not containing `c`,
+// and no outer replacement in the chain introduces `c`, then the output string
+// can NEVER contain `c`, so any exploit payload containing `c` is provably UNSAT.
+function replaceAllEliminatesSubstr(expr, payload) {
+  if (typeof expr !== 'string' || typeof payload !== 'string' || !payload) return false;
+  const TAG = '(str.replace_all ';
+  const outerRepls = [];
+  let cur = expr.trim();
+  while (cur.startsWith(TAG)) {
+    const a1 = readSmtSexp(cur, TAG.length);
+    if (!a1) break;
+    const a2 = readSmtSexp(cur, a1.next);
+    if (!a2) break;
+    const a3 = readSmtSexp(cur, a2.next);
+    if (!a3) break;
+    let close = a3.next;
+    while (close < cur.length && cur[close] === ' ') close++;
+    if (close !== cur.length - 1 || cur[close] !== ')') break;
+    const needle = parseSmtStringLit(a2.expr);
+    const repl = parseSmtStringLit(a3.expr);
+    if (needle === null || repl === null) break;
+    if (needle.length === 1 &&
+        repl.indexOf(needle) === -1 &&
+        payload.indexOf(needle) !== -1 &&
+        outerRepls.every(r => r.indexOf(needle) === -1)) {
+      return true;
+    }
+    outerRepls.push(repl);
+    cur = a1.expr.trim();
+  }
+  return false;
+}
+
+const SYMBOLIC_NORMALIZER_TAGS = [
+  { tag: '(js.trim ', op: 'trim' },
+  { tag: '(js.trimStart ', op: 'trimStart' },
+  { tag: '(js.trimEnd ', op: 'trimEnd' },
+  { tag: '(js.toLowerCase ', op: 'toLowerCase' },
+  { tag: '(js.toUpperCase ', op: 'toUpperCase' },
+];
+
+function hasSymbolicNormalizer(expr) {
+  if (typeof expr !== 'string') return false;
+  for (let i = 0; i < SYMBOLIC_NORMALIZER_TAGS.length; i++) {
+    if (expr.indexOf(SYMBOLIC_NORMALIZER_TAGS[i].tag) !== -1) return true;
+  }
+  return false;
+}
+
+function applyJsNormalizer(op, str) {
+  const s = typeof str === 'string' ? str : '';
+  if (op === 'trim') return s.trim();
+  if (op === 'trimStart') return s.trimStart();
+  if (op === 'trimEnd') return s.trimEnd();
+  if (op === 'toLowerCase') return s.toLowerCase();
+  if (op === 'toUpperCase') return s.toUpperCase();
+  return s;
+}
+
+function findRightmostNormalizerTag(expr) {
+  let last = null;
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (ch === '"') {
+      i++;
+      while (i < expr.length) {
+        if (expr[i] === '"') {
+          if (i + 1 < expr.length && expr[i + 1] === '"') { i += 2; continue; }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '|') {
+      i++;
+      while (i < expr.length && expr[i] !== '|') i++;
+      if (i < expr.length) i++;
+      continue;
+    }
+    if (ch === '(') {
+      for (let t = 0; t < SYMBOLIC_NORMALIZER_TAGS.length; t++) {
+        if (expr.startsWith(SYMBOLIC_NORMALIZER_TAGS[t].tag, i)) {
+          last = { idx: i, tag: SYMBOLIC_NORMALIZER_TAGS[t].tag, op: SYMBOLIC_NORMALIZER_TAGS[t].op };
+          break;
+        }
+      }
+    }
+    i++;
+  }
+  return last;
+}
+
+function replaceInnermostNormalizers(expr) {
+  let cur = expr;
+  const keyToSym = new Map();
+  const entries = [];
+  while (true) {
+    const hit = findRightmostNormalizerTag(cur);
+    if (!hit) break;
+    const arg = readSmtSexp(cur, hit.idx + hit.tag.length);
+    if (!arg) break;
+    let close = arg.next;
+    while (close < cur.length && cur[close] === ' ') close++;
+    if (close >= cur.length || cur[close] !== ')') break;
+    const dedupKey = hit.op + '\0' + arg.expr;
+    let symName = keyToSym.get(dedupKey);
+    if (!symName) {
+      symName = '__norm_' + entries.length;
+      keyToSym.set(dedupKey, symName);
+      entries.push({ symName, op: hit.op, innerExpr: arg.expr });
+    }
+    cur = cur.slice(0, hit.idx) + '|' + symName + '|' + cur.slice(close + 1);
+  }
+  return { expr: cur, entries };
+}
+
+// Sound CEGAR solver for `(js.trim*)`, `(js.toLowerCase)`, and `(js.toUpperCase)`:
+//   1. Replace each normalizer call innermost-first with `|__norm_k|` constrained
+//      by `(= |__norm_k| INNER)`.
+//   2. Evaluate the real JS normalizer on Z3's witness for each `|__norm_k|`.
+//      If `actual === witness` for every entry, the model is immediately verified.
+//   3. Otherwise, plug each concrete `actual` into the formula with original
+//      source symbols pinned to Z3's witness and verify in Z3 (handles mixed-case
+//      inputs like `if (h.toUpperCase().startsWith("GO:")) el.innerHTML = h.slice(3)`).
+//   4. If verification fails, add a targeted CEGAR blocking clause forbidding the
+//      violating whitespace or letter case and retry (proving impossible guards
+//      like `s.toLowerCase() === "ADMIN"` UNSAT).
+async function solveWithStringNormalizers(formula, timeoutMs, solveInner) {
+  const rep = replaceInnermostNormalizers(formula.expr);
+  if (rep.entries.length === 0) {
+    return await Z3.getModelWithStatus(formula, timeoutMs);
+  }
+  const origSorts = formula.sorts || Object.create(null);
+  const baseSorts = Object.assign(Object.create(null), origSorts);
+  const eqGuards = [];
+  for (const e of rep.entries) {
+    baseSorts[e.symName] = 'String';
+    eqGuards.push('(= |' + e.symName + '| ' + e.innerExpr + ')');
+  }
+  const stripNorms = (model) => {
+    const clean = Object.create(null);
+    for (const k of Object.keys(model)) {
+      if (k.startsWith('__norm_')) continue;
+      clean[k] = model[k];
+    }
+    return clean;
+  };
+
+  const cegarGuards = [];
+  const seenCegar = new Set();
+  for (let round = 0; round < 4; round++) {
+    const allGuards = eqGuards.concat(cegarGuards);
+    const roundExpr = '(and ' + rep.expr + ' ' + allGuards.join(' ') + ')';
+    const res = await solveInner({ expr: roundExpr, sorts: baseSorts, isBool: true });
+    if (!res || res.status !== 'sat' || !res.model) {
+      return res;
+    }
+    const actualBySym = Object.create(null);
+    const mismatched = [];
+    for (const e of rep.entries) {
+      let rawVal = typeof res.model[e.symName] === 'string' ? res.model[e.symName] : '';
+      if (e.innerExpr.startsWith('|__norm_') && e.innerExpr.endsWith('|')) {
+        const refSym = e.innerExpr.slice(1, -1);
+        if (Object.prototype.hasOwnProperty.call(actualBySym, refSym)) {
+          rawVal = actualBySym[refSym];
+        }
+      }
+      const actual = applyJsNormalizer(e.op, rawVal);
+      actualBySym[e.symName] = actual;
+      if (actual !== res.model[e.symName]) {
+        mismatched.push({ entry: e, rawVal, actual });
+      }
+    }
+    if (mismatched.length === 0) {
+      return { status: 'sat', model: stripNorms(res.model) };
+    }
+
+    // Concrete verification: substitute exact JS-normalized outputs into `rep.expr`
+    // and pin all original source symbols to the candidate witness.
+    let verifyExpr = rep.expr;
+    for (const e of rep.entries) {
+      verifyExpr = verifyExpr.split('|' + e.symName + '|').join(SMT.mkConst(actualBySym[e.symName]).expr);
+    }
+    const pinEqs = [];
+    for (const s of Object.keys(origSorts)) {
+      if (!Object.prototype.hasOwnProperty.call(res.model, s)) continue;
+      const symTok = SMT.mkSym(s, origSorts[s]).expr;
+      pinEqs.push('(= ' + symTok + ' ' + SMT.mkConst(res.model[s]).expr + ')');
+    }
+    const fullVerifyExpr = pinEqs.length > 0
+      ? '(and ' + verifyExpr + ' ' + pinEqs.join(' ') + ')'
+      : verifyExpr;
+    const verifyRes = await solveInner({ expr: fullVerifyExpr, sorts: origSorts, isBool: true });
+    if (verifyRes && verifyRes.status === 'sat' && verifyRes.model) {
+      return { status: 'sat', model: stripNorms(res.model) };
+    }
+
+    let addedGuard = false;
+    for (const m of mismatched) {
+      const symTok = '|' + m.entry.symName + '|';
+      const op = m.entry.op;
+      const rv = m.rawVal;
+      let g = null;
+      if ((op === 'trim' || op === 'trimStart') && rv.length > 0 && rv.trimStart() !== rv) {
+        g = '(not (str.prefixof ' + SMT.mkConst(rv[0]).expr + ' ' + symTok + '))';
+      } else if ((op === 'trim' || op === 'trimEnd') && rv.length > 0 && rv.trimEnd() !== rv) {
+        g = '(not (str.suffixof ' + SMT.mkConst(rv[rv.length - 1]).expr + ' ' + symTok + '))';
+      } else if (op === 'toLowerCase') {
+        for (let ci = 0; ci < rv.length; ci++) {
+          if (rv[ci] !== rv[ci].toLowerCase()) {
+            g = '(not (str.contains ' + symTok + ' ' + SMT.mkConst(rv[ci]).expr + '))';
+            break;
+          }
+        }
+      } else if (op === 'toUpperCase') {
+        for (let ci = 0; ci < rv.length; ci++) {
+          if (rv[ci] !== rv[ci].toUpperCase()) {
+            g = '(not (str.contains ' + symTok + ' ' + SMT.mkConst(rv[ci]).expr + '))';
+            break;
+          }
+        }
+      }
+      if (g && !seenCegar.has(g)) {
+        seenCegar.add(g);
+        cegarGuards.push(g);
+        addedGuard = true;
+      }
+    }
+    if (!addedGuard) break;
+  }
+  return { status: 'unknown', model: null };
 }
 
 const POC_B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';

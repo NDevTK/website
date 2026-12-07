@@ -647,8 +647,8 @@ const DEFAULT_TYPE_DB = {
         // walker reads `innerType` when it sees a `.then(cb)`
         // or `await` on the result chain so `cb` / the awaited
         // value is typed correctly.
-        json:        { source: 'network', returnType: 'Promise', innerType: 'Object' },
-        text:        { source: 'network', returnType: 'Promise', innerType: 'String' },
+        json:        { source: 'network', delivery: 'network-response', returnType: 'Promise', innerType: 'Object', jsonDecoded: true },
+        text:        { source: 'network', delivery: 'network-response', returnType: 'Promise', innerType: 'String' },
         blob:        { source: 'network', returnType: 'Promise', innerType: 'Blob' },
         arrayBuffer: { source: 'network', returnType: 'Promise', innerType: 'ArrayBuffer' },
         formData:    { source: 'network', returnType: 'Promise', innerType: 'FormData' },
@@ -730,15 +730,13 @@ const DEFAULT_TYPE_DB = {
         slice:       { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'slice'       },
         substring:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'substring'   },
         substr:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'substr'      },
-        // to_lower / to_upper aren't universally supported across
-        // Z3 WASM builds; keep the helpers in smt.js but route
-        // the TypeDB through the unmodelled fallback so the
-        // direct-flow demo payload fires instead of a parse error.
-        toLowerCase: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:toLowerCase' },
-        toUpperCase: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:toUpperCase' },
-        trim:        { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:trim'      },
-        trimStart:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:trimStart' },
-        trimEnd:     { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:trimEnd'   },
+        toLowerCase: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsToLowerCase' },
+        toUpperCase: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsToUpperCase' },
+        trim:        { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrim'        },
+        trimStart:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimStart'   },
+        trimLeft:    { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimStart'   },
+        trimEnd:     { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimEnd'     },
+        trimRight:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimEnd'     },
         charAt:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'charAt'      },
         at:          { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'at'          },
         concat:      { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'concat'      },
