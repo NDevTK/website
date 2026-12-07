@@ -555,6 +555,74 @@ const tests = [
         'worker-src omits data: URI scheme');
       assert(htmlSrc.includes('loader.min.js" crossorigin="anonymous" referrerpolicy="no-referrer"'),
         'Monaco loader script sets crossorigin and referrerpolicy');
+      assert(htmlSrc.includes('id="analysisStatus"') && htmlSrc.includes('id="toggleConvertedView"') &&
+             htmlSrc.includes('id="resetDemo"') && htmlSrc.includes('id="fileInput"'),
+        'upgraded analyzer UI controls present in index.html');
+      assert(monacoSrc.includes('Copy CSP Header') && monacoSrc.includes('activeSeverityFilter') &&
+             monacoSrc.includes('loadFileList') && monacoSrc.includes('fetch-meta'),
+        'upgraded CSP copy, severity filters, drag/drop loader, and network details present in monaco-init.js');
+    },
+  },
+
+  {
+    name: 'M7: query.valueSetOf, nested-function reachability, query.pathTo, and cspDerive.format',
+    async fn() {
+      const { query } = require('../src/index.js');
+      const cspDerive = require('../consumers/csp-derive.js');
+
+      const code = [
+        'var greeting = "hello";',
+        'function helper(x) {',
+        '  var localTag = "ok";',
+        '  if (false) {',
+        '    document.body.innerHTML = "dead";',
+        '  }',
+        '  document.body.innerHTML = x;',
+        '  return localTag;',
+        '}',
+        'helper(location.hash);',
+      ].join('\n');
+
+      const trace = await analyze(code);
+
+      // 1. query.valueSetOf returns top-level AND named-function bindings.
+      const gVal = query.valueSetOf(trace, 'greeting');
+      assertEqual(query.asConcrete(gVal), 'hello', 'top-level valueSetOf(greeting) should be "hello"');
+      const localVal = query.valueSetOf(trace, 'helper.localTag');
+      assertEqual(query.asConcrete(localVal), 'ok', 'nested valueSetOf(helper.localTag) should be "ok"');
+
+      // 2. query.reachability covers nested function blocks (live vs dead).
+      let sawLiveInHelper = false;
+      let sawDeadInHelper = false;
+      for (const [loc, verdict] of trace.reachability) {
+        if (loc.line === 5 && verdict === 'unreachable') sawDeadInHelper = true;
+        if (loc.line === 7 && verdict === 'reachable') sawLiveInHelper = true;
+      }
+      assert(sawDeadInHelper, 'dead branch inside nested helper must be marked unreachable');
+      assert(sawLiveInHelper, 'live sink inside nested helper must be marked reachable');
+
+      // 3. query.pathTo reconstructs ordered source -> assumptions -> sink steps.
+      assert(trace.taintFlows.length >= 1, 'expected taint flow');
+      const flow = trace.taintFlows[0];
+      const pByObj = query.pathTo(trace, flow);
+      const pById = query.pathTo(trace, flow.id);
+      assert(pByObj && pById && pByObj.flowId === flow.id && pById.flowId === flow.id,
+        'pathTo works by flow object and by flow id');
+      assert(pByObj.steps.length >= 3, 'pathTo should include source, assumption, and sink steps');
+      assertEqual(pByObj.steps[0].kind, 'source', 'pathTo starts with source step');
+      assertEqual(pByObj.steps[pByObj.steps.length - 1].kind, 'sink', 'pathTo ends with sink step');
+
+      // 4. cspDerive.format produces a valid, deterministic Content-Security-Policy header.
+      const policy = await cspDerive.derive({
+        'index.html': '<iframe src="https://ndevtk.github.io/app/"></iframe><script>fetch("https://api.example.com/v1");</script>',
+      });
+      const header = cspDerive.format(policy);
+      assert(header.includes("default-src 'self'"), 'formatted CSP includes default-src');
+      assert(header.includes('connect-src') && header.includes('https://api.example.com'),
+        'formatted CSP includes connect-src origin');
+      assert(header.includes('frame-src') && header.includes('https://ndevtk.github.io'),
+        'formatted CSP includes frame-src origin');
+      assert(!header.includes('report-unsafe'), 'formatted CSP omits internal report-* keys');
     },
   },
 ];

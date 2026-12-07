@@ -492,14 +492,41 @@ async function analyze(input, options) {
       }
     }
 
-    // Reachability: for every block with source locations, record
-    // whether the worklist reached it.
-    for (const [blockId, block] of module.top.cfg.blocks) {
-      const reached = result.blockStates.has(blockId);
-      for (const instr of block.instructions) {
-        const loc = module.sourceMap.get(instr._id);
-        if (loc) {
-          trace.reachability.set(loc, reached ? 'reachable' : 'unreachable');
+    // Named variable value sets (`trace.mayBe` / `query.valueSetOf`).
+    if (ctx._fnMayBe) {
+      for (const name in ctx._fnMayBe) {
+        const projected = projectValue(ctx._fnMayBe[name]);
+        trace.mayBe[name] = trace.mayBe[name]
+          ? D.join(trace.mayBe[name], projected)
+          : projected;
+      }
+    }
+    if (module.top && module.top._finalScope && result.exitState && result.exitState.regs) {
+      for (const varName in module.top._finalScope) {
+        const reg = module.top._finalScope[varName];
+        const val = D.getReg(result.exitState, reg);
+        if (!val || val.kind === D.V.BOTTOM) continue;
+        const projected = projectValue(val);
+        trace.mayBe[varName] = trace.mayBe[varName]
+          ? D.join(trace.mayBe[varName], projected)
+          : projected;
+      }
+    }
+
+    // Reachability: record reachability across ALL functions in the
+    // module (top-level, nested functions, and callbacks), remapping
+    // inline-script filenames back to their originating HTML file.
+    for (const fn of module.functions) {
+      if (!fn || !fn.cfg) continue;
+      for (const [blockId, block] of fn.cfg.blocks) {
+        const reached = (fn === module.top && result.blockStates.has(blockId)) ||
+          !!(ctx._reachedBlocks && ctx._reachedBlocks.has(fn.id + ':' + blockId));
+        for (const instr of block.instructions) {
+          const rawLoc = module.sourceMap.get(instr._id);
+          if (rawLoc) {
+            const loc = remapLocation(rawLoc, inlineOrigin);
+            trace.reachability.set(loc, reached ? 'reachable' : 'unreachable');
+          }
         }
       }
     }

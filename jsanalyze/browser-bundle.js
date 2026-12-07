@@ -7032,14 +7032,41 @@ async function analyze(input, options) {
       }
     }
 
-    // Reachability: for every block with source locations, record
-    // whether the worklist reached it.
-    for (const [blockId, block] of module.top.cfg.blocks) {
-      const reached = result.blockStates.has(blockId);
-      for (const instr of block.instructions) {
-        const loc = module.sourceMap.get(instr._id);
-        if (loc) {
-          trace.reachability.set(loc, reached ? 'reachable' : 'unreachable');
+    // Named variable value sets (`trace.mayBe` / `query.valueSetOf`).
+    if (ctx._fnMayBe) {
+      for (const name in ctx._fnMayBe) {
+        const projected = projectValue(ctx._fnMayBe[name]);
+        trace.mayBe[name] = trace.mayBe[name]
+          ? D.join(trace.mayBe[name], projected)
+          : projected;
+      }
+    }
+    if (module.top && module.top._finalScope && result.exitState && result.exitState.regs) {
+      for (const varName in module.top._finalScope) {
+        const reg = module.top._finalScope[varName];
+        const val = D.getReg(result.exitState, reg);
+        if (!val || val.kind === D.V.BOTTOM) continue;
+        const projected = projectValue(val);
+        trace.mayBe[varName] = trace.mayBe[varName]
+          ? D.join(trace.mayBe[varName], projected)
+          : projected;
+      }
+    }
+
+    // Reachability: record reachability across ALL functions in the
+    // module (top-level, nested functions, and callbacks), remapping
+    // inline-script filenames back to their originating HTML file.
+    for (const fn of module.functions) {
+      if (!fn || !fn.cfg) continue;
+      for (const [blockId, block] of fn.cfg.blocks) {
+        const reached = (fn === module.top && result.blockStates.has(blockId)) ||
+          !!(ctx._reachedBlocks && ctx._reachedBlocks.has(fn.id + ':' + blockId));
+        for (const instr of block.instructions) {
+          const rawLoc = module.sourceMap.get(instr._id);
+          if (rawLoc) {
+            const loc = remapLocation(rawLoc, inlineOrigin);
+            trace.reachability.set(loc, reached ? 'reachable' : 'unreachable');
+          }
         }
       }
     }
@@ -16547,18 +16574,116 @@ function matchAssumptionFilter(a, filter) {
 
 function reachability(trace, location) {
   // Location may be passed by pos or by (file, line, col).
+  // When multiple IR instructions map to the same source site,
+  // `'reachable'` takes precedence over `'unreachable'`.
+  let verdict = 'unknown';
   if (typeof location === 'number') {
-    for (const [loc, verdict] of trace.reachability) {
-      if (loc.pos === location) return verdict;
+    for (const [loc, v] of trace.reachability) {
+      if (loc.pos === location) {
+        if (v === 'reachable') return 'reachable';
+        verdict = v;
+      }
     }
-    return 'unknown';
+    return verdict;
   }
-  for (const [loc, verdict] of trace.reachability) {
+  for (const [loc, v] of trace.reachability) {
     if (loc.file === location.file && loc.line === location.line && loc.col === location.col) {
-      return verdict;
+      if (v === 'reachable') return 'reachable';
+      verdict = v;
     }
   }
-  return 'unknown';
+  return verdict;
+}
+
+// Reconstruct an ordered source-to-sink provenance path for a taint
+// flow (or flow id), following assumption dependency chains from
+// source reads through intermediate derivations to the sink.
+function pathTo(trace, finding) {
+  if (!trace) return null;
+  let flow = finding;
+  if (typeof finding === 'number') {
+    flow = (trace.taintFlows || []).find(f => f && f.id === finding) || null;
+  }
+  if (!flow) return null;
+
+  const byId = Object.create(null);
+  for (const a of trace.assumptions || []) {
+    byId[a.id] = a;
+  }
+
+  // Topological traversal of flow.assumptionIds following `a.chain`
+  // dependencies so root source assumptions appear before derived steps.
+  const orderedAssumptions = [];
+  const visited = new Set();
+  const stack = [];
+  const roots = Array.isArray(flow.assumptionIds) ? flow.assumptionIds : [];
+  for (let i = roots.length - 1; i >= 0; i--) {
+    stack.push({ id: roots[i], expanded: false });
+  }
+  while (stack.length > 0) {
+    const item = stack.pop();
+    const a = byId[item.id];
+    if (!a) continue;
+    if (item.expanded) {
+      if (!visited.has('done:' + a.id)) {
+        visited.add('done:' + a.id);
+        orderedAssumptions.push(a);
+      }
+      continue;
+    }
+    if (visited.has('seen:' + a.id)) continue;
+    visited.add('seen:' + a.id);
+    stack.push({ id: a.id, expanded: true });
+    if (Array.isArray(a.chain)) {
+      for (let j = a.chain.length - 1; j >= 0; j--) {
+        if (!visited.has('seen:' + a.chain[j])) {
+          stack.push({ id: a.chain[j], expanded: false });
+        }
+      }
+    }
+  }
+
+  const steps = [];
+  for (const s of flow.source || []) {
+    steps.push({
+      kind: 'source',
+      label: s.label || null,
+      delivery: s.delivery || null,
+      location: s.location || null,
+      detail: 'source `' + (s.label || 'unknown') + '`' +
+        (s.delivery ? ' (' + s.delivery + ')' : ''),
+    });
+  }
+  for (const a of orderedAssumptions) {
+    steps.push({
+      kind: 'assumption',
+      id: a.id,
+      reason: a.reason,
+      severity: a.severity,
+      location: a.location || null,
+      detail: a.details || '',
+    });
+  }
+  if (flow.sink) {
+    steps.push({
+      kind: 'sink',
+      sinkKind: flow.sink.kind || null,
+      prop: flow.sink.prop || null,
+      elementTag: flow.sink.elementTag || null,
+      location: flow.sink.location || null,
+      detail: 'sink `' + (flow.sink.prop || flow.sink.kind || 'unknown') + '`',
+    });
+  }
+
+  return {
+    flowId: flow.id != null ? flow.id : null,
+    sources: (flow.source || []).slice(),
+    sink: flow.sink || null,
+    steps,
+    assumptions: orderedAssumptions,
+    pathFormula: flow.pathFormula || null,
+    valueFormula: flow.valueFormula || null,
+  };
 }
 
 // Helper: accept a Value and return the single concrete primitive
@@ -16586,7 +16711,7 @@ function typeName(value) {
 
 module.exports = {
   calls, taintFlows, innerHtmlAssignments, stringLiterals,
-  valueSetOf, callGraph, assumptions, reachability,
+  valueSetOf, callGraph, assumptions, reachability, pathTo,
   asConcrete, enumerate, typeName,
 };
 
@@ -25070,9 +25195,13 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   // can read `blockVariants` directly.
   const blockStates = new Map();
   const outStates = new Map();
+  if (!ctx._reachedBlocks) ctx._reachedBlocks = new Set();
   for (const [blockId, list] of blockVariants) {
     const joined = joinVariantList(list);
-    if (joined) blockStates.set(blockId, joined);
+    if (joined) {
+      blockStates.set(blockId, joined);
+      ctx._reachedBlocks.add(fn.id + ':' + blockId);
+    }
   }
   for (const [blockId, list] of variantOutStates) {
     const joined = joinVariantList(list.filter(Boolean));
@@ -25101,6 +25230,21 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     exitState = exitState ? D.joinStates(exitState, s) : s;
   }
   if (!exitState) exitState = initialState;
+
+  // Record named variable value sets for `trace.mayBe` / `query.valueSetOf`.
+  if (fn._finalScope && exitState && exitState.regs) {
+    if (!ctx._fnMayBe) ctx._fnMayBe = Object.create(null);
+    const isTop = module && fn === module.top;
+    const prefix = !isTop && fn.name ? fn.name + '.' : '';
+    for (const varName in fn._finalScope) {
+      const reg = fn._finalScope[varName];
+      const val = D.getReg(exitState, reg);
+      if (!val || val.kind === D.V.BOTTOM) continue;
+      const key = isTop ? varName : (prefix ? prefix + varName : null);
+      if (!key) continue;
+      ctx._fnMayBe[key] = ctx._fnMayBe[key] ? D.join(ctx._fnMayBe[key], val) : val;
+    }
+  }
 
   return {
     blockStates,
@@ -26436,8 +26580,27 @@ function tryParseUrl(url) {
   try { return new URL(url); } catch (_) { return null; }
 }
 
+const CSP_DIRECTIVE_ORDER = [
+  'default-src', 'script-src', 'style-src', 'img-src', 'connect-src',
+  'frame-src', 'worker-src', 'font-src', 'media-src', 'object-src',
+  'base-uri', 'form-action', 'frame-ancestors',
+];
+
+function format(policy) {
+  if (!policy || typeof policy !== 'object') return '';
+  const parts = [];
+  for (const dir of CSP_DIRECTIVE_ORDER) {
+    const vals = policy[dir];
+    if (Array.isArray(vals) && vals.length > 0) {
+      parts.push(dir + ' ' + vals.join(' '));
+    }
+  }
+  return parts.join('; ');
+}
+
 module.exports = {
   derive,
+  format,
   originOf,
 };
 

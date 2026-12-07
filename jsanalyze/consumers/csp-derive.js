@@ -558,7 +558,26 @@ function tryParseUrl(url) {
   try { return new URL(url); } catch (_) { return null; }
 }
 
+const CSP_DIRECTIVE_ORDER = [
+  'default-src', 'script-src', 'style-src', 'img-src', 'connect-src',
+  'frame-src', 'worker-src', 'font-src', 'media-src', 'object-src',
+  'base-uri', 'form-action', 'frame-ancestors',
+];
+
+function format(policy) {
+  if (!policy || typeof policy !== 'object') return '';
+  const parts = [];
+  for (const dir of CSP_DIRECTIVE_ORDER) {
+    const vals = policy[dir];
+    if (Array.isArray(vals) && vals.length > 0) {
+      parts.push(dir + ' ' + vals.join(' '));
+    }
+  }
+  return parts.join('; ');
+}
+
 module.exports = {
   derive,
+  format,
   originOf,
 };

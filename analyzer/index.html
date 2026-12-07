@@ -478,6 +478,84 @@ header .hint { color: #888; font-size: 0.78rem; }
   text-decoration: none;
 }
 .home-link:hover { text-decoration: underline; }
+
+.status-pill {
+  font-size: 0.72rem;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  padding: 0.15rem 0.5rem;
+  border-radius: 10px;
+  background: #2a2e33;
+  color: #9aa0a6;
+  white-space: nowrap;
+}
+.status-pill.running { background: #317EFB22; color: #6ea8fe; }
+.status-pill.ok      { background: #2ecc7122; color: #2ecc71; }
+.status-pill.warn    { background: #e67e2222; color: #f39c12; }
+
+.editor-toggle {
+  background: #2a2e33;
+  color: #ccc;
+  border: 1px solid #3a3e44;
+  border-radius: 3px;
+  font-size: 0.7rem;
+  padding: 0.12rem 0.5rem;
+  cursor: pointer;
+}
+.editor-toggle:hover { background: #353a41; color: #fff; }
+
+.panel-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+  padding: 0.35rem 0.9rem;
+  border-bottom: 1px solid #2a2e33;
+  background: #202429;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+.panel-toolbar .spacer { flex: 1; }
+.filter-pill {
+  background: #2a2e33;
+  color: #aaa;
+  border: 1px solid #3a3e44;
+  border-radius: 10px;
+  font-size: 0.68rem;
+  padding: 0.1rem 0.5rem;
+  cursor: pointer;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+}
+.filter-pill:hover { color: #fff; border-color: #4a4f56; }
+.filter-pill.active { background: #317EFB33; color: #6ea8fe; border-color: #317EFB; }
+.filter-pill.sev-critical.active { background: #9b59b633; color: #c59ae6; border-color: #9b59b6; }
+.filter-pill.sev-high.active     { background: #e74c3c33; color: #e74c3c; border-color: #e74c3c; }
+.filter-pill.sev-medium.active   { background: #f1c40f22; color: #f1c40f; border-color: #f1c40f; }
+.filter-pill.sev-low.active      { background: #317EFB33; color: #6ea8fe; border-color: #317EFB; }
+
+.fetch-meta {
+  color: #9aa0a6;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 0.7rem;
+  margin-top: 0.2rem;
+  word-break: break-all;
+}
+body.drag-over::after {
+  content: 'Drop .html / .js / .css files to analyze';
+  position: fixed;
+  inset: 0.75rem;
+  border: 2px dashed #317EFB;
+  border-radius: 6px;
+  background: rgba(26, 29, 33, 0.86);
+  color: #6ea8fe;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1rem;
+  font-weight: 600;
+  pointer-events: none;
+  z-index: 1000;
+}
 </style>
 </head>
 <body>
@@ -490,8 +568,11 @@ header .hint { color: #888; font-size: 0.78rem; }
 </header>
 
 <div class="toolbar">
-  <button id="openFolder">Open Folder</button>
+  <button id="openFolder" title="Open a local project folder (or select files on browsers without folder picker)">Open Folder</button>
+  <input id="fileInput" type="file" multiple accept=".html,.htm,.js,.mjs,.css" style="display:none;" />
+  <button id="resetDemo" class="secondary" title="Restore the built-in interactive demo">Reset Demo</button>
   <span id="folderName" class="status"></span>
+  <span id="analysisStatus" class="status-pill">Loading engine…</span>
   <span class="spacer"></span>
   <span class="mode-label">Mode:</span>
   <select id="analysisMode" class="mode-select" title="Which assumptions the engine is allowed to take.">
@@ -556,6 +637,7 @@ header .hint { color: #888; font-size: 0.78rem; }
 
     <div class="editor-bar">
       <span id="editorFilename" class="filename">Open a folder or paste code directly</span>
+      <button id="toggleConvertedView" class="editor-toggle" style="display:none;"></button>
     </div>
     <div id="editor" class="editor-container"></div>
 

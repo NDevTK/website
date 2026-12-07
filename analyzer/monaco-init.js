@@ -65,8 +65,16 @@
     var convertAllPending = false;
     var settingEditorValue = false;
     var activeTab = 'taint';
+    var activeSeverityFilter = 'all';
     var contextUrl = '';  // forwarded to the taint-report consumer's PoC builder
     var initTimer = null;
+
+    function setStatusPill(text, cls) {
+      var el = document.getElementById('analysisStatus');
+      if (!el) return;
+      el.textContent = text;
+      el.className = 'status-pill' + (cls ? ' ' + cls : '');
+    }
 
     function reportBootstrapError(stage, err) {
       if (initTimer) {
@@ -78,6 +86,7 @@
       console.error('[analyzer]', msg, err || '');
       analysisPartial = true;
       analysisWarnings = [{ severity: 'error', message: msg }];
+      setStatusPill('Load failed', 'warn');
       renderTaint();
     }
 
@@ -250,6 +259,24 @@
       });
     }
 
+    function updateConvertedToggle() {
+      var btn = document.getElementById('toggleConvertedView');
+      if (!btn) return;
+      if (!activeFile) {
+        btn.style.display = 'none';
+        return;
+      }
+      if (activeFile.source === 'input' && outputFiles[activeFile.path] != null) {
+        btn.textContent = 'View Converted \u2192';
+        btn.style.display = '';
+      } else if (activeFile.source === 'output' && folderFiles[activeFile.path] != null) {
+        btn.textContent = '\u2190 View Input';
+        btn.style.display = '';
+      } else {
+        btn.style.display = 'none';
+      }
+    }
+
     // --- File selection -------------------------------------------------
     //
     // `source` disambiguates the same-named path appearing in
@@ -272,6 +299,7 @@
       document.getElementById('editorFilename').textContent =
         (source === 'output' ? '[output] ' : '') + path;
       document.getElementById('downloadCurrent').disabled = source !== 'output';
+      updateConvertedToggle();
       renderFileList();
       updateEditorDecorations();
     }
@@ -284,6 +312,10 @@
         return;
       }
       convertAllRunning = true;
+      var t0 = (typeof performance !== 'undefined' && performance.now)
+        ? performance.now()
+        : Date.now();
+      setStatusPill('Analyzing…', 'running');
       try {
         if (globalThis.__runAllConsumers) {
           var opts = {
@@ -302,6 +334,24 @@
         } else {
           outputFiles = {};
         }
+        var elapsedMs = Math.max(0, Math.round(
+          ((typeof performance !== 'undefined' && performance.now)
+            ? performance.now()
+            : Date.now()) - t0
+        ));
+        var findingCount = taintResults ? taintResults.findings.length : 0;
+        if (analysisPartial) {
+          setStatusPill(
+            'Incomplete (' + elapsedMs + 'ms · ' + analysisWarnings.length + ' warning' +
+              (analysisWarnings.length === 1 ? '' : 's') + ')',
+            'warn'
+          );
+        } else {
+          setStatusPill(
+            elapsedMs + 'ms · ' + findingCount + ' finding' + (findingCount === 1 ? '' : 's'),
+            'ok'
+          );
+        }
         renderFileList();
         renderTaint();
         renderCsp();
@@ -309,6 +359,7 @@
         renderRejected();
         updateTabCounts();
         updateEditorDecorations();
+        updateConvertedToggle();
         document.getElementById('downloadAll').disabled = !Object.keys(outputFiles).length;
 
         // If the active output file disappeared this cycle,
@@ -319,6 +370,7 @@
             selectFile(activeFile.path, 'input');
           } else {
             activeFile = null;
+            updateConvertedToggle();
           }
         }
       } finally {
@@ -432,7 +484,47 @@
       }
       container.innerHTML = '';
       if (banner) container.appendChild(banner);
-      var f = taintResults.findings;
+
+      var allFindings = taintResults.findings;
+      var sevCounts = { critical: 0, high: 0, medium: 0, low: 0 };
+      for (var ci = 0; ci < allFindings.length; ci++) {
+        var cs = allFindings[ci].severity || 'medium';
+        if (sevCounts[cs] != null) sevCounts[cs]++;
+      }
+      if (activeSeverityFilter !== 'all' && !sevCounts[activeSeverityFilter]) {
+        activeSeverityFilter = 'all';
+      }
+
+      // Severity filter bar when findings span more than one item.
+      if (allFindings.length > 1) {
+        var bar = document.createElement('div');
+        bar.className = 'panel-toolbar';
+        var levels = [
+          { key: 'all', label: 'All (' + allFindings.length + ')' },
+          { key: 'critical', label: 'Critical (' + sevCounts.critical + ')' },
+          { key: 'high', label: 'High (' + sevCounts.high + ')' },
+          { key: 'medium', label: 'Medium (' + sevCounts.medium + ')' },
+          { key: 'low', label: 'Low (' + sevCounts.low + ')' },
+        ];
+        levels.forEach(function (lv) {
+          if (lv.key !== 'all' && !sevCounts[lv.key]) return;
+          const btn = document.createElement('button');
+          btn.className = 'filter-pill' +
+            (lv.key !== 'all' ? ' sev-' + lv.key : '') +
+            (activeSeverityFilter === lv.key ? ' active' : '');
+          btn.textContent = lv.label;
+          btn.addEventListener('click', function () {
+            activeSeverityFilter = lv.key;
+            renderTaint();
+          });
+          bar.appendChild(btn);
+        });
+        container.appendChild(bar);
+      }
+
+      var f = activeSeverityFilter === 'all'
+        ? allFindings
+        : allFindings.filter(function (item) { return (item.severity || 'medium') === activeSeverityFilter; });
       for (var i = 0; i < f.length; i++) {
         var finding = f[i];
         var el = document.createElement('div');
@@ -595,6 +687,23 @@
     }
 
     // --- CSP panel ------------------------------------------------------
+    function formatCspHeader(policy) {
+      if (globalThis.Jsanalyze &&
+          globalThis.Jsanalyze.consumers &&
+          globalThis.Jsanalyze.consumers.cspDerive &&
+          typeof globalThis.Jsanalyze.consumers.cspDerive.format === 'function') {
+        return globalThis.Jsanalyze.consumers.cspDerive.format(policy);
+      }
+      var dirs = ['default-src','script-src','style-src','img-src','connect-src','frame-src','worker-src','font-src','media-src','object-src','base-uri','form-action','frame-ancestors'];
+      var out = [];
+      dirs.forEach(function (d) {
+        if (policy && Array.isArray(policy[d]) && policy[d].length) {
+          out.push(d + ' ' + policy[d].join(' '));
+        }
+      });
+      return out.join('; ');
+    }
+
     function renderCsp() {
       var container = document.getElementById('panelCsp');
       if (!cspResults) {
@@ -602,6 +711,32 @@
         return;
       }
       container.innerHTML = '';
+      var headerStr = formatCspHeader(cspResults);
+      if (headerStr) {
+        var bar = document.createElement('div');
+        bar.className = 'panel-toolbar';
+        var label = document.createElement('span');
+        label.className = 'row-sub';
+        label.style.marginTop = '0';
+        label.textContent = 'Content-Security-Policy header';
+        bar.appendChild(label);
+        var sp = document.createElement('span');
+        sp.className = 'spacer';
+        bar.appendChild(sp);
+        const copyCspBtn = document.createElement('button');
+        copyCspBtn.className = 'copy-exploit';
+        copyCspBtn.textContent = 'Copy CSP Header';
+        copyCspBtn.addEventListener('click', function () {
+          navigator.clipboard.writeText(headerStr).then(function () {
+            copyCspBtn.textContent = 'Copied!';
+            setTimeout(function () { copyCspBtn.textContent = 'Copy CSP Header'; }, 1200);
+          }, function () {
+            copyCspBtn.textContent = 'Copy failed';
+          });
+        });
+        bar.appendChild(copyCspBtn);
+        container.appendChild(bar);
+      }
       var directives = ['default-src','script-src','style-src','img-src','connect-src','frame-src','worker-src','font-src','media-src','object-src','base-uri','form-action','frame-ancestors'];
       var hasAny = false;
       directives.forEach(function (d) {
@@ -685,6 +820,28 @@
         }
 
         el.appendChild(head);
+
+        if (s.queryKeys && s.queryKeys.length) {
+          var qEl = document.createElement('div');
+          qEl.className = 'fetch-meta';
+          qEl.textContent = 'query: ' + s.queryKeys.join(', ');
+          el.appendChild(qEl);
+        }
+        if (s.headers && Object.keys(s.headers).length) {
+          var hEl = document.createElement('div');
+          hEl.className = 'fetch-meta';
+          var hPairs = Object.keys(s.headers).map(function (hk) {
+            return hk + ': ' + s.headers[hk];
+          });
+          hEl.textContent = 'headers: ' + hPairs.join(' | ');
+          el.appendChild(hEl);
+        }
+        if (s.body != null) {
+          var bEl = document.createElement('div');
+          bEl.className = 'fetch-meta';
+          bEl.textContent = 'body: ' + s.body;
+          el.appendChild(bEl);
+        }
 
         if (loc && loc.file) {
           (function (lc) {
@@ -885,6 +1042,11 @@
     modal.addEventListener('click', function (e) {
       if (e.target === modal) closeCustomModal();
     });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && modal.style.display !== 'none') {
+        closeCustomModal();
+      }
+    });
     modalApply.addEventListener('click', function () {
       var checks = modalBody.querySelectorAll('input[type=checkbox]');
       var picked = [];
@@ -907,6 +1069,34 @@
       })(tabs[ti].dataset.tab));
     }
 
+    // --- Input / Output quick toggle ------------------------------------
+    var toggleConvertedBtn = document.getElementById('toggleConvertedView');
+    if (toggleConvertedBtn) {
+      toggleConvertedBtn.addEventListener('click', function () {
+        if (!activeFile) return;
+        if (activeFile.source === 'input' && outputFiles[activeFile.path] != null) {
+          selectFile(activeFile.path, 'output');
+        } else if (activeFile.source === 'output' && folderFiles[activeFile.path] != null) {
+          selectFile(activeFile.path, 'input');
+        }
+      });
+    }
+
+    // --- Reset Demo -----------------------------------------------------
+    var resetDemoBtn = document.getElementById('resetDemo');
+    if (resetDemoBtn) {
+      resetDemoBtn.addEventListener('click', function () {
+        dirHandle = null;
+        currentFolderLabel = '';
+        activeSeverityFilter = 'all';
+        folderFiles = { 'example.html': defaultInput };
+        outputFiles = {};
+        document.getElementById('folderName').textContent = '';
+        selectFile('example.html', 'input');
+        convertAll();
+      });
+    }
+
     // --- Context URL (PoC target) --------------------------------------
     var contextUrlInput = document.getElementById('contextUrl');
     var applyContextBtn = document.getElementById('applyContextUrl');
@@ -921,39 +1111,102 @@
       if (ev.key === 'Enter') { ev.preventDefault(); applyContextUrl(); }
     });
 
-    // --- Open Folder ----------------------------------------------------
+    // --- Shared project loader -----------------------------------------
+    async function loadProjectFiles(filesMap, label) {
+      folderFiles = filesMap;
+      outputFiles = {};
+      activeSeverityFilter = 'all';
+      currentFolderLabel = label || '';
+      document.getElementById('folderName').textContent = currentFolderLabel;
+      renderFileList();
+      var sortedPaths = Object.keys(folderFiles).sort();
+      var first = sortedPaths.find(function (n) { return /\.html?$/i.test(n); }) ||
+        sortedPaths.find(function (n) { return /\.m?js$/i.test(n); }) ||
+        sortedPaths[0] || null;
+      if (first) {
+        selectFile(first, 'input');
+      } else {
+        activeFile = null;
+        settingEditorValue = true;
+        try {
+          editor.setValue('');
+        } finally {
+          settingEditorValue = false;
+        }
+        document.getElementById('editorFilename').textContent = 'No supported files in folder';
+        document.getElementById('downloadCurrent').disabled = true;
+        updateConvertedToggle();
+      }
+      await convertAll();
+    }
+
+    async function loadFileList(fileList, label) {
+      var loaded = {};
+      for (var i = 0; i < fileList.length; i++) {
+        var file = fileList[i];
+        var relPath = file.webkitRelativePath || file.name;
+        if (!/\.(html?|m?js|css)$/i.test(relPath)) continue;
+        loaded[relPath] = await file.text();
+      }
+      if (!Object.keys(loaded).length) return;
+      dirHandle = null;
+      await loadProjectFiles(loaded, label || (Object.keys(loaded).length + ' file(s)'));
+    }
+
+    // --- Open Folder (+ multi-file fallback for Firefox/Safari) --------
+    var fileInputEl = document.getElementById('fileInput');
+    if (fileInputEl) {
+      fileInputEl.addEventListener('change', async function () {
+        if (fileInputEl.files && fileInputEl.files.length) {
+          await loadFileList(fileInputEl.files);
+          fileInputEl.value = '';
+        }
+      });
+    }
+
     document.getElementById('openFolder').addEventListener('click', async function () {
       if (!window.showDirectoryPicker) {
-        alert('File System Access API not supported. Use Chrome or Edge.');
+        if (fileInputEl) {
+          fileInputEl.click();
+        } else {
+          alert('File System Access API not supported. Drag & drop files onto the editor instead.');
+        }
         return;
       }
       try {
         dirHandle = await window.showDirectoryPicker({ mode: 'read' });
-        folderFiles = await readFolder(dirHandle, '');
-        outputFiles = {};
-        currentFolderLabel = dirHandle.name || '';
-        document.getElementById('folderName').textContent = currentFolderLabel;
-        renderFileList();
-        var sortedPaths = Object.keys(folderFiles).sort();
-        var first = sortedPaths.find(function (n) { return /\.html?$/i.test(n); }) ||
-          sortedPaths.find(function (n) { return /\.m?js$/i.test(n); }) ||
-          sortedPaths[0] || null;
-        if (first) {
-          selectFile(first, 'input');
-        } else {
-          activeFile = null;
-          settingEditorValue = true;
-          try {
-            editor.setValue('');
-          } finally {
-            settingEditorValue = false;
-          }
-          document.getElementById('editorFilename').textContent = 'No supported files in folder';
-          document.getElementById('downloadCurrent').disabled = true;
-        }
-        await convertAll();
+        var files = await readFolder(dirHandle, '');
+        await loadProjectFiles(files, dirHandle.name || '');
       } catch (e) {
         if (e.name !== 'AbortError') console.error(e);
+      }
+    });
+
+    // --- Drag-and-drop file loading ------------------------------------
+    var dragDepth = 0;
+    document.addEventListener('dragenter', function (ev) {
+      if (ev.dataTransfer && ev.dataTransfer.types &&
+          Array.prototype.indexOf.call(ev.dataTransfer.types, 'Files') >= 0) {
+        dragDepth++;
+        document.body.classList.add('drag-over');
+      }
+    });
+    document.addEventListener('dragover', function (ev) {
+      if (ev.dataTransfer && ev.dataTransfer.types &&
+          Array.prototype.indexOf.call(ev.dataTransfer.types, 'Files') >= 0) {
+        ev.preventDefault();
+      }
+    });
+    document.addEventListener('dragleave', function () {
+      if (dragDepth > 0) dragDepth--;
+      if (dragDepth === 0) document.body.classList.remove('drag-over');
+    });
+    document.addEventListener('drop', async function (ev) {
+      dragDepth = 0;
+      document.body.classList.remove('drag-over');
+      if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length) {
+        ev.preventDefault();
+        await loadFileList(ev.dataTransfer.files, 'Dropped files');
       }
     });
 

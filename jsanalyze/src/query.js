@@ -84,18 +84,116 @@ function matchAssumptionFilter(a, filter) {
 
 function reachability(trace, location) {
   // Location may be passed by pos or by (file, line, col).
+  // When multiple IR instructions map to the same source site,
+  // `'reachable'` takes precedence over `'unreachable'`.
+  let verdict = 'unknown';
   if (typeof location === 'number') {
-    for (const [loc, verdict] of trace.reachability) {
-      if (loc.pos === location) return verdict;
+    for (const [loc, v] of trace.reachability) {
+      if (loc.pos === location) {
+        if (v === 'reachable') return 'reachable';
+        verdict = v;
+      }
     }
-    return 'unknown';
+    return verdict;
   }
-  for (const [loc, verdict] of trace.reachability) {
+  for (const [loc, v] of trace.reachability) {
     if (loc.file === location.file && loc.line === location.line && loc.col === location.col) {
-      return verdict;
+      if (v === 'reachable') return 'reachable';
+      verdict = v;
     }
   }
-  return 'unknown';
+  return verdict;
+}
+
+// Reconstruct an ordered source-to-sink provenance path for a taint
+// flow (or flow id), following assumption dependency chains from
+// source reads through intermediate derivations to the sink.
+function pathTo(trace, finding) {
+  if (!trace) return null;
+  let flow = finding;
+  if (typeof finding === 'number') {
+    flow = (trace.taintFlows || []).find(f => f && f.id === finding) || null;
+  }
+  if (!flow) return null;
+
+  const byId = Object.create(null);
+  for (const a of trace.assumptions || []) {
+    byId[a.id] = a;
+  }
+
+  // Topological traversal of flow.assumptionIds following `a.chain`
+  // dependencies so root source assumptions appear before derived steps.
+  const orderedAssumptions = [];
+  const visited = new Set();
+  const stack = [];
+  const roots = Array.isArray(flow.assumptionIds) ? flow.assumptionIds : [];
+  for (let i = roots.length - 1; i >= 0; i--) {
+    stack.push({ id: roots[i], expanded: false });
+  }
+  while (stack.length > 0) {
+    const item = stack.pop();
+    const a = byId[item.id];
+    if (!a) continue;
+    if (item.expanded) {
+      if (!visited.has('done:' + a.id)) {
+        visited.add('done:' + a.id);
+        orderedAssumptions.push(a);
+      }
+      continue;
+    }
+    if (visited.has('seen:' + a.id)) continue;
+    visited.add('seen:' + a.id);
+    stack.push({ id: a.id, expanded: true });
+    if (Array.isArray(a.chain)) {
+      for (let j = a.chain.length - 1; j >= 0; j--) {
+        if (!visited.has('seen:' + a.chain[j])) {
+          stack.push({ id: a.chain[j], expanded: false });
+        }
+      }
+    }
+  }
+
+  const steps = [];
+  for (const s of flow.source || []) {
+    steps.push({
+      kind: 'source',
+      label: s.label || null,
+      delivery: s.delivery || null,
+      location: s.location || null,
+      detail: 'source `' + (s.label || 'unknown') + '`' +
+        (s.delivery ? ' (' + s.delivery + ')' : ''),
+    });
+  }
+  for (const a of orderedAssumptions) {
+    steps.push({
+      kind: 'assumption',
+      id: a.id,
+      reason: a.reason,
+      severity: a.severity,
+      location: a.location || null,
+      detail: a.details || '',
+    });
+  }
+  if (flow.sink) {
+    steps.push({
+      kind: 'sink',
+      sinkKind: flow.sink.kind || null,
+      prop: flow.sink.prop || null,
+      elementTag: flow.sink.elementTag || null,
+      location: flow.sink.location || null,
+      detail: 'sink `' + (flow.sink.prop || flow.sink.kind || 'unknown') + '`',
+    });
+  }
+
+  return {
+    flowId: flow.id != null ? flow.id : null,
+    sources: (flow.source || []).slice(),
+    sink: flow.sink || null,
+    steps,
+    assumptions: orderedAssumptions,
+    pathFormula: flow.pathFormula || null,
+    valueFormula: flow.valueFormula || null,
+  };
 }
 
 // Helper: accept a Value and return the single concrete primitive
@@ -123,6 +221,6 @@ function typeName(value) {
 
 module.exports = {
   calls, taintFlows, innerHtmlAssignments, stringLiterals,
-  valueSetOf, callGraph, assumptions, reachability,
+  valueSetOf, callGraph, assumptions, reachability, pathTo,
   asConcrete, enumerate, typeName,
 };

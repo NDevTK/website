@@ -645,9 +645,13 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   // can read `blockVariants` directly.
   const blockStates = new Map();
   const outStates = new Map();
+  if (!ctx._reachedBlocks) ctx._reachedBlocks = new Set();
   for (const [blockId, list] of blockVariants) {
     const joined = joinVariantList(list);
-    if (joined) blockStates.set(blockId, joined);
+    if (joined) {
+      blockStates.set(blockId, joined);
+      ctx._reachedBlocks.add(fn.id + ':' + blockId);
+    }
   }
   for (const [blockId, list] of variantOutStates) {
     const joined = joinVariantList(list.filter(Boolean));
@@ -676,6 +680,21 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     exitState = exitState ? D.joinStates(exitState, s) : s;
   }
   if (!exitState) exitState = initialState;
+
+  // Record named variable value sets for `trace.mayBe` / `query.valueSetOf`.
+  if (fn._finalScope && exitState && exitState.regs) {
+    if (!ctx._fnMayBe) ctx._fnMayBe = Object.create(null);
+    const isTop = module && fn === module.top;
+    const prefix = !isTop && fn.name ? fn.name + '.' : '';
+    for (const varName in fn._finalScope) {
+      const reg = fn._finalScope[varName];
+      const val = D.getReg(exitState, reg);
+      if (!val || val.kind === D.V.BOTTOM) continue;
+      const key = isTop ? varName : (prefix ? prefix + varName : null);
+      if (!key) continue;
+      ctx._fnMayBe[key] = ctx._fnMayBe[key] ? D.join(ctx._fnMayBe[key], val) : val;
+    }
+  }
 
   return {
     blockStates,
