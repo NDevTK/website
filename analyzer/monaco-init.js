@@ -244,6 +244,52 @@
           ].join('\n'),
         },
       },
+      'security-guards': {
+        label: 'Demo: Regex Guards, URL Protocol & Escapers',
+        primary: 'guards.js',
+        files: {
+          'index.html': [
+            '<!DOCTYPE html>',
+            '<html>',
+            '<body>',
+            '  <div id="safeBox"></div>',
+            '  <div id="bio"></div>',
+            '  <script src="guards.js"></script>',
+            '</body>',
+            '</html>',
+          ].join('\n'),
+          'guards.js': [
+            '// 1. Safe: complete HTML escaper (0 false positives)',
+            'const escMap = { "<": "&lt;", ">": "&gt;", "&": "&amp;", "\\"": "&quot;", "\'": "&#39;" };',
+            'const escaped = location.hash.slice(1).replace(/[<>&"\']/g, c => escMap[c]);',
+            'document.getElementById("safeBox").innerHTML = escaped;',
+            '',
+            '// 2. Safe: URL protocol allowlist (0 false positives)',
+            'const raw = location.hash.slice(1);',
+            'const parsed = new URL(raw, location.href);',
+            'if (parsed.protocol === "https:" || parsed.protocol === "http:") {',
+            '  location.href = parsed.href;',
+            '}',
+            '',
+            '// 3. Vulnerable: missing ^ anchor on URL regex -> #javascript:alert(1)//https://',
+            'if (/https:\\/\\//.test(raw)) {',
+            '  location.href = raw;',
+            '}',
+            '',
+            '// 4. Vulnerable: denylist forgot data: scheme -> #data:text/html,<script>alert(1)<\\/script>',
+            'if (parsed.protocol !== "javascript:") {',
+            '  location.href = parsed.href;',
+            '}',
+            '',
+            '// 5. Vulnerable: structured nested JSON from fetch().then(r => r.json())',
+            'fetch("https://api.example.com/profile")',
+            '  .then(r => r.json())',
+            '  .then(d => {',
+            '    if (d.role === "admin") document.getElementById("bio").innerHTML = d.user.bio;',
+            '  });',
+          ].join('\n'),
+        },
+      },
     };
 
     var editor = monaco.editor.create(document.getElementById('editor'), {
@@ -1679,6 +1725,7 @@
       if (!taintResults || !activeFile || activeFile.source === 'output') {
         editorDecorations = editor.deltaDecorations(editorDecorations, []);
         if (model) monaco.editor.setModelMarkers(model, 'jsanalyze', []);
+        updateNextFindingBtn();
         return;
       }
       var file = activeFile.path;
@@ -1755,6 +1802,7 @@
       }
       editorDecorations = editor.deltaDecorations(editorDecorations, decorations);
       if (model) monaco.editor.setModelMarkers(model, 'jsanalyze', markers);
+      updateNextFindingBtn();
     }
 
     // --- Mode + custom accept modal -------------------------------------
@@ -1851,7 +1899,58 @@
       })(tabs[ti].dataset.tab));
     }
 
-    // --- Input / Output / Diff toggles ----------------------------------
+    // --- Input / Output / Diff / Next Finding toggles -------------------
+    var nextFindingBtn = document.getElementById('nextFindingBtn');
+    var nextFindingCursor = -1;
+
+    function updateNextFindingBtn() {
+      if (!nextFindingBtn) return;
+      var findings = (taintResults && taintResults.findings) ? taintResults.findings : [];
+      if (!findings.length) {
+        nextFindingBtn.style.display = 'none';
+        nextFindingCursor = -1;
+        return;
+      }
+      if (nextFindingCursor >= findings.length) {
+        nextFindingCursor = -1;
+      }
+      nextFindingBtn.style.display = '';
+      var idxLabel = (nextFindingCursor >= 0 && nextFindingCursor < findings.length)
+        ? ' (' + (nextFindingCursor + 1) + '/' + findings.length + ')'
+        : ' (' + findings.length + ')';
+      nextFindingBtn.textContent = 'Next Finding' + idxLabel;
+    }
+
+    function jumpToNextFinding(step) {
+      var findings = (taintResults && taintResults.findings) ? taintResults.findings : [];
+      if (!findings.length) return;
+      if (diffMode) setDiffMode(false);
+      var delta = step < 0 ? -1 : 1;
+      if (nextFindingCursor < 0 || nextFindingCursor >= findings.length) {
+        nextFindingCursor = delta < 0 ? findings.length - 1 : 0;
+      } else {
+        nextFindingCursor = (nextFindingCursor + delta + findings.length) % findings.length;
+      }
+      var target = findings[nextFindingCursor];
+      if (target.file && folderFiles[target.file] != null) {
+        if (!activeFile || activeFile.source !== 'input' || activeFile.path !== target.file) {
+          selectFile(target.file, 'input');
+        }
+      }
+      if (target.location && target.location.line) {
+        editor.revealLineInCenter(target.location.line);
+        editor.setPosition({ lineNumber: target.location.line, column: Math.max(1, (target.location.col || 0) + 1) });
+        editor.focus();
+      }
+      updateNextFindingBtn();
+    }
+
+    if (nextFindingBtn) {
+      nextFindingBtn.addEventListener('click', function () {
+        jumpToNextFinding(1);
+      });
+    }
+
     var toggleDiffBtn = document.getElementById('toggleDiffView');
     if (toggleDiffBtn) {
       toggleDiffBtn.addEventListener('click', function () {
@@ -1882,6 +1981,9 @@
         filesCopy[keys[i]] = preset.files[keys[i]];
       }
       loadProjectFiles(filesCopy, preset.label || '');
+      if (preset.primary && filesCopy[preset.primary] != null) {
+        selectFile(preset.primary, 'input');
+      }
     }
     if (demoPresetSelect) {
       demoPresetSelect.addEventListener('change', function () {
@@ -1979,6 +2081,11 @@
           ev.preventDefault();
           setDiffMode(!diffMode);
         }
+      } else if (ev.key === 'F8' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        if (taintResults && taintResults.findings && taintResults.findings.length) {
+          ev.preventDefault();
+          jumpToNextFinding(ev.shiftKey ? -1 : 1);
+        }
       } else if (ev.key === 'Escape') {
         var modal = document.getElementById('acceptModal');
         if (modal && modal.style.display !== 'none') {
@@ -1995,6 +2102,7 @@
       folderFiles = filesMap;
       outputFiles = {};
       activeSeverityFilter = 'all';
+      nextFindingCursor = -1;
       fileFilterQuery = '';
       if (fileFilterInput) fileFilterInput.value = '';
       currentFolderLabel = label || '';

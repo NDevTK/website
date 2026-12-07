@@ -559,8 +559,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         // propagation): refineEq/refineNeq on the branch
         // operand when one side is a literal. Collapses
         // contradictory sides to Bottom.
-        const trueState = refineForBranch(state, term.cond, defs, true, ctx.typeDB, inState.fromBlock);
-        const falseState = refineForBranch(state, term.cond, defs, false, ctx.typeDB, inState.fromBlock);
+        const trueState = refineForBranch(state, term.cond, defs, true, ctx.typeDB, inState.fromBlock, cfg.blocks, blockId);
+        const falseState = refineForBranch(state, term.cond, defs, false, ctx.typeDB, inState.fromBlock, cfg.blocks, blockId);
         let trueDead = refinementContradicts(state, trueState);
         let falseDead = refinementContradicts(state, falseState);
 
@@ -659,14 +659,28 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   }
 
   // Exit state: collect every variant that reached a RETURN
-  // terminator. For backward compatibility we also expose a
-  // joined `exitState` for consumers that want a single view.
+  // terminator. Evaluate each RETURN site's value in its own
+  // variant state BEFORE joining exitState so guard-clause
+  // early returns (`if (safe) return s; return undefined;`)
+  // never have their refined register polluted by other paths.
   const exitVariants = [];
+  let returnValue = null;
   for (const [blockId, block] of cfg.blocks) {
     const t = block.terminator;
     if (t && t.op === OP.RETURN) {
       const list = variantOutStates.get(blockId);
-      if (list) for (const s of list) if (s) exitVariants.push(s);
+      if (list) {
+        for (const s of list) {
+          if (!s) continue;
+          exitVariants.push(s);
+          const rv = t.value != null
+            ? D.getReg(s, t.value)
+            : D.concrete(undefined, undefined, null);
+          if (rv && rv.kind !== D.V.BOTTOM) {
+            returnValue = returnValue ? D.join(returnValue, rv) : rv;
+          }
+        }
+      }
     }
   }
   // If the function has no explicit Return-terminated block
@@ -746,6 +760,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     exitVariants,
     blockVariants,
     pathConds,
+    returnValue,
     thrownValue,
     thrownHeap,
   };
@@ -770,7 +785,9 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
 //
 // Returns a fresh State (the input is untouched) so the caller
 // can pass refined states to each successor independently.
-function refineForBranch(state, condReg, defs, taken, db, fromBlock) {
+function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, curBlockId, depth) {
+  depth = depth || 0;
+  if (depth > 8) return state;
   let curReg = condReg;
   let curTaken = taken;
   // Narrow Bool-typed Opaque condition register itself so
@@ -788,14 +805,58 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock) {
     seen.add(curReg);
     const d = defs.get(curReg);
     if (!d) return state;
-    if (d.op === OP.PHI && fromBlock != null) {
-      let matched = null;
-      for (const inc of d.incoming || []) {
-        if (inc.pred === fromBlock) { matched = inc.value; break; }
+    if (d.op === OP.PHI) {
+      if (fromBlock != null) {
+        let matched = null;
+        for (const inc of d.incoming || []) {
+          if (inc.pred === fromBlock) { matched = inc.value; break; }
+        }
+        if (matched != null) {
+          curReg = matched;
+          continue;
+        }
       }
-      if (matched == null) return state;
-      curReg = matched;
-      continue;
+      // Short-circuit `lhs || rhs` and `lhs && rhs` lower to a 2-incoming PHI
+      // in the join block where one predecessor branches on `lhs` directly to
+      // this block (trueTarget -> `||`, falseTarget -> `&&`) and the other
+      // supplies `rhs`. Refine both operands soundly.
+      if (blocks && curBlockId != null && Array.isArray(d.incoming) && d.incoming.length === 2) {
+        for (let idx = 0; idx < 2; idx++) {
+          const shortInc = d.incoming[idx];
+          const rhsInc = d.incoming[1 - idx];
+          const predBlock = blocks.get(shortInc.pred);
+          if (!predBlock || !predBlock.terminator || predBlock.terminator.op !== OP.BRANCH) continue;
+          const lhsReg = predBlock.terminator.cond;
+          const shortVal = D.getReg(state, shortInc.value);
+          const isOr = predBlock.terminator.trueTarget === curBlockId &&
+            (shortInc.value === lhsReg || (shortVal && shortVal.kind === D.V.CONCRETE && Boolean(shortVal.value) === true));
+          const isAnd = predBlock.terminator.falseTarget === curBlockId &&
+            (shortInc.value === lhsReg || (shortVal && shortVal.kind === D.V.CONCRETE && Boolean(shortVal.value) === false));
+          if (isOr) {
+            if (curTaken) {
+              const s0 = refineForBranch(state, lhsReg, defs, true, db, null, blocks, shortInc.pred, depth + 1);
+              const s1 = refineForBranch(state, rhsInc.value, defs, true, db, null, blocks, rhsInc.pred, depth + 1);
+              if (s0 === state && s1 === state) return state;
+              return D.joinStates(s0, s1);
+            }
+            let st = refineForBranch(state, lhsReg, defs, false, db, null, blocks, shortInc.pred, depth + 1);
+            st = refineForBranch(st, rhsInc.value, defs, false, db, null, blocks, rhsInc.pred, depth + 1);
+            return st;
+          }
+          if (isAnd) {
+            if (curTaken) {
+              let st = refineForBranch(state, lhsReg, defs, true, db, null, blocks, shortInc.pred, depth + 1);
+              st = refineForBranch(st, rhsInc.value, defs, true, db, null, blocks, rhsInc.pred, depth + 1);
+              return st;
+            }
+            const s0 = refineForBranch(state, lhsReg, defs, false, db, null, blocks, shortInc.pred, depth + 1);
+            const s1 = refineForBranch(state, rhsInc.value, defs, false, db, null, blocks, rhsInc.pred, depth + 1);
+            if (s0 === state && s1 === state) return state;
+            return D.joinStates(s0, s1);
+          }
+        }
+      }
+      return state;
     }
     if (d.op === OP.UN_OP && d.operator === '!') {
       curReg = d.operand;
@@ -944,6 +1005,60 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock) {
     }
     if (refined === innerValue) return state;
     return D.setReg(state, innerReg, refined);
+  }
+
+  // --- URL.protocol safe-scheme refinement (`u.protocol === "https:"` / `"http:"`) ---
+  // When `u = new URL(raw, base?)` is validated to have an `http:` or `https:`
+  // protocol, both `u.href` and `raw` (plus any `String(orig)` wrapper) are
+  // guaranteed free of `javascript:` / `data:` / `vbscript:` schemes (still NOT
+  // sanitized for `html` or `code` sinks).
+  if (varDef && varDef.op === OP.GET_PROP && varDef.propName === 'protocol' &&
+      typeof lit === 'string' && (lit === 'https:' || lit === 'http:') &&
+      ((isEq && taken) || (isNeq && !taken))) {
+    const uReg = varDef.object;
+    const uVal = D.getReg(state, uReg);
+    if (uVal && uVal.typeName === 'URL') {
+      const addUrlSan = (val) => {
+        if (!val || !val.labels || val.labels.size === 0) return val;
+        const merged = new Set(val.sanitizedFor || []);
+        merged.add('url');
+        merged.add('navigation');
+        return D.withSanitizedFor(val, merged);
+      };
+      if (uVal.kind === D.V.OBJECT && uVal.objId && state.heap) {
+        const cell = D.overlayGet(state.heap, uVal.objId);
+        if (cell && cell.fields) {
+          const nf = Object.assign(Object.create(null), cell.fields);
+          if (nf.href) nf.href = addUrlSan(nf.href);
+          nf.protocol = D.concrete(lit, 'string', cell.origin);
+          const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
+          const nextHeap = {
+            own: new Map([[uVal.objId, nextCell]]),
+            parent: state.heap,
+            _ver: ((state.heap && state.heap._ver) || 0) + 1,
+          };
+          state = Object.freeze(Object.assign({}, state, { heap: nextHeap }));
+        }
+      }
+      const uDef = defs.get(uReg);
+      if (uDef && (uDef.op === OP.NEW || uDef.op === OP.CALL) && uDef.args && uDef.args.length >= 1) {
+        let curRawReg = uDef.args[0];
+        const rawSeen = new Set();
+        while (curRawReg != null && !rawSeen.has(curRawReg)) {
+          rawSeen.add(curRawReg);
+          const rvNow = D.getReg(state, curRawReg);
+          const rvSan = addUrlSan(rvNow);
+          if (rvSan !== rvNow) state = D.setReg(state, curRawReg, rvSan);
+          const rDef = defs.get(curRawReg);
+          if (rDef && rDef.op === OP.CALL && rDef.calleeName === 'String' &&
+              rDef.args && rDef.args.length >= 1) {
+            curRawReg = rDef.args[0];
+            continue;
+          }
+          break;
+        }
+      }
+    }
   }
 
   // Only apply strict value refinement to strict `===` / `!==`.

@@ -1523,6 +1523,12 @@ function join(a, b) {
     if (a.domCell && a.domCell === b.domCell) {
       merged = withDomCell(merged, a.domCell);
     }
+    if (a.formula && b.formula && a.formula.expr === b.formula.expr) {
+      merged = withFormula(merged, a.formula);
+    }
+    if (a.jsonDecoded && b.jsonDecoded) {
+      merged = Object.freeze(Object.assign({}, merged, { jsonDecoded: true }));
+    }
     merged = attachMeta(merged, null, mergedSan);
     if (a.resolutionValue || b.resolutionValue || a.rejectionValue || b.rejectionValue) {
       const extra = {};

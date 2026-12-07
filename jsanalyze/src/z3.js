@@ -213,11 +213,12 @@ const JS_UNARY_STR_OPS = [
   'js.trimEnd',
   'js.toLowerCase',
   'js.toUpperCase',
+  'js.urlProtocol',
 ];
 const JS_UNARY_STR_PREAMBLE = JS_UNARY_STR_OPS
   .map(op => '(declare-fun ' + op + ' (String) String)\n')
   .join('');
-const JS_CUSTOM_OP_RE = /\(js\.(?:atob|decodeURIComponent|decodeURI|trim|trimStart|trimEnd|toLowerCase|toUpperCase) /;
+const JS_CUSTOM_OP_RE = /\(js\.(?:atob|decodeURIComponent|decodeURI|trim|trimStart|trimEnd|toLowerCase|toUpperCase|urlProtocol) /;
 
 function _createSharedSolver(z3) {
   const s = new z3.Solver();

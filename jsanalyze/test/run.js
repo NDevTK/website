@@ -74,6 +74,7 @@ const testFiles = [
   'nested-json-srcdoc-convert.test.js',
   'normalizers-escapers-fetchjson.test.js',
   'regex-guards-join-raw.test.js',
+  'url-protocol-return-precision.test.js',
 ];
 
 async function main() {

@@ -4527,8 +4527,8 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
   // implicit `return undefined`), fn.returns may be empty
   // or contain the synthesized undef register — either way,
   // we fall back to `undefined`.
-  let returnValue = null;
-  if (calleeFn.returns && calleeFn.returns.length > 0 && calleeResult.exitState) {
+  let returnValue = (calleeResult && calleeResult.returnValue) || null;
+  if (!returnValue && calleeFn.returns && calleeFn.returns.length > 0 && calleeResult.exitState) {
     for (const retReg of calleeFn.returns) {
       const v = D.getReg(calleeResult.exitState, retReg);
       if (v) {
@@ -7578,7 +7578,20 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
     const urlLabels = isInputTainted
       ? reached.labels
       : Object.freeze(new Set(['url']));
-    urlFields.href = D.opaque(reached.chainIds, 'String', loc, urlLabels);
+    const rawF = urlArg ? formulaForValue(ctx, urlArg, loc) : null;
+    let hrefVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
+    let protoVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
+    if (rawF && rawF.expr && rawF.stringResult) {
+      hrefVal = D.withFormula(hrefVal, rawF);
+      protoVal = D.withFormula(protoVal, {
+        expr: '(js.urlProtocol ' + rawF.expr + ')',
+        sorts: rawF.sorts || Object.create(null),
+        isBool: false,
+        stringResult: true,
+      });
+    }
+    urlFields.href = hrefVal;
+    urlFields.protocol = protoVal;
     urlFields.search = D.opaque(reached.chainIds, 'String', loc, urlLabels);
     urlFields.hash = D.opaque(reached.chainIds, 'String', loc, urlLabels);
     urlFields.pathname = D.opaque(reached.chainIds, 'String', loc, urlLabels);
@@ -7674,6 +7687,32 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
   const gName = (callee && callee.globalName) || (!thisValue ? instr.calleeName : null);
   const mName = thisValue && isWinThis ? instr.methodName : null;
   const effectiveName = gName || mName;
+
+  if (effectiveName === 'String' && isWinThis) {
+    if (effectiveArgs.length === 0) {
+      return { state, value: D.concrete('', 'string', loc) };
+    }
+    const arg = unwrapPromiseValue(effectiveArgs[0]);
+    if (!arg || arg.kind === D.V.BOTTOM) {
+      return { state, value: D.opaque([], 'String', loc) };
+    }
+    if (arg.kind === D.V.CONCRETE) {
+      let out = D.concrete(String(arg.value), 'string', loc, arg.labels);
+      if (arg.assumptionIds && arg.assumptionIds.length > 0) out = D.withAssumptionIds(out, arg.assumptionIds);
+      if (arg.sanitizedFor && arg.labels && arg.labels.size > 0) out = D.withSanitizedFor(out, arg.sanitizedFor);
+      return { state, value: out };
+    }
+    const reached = collectReachableHeapTaint(state, [arg]);
+    let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+    const argF = extractValueFormula(arg);
+    if (argF && argF.expr && argF.stringResult) {
+      out = D.withFormula(out, argF);
+    }
+    if (arg.sanitizedFor && reached.labels.size > 0) {
+      out = D.withSanitizedFor(out, arg.sanitizedFor);
+    }
+    return { state, value: out };
+  }
 
   if (effectiveName === 'structuredClone' && isWinThis) {
     const arg = unwrapPromiseValue(effectiveArgs[0]);

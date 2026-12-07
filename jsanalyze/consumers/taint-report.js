@@ -289,6 +289,10 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       continue;
     }
     const solveCandidate = async (candFormula) => {
+      if (candFormula.expr && hasUrlProtocolOp(candFormula.expr) &&
+          typeof Z3.getModelWithStatus === 'function') {
+        return await solveWithUrlProtocolAxioms(candFormula, solveCandidate);
+      }
       if (candFormula.expr && hasSymbolicNormalizer(candFormula.expr) &&
           typeof Z3.getModelWithStatus === 'function') {
         return await solveWithStringNormalizers(candFormula, timeoutMs, solveCandidate);
@@ -681,6 +685,87 @@ function pathForbidsPayloadSubstr(basePath, valExpr, payload) {
   };
 
   return checkConjunct(basePath.expr);
+}
+
+function hasUrlProtocolOp(expr) {
+  return typeof expr === 'string' && expr.indexOf('(js.urlProtocol ') !== -1;
+}
+
+// Replace every `(js.urlProtocol INNER)` with a fresh string symbol
+// `|__uproto_k|` constrained by exact WHATWG URL Standard scheme axioms for
+// dangerous schemes (`javascript:`, `data:`, `vbscript:`) plus `http:`/`https:`
+// prefix consistency, then delegate to `solveInner` and strip `__uproto_*`.
+async function solveWithUrlProtocolAxioms(formula, solveInner) {
+  const TAG = '(js.urlProtocol ';
+  let cur = formula.expr;
+  const keyToSym = new Map();
+  const entries = [];
+  while (true) {
+    let idx = -1;
+    let i = 0;
+    while (i < cur.length) {
+      const ch = cur[i];
+      if (ch === '"') {
+        i++;
+        while (i < cur.length) {
+          if (cur[i] === '"') {
+            if (i + 1 < cur.length && cur[i + 1] === '"') { i += 2; continue; }
+            i++;
+            break;
+          }
+          i++;
+        }
+        continue;
+      }
+      if (ch === '|') {
+        i++;
+        while (i < cur.length && cur[i] !== '|') i++;
+        if (i < cur.length) i++;
+        continue;
+      }
+      if (cur.startsWith(TAG, i)) idx = i;
+      i++;
+    }
+    if (idx === -1) break;
+    const arg = readSmtSexp(cur, idx + TAG.length);
+    if (!arg) break;
+    let close = arg.next;
+    while (close < cur.length && cur[close] === ' ') close++;
+    if (close >= cur.length || cur[close] !== ')') break;
+    let symName = keyToSym.get(arg.expr);
+    if (!symName) {
+      symName = '__uproto_' + entries.length;
+      keyToSym.set(arg.expr, symName);
+      entries.push({ symName, innerExpr: arg.expr });
+    }
+    cur = cur.slice(0, idx) + '|' + symName + '|' + cur.slice(close + 1);
+  }
+  if (entries.length === 0) {
+    return await solveInner(formula);
+  }
+  const sorts = Object.assign(Object.create(null), formula.sorts || Object.create(null));
+  const axioms = [];
+  for (const e of entries) {
+    sorts[e.symName] = 'String';
+    const symTok = '|' + e.symName + '|';
+    const lowerInner = '(js.toLowerCase ' + e.innerExpr + ')';
+    axioms.push('(=> (str.prefixof "javascript:" ' + lowerInner + ') (= ' + symTok + ' "javascript:"))');
+    axioms.push('(=> (str.prefixof "data:" ' + lowerInner + ') (= ' + symTok + ' "data:"))');
+    axioms.push('(=> (str.prefixof "vbscript:" ' + lowerInner + ') (= ' + symTok + ' "vbscript:"))');
+    axioms.push('(=> (str.prefixof "https://" ' + lowerInner + ') (= ' + symTok + ' "https:"))');
+    axioms.push('(=> (str.prefixof "http://" ' + lowerInner + ') (= ' + symTok + ' "http:"))');
+  }
+  const nextExpr = '(and ' + cur + ' ' + axioms.join(' ') + ')';
+  const res = await solveInner({ expr: nextExpr, sorts, isBool: true });
+  if (res && res.status === 'sat' && res.model) {
+    const clean = Object.create(null);
+    for (const k of Object.keys(res.model)) {
+      if (k.startsWith('__uproto_')) continue;
+      clean[k] = res.model[k];
+    }
+    return { status: 'sat', model: clean };
+  }
+  return res;
 }
 
 const SYMBOLIC_NORMALIZER_TAGS = [
