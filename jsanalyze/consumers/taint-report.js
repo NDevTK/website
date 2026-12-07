@@ -274,13 +274,33 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
         note: 'path and value are unconstrained; direct delivery',
       };
     }
-    let res = typeof Z3.getModelWithStatus === 'function'
-      ? await Z3.getModelWithStatus(formula, timeoutMs)
-      : (() => { return null; })();
+    const solveCandidate = async (candFormula) => {
+      if (candFormula.expr && candFormula.expr.indexOf('(js.atob ') !== -1 &&
+          typeof Z3.getModelWithStatus === 'function') {
+        return await solveWithAtobReduction(candFormula, timeoutMs, 0);
+      }
+      if (typeof Z3.getModelWithStatus === 'function') {
+        return await Z3.getModelWithStatus(candFormula, timeoutMs);
+      }
+      const m = await Z3.getModel(candFormula, timeoutMs);
+      return m ? { status: 'sat', model: m } : { status: 'unsat', model: null };
+    };
+    const browserInv = buildBrowserSourceInvariants(formula, symbolTable);
+    let res = null;
+    if (browserInv) {
+      const preferred = SMT.mkAnd(formula, browserInv);
+      if (preferred && !preferred.incompatible) {
+        const prefRes = await solveCandidate(preferred);
+        if (prefRes && prefRes.status === 'sat' && prefRes.model) {
+          res = prefRes;
+        }
+      }
+    }
+    if (!res) {
+      res = await solveCandidate(formula);
+    }
     let status = res ? res.status : null;
-    let witness = res
-      ? (res.status === 'sat' ? res.model : null)
-      : await Z3.getModel(formula, timeoutMs);
+    let witness = (res && res.status === 'sat') ? res.model : null;
     if (witness === null && status === 'unknown' &&
         formula.expr && formula.expr.indexOf('(str.replace_all ') !== -1) {
       // Sound no-op strengthening for Z3's incomplete `str.replace_all` solver:
@@ -468,6 +488,191 @@ function reduceReplaceAllNoOp(formula) {
     },
     guards,
   };
+}
+
+const POC_B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+function encodeBase64Latin1ForPoc(raw) {
+  if (typeof raw !== 'string') return null;
+  let out = '';
+  for (let i = 0; i < raw.length; i += 3) {
+    const b0 = raw.charCodeAt(i);
+    if (b0 > 255) return null;
+    const has1 = i + 1 < raw.length;
+    const has2 = i + 2 < raw.length;
+    const b1 = has1 ? raw.charCodeAt(i + 1) : 0;
+    const b2 = has2 ? raw.charCodeAt(i + 2) : 0;
+    if (b1 > 255 || b2 > 255) return null;
+    const triple = (b0 << 16) | (b1 << 8) | b2;
+    out += POC_B64_ALPHABET[(triple >> 18) & 63];
+    out += POC_B64_ALPHABET[(triple >> 12) & 63];
+    out += has1 ? POC_B64_ALPHABET[(triple >> 6) & 63] : '=';
+    out += has2 ? POC_B64_ALPHABET[triple & 63] : '=';
+  }
+  return out;
+}
+
+// Scan `expr` left-to-right (skipping string literals and `|...|` symbols)
+// and replace every outermost `(js.atob INNER)` with a fresh SMT string
+// symbol `|__atob_<depth>_<k>|`, deduplicating identical `INNER` expressions.
+function replaceOutermostAtob(expr, depth) {
+  const TAG = '(js.atob ';
+  const innerToSym = new Map();
+  const entries = [];
+  let out = '';
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (ch === '"') {
+      const start = i++;
+      while (i < expr.length) {
+        if (expr[i] === '"') {
+          if (i + 1 < expr.length && expr[i + 1] === '"') { i += 2; continue; }
+          i++;
+          break;
+        }
+        i++;
+      }
+      out += expr.slice(start, i);
+      continue;
+    }
+    if (ch === '|') {
+      const start = i++;
+      while (i < expr.length && expr[i] !== '|') i++;
+      if (i < expr.length) i++;
+      out += expr.slice(start, i);
+      continue;
+    }
+    if (expr.startsWith(TAG, i)) {
+      const arg = readSmtSexp(expr, i + TAG.length);
+      if (arg) {
+        let close = arg.next;
+        while (close < expr.length && expr[close] === ' ') close++;
+        if (close < expr.length && expr[close] === ')') {
+          let symName = innerToSym.get(arg.expr);
+          if (!symName) {
+            symName = '__atob_' + depth + '_' + entries.length;
+            innerToSym.set(arg.expr, symName);
+            entries.push({ symName, innerExpr: arg.expr });
+          }
+          out += '|' + symName + '|';
+          i = close + 1;
+          continue;
+        }
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return { expr: out, entries };
+}
+
+function buildBrowserSourceInvariants(formula, symbolTable) {
+  if (!formula || !formula.sorts || !symbolTable) return null;
+  let acc = null;
+  for (const symName of Object.keys(formula.sorts)) {
+    if (formula.sorts[symName] !== 'String') continue;
+    const meta = symbolTable[symName];
+    if (!meta) continue;
+    let reqPrefix = null;
+    if (meta.prop === 'hash' && meta.delivery === 'location-fragment') {
+      reqPrefix = '#';
+    } else if (meta.prop === 'search' && meta.delivery === 'location-search' && !meta.queryParam) {
+      reqPrefix = '?';
+    } else if (meta.prop === 'pathname' && meta.delivery === 'location-pathname') {
+      reqPrefix = '/';
+    }
+    if (!reqPrefix) continue;
+    const symF = SMT.mkSym(symName, 'String');
+    const inv = SMT.mkPrefixOf(SMT.mkConst(reqPrefix), symF);
+    if (inv && !inv.incompatible) {
+      acc = acc ? SMT.mkAnd(acc, inv) : inv;
+    }
+  }
+  return acc;
+}
+
+// Two-step SMT Base64 solver for `(js.atob INNER)`:
+//   Step 1: Replace each outermost `(js.atob INNER)` with a fresh string
+//           symbol `|__atob_d_k|` and solve with Z3.
+//   Step 2: Base64-encode each solved decoded value `v_k` to `b64_k`, pin
+//           `|__atob_d_k|` to `v_k`, conjoin `(= INNER "b64_k")`, and solve
+//           (recursively, supporting nested `atob(atob(x))`).
+async function solveWithAtobReduction(formula, timeoutMs, depth) {
+  if (!formula || typeof formula.expr !== 'string' ||
+      depth > 4 || formula.expr.indexOf('(js.atob ') === -1) {
+    return await Z3.getModelWithStatus(formula, timeoutMs);
+  }
+  const rep = replaceOutermostAtob(formula.expr, depth);
+  if (rep.entries.length === 0) {
+    return await Z3.getModelWithStatus(formula, timeoutMs);
+  }
+  const step1Sorts = Object.assign(Object.create(null), formula.sorts || Object.create(null));
+  const asciiGuards = [];
+  for (const e of rep.entries) {
+    step1Sorts[e.symName] = 'String';
+    asciiGuards.push('(str.in_re |' + e.symName + '| (re.* (re.range " " "~")))');
+  }
+  let step1Res = await Z3.getModelWithStatus(
+    { expr: rep.expr, sorts: step1Sorts, isBool: true },
+    timeoutMs
+  );
+  if (!step1Res || step1Res.status !== 'sat' || !step1Res.model) {
+    return step1Res;
+  }
+
+  let needAsciiRetry = false;
+  for (const e of rep.entries) {
+    const decoded = typeof step1Res.model[e.symName] === 'string'
+      ? step1Res.model[e.symName]
+      : '';
+    if (encodeBase64Latin1ForPoc(decoded) === null) {
+      needAsciiRetry = true;
+      break;
+    }
+  }
+  if (needAsciiRetry) {
+    const step1AsciiExpr = '(and ' + rep.expr + ' ' + asciiGuards.join(' ') + ')';
+    step1Res = await Z3.getModelWithStatus(
+      { expr: step1AsciiExpr, sorts: step1Sorts, isBool: true },
+      timeoutMs
+    );
+    if (!step1Res || step1Res.status !== 'sat' || !step1Res.model) {
+      return step1Res;
+    }
+  }
+
+  let concreteExpr = rep.expr;
+  const eqConstraints = [];
+  for (const e of rep.entries) {
+    const decoded = typeof step1Res.model[e.symName] === 'string'
+      ? step1Res.model[e.symName]
+      : '';
+    const b64 = encodeBase64Latin1ForPoc(decoded);
+    if (b64 === null) {
+      return { status: 'unknown', model: null };
+    }
+    const decodedLit = SMT.mkConst(decoded).expr;
+    const b64Lit = SMT.mkConst(b64).expr;
+    concreteExpr = concreteExpr.split('|' + e.symName + '|').join(decodedLit);
+    eqConstraints.push('(= ' + e.innerExpr + ' ' + b64Lit + ')');
+  }
+
+  const step2Expr = '(and ' + concreteExpr + ' ' + eqConstraints.join(' ') + ')';
+  const step2Res = await solveWithAtobReduction(
+    { expr: step2Expr, sorts: formula.sorts || Object.create(null), isBool: true },
+    timeoutMs,
+    depth + 1
+  );
+  if (step2Res && step2Res.status === 'sat' && step2Res.model) {
+    const cleanModel = Object.create(null);
+    for (const k of Object.keys(step2Res.model)) {
+      if (k.startsWith('__atob_')) continue;
+      cleanModel[k] = step2Res.model[k];
+    }
+    return { status: 'sat', model: cleanModel };
+  }
+  return step2Res;
 }
 
 function buildDirectBindings(flow, payload) {

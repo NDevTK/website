@@ -732,6 +732,7 @@ const DEFAULT_TYPE_DB = {
         trimStart:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:trimStart' },
         trimEnd:     { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:trimEnd'   },
         charAt:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'charAt'      },
+        at:          { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'at'          },
         concat:      { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'concat'      },
         repeat:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:repeat' },
         replace:     { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'replace'     },
@@ -805,6 +806,8 @@ const DEFAULT_TYPE_DB = {
       methods: {
         createObjectURL: { args: [{}], returnType: 'String', preservesLabelsFromArg: 0 },
         revokeObjectURL: { args: [{}] },
+        parse:           { args: [{}, {}], returnType: 'URL' },
+        canParse:        { args: [{}, {}], returnType: 'Bool' },
       },
     },
     GlobalBlobCtor: {

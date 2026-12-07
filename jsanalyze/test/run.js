@@ -67,6 +67,7 @@ const testFiles = [
   'exceptions-events-smt.test.js',
   'url-iterables-srcdoc.test.js',
   'headers-formdata-channels.test.js',
+  'es2025-clone-atob-poc.test.js',
 ];
 
 async function main() {
