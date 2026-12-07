@@ -625,6 +625,104 @@ const tests = [
       assert(!header.includes('report-unsafe'), 'formatted CSP omits internal report-* keys');
     },
   },
+
+  {
+    name: 'M10: all curated DEMO_PRESETS run cleanly through __runAllConsumers with provenance paths and PoCs',
+    async fn() {
+      const monacoSrc = fs.readFileSync(MONACO_INIT_PATH, 'utf8');
+      const defLine = monacoSrc.split('\n').find(l => l.includes('var defaultInput = '));
+      const pStart = monacoSrc.indexOf('var DEMO_PRESETS = {');
+      const pEnd = monacoSrc.indexOf('\n    var editor =', pStart);
+      assert(pStart > 0 && pEnd > pStart, 'DEMO_PRESETS declaration found in monaco-init.js');
+      const presets = vm.runInNewContext(defLine + '\n' + monacoSrc.slice(pStart, pEnd) + '\nDEMO_PRESETS;');
+
+      const { sandbox } = createBrowserSandbox();
+
+      // 1. json-postmessage: JSON.parse(ev.data) + JSON.parse(localStorage.getItem)
+      const jsonRes = await sandbox.__runAllConsumers(presets['json-postmessage'].files);
+      assert(!jsonRes.partial, 'json-postmessage preset should complete cleanly');
+      assert(jsonRes.taint.findings.length >= 3, 'json-postmessage should find >=3 flows');
+      const lsFlow = jsonRes.taint.findings.find(f => f.sources.includes('storage'));
+      assert(lsFlow && lsFlow.poc && lsFlow.poc.reproducer.includes('localStorage.setItem("widget_cfg"'),
+        'localStorage JSON PoC should set widget_cfg key');
+      assert(lsFlow.path && Array.isArray(lsFlow.path.steps) && lsFlow.path.steps.length >= 3,
+        'findings attach ordered provenance path steps');
+
+      // 2. urlsearchparams: multi-param ?mode=html&q=... + Map + insertAdjacentHTML rewrite
+      const uspRes = await sandbox.__runAllConsumers(presets['urlsearchparams'].files);
+      assert(!uspRes.partial, 'urlsearchparams preset should complete cleanly');
+      assert(uspRes.taint.findings.length >= 1, 'urlsearchparams should find insertAdjacentHTML flow');
+      const uspRepro = uspRes.taint.findings[0].poc.reproducer;
+      assert(uspRepro.includes('mode=html') && uspRepro.includes('q='),
+        'urlsearchparams PoC should combine mode=html and q= params, got:\n' + uspRepro);
+      assert(uspRes.convertedFiles['search.js'] && uspRes.convertedFiles['search.js'].includes('createDocumentFragment'),
+        'urlsearchparams insertAdjacentHTML should be converted to DocumentFragment');
+
+      // 3. state-machine: cross-handler prerequisite ("flip") + DOM dataset channel
+      const smRes = await sandbox.__runAllConsumers(presets['state-machine'].files);
+      assert(!smRes.partial, 'state-machine preset should complete cleanly');
+      const evalFlow = smRes.taint.findings.find(f => f.sink.prop === 'eval.arg0');
+      assert(evalFlow && evalFlow.poc && evalFlow.poc.prerequisites.length === 1,
+        'state-machine eval flow should carry 1 prerequisite');
+      assertEqual(evalFlow.poc.prerequisites[0].value, 'flip', 'prerequisite value should be "flip"');
+      assert(smRes.taint.findings.some(f => f.sink.prop === 'innerHTML'),
+        'state-machine DOM dataset channel should find innerHTML flow');
+
+      // 4. network-csp: cross-file <script src="api.js"> + inline onclick + fetch/WebSocket/CSP
+      const netRes = await sandbox.__runAllConsumers(presets['network-csp'].files);
+      assert(!netRes.partial, 'network-csp preset should complete cleanly');
+      const crossFileFlow = netRes.taint.findings.find(f => f.file === 'api.js' && f.sink.prop === 'innerHTML');
+      assert(crossFileFlow && crossFileFlow.poc && crossFileFlow.poc.verdict === 'synthesised',
+        'network-csp inline onclick -> api.js openPreview should synthesize innerHTML PoC');
+      assert(netRes.fetches.length >= 2, 'network-csp should trace fetch and WebSocket');
+      assert(netRes.csp['connect-src'].includes('https://api.example.com') &&
+             netRes.csp['connect-src'].includes('wss://stream.example.com') &&
+             netRes.csp['frame-src'].includes('https://ndevtk.github.io'),
+        'network-csp CSP should include fetch, WebSocket, and iframe origins');
+      assert(netRes.convertedFiles['api.js'] && netRes.convertedFiles['api.js'].includes('createElement("div")'),
+        'network-csp external api.js should be converted to safe DOM APIs');
+    },
+  },
+
+  {
+    name: 'M10: HTML <script src> links local classic scripts in subdirectories and deduplicates options.project',
+    async fn() {
+      const files = {
+        'pages/view.html': '<script src="../shared/sink.js?v=2"></script><script>render(location.hash);</script>',
+        'shared/sink.js': 'function render(x) { document.body.innerHTML = x; }',
+      };
+      const trace = await analyze(files);
+      assert(!trace.partial, 'subdirectory <script src> analysis should succeed');
+      const f = trace.taintFlows.find(fl => fl.sink && fl.sink.prop === 'innerHTML');
+      assert(f, 'inline script calling function from ../shared/sink.js should detect taint flow');
+      assertEqual(f.sink.location.file, 'shared/sink.js', 'sink attributed to shared/sink.js');
+
+      // Passing both HTML and referenced script in options.project must not double-walk or crash.
+      const traceProj = await analyze(files, { project: ['pages/view.html', 'shared/sink.js'] });
+      assert(!traceProj.partial, 'options.project with overlapping <script src> should succeed');
+      assert(traceProj.taintFlows.length >= 1, 'overlapping options.project still detects flow');
+    },
+  },
+
+  {
+    name: 'M10: analyzer UI includes diff editor, demo preset switcher, provenance trace viewer, and JSON export',
+    async fn() {
+      const htmlSrc = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
+      const monacoSrc = fs.readFileSync(MONACO_INIT_PATH, 'utf8');
+      acorn.parse(monacoSrc, { ecmaVersion: 'latest' });
+
+      assert(htmlSrc.includes('id="demoPreset"') &&
+             htmlSrc.includes('id="toggleDiffView"') &&
+             htmlSrc.includes('id="diffEditor"'),
+        'M10 controls present in analyzer/index.html');
+      assert(monacoSrc.includes('createDiffEditor') &&
+             monacoSrc.includes('buildJsonReport') &&
+             monacoSrc.includes('Export JSON') &&
+             monacoSrc.includes('Show Trace') &&
+             monacoSrc.includes('DEMO_PRESETS'),
+        'M10 diff editor, JSON export, provenance trace, and demo presets present in analyzer/monaco-init.js');
+    },
+  },
 ];
 
 module.exports = { tests };

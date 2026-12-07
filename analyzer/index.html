@@ -556,6 +556,44 @@ body.drag-over::after {
   pointer-events: none;
   z-index: 1000;
 }
+.editor-toggle.active {
+  background: #317EFB33;
+  color: #6ea8fe;
+  border-color: #317EFB;
+}
+.trace-box {
+  margin-top: 0.3rem;
+  padding: 0.35rem 0.5rem;
+  background: #15181b;
+  border: 1px solid #2a2e33;
+  border-left: 2px solid #317EFB;
+  border-radius: 2px;
+  display: none;
+}
+.trace-box.visible { display: block; }
+.trace-step {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  padding: 0.14rem 0.25rem;
+  font-size: 0.7rem;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  color: #c8ccd0;
+  border-radius: 2px;
+}
+.trace-step:hover { background: #25292e; }
+.trace-kind {
+  font-size: 0.6rem;
+  text-transform: uppercase;
+  padding: 0.02rem 0.3rem;
+  border-radius: 2px;
+  flex-shrink: 0;
+  background: #2a2e33;
+  color: #9aa0a6;
+}
+.trace-kind.source { background: #317EFB22; color: #6ea8fe; }
+.trace-kind.sink   { background: #e74c3c22; color: #e74c3c; }
+.trace-detail { flex: 1; word-break: break-word; }
 </style>
 </head>
 <body>
@@ -570,7 +608,14 @@ body.drag-over::after {
 <div class="toolbar">
   <button id="openFolder" title="Open a local project folder (or select files on browsers without folder picker)">Open Folder</button>
   <input id="fileInput" type="file" multiple accept=".html,.htm,.js,.mjs,.css" style="display:none;" />
-  <button id="resetDemo" class="secondary" title="Restore the built-in interactive demo">Reset Demo</button>
+  <select id="demoPreset" class="mode-select" title="Load a curated security analysis example">
+    <option value="default" selected>Demo: Full Page</option>
+    <option value="json-postmessage">Demo: JSON.parse + postMessage</option>
+    <option value="urlsearchparams">Demo: URLSearchParams + Map</option>
+    <option value="state-machine">Demo: Cross-Handler State Machine</option>
+    <option value="network-csp">Demo: Fetch, CSP &amp; Inline Handlers</option>
+  </select>
+  <button id="resetDemo" class="secondary" title="Restore the selected interactive demo">Reset Demo</button>
   <span id="folderName" class="status"></span>
   <span id="analysisStatus" class="status-pill">Loading engine…</span>
   <span class="spacer"></span>
@@ -637,9 +682,11 @@ body.drag-over::after {
 
     <div class="editor-bar">
       <span id="editorFilename" class="filename">Open a folder or paste code directly</span>
+      <button id="toggleDiffView" class="editor-toggle" style="display:none;" title="Compare original input and safe converted output side-by-side">Diff</button>
       <button id="toggleConvertedView" class="editor-toggle" style="display:none;"></button>
     </div>
     <div id="editor" class="editor-container"></div>
+    <div id="diffEditor" class="editor-container" style="display:none;"></div>
 
     <div class="dock">
       <div class="dock-tabs" id="dockTabs">

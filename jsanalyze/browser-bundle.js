@@ -6880,8 +6880,16 @@ async function analyze(input, options) {
       const t = toks[i];
       if (t.type !== 'start') continue;
       if (t.tagName === 'script') {
-        const hasSrc = t.attrs && t.attrs.some(a => a.name === 'src');
-        if (hasSrc) continue;
+        const srcAttr = t.attrs && t.attrs.find(a => a.name === 'src');
+        if (srcAttr) {
+          if (isExecutableScriptAttrs(t.attrs) && !isModuleScriptAttrs(t.attrs)) {
+            const resolved = resolveLocalScriptPath(filename, srcAttr.value, files);
+            if (resolved && !group.includes(resolved)) {
+              group.push(resolved);
+            }
+          }
+          continue;
+        }
         if (!isExecutableScriptAttrs(t.attrs)) continue;
         // Scan for the matching </script> and collect inner TEXT.
         let body = '';
@@ -6975,11 +6983,14 @@ async function analyze(input, options) {
   const walkUnits = [];
   if (Array.isArray(options.project)) {
     const expandedOrder = [];
+    const seen = new Set();
     for (const entry of options.project) {
       if (htmlScriptGroups[entry]) {
-        for (const s of htmlScriptGroups[entry]) expandedOrder.push(s);
+        for (const s of htmlScriptGroups[entry]) {
+          if (!seen.has(s)) { seen.add(s); expandedOrder.push(s); }
+        }
       } else if (workingFiles[entry] != null) {
-        expandedOrder.push(entry);
+        if (!seen.has(entry)) { seen.add(entry); expandedOrder.push(entry); }
       }
     }
     if (expandedOrder.length > 0) {
@@ -7456,6 +7467,46 @@ function isExecutableScriptAttrs(attrs) {
   if (!typeAttr || typeAttr.value == null) return true;
   const mime = String(typeAttr.value).split(';')[0].trim().toLowerCase();
   return JS_SCRIPT_MIME_TYPES.has(mime);
+}
+
+function isModuleScriptAttrs(attrs) {
+  if (!attrs || attrs.length === 0) return false;
+  const typeAttr = attrs.find(a => a.name === 'type');
+  if (!typeAttr || typeAttr.value == null) return false;
+  return String(typeAttr.value).split(';')[0].trim().toLowerCase() === 'module';
+}
+
+function resolveLocalScriptPath(htmlFilename, srcAttr, files) {
+  if (!srcAttr) return null;
+  let cleaned = String(srcAttr).trim();
+  if (!cleaned || /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(cleaned)) return null;
+  const qIdx = cleaned.indexOf('?');
+  if (qIdx >= 0) cleaned = cleaned.slice(0, qIdx);
+  const hIdx = cleaned.indexOf('#');
+  if (hIdx >= 0) cleaned = cleaned.slice(0, hIdx);
+  if (!cleaned) return null;
+  const isRootRel = cleaned.startsWith('/');
+  const htmlParts = isRootRel
+    ? []
+    : String(htmlFilename || '').replace(/\\/g, '/').split('/').slice(0, -1);
+  const relParts = cleaned.replace(/\\/g, '/').split('/');
+  const out = htmlParts.slice();
+  for (const seg of relParts) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (out.length > 0) out.pop();
+    } else {
+      out.push(seg);
+    }
+  }
+  const candidate = out.join('/');
+  if (candidate && Object.prototype.hasOwnProperty.call(files, candidate) && !/\.html?$/i.test(candidate)) {
+    return candidate;
+  }
+  if (Object.prototype.hasOwnProperty.call(files, cleaned) && !/\.html?$/i.test(cleaned)) {
+    return cleaned;
+  }
+  return null;
 }
 
 function projectValue(v) {

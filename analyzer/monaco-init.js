@@ -26,6 +26,127 @@
   require(['vs/editor/editor.main'], function () {
     var defaultInput = '<div style="position: fixed; z-index: -99; width: 100%; height: 100%">\n  <iframe credentialless loading="lazy" id="background" title="background" sandbox="allow-scripts" frameborder="0" height="100%" width="100%" src="https://ndevtk.github.io/Dynamic-Random/"></iframe>\n</div>\n<button onclick="alert(\'hello\')">Greet</button>\n<script>\nvar items = [\'Home\', \'About\', \'Contact\', location.search];\nvar html = \'<nav>\';\nfor (var i = 0; i < items.length; i++) {\n  html += \'<a href="/\' + items[i].toLowerCase() + \'"\' + \'>\' + items[i] + \'</a>\';\n}\nhtml += \'</nav>\';\ndocument.body.innerHTML = html;\n\nvar postMessageHandler = function(msg) {\n  var content = msg.data;\n  var msgObj = eval(content);\n  if (msgObj && msgObj.isActive) {\n    document.write("PostMessage arrived!");\n  }\n}\nwindow.addEventListener(\'message\', postMessageHandler, false);\n\nvar redirect = location.hash.slice(1);\nlocation.href = redirect;\n\nvar frame = document.createElement(\'iframe\');\nframe.src = redirect;\ndocument.body.appendChild(frame);\n<\/script>';
 
+    var DEMO_PRESETS = {
+      'default': {
+        label: '',
+        files: { 'example.html': defaultInput },
+      },
+      'json-postmessage': {
+        label: 'Demo: JSON.parse + postMessage',
+        files: {
+          'widget.html': [
+            '<!DOCTYPE html>',
+            '<html>',
+            '<body>',
+            '  <div id="status">Waiting for commands...</div>',
+            '  <script>',
+            '    window.addEventListener("message", function (ev) {',
+            '      var msg = JSON.parse(ev.data);',
+            '      if (msg.type === "render") {',
+            '        document.getElementById("status").innerHTML = msg.html;',
+            '      } else if (msg.type === "run") {',
+            '        eval(msg.code);',
+            '      }',
+            '    });',
+            '',
+            '    var cfg = JSON.parse(localStorage.getItem("widget_cfg"));',
+            '    if (cfg && cfg.mode === "redirect") {',
+            '      location.href = cfg.target;',
+            '    }',
+            '  </script>',
+            '</body>',
+            '</html>',
+          ].join('\n'),
+        },
+      },
+      'urlsearchparams': {
+        label: 'Demo: URLSearchParams + Map',
+        files: {
+          'search.html': [
+            '<!DOCTYPE html>',
+            '<html>',
+            '<body>',
+            '  <section id="results"></section>',
+            '  <script>',
+            '    var params = new URLSearchParams(location.search);',
+            '    var mode = params.get("mode");',
+            '    var query = params.get("q");',
+            '',
+            '    var cache = new Map();',
+            '    cache.set("query", query);',
+            '    cache.set("safe", "static-label");',
+            '',
+            '    if (mode === "html") {',
+            '      var box = document.getElementById("results");',
+            '      box.insertAdjacentHTML("beforeend", "<div class=\\"hit\\">" + cache.get("query") + "</div>");',
+            '    }',
+            '  </script>',
+            '</body>',
+            '</html>',
+          ].join('\n'),
+        },
+      },
+      'state-machine': {
+        label: 'Demo: Cross-Handler State Machine',
+        files: {
+          'channel.html': [
+            '<!DOCTYPE html>',
+            '<html>',
+            '<body>',
+            '  <div id="stage"></div>',
+            '  <script>',
+            '    var state = { active: false };',
+            '    window.addEventListener("message", function (a) {',
+            '      if (a.data === "flip") {',
+            '        state.active = true;',
+            '      }',
+            '    });',
+            '    window.addEventListener("message", function (b) {',
+            '      if (state.active && b.data.code) {',
+            '        eval(b.data.code);',
+            '      }',
+            '    });',
+            '',
+            '    var stage = document.getElementById("stage");',
+            '    stage.dataset.banner = location.hash.slice(1);',
+            '    stage.innerHTML = stage.dataset.banner;',
+            '  </script>',
+            '</body>',
+            '</html>',
+          ].join('\n'),
+        },
+      },
+      'network-csp': {
+        label: 'Demo: Fetch, CSP & Inline Handlers',
+        files: {
+          'index.html': [
+            '<!DOCTYPE html>',
+            '<html>',
+            '<body>',
+            '  <iframe src="https://ndevtk.github.io/Dynamic-Random/"></iframe>',
+            '  <button onclick="openPreview(location.hash.slice(1))">Preview</button>',
+            '  <div id="preview"></div>',
+            '  <script src="api.js"></script>',
+            '</body>',
+            '</html>',
+          ].join('\n'),
+          'api.js': [
+            'function openPreview(raw) {',
+            '  document.getElementById("preview").innerHTML = "<div class=\\"card\\">" + raw + "</div>";',
+            '}',
+            '',
+            'fetch("https://api.example.com/v1/search?q=demo&lang=en", {',
+            '  method: "POST",',
+            '  headers: { "Content-Type": "application/json", "X-Client": "analyzer" },',
+            '  body: JSON.stringify({ query: "hello" }),',
+            '});',
+            '',
+            'var sock = new WebSocket("wss://stream.example.com/live");',
+          ].join('\n'),
+        },
+      },
+    };
+
     var editor = monaco.editor.create(document.getElementById('editor'), {
       value: defaultInput,
       language: 'html',
@@ -64,6 +185,9 @@
     var convertAllRunning = false;
     var convertAllPending = false;
     var settingEditorValue = false;
+    var diffMode = false;
+    var diffEditor = null;
+    var diffModels = null;
     var activeTab = 'taint';
     var activeSeverityFilter = 'all';
     var contextUrl = '';  // forwarded to the taint-report consumer's PoC builder
@@ -259,8 +383,86 @@
       });
     }
 
+    function canDiffActive() {
+      return !!(activeFile &&
+        folderFiles[activeFile.path] != null &&
+        outputFiles[activeFile.path] != null);
+    }
+
+    function disposeDiffModels() {
+      if (diffEditor) diffEditor.setModel(null);
+      if (diffModels) {
+        if (diffModels.original) diffModels.original.dispose();
+        if (diffModels.modified) diffModels.modified.dispose();
+        diffModels = null;
+      }
+    }
+
+    function renderDiffEditor() {
+      if (!canDiffActive()) {
+        setDiffMode(false);
+        return;
+      }
+      var container = document.getElementById('diffEditor');
+      if (!container) return;
+      if (!diffEditor) {
+        diffEditor = monaco.editor.createDiffEditor(container, {
+          theme: 'vs-dark',
+          readOnly: true,
+          automaticLayout: true,
+          renderSideBySide: true,
+          minimap: { enabled: false },
+          fontSize: 13,
+          scrollBeyondLastLine: false,
+        });
+      }
+      disposeDiffModels();
+      var lang = langFor(activeFile.path);
+      var origModel = monaco.editor.createModel(folderFiles[activeFile.path], lang);
+      var modModel = monaco.editor.createModel(outputFiles[activeFile.path], lang);
+      diffModels = { original: origModel, modified: modModel };
+      diffEditor.setModel(diffModels);
+    }
+
+    function setDiffMode(on) {
+      var want = !!on && canDiffActive();
+      diffMode = want;
+      var edEl = document.getElementById('editor');
+      var diffEl = document.getElementById('diffEditor');
+      var diffBtn = document.getElementById('toggleDiffView');
+      if (edEl) edEl.style.display = diffMode ? 'none' : '';
+      if (diffEl) diffEl.style.display = diffMode ? '' : 'none';
+      if (diffBtn) {
+        diffBtn.classList.toggle('active', diffMode);
+        diffBtn.textContent = diffMode ? 'Exit Diff' : 'Diff';
+      }
+      if (diffMode) {
+        renderDiffEditor();
+        document.getElementById('editorFilename').textContent =
+          '[diff] ' + activeFile.path + ' (input \u2194 converted)';
+      } else {
+        disposeDiffModels();
+        if (activeFile) {
+          document.getElementById('editorFilename').textContent =
+            (activeFile.source === 'output' ? '[output] ' : '') + activeFile.path;
+        }
+        editor.layout();
+      }
+    }
+
     function updateConvertedToggle() {
       var btn = document.getElementById('toggleConvertedView');
+      var diffBtn = document.getElementById('toggleDiffView');
+      var hasDiff = canDiffActive();
+      if (diffBtn) {
+        diffBtn.style.display = hasDiff ? '' : 'none';
+        diffBtn.classList.toggle('active', diffMode && hasDiff);
+        diffBtn.textContent = (diffMode && hasDiff) ? 'Exit Diff' : 'Diff';
+      }
+      if (diffMode) {
+        if (hasDiff) renderDiffEditor();
+        else setDiffMode(false);
+      }
       if (!btn) return;
       if (!activeFile) {
         btn.style.display = 'none';
@@ -287,6 +489,7 @@
       var map = source === 'output' ? outputFiles : folderFiles;
       var content = map[path];
       if (content == null) return;
+      if (diffMode) setDiffMode(false);
       activeFile = { path: path, source: source };
       settingEditorValue = true;
       try {
@@ -466,6 +669,39 @@
       return box;
     }
 
+    function buildJsonReport() {
+      return {
+        generatedAt: new Date().toISOString(),
+        mode: analysisMode,
+        contextUrl: contextUrl || 'https://example.com/',
+        partial: analysisPartial,
+        warnings: analysisWarnings,
+        summary: taintResults ? taintResults.summary : { total: 0 },
+        findings: taintResults ? taintResults.findings : [],
+        csp: cspResults,
+        cspHeader: cspResults ? formatCspHeader(cspResults) : '',
+        fetches: fetchResults || [],
+        assumptions: allAssumptions || [],
+        rejectedAssumptions: rejectedAssumptions || [],
+      };
+    }
+
+    function createExportJsonButton() {
+      const btn = document.createElement('button');
+      btn.className = 'copy-exploit';
+      btn.textContent = 'Export JSON';
+      btn.title = 'Download the full taint, PoC, CSP, network, and assumption report as JSON';
+      btn.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        downloadFile(
+          'jsanalyze-report.json',
+          JSON.stringify(buildJsonReport(), null, 2),
+          'application/json'
+        );
+      });
+      return btn;
+    }
+
     function renderTaint() {
       var container = document.getElementById('panelTaint');
       var banner = buildPartialBanner();
@@ -474,6 +710,15 @@
         if (banner) {
           container.appendChild(banner);
           return;
+        }
+        if (taintResults) {
+          var emptyBar = document.createElement('div');
+          emptyBar.className = 'panel-toolbar';
+          var sp0 = document.createElement('span');
+          sp0.className = 'spacer';
+          emptyBar.appendChild(sp0);
+          emptyBar.appendChild(createExportJsonButton());
+          container.appendChild(emptyBar);
         }
         var hint = document.createElement('div');
         hint.className = 'empty-hint';
@@ -495,10 +740,10 @@
         activeSeverityFilter = 'all';
       }
 
-      // Severity filter bar when findings span more than one item.
+      // Panel toolbar: severity filters (when >1 finding) + Export JSON.
+      var bar = document.createElement('div');
+      bar.className = 'panel-toolbar';
       if (allFindings.length > 1) {
-        var bar = document.createElement('div');
-        bar.className = 'panel-toolbar';
         var levels = [
           { key: 'all', label: 'All (' + allFindings.length + ')' },
           { key: 'critical', label: 'Critical (' + sevCounts.critical + ')' },
@@ -519,8 +764,12 @@
           });
           bar.appendChild(btn);
         });
-        container.appendChild(bar);
       }
+      var barSpacer = document.createElement('span');
+      barSpacer.className = 'spacer';
+      bar.appendChild(barSpacer);
+      bar.appendChild(createExportJsonButton());
+      container.appendChild(bar);
 
       var f = activeSeverityFilter === 'all'
         ? allFindings
@@ -573,6 +822,13 @@
 
         el.appendChild(head);
 
+        var hasRepro = !!(finding.poc && finding.poc.payload != null && finding.poc.reproducer);
+        var traceSteps = (finding.path && Array.isArray(finding.path.steps) && finding.path.steps.length)
+          ? finding.path.steps
+          : null;
+        var actionsBar = null;
+        var reproPreEl = null;
+
         if (finding.poc && finding.poc.payload != null) {
           // Payload (the value that arrives at the sink).
           var p = document.createElement('div');
@@ -586,10 +842,10 @@
           el.appendChild(p);
 
           // Reproducer actions: Copy + Show toggle.
-          if (finding.poc.reproducer) {
+          if (hasRepro) {
             const reproText = finding.poc.reproducer;
-            const actions = document.createElement('div');
-            actions.className = 'reproducer-actions';
+            actionsBar = document.createElement('div');
+            actionsBar.className = 'reproducer-actions';
             const copyBtn = document.createElement('button');
             copyBtn.className = 'copy-exploit';
             copyBtn.textContent = 'Copy PoC';
@@ -597,6 +853,7 @@
             const reproPre = document.createElement('pre');
             reproPre.className = 'reproducer-pre';
             reproPre.textContent = reproText;
+            reproPreEl = reproPre;
             const showBtn = document.createElement('button');
             showBtn.className = 'show-reproducer';
             showBtn.textContent = 'Show PoC';
@@ -614,12 +871,71 @@
                 copyBtn.textContent = 'Copy failed';
               });
             });
-            actions.appendChild(copyBtn);
-            actions.appendChild(showBtn);
-            el.appendChild(actions);
-            el.appendChild(reproPre);
+            actionsBar.appendChild(copyBtn);
+            actionsBar.appendChild(showBtn);
           }
+        }
 
+        if (traceSteps) {
+          if (!actionsBar) {
+            actionsBar = document.createElement('div');
+            actionsBar.className = 'reproducer-actions';
+          }
+          const traceBox = document.createElement('div');
+          traceBox.className = 'trace-box';
+          for (var si = 0; si < traceSteps.length; si++) {
+            const st = traceSteps[si];
+            const stepRow = document.createElement('div');
+            stepRow.className = 'trace-step';
+            const kindBadge = document.createElement('span');
+            kindBadge.className = 'trace-kind' +
+              (st.kind === 'source' ? ' source' : st.kind === 'sink' ? ' sink' : '');
+            kindBadge.textContent = st.kind === 'assumption'
+              ? (st.reason || 'step')
+              : (st.kind || 'step');
+            stepRow.appendChild(kindBadge);
+            const detailSpan = document.createElement('span');
+            detailSpan.className = 'trace-detail';
+            detailSpan.textContent = st.detail || '';
+            stepRow.appendChild(detailSpan);
+            if (st.location && st.location.file) {
+              const stepLoc = document.createElement('span');
+              stepLoc.className = 'row-loc';
+              stepLoc.textContent = st.location.file +
+                (st.location.line ? ':' + st.location.line : '');
+              stepRow.appendChild(stepLoc);
+            }
+            stepRow.addEventListener('click', function (ev) {
+              ev.stopPropagation();
+              if (st.location && st.location.file && folderFiles[st.location.file]) {
+                selectFile(st.location.file, 'input');
+                if (st.location.line) {
+                  editor.revealLineInCenter(st.location.line);
+                }
+              }
+            });
+            traceBox.appendChild(stepRow);
+          }
+          const traceLabel = 'Show Trace (' + traceSteps.length + ')';
+          const traceBtn = document.createElement('button');
+          traceBtn.className = 'show-reproducer';
+          traceBtn.textContent = traceLabel;
+          traceBtn.title = 'Inspect source-to-sink provenance steps';
+          traceBtn.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            const visible = traceBox.classList.toggle('visible');
+            traceBtn.textContent = visible ? 'Hide Trace' : traceLabel;
+          });
+          actionsBar.appendChild(traceBtn);
+          el.appendChild(actionsBar);
+          if (reproPreEl) el.appendChild(reproPreEl);
+          el.appendChild(traceBox);
+        } else if (actionsBar) {
+          el.appendChild(actionsBar);
+          if (reproPreEl) el.appendChild(reproPreEl);
+        }
+
+        if (finding.poc && finding.poc.payload != null) {
           // Bindings — per-source values Z3 chose. Only shown
           // when they differ from the payload (i.e. the source
           // transformed into the payload through some path).
@@ -1069,7 +1385,14 @@
       })(tabs[ti].dataset.tab));
     }
 
-    // --- Input / Output quick toggle ------------------------------------
+    // --- Input / Output / Diff toggles ----------------------------------
+    var toggleDiffBtn = document.getElementById('toggleDiffView');
+    if (toggleDiffBtn) {
+      toggleDiffBtn.addEventListener('click', function () {
+        setDiffMode(!diffMode);
+      });
+    }
+
     var toggleConvertedBtn = document.getElementById('toggleConvertedView');
     if (toggleConvertedBtn) {
       toggleConvertedBtn.addEventListener('click', function () {
@@ -1082,18 +1405,28 @@
       });
     }
 
-    // --- Reset Demo -----------------------------------------------------
+    // --- Curated Demo Presets & Reset Demo ------------------------------
+    var demoPresetSelect = document.getElementById('demoPreset');
+    function loadDemoPreset(key) {
+      var preset = DEMO_PRESETS[key] || DEMO_PRESETS['default'];
+      dirHandle = null;
+      var filesCopy = {};
+      var keys = Object.keys(preset.files);
+      for (var i = 0; i < keys.length; i++) {
+        filesCopy[keys[i]] = preset.files[keys[i]];
+      }
+      loadProjectFiles(filesCopy, preset.label || '');
+    }
+    if (demoPresetSelect) {
+      demoPresetSelect.addEventListener('change', function () {
+        loadDemoPreset(demoPresetSelect.value);
+      });
+    }
+
     var resetDemoBtn = document.getElementById('resetDemo');
     if (resetDemoBtn) {
       resetDemoBtn.addEventListener('click', function () {
-        dirHandle = null;
-        currentFolderLabel = '';
-        activeSeverityFilter = 'all';
-        folderFiles = { 'example.html': defaultInput };
-        outputFiles = {};
-        document.getElementById('folderName').textContent = '';
-        selectFile('example.html', 'input');
-        convertAll();
+        loadDemoPreset(demoPresetSelect ? demoPresetSelect.value : 'default');
       });
     }
 
@@ -1113,6 +1446,7 @@
 
     // --- Shared project loader -----------------------------------------
     async function loadProjectFiles(filesMap, label) {
+      if (diffMode) setDiffMode(false);
       folderFiles = filesMap;
       outputFiles = {};
       activeSeverityFilter = 'all';
@@ -1262,8 +1596,8 @@
       }
     });
 
-    function downloadFile(name, content) {
-      var blob = new Blob([content], { type: 'text/plain' });
+    function downloadFile(name, content, mimeType) {
+      var blob = new Blob([content], { type: mimeType || 'text/plain' });
       var url = URL.createObjectURL(blob);
       var a = document.createElement('a');
       a.href = url;

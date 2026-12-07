@@ -222,6 +222,9 @@
       // originating HTML at trace projection time, so this is
       // already 'example.html' rather than 'example.inline.0.js'.
       var originatingFile = sinkLoc ? sinkLoc.file : null;
+      var pathRec = (J.query && typeof J.query.pathTo === 'function')
+        ? J.query.pathTo(trace, f)
+        : null;
       findings.push({
         id: f.id,
         sources: sources,
@@ -236,6 +239,7 @@
         location: sinkLoc ? { line: sinkLoc.line || 0, col: sinkLoc.col || 0 } : null,
         conditions: conditions,
         assumptions: assumptionsFor(f.assumptionIds, byId),
+        path: pathRec ? { steps: pathRec.steps || [] } : null,
         // PoC record from the taint-report consumer. Shape:
         //   { verdict, payload, attempt, bindings, reproducer, note }
         // `payload` is the value that arrives at the sink.
