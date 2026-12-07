@@ -595,11 +595,11 @@ const DEFAULT_TYPE_DB = {
         innerText:   { sink: 'css', exploit: 'css-injection' },
       },
     },
-    HTMLImageElement: { extends: 'HTMLElement' },
-    HTMLVideoElement: { extends: 'HTMLElement' },
-    HTMLAudioElement: { extends: 'HTMLElement' },
-    HTMLSourceElement: { extends: 'HTMLElement' },
-    HTMLTrackElement: { extends: 'HTMLElement' },
+    HTMLImageElement:  { extends: 'HTMLElement', props: { src: { readType: 'String' } } },
+    HTMLVideoElement:  { extends: 'HTMLElement', props: { src: { readType: 'String' } } },
+    HTMLAudioElement:  { extends: 'HTMLElement', props: { src: { readType: 'String' } } },
+    HTMLSourceElement: { extends: 'HTMLElement', props: { src: { readType: 'String' } } },
+    HTMLTrackElement:  { extends: 'HTMLElement', props: { src: { readType: 'String' } } },
     HTMLCollection: {
       // Element-typed iterable: `.forEach(el => ...)` binds
       // `el` as an HTMLElement (see typed-iterable handler

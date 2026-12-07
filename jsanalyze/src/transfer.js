@@ -5922,6 +5922,103 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
           }
           return { state, value: D.concrete(undefined, undefined, loc) };
         }
+        case 'union':
+        case 'intersection':
+        case 'difference':
+        case 'symmetricDifference':
+        case 'isSubsetOf':
+        case 'isSupersetOf':
+        case 'isDisjointFrom': {
+          const other = unwrapPromiseValue(effectiveArgs[0]);
+          const seA = collectSetElements(mCell);
+          const otherCell = (other && other.kind === D.V.OBJECT && other.objId)
+            ? D.overlayGet(state.heap, other.objId)
+            : null;
+          const seB = (otherCell && isSetCell(other, otherCell)) ? collectSetElements(otherCell) : null;
+          const isExactConcreteSet = (se) => !!(se && se.exact && se.items.every(it =>
+            it && it.kind === D.V.CONCRETE && (!it.labels || it.labels.size === 0)));
+          const concreteKeys = (se) => {
+            const s = new Set();
+            for (const it of se.items) s.add((typeof it.value) + ':' + String(it.value));
+            return s;
+          };
+          const concreteKey = (it) => (typeof it.value) + ':' + String(it.value);
+          const allocSet = (items, exact, tag) => {
+            const sid = siteObjId(ctx, state, instr, tag);
+            const sf = Object.create(null);
+            if (exact) {
+              for (let i = 0; i < items.length; i++) sf[String(i)] = items[i];
+              sf.size = D.concrete(items.length, 'number', loc);
+            } else {
+              let joined = null;
+              for (const it of items) joined = joined ? D.join(joined, it) : it;
+              if (joined) sf.__any__ = joined;
+              sf.__widened__ = D.concrete(true, 'boolean', loc);
+              sf.size = D.interval(0, Infinity, loc, undefined, true);
+            }
+            const sc = Object.freeze({ kind: 'Set', fields: Object.freeze(sf), typeName: 'Set', origin: loc });
+            state = writeHeapCell(state, sid, sc);
+            return D.objectRef(sid, 'Set', loc);
+          };
+          if (m === 'isSubsetOf' || m === 'isSupersetOf' || m === 'isDisjointFrom') {
+            if (isExactConcreteSet(seA) && isExactConcreteSet(seB)) {
+              const kA = concreteKeys(seA);
+              const kB = concreteKeys(seB);
+              let ans = true;
+              if (m === 'isSubsetOf') {
+                for (const k of kA) { if (!kB.has(k)) { ans = false; break; } }
+              } else if (m === 'isSupersetOf') {
+                for (const k of kB) { if (!kA.has(k)) { ans = false; break; } }
+              } else {
+                for (const k of kA) { if (kB.has(k)) { ans = false; break; } }
+              }
+              return { state, value: D.concrete(ans, 'boolean', loc) };
+            }
+            return { state, value: D.opaque([], 'Bool', loc) };
+          }
+          if (m === 'intersection') {
+            if (isExactConcreteSet(seA) && isExactConcreteSet(seB)) {
+              const kB = concreteKeys(seB);
+              const kept = seA.items.filter(it => kB.has(concreteKey(it)));
+              return { state, value: allocSet(kept, true, 'seti') };
+            }
+            if (isExactConcreteSet(seB)) {
+              return { state, value: allocSet(seB.items, true, 'seti') };
+            }
+            if (isExactConcreteSet(seA)) {
+              return { state, value: allocSet(seA.items, true, 'seti') };
+            }
+            const combined = seB ? seA.items.concat(seB.items) : seA.items.slice();
+            return { state, value: allocSet(combined, false, 'seti') };
+          }
+          if (m === 'difference') {
+            if (seB && isExactConcreteSet(seB)) {
+              const kB = concreteKeys(seB);
+              const kept = seA.items.filter(it =>
+                !(it && it.kind === D.V.CONCRETE && (!it.labels || it.labels.size === 0) && kB.has(concreteKey(it))));
+              return { state, value: allocSet(kept, seA.exact, 'setd') };
+            }
+            return { state, value: allocSet(seA.items, seA.exact, 'setd') };
+          }
+          if (m === 'union' || m === 'symmetricDifference') {
+            if (m === 'symmetricDifference' && isExactConcreteSet(seA) && isExactConcreteSet(seB)) {
+              const kA = concreteKeys(seA);
+              const kB = concreteKeys(seB);
+              const symItems = seA.items.filter(it => !kB.has(concreteKey(it)))
+                .concat(seB.items.filter(it => !kA.has(concreteKey(it))));
+              return { state, value: allocSet(symItems, true, 'sets') };
+            }
+            if (seB) {
+              const exact = seA.exact && seB.exact;
+              return { state, value: allocSet(seA.items.concat(seB.items), exact, 'setu') };
+            }
+            const reached = collectReachableHeapTaint(state, other ? [other] : []);
+            const fallback = seA.items.slice();
+            if (reached.labels.size > 0) fallback.push(D.opaque(reached.chainIds, null, loc, reached.labels));
+            return { state, value: allocSet(fallback, false, 'setu') };
+          }
+          break;
+        }
         default:
           break;
       }
@@ -6195,9 +6292,36 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
       // attach its parent formula + `jsonDecoded: true` so downstream field
       // accesses (`d.type === "run"`, `eval(d.code)`) allocate JSON-encoded
       // child symbols and Z3 synthesizes a real JSON string payload!
+      // When parsing a derived formula (e.g. `JSON.parse(location.hash.slice(1))`
+      // or `JSON.parse(atob(location.hash.slice(1)))`), allocate a virtual
+      // `__json_<id>` root recording `jsonSourceExpr` so taint-report solves
+      // field constraints first and then solves `(= jsonSourceExpr jsonStr)`.
       let out = D.opaque(reached.chainIds, 'Object', loc, reached.labels);
-      if (arg && arg.formula && arg.formula.symName && arg.labels && arg.labels.size > 0) {
-        out = Object.freeze(Object.assign({}, D.withFormula(out, arg.formula), { jsonDecoded: true }));
+      if (arg && arg.formula && arg.labels && arg.labels.size > 0) {
+        const argSymMeta = (arg.formula.symName && ctx._symbolTable)
+          ? ctx._symbolTable[arg.formula.symName]
+          : null;
+        const isVirtualChild = !!(argSymMeta && argSymMeta.parent && ctx._symbolTable &&
+          ctx._symbolTable[argSymMeta.parent] &&
+          (ctx._symbolTable[argSymMeta.parent].splitRoot || ctx._symbolTable[argSymMeta.parent].jsonRoot));
+        if (arg.formula.symName && !isVirtualChild) {
+          out = Object.freeze(Object.assign({}, D.withFormula(out, arg.formula), { jsonDecoded: true }));
+        } else if (arg.formula.expr) {
+          const jsonRootName = '__json_' + instr._id;
+          const firstLabel = Array.from(arg.labels)[0] || 'url';
+          if (!ctx._symbolTable) ctx._symbolTable = Object.create(null);
+          ctx._symbolTable[jsonRootName] = {
+            name: jsonRootName,
+            label: firstLabel,
+            delivery: null,
+            jsonRoot: true,
+            jsonSourceExpr: arg.formula.expr,
+            jsonSourceSorts: arg.formula.sorts || Object.create(null),
+            fnId: ctx.currentFn ? ctx.currentFn.id : null,
+          };
+          const rootSym = SMT.mkSym(jsonRootName, 'String');
+          out = Object.freeze(Object.assign({}, D.withFormula(out, rootSym), { jsonDecoded: true }));
+        }
       }
       return { state, value: out };
     }
@@ -6458,6 +6582,105 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
       if (tv.assumptionIds) ch = D.withAssumptionIds(ch, tv.assumptionIds);
       if (tv.sanitizedFor) ch = D.withSanitizedFor(ch, tv.sanitizedFor);
       return { state, value: ch };
+    }
+  }
+
+  // --- 9. String.prototype.split(sep, limit?) ---
+  if (m === 'split' && (
+      (tv.kind === D.V.CONCRETE && typeof tv.value === 'string') ||
+      tv.typeName === 'String')) {
+    const sepArg = unwrapPromiseValue(effectiveArgs[0]);
+    const limArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+    const sepRe = (sepArg && sepArg.kind === D.V.CONCRETE && sepArg.value)
+      ? (sepArg.value instanceof RegExp
+          ? sepArg.value
+          : (sepArg.value.value instanceof RegExp ? sepArg.value.value : null))
+      : null;
+    if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string' &&
+        sepArg && sepArg.kind === D.V.CONCRETE &&
+        (typeof sepArg.value === 'string' || sepRe) &&
+        (!limArg || (limArg.kind === D.V.CONCRETE && typeof limArg.value === 'number'))) {
+      const lim = limArg ? Math.max(0, Math.trunc(limArg.value)) : undefined;
+      const realSep = sepRe || sepArg.value;
+      const parts = lim !== undefined ? tv.value.split(realSep, lim) : tv.value.split(realSep);
+      const elems = parts.map(p => {
+        let cv = D.concrete(p, 'string', loc, tv.labels);
+        if (tv.assumptionIds && tv.assumptionIds.length > 0) cv = D.withAssumptionIds(cv, tv.assumptionIds);
+        if (tv.sanitizedFor) cv = D.withSanitizedFor(cv, tv.sanitizedFor);
+        return cv;
+      });
+      const res = allocArrayFromValues(ctx, state, instr, 'spl', elems, elems.length, loc);
+      return { state: res.state, value: res.ref };
+    }
+    if (sepArg && sepArg.kind === D.V.CONCRETE && typeof sepArg.value === 'string' &&
+        sepArg.value.length > 0 && tv.formula && tv.formula.expr &&
+        tv.labels && tv.labels.size > 0) {
+      const splitRootName = '__split_' + instr._id;
+      const firstLabel = Array.from(tv.labels)[0] || 'url';
+      if (!ctx._symbolTable) ctx._symbolTable = Object.create(null);
+      ctx._symbolTable[splitRootName] = {
+        name: splitRootName,
+        label: firstLabel,
+        delivery: null,
+        splitRoot: true,
+        splitSep: sepArg.value,
+        splitSourceExpr: tv.formula.expr,
+        splitSourceSorts: tv.formula.sorts || Object.create(null),
+        fnId: ctx.currentFn ? ctx.currentFn.id : null,
+      };
+      const elems = [];
+      for (let i = 0; i < 6; i++) {
+        const childSym = allocChildSym(
+          ctx, splitRootName + '.' + i, splitRootName, String(i), 'page',
+          { splitIndex: i, splitSep: sepArg.value }
+        );
+        let ev = D.withFormula(D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels), childSym);
+        if (tv.sanitizedFor) ev = D.withSanitizedFor(ev, tv.sanitizedFor);
+        elems.push(ev);
+      }
+      const res = allocArrayFromValues(ctx, state, instr, 'spl', elems, null, loc);
+      return { state: res.state, value: res.ref };
+    }
+  }
+
+  // --- 10. Cookie-name extraction from `document.cookie.match(/name=(...)/)` & `/name=(...)/.exec(document.cookie)` ---
+  const regexPatternOf = (v) => {
+    if (!v || v.kind !== D.V.CONCRETE || !v.value) return null;
+    if (v.value instanceof RegExp) return v.value.source;
+    if (typeof v.value.pattern === 'string') return v.value.pattern;
+    if (v.value.value instanceof RegExp) return v.value.value.source;
+    return null;
+  };
+  const tvRePattern = m === 'exec' ? regexPatternOf(tv) : null;
+  if ((m === 'match' && (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) ||
+      (m === 'exec' && tvRePattern !== null)) {
+    const strVal = m === 'match' ? tv : unwrapPromiseValue(effectiveArgs[0]);
+    const rePattern = m === 'match' ? regexPatternOf(unwrapPromiseValue(effectiveArgs[0])) : tvRePattern;
+    if (strVal && strVal.labels && strVal.labels.has('cookie') && rePattern !== null) {
+      const keyMatch = rePattern.match(/(?:^|\)\s*|\[\^;\]\*|\\b|\s|;)([A-Za-z0-9_.-]+)=\(/);
+      if (keyMatch && keyMatch[1]) {
+        const cookieKey = keyMatch[1];
+        const chainIds = strVal.assumptionIds ? strVal.assumptionIds.slice() : [];
+        const capSym = allocSourceSym(
+          ctx, 'cookie', loc, 'Document.cookie:' + cookieKey, 'String', 'page',
+          { delivery: 'cookie', cookieKey, typeName: 'Document', prop: 'cookie' }
+        );
+        const capVal = D.withFormula(D.opaque(chainIds, 'String', loc, strVal.labels), capSym);
+        const fullVal = D.opaque(chainIds, 'String', loc, strVal.labels);
+        const arr = allocArrayFromValues(ctx, state, instr, 'cm', [fullVal, capVal], 2, loc);
+        state = arr.state;
+        const namedMatch = rePattern.match(/\(\?<([A-Za-z_$][A-Za-z0-9_$]*)>/);
+        if (namedMatch && namedMatch[1]) {
+          const gId = siteObjId(ctx, state, instr, 'cmg');
+          const gFields = Object.create(null);
+          gFields[namedMatch[1]] = capVal;
+          state = writeHeapCell(state, gId, Object.freeze({
+            kind: 'Object', fields: Object.freeze(gFields), typeName: null, origin: loc,
+          }));
+          state = writeHeapField(state, arr.ref.objId, 'groups', D.objectRef(gId, null, loc));
+        }
+        return { state, value: arr.ref };
+      }
     }
   }
 
@@ -7833,6 +8056,14 @@ function maybeEmitSinkFlowForCall(ctx, instr, thisValue, argValues, loc, callee,
             const attrCandidates = extractStringCandidates(argValues[i]);
             for (const attrName of attrCandidates) {
               const lower = attrName.toLowerCase();
+              const isGenericAttrTable = !rule.values || rule.values === db.attrSinks;
+              if (isGenericAttrTable && targetType &&
+                  targetType !== 'Element' && targetType !== 'HTMLElement' &&
+                  targetType !== 'SVGElement' && targetType !== 'Node' &&
+                  !lower.startsWith('on') && lower !== 'srcdoc' && lower !== 'formaction') {
+                const elemProp = TDB.lookupProp(db, targetType, lower);
+                if (elemProp && !elemProp.sink) continue;
+              }
               let attrSink = null;
               if (rule.values && hasOwn(rule.values, lower)) {
                 const entry = rule.values[lower];
@@ -7844,7 +8075,7 @@ function maybeEmitSinkFlowForCall(ctx, instr, thisValue, argValues, loc, callee,
                   };
                 }
               }
-              if (!attrSink && (!rule.values || rule.values === db.attrSinks)) {
+              if (!attrSink && isGenericAttrTable) {
                 attrSink = TDB.classifyAttrSinkViaDB(db, attrName);
               }
               if (attrSink && attrSink.severity !== 'safe') {

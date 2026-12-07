@@ -1067,11 +1067,11 @@ const DEFAULT_TYPE_DB = {
         innerText:   { sink: 'css', exploit: 'css-injection' },
       },
     },
-    HTMLImageElement: { extends: 'HTMLElement' },
-    HTMLVideoElement: { extends: 'HTMLElement' },
-    HTMLAudioElement: { extends: 'HTMLElement' },
-    HTMLSourceElement: { extends: 'HTMLElement' },
-    HTMLTrackElement: { extends: 'HTMLElement' },
+    HTMLImageElement:  { extends: 'HTMLElement', props: { src: { readType: 'String' } } },
+    HTMLVideoElement:  { extends: 'HTMLElement', props: { src: { readType: 'String' } } },
+    HTMLAudioElement:  { extends: 'HTMLElement', props: { src: { readType: 'String' } } },
+    HTMLSourceElement: { extends: 'HTMLElement', props: { src: { readType: 'String' } } },
+    HTMLTrackElement:  { extends: 'HTMLElement', props: { src: { readType: 'String' } } },
     HTMLCollection: {
       // Element-typed iterable: `.forEach(el => ...)` binds
       // `el` as an HTMLElement (see typed-iterable handler
@@ -24713,6 +24713,103 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
           }
           return { state, value: D.concrete(undefined, undefined, loc) };
         }
+        case 'union':
+        case 'intersection':
+        case 'difference':
+        case 'symmetricDifference':
+        case 'isSubsetOf':
+        case 'isSupersetOf':
+        case 'isDisjointFrom': {
+          const other = unwrapPromiseValue(effectiveArgs[0]);
+          const seA = collectSetElements(mCell);
+          const otherCell = (other && other.kind === D.V.OBJECT && other.objId)
+            ? D.overlayGet(state.heap, other.objId)
+            : null;
+          const seB = (otherCell && isSetCell(other, otherCell)) ? collectSetElements(otherCell) : null;
+          const isExactConcreteSet = (se) => !!(se && se.exact && se.items.every(it =>
+            it && it.kind === D.V.CONCRETE && (!it.labels || it.labels.size === 0)));
+          const concreteKeys = (se) => {
+            const s = new Set();
+            for (const it of se.items) s.add((typeof it.value) + ':' + String(it.value));
+            return s;
+          };
+          const concreteKey = (it) => (typeof it.value) + ':' + String(it.value);
+          const allocSet = (items, exact, tag) => {
+            const sid = siteObjId(ctx, state, instr, tag);
+            const sf = Object.create(null);
+            if (exact) {
+              for (let i = 0; i < items.length; i++) sf[String(i)] = items[i];
+              sf.size = D.concrete(items.length, 'number', loc);
+            } else {
+              let joined = null;
+              for (const it of items) joined = joined ? D.join(joined, it) : it;
+              if (joined) sf.__any__ = joined;
+              sf.__widened__ = D.concrete(true, 'boolean', loc);
+              sf.size = D.interval(0, Infinity, loc, undefined, true);
+            }
+            const sc = Object.freeze({ kind: 'Set', fields: Object.freeze(sf), typeName: 'Set', origin: loc });
+            state = writeHeapCell(state, sid, sc);
+            return D.objectRef(sid, 'Set', loc);
+          };
+          if (m === 'isSubsetOf' || m === 'isSupersetOf' || m === 'isDisjointFrom') {
+            if (isExactConcreteSet(seA) && isExactConcreteSet(seB)) {
+              const kA = concreteKeys(seA);
+              const kB = concreteKeys(seB);
+              let ans = true;
+              if (m === 'isSubsetOf') {
+                for (const k of kA) { if (!kB.has(k)) { ans = false; break; } }
+              } else if (m === 'isSupersetOf') {
+                for (const k of kB) { if (!kA.has(k)) { ans = false; break; } }
+              } else {
+                for (const k of kA) { if (kB.has(k)) { ans = false; break; } }
+              }
+              return { state, value: D.concrete(ans, 'boolean', loc) };
+            }
+            return { state, value: D.opaque([], 'Bool', loc) };
+          }
+          if (m === 'intersection') {
+            if (isExactConcreteSet(seA) && isExactConcreteSet(seB)) {
+              const kB = concreteKeys(seB);
+              const kept = seA.items.filter(it => kB.has(concreteKey(it)));
+              return { state, value: allocSet(kept, true, 'seti') };
+            }
+            if (isExactConcreteSet(seB)) {
+              return { state, value: allocSet(seB.items, true, 'seti') };
+            }
+            if (isExactConcreteSet(seA)) {
+              return { state, value: allocSet(seA.items, true, 'seti') };
+            }
+            const combined = seB ? seA.items.concat(seB.items) : seA.items.slice();
+            return { state, value: allocSet(combined, false, 'seti') };
+          }
+          if (m === 'difference') {
+            if (seB && isExactConcreteSet(seB)) {
+              const kB = concreteKeys(seB);
+              const kept = seA.items.filter(it =>
+                !(it && it.kind === D.V.CONCRETE && (!it.labels || it.labels.size === 0) && kB.has(concreteKey(it))));
+              return { state, value: allocSet(kept, seA.exact, 'setd') };
+            }
+            return { state, value: allocSet(seA.items, seA.exact, 'setd') };
+          }
+          if (m === 'union' || m === 'symmetricDifference') {
+            if (m === 'symmetricDifference' && isExactConcreteSet(seA) && isExactConcreteSet(seB)) {
+              const kA = concreteKeys(seA);
+              const kB = concreteKeys(seB);
+              const symItems = seA.items.filter(it => !kB.has(concreteKey(it)))
+                .concat(seB.items.filter(it => !kA.has(concreteKey(it))));
+              return { state, value: allocSet(symItems, true, 'sets') };
+            }
+            if (seB) {
+              const exact = seA.exact && seB.exact;
+              return { state, value: allocSet(seA.items.concat(seB.items), exact, 'setu') };
+            }
+            const reached = collectReachableHeapTaint(state, other ? [other] : []);
+            const fallback = seA.items.slice();
+            if (reached.labels.size > 0) fallback.push(D.opaque(reached.chainIds, null, loc, reached.labels));
+            return { state, value: allocSet(fallback, false, 'setu') };
+          }
+          break;
+        }
         default:
           break;
       }
@@ -24986,9 +25083,36 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
       // attach its parent formula + `jsonDecoded: true` so downstream field
       // accesses (`d.type === "run"`, `eval(d.code)`) allocate JSON-encoded
       // child symbols and Z3 synthesizes a real JSON string payload!
+      // When parsing a derived formula (e.g. `JSON.parse(location.hash.slice(1))`
+      // or `JSON.parse(atob(location.hash.slice(1)))`), allocate a virtual
+      // `__json_<id>` root recording `jsonSourceExpr` so taint-report solves
+      // field constraints first and then solves `(= jsonSourceExpr jsonStr)`.
       let out = D.opaque(reached.chainIds, 'Object', loc, reached.labels);
-      if (arg && arg.formula && arg.formula.symName && arg.labels && arg.labels.size > 0) {
-        out = Object.freeze(Object.assign({}, D.withFormula(out, arg.formula), { jsonDecoded: true }));
+      if (arg && arg.formula && arg.labels && arg.labels.size > 0) {
+        const argSymMeta = (arg.formula.symName && ctx._symbolTable)
+          ? ctx._symbolTable[arg.formula.symName]
+          : null;
+        const isVirtualChild = !!(argSymMeta && argSymMeta.parent && ctx._symbolTable &&
+          ctx._symbolTable[argSymMeta.parent] &&
+          (ctx._symbolTable[argSymMeta.parent].splitRoot || ctx._symbolTable[argSymMeta.parent].jsonRoot));
+        if (arg.formula.symName && !isVirtualChild) {
+          out = Object.freeze(Object.assign({}, D.withFormula(out, arg.formula), { jsonDecoded: true }));
+        } else if (arg.formula.expr) {
+          const jsonRootName = '__json_' + instr._id;
+          const firstLabel = Array.from(arg.labels)[0] || 'url';
+          if (!ctx._symbolTable) ctx._symbolTable = Object.create(null);
+          ctx._symbolTable[jsonRootName] = {
+            name: jsonRootName,
+            label: firstLabel,
+            delivery: null,
+            jsonRoot: true,
+            jsonSourceExpr: arg.formula.expr,
+            jsonSourceSorts: arg.formula.sorts || Object.create(null),
+            fnId: ctx.currentFn ? ctx.currentFn.id : null,
+          };
+          const rootSym = SMT.mkSym(jsonRootName, 'String');
+          out = Object.freeze(Object.assign({}, D.withFormula(out, rootSym), { jsonDecoded: true }));
+        }
       }
       return { state, value: out };
     }
@@ -25249,6 +25373,105 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
       if (tv.assumptionIds) ch = D.withAssumptionIds(ch, tv.assumptionIds);
       if (tv.sanitizedFor) ch = D.withSanitizedFor(ch, tv.sanitizedFor);
       return { state, value: ch };
+    }
+  }
+
+  // --- 9. String.prototype.split(sep, limit?) ---
+  if (m === 'split' && (
+      (tv.kind === D.V.CONCRETE && typeof tv.value === 'string') ||
+      tv.typeName === 'String')) {
+    const sepArg = unwrapPromiseValue(effectiveArgs[0]);
+    const limArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+    const sepRe = (sepArg && sepArg.kind === D.V.CONCRETE && sepArg.value)
+      ? (sepArg.value instanceof RegExp
+          ? sepArg.value
+          : (sepArg.value.value instanceof RegExp ? sepArg.value.value : null))
+      : null;
+    if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string' &&
+        sepArg && sepArg.kind === D.V.CONCRETE &&
+        (typeof sepArg.value === 'string' || sepRe) &&
+        (!limArg || (limArg.kind === D.V.CONCRETE && typeof limArg.value === 'number'))) {
+      const lim = limArg ? Math.max(0, Math.trunc(limArg.value)) : undefined;
+      const realSep = sepRe || sepArg.value;
+      const parts = lim !== undefined ? tv.value.split(realSep, lim) : tv.value.split(realSep);
+      const elems = parts.map(p => {
+        let cv = D.concrete(p, 'string', loc, tv.labels);
+        if (tv.assumptionIds && tv.assumptionIds.length > 0) cv = D.withAssumptionIds(cv, tv.assumptionIds);
+        if (tv.sanitizedFor) cv = D.withSanitizedFor(cv, tv.sanitizedFor);
+        return cv;
+      });
+      const res = allocArrayFromValues(ctx, state, instr, 'spl', elems, elems.length, loc);
+      return { state: res.state, value: res.ref };
+    }
+    if (sepArg && sepArg.kind === D.V.CONCRETE && typeof sepArg.value === 'string' &&
+        sepArg.value.length > 0 && tv.formula && tv.formula.expr &&
+        tv.labels && tv.labels.size > 0) {
+      const splitRootName = '__split_' + instr._id;
+      const firstLabel = Array.from(tv.labels)[0] || 'url';
+      if (!ctx._symbolTable) ctx._symbolTable = Object.create(null);
+      ctx._symbolTable[splitRootName] = {
+        name: splitRootName,
+        label: firstLabel,
+        delivery: null,
+        splitRoot: true,
+        splitSep: sepArg.value,
+        splitSourceExpr: tv.formula.expr,
+        splitSourceSorts: tv.formula.sorts || Object.create(null),
+        fnId: ctx.currentFn ? ctx.currentFn.id : null,
+      };
+      const elems = [];
+      for (let i = 0; i < 6; i++) {
+        const childSym = allocChildSym(
+          ctx, splitRootName + '.' + i, splitRootName, String(i), 'page',
+          { splitIndex: i, splitSep: sepArg.value }
+        );
+        let ev = D.withFormula(D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels), childSym);
+        if (tv.sanitizedFor) ev = D.withSanitizedFor(ev, tv.sanitizedFor);
+        elems.push(ev);
+      }
+      const res = allocArrayFromValues(ctx, state, instr, 'spl', elems, null, loc);
+      return { state: res.state, value: res.ref };
+    }
+  }
+
+  // --- 10. Cookie-name extraction from `document.cookie.match(/name=(...)/)` & `/name=(...)/.exec(document.cookie)` ---
+  const regexPatternOf = (v) => {
+    if (!v || v.kind !== D.V.CONCRETE || !v.value) return null;
+    if (v.value instanceof RegExp) return v.value.source;
+    if (typeof v.value.pattern === 'string') return v.value.pattern;
+    if (v.value.value instanceof RegExp) return v.value.value.source;
+    return null;
+  };
+  const tvRePattern = m === 'exec' ? regexPatternOf(tv) : null;
+  if ((m === 'match' && (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) ||
+      (m === 'exec' && tvRePattern !== null)) {
+    const strVal = m === 'match' ? tv : unwrapPromiseValue(effectiveArgs[0]);
+    const rePattern = m === 'match' ? regexPatternOf(unwrapPromiseValue(effectiveArgs[0])) : tvRePattern;
+    if (strVal && strVal.labels && strVal.labels.has('cookie') && rePattern !== null) {
+      const keyMatch = rePattern.match(/(?:^|\)\s*|\[\^;\]\*|\\b|\s|;)([A-Za-z0-9_.-]+)=\(/);
+      if (keyMatch && keyMatch[1]) {
+        const cookieKey = keyMatch[1];
+        const chainIds = strVal.assumptionIds ? strVal.assumptionIds.slice() : [];
+        const capSym = allocSourceSym(
+          ctx, 'cookie', loc, 'Document.cookie:' + cookieKey, 'String', 'page',
+          { delivery: 'cookie', cookieKey, typeName: 'Document', prop: 'cookie' }
+        );
+        const capVal = D.withFormula(D.opaque(chainIds, 'String', loc, strVal.labels), capSym);
+        const fullVal = D.opaque(chainIds, 'String', loc, strVal.labels);
+        const arr = allocArrayFromValues(ctx, state, instr, 'cm', [fullVal, capVal], 2, loc);
+        state = arr.state;
+        const namedMatch = rePattern.match(/\(\?<([A-Za-z_$][A-Za-z0-9_$]*)>/);
+        if (namedMatch && namedMatch[1]) {
+          const gId = siteObjId(ctx, state, instr, 'cmg');
+          const gFields = Object.create(null);
+          gFields[namedMatch[1]] = capVal;
+          state = writeHeapCell(state, gId, Object.freeze({
+            kind: 'Object', fields: Object.freeze(gFields), typeName: null, origin: loc,
+          }));
+          state = writeHeapField(state, arr.ref.objId, 'groups', D.objectRef(gId, null, loc));
+        }
+        return { state, value: arr.ref };
+      }
     }
   }
 
@@ -26624,6 +26847,14 @@ function maybeEmitSinkFlowForCall(ctx, instr, thisValue, argValues, loc, callee,
             const attrCandidates = extractStringCandidates(argValues[i]);
             for (const attrName of attrCandidates) {
               const lower = attrName.toLowerCase();
+              const isGenericAttrTable = !rule.values || rule.values === db.attrSinks;
+              if (isGenericAttrTable && targetType &&
+                  targetType !== 'Element' && targetType !== 'HTMLElement' &&
+                  targetType !== 'SVGElement' && targetType !== 'Node' &&
+                  !lower.startsWith('on') && lower !== 'srcdoc' && lower !== 'formaction') {
+                const elemProp = TDB.lookupProp(db, targetType, lower);
+                if (elemProp && !elemProp.sink) continue;
+              }
               let attrSink = null;
               if (rule.values && hasOwn(rule.values, lower)) {
                 const entry = rule.values[lower];
@@ -26635,7 +26866,7 @@ function maybeEmitSinkFlowForCall(ctx, instr, thisValue, argValues, loc, callee,
                   };
                 }
               }
-              if (!attrSink && (!rule.values || rule.values === db.attrSinks)) {
+              if (!attrSink && isGenericAttrTable) {
                 attrSink = TDB.classifyAttrSinkViaDB(db, attrName);
               }
               if (attrSink && attrSink.severity !== 'safe') {
@@ -33385,6 +33616,13 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
         note: 'path and value are unconstrained; direct delivery',
       };
     }
+    const splitGuards = addSplitDelimiterGuards(formula, symbolTable);
+    const solveFormula = splitGuards ? SMT.mkAnd(formula, splitGuards) : formula;
+    if (!solveFormula || solveFormula.incompatible) {
+      hadUnknownOrIncompatible = true;
+      notes.push(attempt.name + ': INCOMPATIBLE');
+      continue;
+    }
     const solveCandidate = async (candFormula) => {
       if (candFormula.expr && candFormula.expr.indexOf('(js.atob ') !== -1 &&
           typeof Z3.getModelWithStatus === 'function') {
@@ -33396,24 +33634,42 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       const m = await Z3.getModel(candFormula, timeoutMs);
       return m ? { status: 'sat', model: m } : { status: 'unsat', model: null };
     };
-    const browserInv = buildBrowserSourceInvariants(formula, symbolTable);
+    const solveWithPreferredBrowserInv = async (candFormula) => {
+      const inv = buildBrowserSourceInvariants(candFormula, symbolTable);
+      if (inv) {
+        const preferred = SMT.mkAnd(candFormula, inv);
+        if (preferred && !preferred.incompatible) {
+          const prefRes = await solveCandidate(preferred);
+          if (prefRes && prefRes.status === 'sat' && prefRes.model) {
+            return prefRes;
+          }
+        }
+      }
+      return await solveCandidate(candFormula);
+    };
     let res = null;
-    if (browserInv) {
-      const preferred = SMT.mkAnd(formula, browserInv);
-      if (preferred && !preferred.incompatible) {
-        const prefRes = await solveCandidate(preferred);
-        if (prefRes && prefRes.status === 'sat' && prefRes.model) {
-          res = prefRes;
+    if (splitGuards && val && attempt.trigger === 'contains') {
+      const eqC = TRIGGERS.equals(val, attempt.payload);
+      if (eqC) {
+        let eqFormula = basePath ? SMT.mkAnd(basePath, eqC) : eqC;
+        if (eqFormula && !eqFormula.incompatible) {
+          eqFormula = SMT.mkAnd(eqFormula, splitGuards);
+          if (eqFormula && !eqFormula.incompatible) {
+            const eqRes = await solveWithPreferredBrowserInv(eqFormula);
+            if (eqRes && eqRes.status === 'sat' && eqRes.model) {
+              res = eqRes;
+            }
+          }
         }
       }
     }
     if (!res) {
-      res = await solveCandidate(formula);
+      res = await solveWithPreferredBrowserInv(solveFormula);
     }
     let status = res ? res.status : null;
     let witness = (res && res.status === 'sat') ? res.model : null;
     if (witness === null && status === 'unknown' &&
-        formula.expr && formula.expr.indexOf('(str.replace_all ') !== -1) {
+        solveFormula.expr && solveFormula.expr.indexOf('(str.replace_all ') !== -1) {
       // Sound no-op strengthening for Z3's incomplete `str.replace_all` solver:
       // `not(str.contains(s, needle)) => str.replace_all(s, needle, repl) = s`.
       // Any model satisfying the reduced formula + non-occurrence guards is a
@@ -33424,7 +33680,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       if (redVal) for (const g of redVal.guards) guards.push(g);
       if (redPath) for (const g of redPath.guards) guards.push(g);
       if (guards.length > 0) {
-        const allSorts = Object.assign(Object.create(null), formula.sorts);
+        const allSorts = Object.assign(Object.create(null), solveFormula.sorts);
         const guardExpr = guards.length === 1 ? guards[0] : '(and ' + guards.join(' ') + ')';
         const guardFormula = { expr: guardExpr, sorts: allSorts, isBool: true };
         const baseReduced = redPath ? redPath.formula : null;
@@ -33450,6 +33706,19 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
             status = 'sat';
             break;
           }
+        }
+      }
+    }
+    if (witness !== null) {
+      const resolved = await resolveVirtualDecoderRoots(
+        witness, solveFormula, symbolTable, solveWithPreferredBrowserInv
+      );
+      if (resolved) {
+        if (resolved.status === 'sat' && resolved.model) {
+          witness = resolved.model;
+        } else {
+          witness = null;
+          status = resolved.status || 'unknown';
         }
       }
     }
@@ -33703,6 +33972,171 @@ function buildBrowserSourceInvariants(formula, symbolTable) {
   return acc;
 }
 
+// For every symbolic `str.split(sep)` segment (`__split_N.i`) referenced in
+// `formula`, assert `(not (str.contains |sym| sep))` so Z3 never synthesizes
+// a segment that would itself be broken apart by `.split(sep)`.
+function addSplitDelimiterGuards(formula, symbolTable) {
+  if (!formula || !formula.sorts || !symbolTable) return null;
+  let acc = null;
+  for (const symName of Object.keys(formula.sorts)) {
+    if (formula.sorts[symName] !== 'String') continue;
+    const meta = symbolTable[symName];
+    if (!meta || typeof meta.splitSep !== 'string' || !meta.splitSep) continue;
+    const symF = SMT.mkSym(symName, 'String');
+    const contains = SMT.mkContains(symF, SMT.mkConst(meta.splitSep));
+    const guard = contains ? SMT.mkNot(contains) : null;
+    if (guard && !guard.incompatible) {
+      acc = acc ? SMT.mkAnd(acc, guard) : guard;
+    }
+  }
+  return acc;
+}
+
+// Resolve virtual decoder roots (`__json_*` from `JSON.parse(derivedExpr)` and
+// `__split_*` from `derivedExpr.split(sep)`) back into concrete source-symbol
+// witnesses by serializing the solved child fields and solving
+// `(= sourceExpr serialized)` alongside all remaining constraints (composing
+// seamlessly with `#` browser prefix invariants and two-step `atob` solving).
+async function resolveVirtualDecoderRoots(witness, solveFormula, symbolTable, solveFn, depth) {
+  depth = depth || 0;
+  if (!witness || !symbolTable || depth > 4) return null;
+
+  const jsonGroups = Object.create(null);
+  const splitGroups = Object.create(null);
+  const virtualSyms = new Set();
+
+  for (const sym of Object.keys(witness)) {
+    const meta = symbolTable[sym];
+    if (!meta || !meta.parent) continue;
+    const pMeta = symbolTable[meta.parent];
+    if (!pMeta) continue;
+    if (pMeta.jsonRoot && pMeta.jsonSourceExpr) {
+      virtualSyms.add(sym);
+      if (!jsonGroups[meta.parent]) {
+        jsonGroups[meta.parent] = { meta: pMeta, obj: Object.create(null) };
+      }
+      if (meta.prop) jsonGroups[meta.parent].obj[meta.prop] = witness[sym];
+    } else if (pMeta.splitRoot && pMeta.splitSourceExpr) {
+      virtualSyms.add(sym);
+      if (!splitGroups[meta.parent]) {
+        splitGroups[meta.parent] = { meta: pMeta, parts: Object.create(null), maxIdx: -1 };
+      }
+      const idx = typeof meta.splitIndex === 'number' ? meta.splitIndex : Number(meta.prop);
+      if (Number.isInteger(idx) && idx >= 0) {
+        splitGroups[meta.parent].parts[idx] = String(witness[sym]);
+        if (idx > splitGroups[meta.parent].maxIdx) splitGroups[meta.parent].maxIdx = idx;
+      }
+    }
+  }
+
+  // Also check sorts in case a virtual symbol was referenced in solveFormula
+  // but omitted from Z3's model as unconstrained.
+  if (solveFormula && solveFormula.sorts) {
+    for (const sym of Object.keys(solveFormula.sorts)) {
+      if (virtualSyms.has(sym)) continue;
+      const meta = symbolTable[sym];
+      if (!meta || !meta.parent) continue;
+      const pMeta = symbolTable[meta.parent];
+      if (pMeta && ((pMeta.jsonRoot && pMeta.jsonSourceExpr) || (pMeta.splitRoot && pMeta.splitSourceExpr))) {
+        virtualSyms.add(sym);
+      }
+    }
+  }
+
+  const allJsonRoots = Object.keys(jsonGroups);
+  const allSplitRoots = Object.keys(splitGroups);
+  if (allJsonRoots.length === 0 && allSplitRoots.length === 0) return null;
+
+  // Topological leaf-first ordering: if a virtual root `r` has child symbols
+  // referenced in another active virtual root's `sourceSorts` (e.g.
+  // `JSON.parse(raw.split("|")[1])` where `__json_12` depends on `__split_8.1`),
+  // resolve the outer decoder (`__json_12`) first and defer `__split_8` to depth+1!
+  const dependedRoots = new Set();
+  const markDeps = (srcSorts) => {
+    if (!srcSorts) return;
+    for (const s of Object.keys(srcSorts)) {
+      const m = symbolTable[s];
+      if (m && m.parent && (jsonGroups[m.parent] || splitGroups[m.parent])) {
+        dependedRoots.add(m.parent);
+      }
+    }
+  };
+  for (const r of allJsonRoots) markDeps(jsonGroups[r].meta.jsonSourceSorts);
+  for (const r of allSplitRoots) markDeps(splitGroups[r].meta.splitSourceSorts);
+
+  const jsonRoots = allJsonRoots.filter(r => !dependedRoots.has(r));
+  const splitRoots = allSplitRoots.filter(r => !dependedRoots.has(r));
+  const activeRootSet = new Set(jsonRoots.concat(splitRoots));
+  if (activeRootSet.size === 0) {
+    // Fallback if cyclic (should never happen): resolve all.
+    for (const r of allJsonRoots) { jsonRoots.push(r); activeRootSet.add(r); }
+    for (const r of allSplitRoots) { splitRoots.push(r); activeRootSet.add(r); }
+  }
+
+  const activeVirtualSyms = new Set();
+  for (const sym of virtualSyms) {
+    const meta = symbolTable[sym];
+    if (meta && meta.parent && activeRootSet.has(meta.parent)) {
+      activeVirtualSyms.add(sym);
+    }
+  }
+
+  let expr = (solveFormula && typeof solveFormula.expr === 'string') ? solveFormula.expr : 'true';
+  const sorts = Object.assign(Object.create(null), (solveFormula && solveFormula.sorts) || Object.create(null));
+
+  for (const sym of activeVirtualSyms) {
+    const sort = sorts[sym] || 'String';
+    delete sorts[sym];
+    const tok = SMT.mkSym(sym, sort).expr;
+    const rawVal = Object.prototype.hasOwnProperty.call(witness, sym)
+      ? witness[sym]
+      : (sort === 'Int' ? 0 : (sort === 'Bool' ? false : ''));
+    const lit = SMT.mkConst(rawVal).expr;
+    expr = expr.split(tok).join(lit);
+  }
+
+  const eqs = [];
+  for (const root of jsonRoots) {
+    const g = jsonGroups[root];
+    const encoded = JSON.stringify(g.obj);
+    const lit = SMT.mkConst(encoded).expr;
+    eqs.push('(= ' + g.meta.jsonSourceExpr + ' ' + lit + ')');
+    const srcSorts = g.meta.jsonSourceSorts || {};
+    for (const sk of Object.keys(srcSorts)) sorts[sk] = srcSorts[sk];
+  }
+  for (const root of splitRoots) {
+    const g = splitGroups[root];
+    const arr = [];
+    for (let i = 0; i <= g.maxIdx; i++) {
+      arr.push(Object.prototype.hasOwnProperty.call(g.parts, i) ? g.parts[i] : '');
+    }
+    const encoded = arr.join(g.meta.splitSep);
+    const lit = SMT.mkConst(encoded).expr;
+    eqs.push('(= ' + g.meta.splitSourceExpr + ' ' + lit + ')');
+    const srcSorts = g.meta.splitSourceSorts || {};
+    for (const sk of Object.keys(srcSorts)) sorts[sk] = srcSorts[sk];
+  }
+
+  const nextExpr = '(and ' + expr + ' ' + eqs.join(' ') + ')';
+  const nextFormula = { expr: nextExpr, sorts, isBool: true };
+  const step2 = await solveFn(nextFormula);
+  if (!step2 || step2.status !== 'sat' || !step2.model) {
+    return step2 || { status: 'unknown', model: null };
+  }
+
+  const merged = Object.create(null);
+  for (const k of Object.keys(witness)) {
+    if (!activeVirtualSyms.has(k)) merged[k] = witness[k];
+  }
+  for (const k of Object.keys(step2.model)) {
+    if (!activeVirtualSyms.has(k)) merged[k] = step2.model[k];
+  }
+
+  const nested = await resolveVirtualDecoderRoots(merged, nextFormula, symbolTable, solveFn, depth + 1);
+  if (nested) return nested;
+  return { status: 'sat', model: merged };
+}
+
 // Two-step SMT Base64 solver for `(js.atob INNER)`:
 //   Step 1: Replace each outermost `(js.atob INNER)` with a fresh string
 //           symbol `|__atob_d_k|` and solve with Z3.
@@ -33861,15 +34295,18 @@ function groupWitnessByParent(witness, flow, schema, symbolTable) {
     let jsonEncoded = !!(meta && meta.jsonEncoded);
     let queryParam = (meta && meta.queryParam) || null;
     let storageKey = (meta && meta.storageKey) || null;
+    let cookieKey = (meta && meta.cookieKey) || null;
     for (const mSym of g.members) {
       const mMeta = symbolTable[mSym];
       if (mMeta && mMeta.jsonEncoded) jsonEncoded = true;
       if (!queryParam && mMeta && mMeta.queryParam) queryParam = mMeta.queryParam;
       if (!storageKey && mMeta && mMeta.storageKey) storageKey = mMeta.storageKey;
+      if (!cookieKey && mMeta && mMeta.cookieKey) cookieKey = mMeta.cookieKey;
     }
     g.jsonEncoded = jsonEncoded;
     g.queryParam = queryParam;
     g.storageKey = storageKey;
+    g.cookieKey = cookieKey;
     if (meta && (meta.label || meta.delivery)) {
       g.label    = meta.label    || null;
       g.delivery = meta.delivery || null;
@@ -33945,6 +34382,7 @@ function witnessToBindings(witness, flow, schema, symbolTable) {
       delivery:   g.delivery || null,
       queryParam: g.queryParam || null,
       storageKey: g.storageKey || null,
+      cookieKey:  g.cookieKey || null,
       value:      groupValue(g),
       symbol:     parent,
       handlerContext: meta ? meta.handlerContext || null : null,
@@ -33964,6 +34402,7 @@ function witnessToBindings(witness, flow, schema, symbolTable) {
     const delivery = g.delivery || null;
     const queryParam = g.queryParam || null;
     const storageKey = g.storageKey || null;
+    const cookieKey = g.cookieKey || null;
     const bindKey = queryParam
       ? (label + ':' + queryParam)
       : ((!(label in bindings))
@@ -33975,6 +34414,7 @@ function witnessToBindings(witness, flow, schema, symbolTable) {
       delivery,
       queryParam,
       storageKey,
+      cookieKey,
       value: val,
       symbol: parent,
     });
@@ -34052,7 +34492,7 @@ function buildReproducer(flow, pocRecord, db, options) {
   let urlFull     = null;
   let windowName  = null;
 
-  function deliver(label, value, deliveryCode, queryParam, storageKey) {
+  function deliver(label, value, deliveryCode, queryParam, storageKey, cookieKey) {
     if (!deliveryCode) {
       notes.push('// delivery unknown for source `' + label +
         '`: attacker must supply ' + jsRepr(value));
@@ -34075,6 +34515,7 @@ function buildReproducer(flow, pocRecord, db, options) {
       contextUrl,
       queryParam: queryParam || null,
       storageKey: storageKey || null,
+      cookieKey:  cookieKey || null,
     });
     if (typeof result === 'string') {
       setup.push(result);
@@ -34103,16 +34544,16 @@ function buildReproducer(flow, pocRecord, db, options) {
     notes.push('// PREREQUISITE: source `' + p.label + '`' + where +
       ' must receive ' + jsRepr(p.value) +
       ' first — it sets the shared state this flow is guarded on.');
-    deliver(p.label, p.value, p.delivery, p.queryParam, p.storageKey);
+    deliver(p.label, p.value, p.delivery, p.queryParam, p.storageKey, p.cookieKey);
   }
 
   if (Array.isArray(pocRecord.deliveries) && pocRecord.deliveries.length > 0) {
     for (const d of pocRecord.deliveries) {
-      deliver(d.label, d.value, d.delivery || resolveDelivery(d.label, flow), d.queryParam, d.storageKey);
+      deliver(d.label, d.value, d.delivery || resolveDelivery(d.label, flow), d.queryParam, d.storageKey, d.cookieKey);
     }
   } else {
     for (const label in pocRecord.bindings) {
-      deliver(label, pocRecord.bindings[label], resolveDelivery(label, flow), null, null);
+      deliver(label, pocRecord.bindings[label], resolveDelivery(label, flow), null, null, null);
     }
   }
 

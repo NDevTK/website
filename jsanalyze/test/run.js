@@ -68,6 +68,7 @@ const testFiles = [
   'url-iterables-srcdoc.test.js',
   'headers-formdata-channels.test.js',
   'es2025-clone-atob-poc.test.js',
+  'composed-decoders-precision.test.js',
 ];
 
 async function main() {
