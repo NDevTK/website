@@ -99,17 +99,36 @@
 
 'use strict';
 
+function hasOwn(obj, key) {
+  return obj != null && Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function getType(db, typeName) {
+  return (db && db.types && typeof typeName === 'string' && hasOwn(db.types, typeName))
+    ? db.types[typeName]
+    : null;
+}
+
+function getRoot(db, rootName) {
+  return (db && db.roots && typeof rootName === 'string' && hasOwn(db.roots, rootName))
+    ? db.roots[rootName]
+    : null;
+}
+
 // --- Inheritance-aware property lookup ------------------------------------
 //
 // Walk the type's `extends` chain from most-specific to base,
 // stopping at the first type that declares `propName`. Returns
 // the PropDescriptor or null.
 function lookupProp(db, typeName, propName) {
+  if (!db || !typeName || !propName) return null;
   let t = typeName;
-  while (t) {
-    const desc = db.types[t];
+  const visited = new Set();
+  while (t && !visited.has(t)) {
+    visited.add(t);
+    const desc = getType(db, t);
     if (!desc) return null;
-    if (desc.props && Object.prototype.hasOwnProperty.call(desc.props, propName)) {
+    if (desc.props && hasOwn(desc.props, propName)) {
       return desc.props[propName];
     }
     t = desc.extends || null;
@@ -122,11 +141,14 @@ function lookupProp(db, typeName, propName) {
 // Same as `lookupProp` but for methods. Methods declared on a
 // parent type are visible on subtypes.
 function lookupMethod(db, typeName, methodName) {
+  if (!db || !typeName || !methodName) return null;
   let t = typeName;
-  while (t) {
-    const desc = db.types[t];
+  const visited = new Set();
+  while (t && !visited.has(t)) {
+    visited.add(t);
+    const desc = getType(db, t);
     if (!desc) return null;
-    if (desc.methods && Object.prototype.hasOwnProperty.call(desc.methods, methodName)) {
+    if (desc.methods && hasOwn(desc.methods, methodName)) {
       return desc.methods[methodName];
     }
     t = desc.extends || null;
@@ -152,9 +174,11 @@ function resolveReturnType(methodDesc, argStrings) {
   if (!rt) return null;
   if (typeof rt === 'string') return rt;
   if (typeof rt === 'object' && typeof rt.fromArg === 'number') {
-    const key = argStrings[rt.fromArg];
-    if (key != null && rt.map && Object.prototype.hasOwnProperty.call(rt.map, key)) {
-      return rt.map[key];
+    const key = argStrings && argStrings[rt.fromArg];
+    if (key != null && rt.map) {
+      if (hasOwn(rt.map, key)) return rt.map[key];
+      const lower = String(key).toLowerCase();
+      if (hasOwn(rt.map, lower)) return rt.map[lower];
     }
     return rt.default || null;
   }
@@ -222,7 +246,10 @@ function classifySinkByTypeViaDB(db, typeName, propName) {
 // to every element regardless of specific subtype.
 function classifySinkViaDB(db, propName, elementTag) {
   if (!db || !propName) return null;
-  let typeName = elementTag && db.tagMap && db.tagMap[elementTag.toLowerCase()];
+  const tagKey = elementTag ? String(elementTag).toLowerCase() : null;
+  let typeName = (tagKey && db.tagMap && hasOwn(db.tagMap, tagKey))
+    ? db.tagMap[tagKey]
+    : null;
   if (!typeName) typeName = 'HTMLElement';
   const desc = lookupProp(db, typeName, propName);
   return sinkInfoFromPropDescriptor(desc, propName, elementTag);
@@ -236,11 +263,17 @@ function classifySinkViaDB(db, propName, elementTag) {
 // so attribute classification has exactly one source of truth.
 function classifyAttrSinkViaDB(db, attrName) {
   if (!db || !attrName || !db.attrSinks) return null;
-  const sinkKind = db.attrSinks[attrName.toLowerCase()];
+  const lower = String(attrName).toLowerCase();
+  if (!hasOwn(db.attrSinks, lower)) return null;
+  const sinkKind = db.attrSinks[lower];
   if (!sinkKind) return null;
   const severity = defaultSinkSeverity(sinkKind);
   if (severity === 'safe') return null;
-  return { type: sinkKind, severity, prop: attrName };
+  const out = { type: sinkKind, severity, prop: attrName };
+  if (sinkKind === 'code') out.exploit = 'js-expression';
+  else if (sinkKind === 'url') out.exploit = 'url-javascript-scheme';
+  else if (sinkKind === 'html') out.exploit = 'html-document-write';
+  return out;
 }
 
 // --- Dotted-expression splitter (respects balanced brackets) --------------
@@ -323,6 +356,7 @@ function splitDottedExpr(expr) {
 // walk (the user has a local binding shadowing the global).
 function walkPathInDB(db, expr, scope) {
   if (!db || !expr) return null;
+  if (/^new\s+/.test(expr)) expr = expr.replace(/^new\s+/, '');
   const parts = splitDottedExpr(expr);
   if (parts.length === 0) return null;
   let rootName = parts[0];
@@ -336,10 +370,10 @@ function walkPathInDB(db, expr, scope) {
       else if (rootHit.shadowed) return null;
     }
   }
-  if (!typeName) typeName = db.roots[rootName];
+  if (!typeName) typeName = getRoot(db, rootName);
   if (!typeName) return null;
   let currentSource = null;
-  let typeDesc = db.types[typeName];
+  let typeDesc = getType(db, typeName);
   if (typeDesc && typeDesc.selfSource) currentSource = typeDesc.selfSource;
   for (let i = 1; i < parts.length; i++) {
     let seg = parts[i];
@@ -364,7 +398,7 @@ function walkPathInDB(db, expr, scope) {
     // along the way. Covers `window.location` advancing to
     // `Location` which has `selfSource: 'url'`.
     if (!currentSource) {
-      const newDesc = db.types[typeName];
+      const newDesc = getType(db, typeName);
       if (newDesc && newDesc.selfSource) currentSource = newDesc.selfSource;
     }
   }
@@ -374,7 +408,7 @@ function walkPathInDB(db, expr, scope) {
   // `new XMLHttpRequest()` (construct-style) whose bare name
   // carries a source label.
   if (!currentSource) {
-    const finalDesc = db.types[typeName];
+    const finalDesc = getType(db, typeName);
     if (finalDesc) {
       if (finalDesc.call && finalDesc.call.source) currentSource = finalDesc.call.source;
       else if (finalDesc.construct && finalDesc.construct.source) currentSource = finalDesc.construct.source;
@@ -403,8 +437,13 @@ function walkPathInDB(db, expr, scope) {
 // `setTimeout`, and `new Function(...)`.
 function classifyCallSinkViaDB(db, callExpr, scope) {
   if (!db || !callExpr) return null;
-  const parts = splitDottedExpr(callExpr);
-  const rootName = parts[0];
+  let expr = String(callExpr).trim();
+  if (/^new\s+/.test(expr)) expr = expr.replace(/^new\s+/, '');
+  const parts = splitDottedExpr(expr);
+  if (parts.length === 0) return null;
+  let rootName = parts[0];
+  const p0 = rootName.indexOf('(');
+  if (p0 >= 0) rootName = rootName.slice(0, p0);
   let typeName = null;
   if (scope) {
     const rootHit = scope(rootName);
@@ -413,50 +452,79 @@ function classifyCallSinkViaDB(db, callExpr, scope) {
       else if (rootHit.shadowed) return null;
     }
   }
-  if (!typeName) typeName = db.roots[rootName];
+  if (!typeName) typeName = getRoot(db, rootName);
   if (!typeName) return null;
   let currentSink = null;
   let currentSeverity = null;
-  let typeDesc = db.types[typeName];
-  const adopt = (sinkKind, explicitSev) => {
+  let currentExploit = null;
+  let typeDesc = getType(db, typeName);
+  const adopt = (sinkKind, explicitSev, exploit) => {
     currentSink = sinkKind;
     currentSeverity = explicitSev || defaultSinkSeverity(sinkKind);
+    if (exploit) currentExploit = exploit;
   };
   for (let i = 1; i < parts.length; i++) {
-    const seg = parts[i];
+    let seg = parts[i];
+    const pi = seg.indexOf('(');
+    if (pi >= 0) seg = seg.slice(0, pi);
+    const isLast = (i === parts.length - 1);
     const methodDesc = lookupMethod(db, typeName, seg);
-    if (!methodDesc) break;
-    if (methodDesc.sink) adopt(methodDesc.sink, methodDesc.severity);
-    // Also honour a per-arg sink on the first arg for this
-    // method — captures e.g. Location.assign which puts the
-    // sink on arg0.
-    if (!currentSink && methodDesc.args && methodDesc.args.length > 0 && methodDesc.args[0].sink) {
-      adopt(methodDesc.args[0].sink, methodDesc.args[0].severity);
+    if (methodDesc) {
+      if (methodDesc.sink) adopt(methodDesc.sink, methodDesc.severity, methodDesc.exploit);
+      // Also honour a per-arg sink on the first arg for this
+      // method — captures e.g. Location.assign which puts the
+      // sink on arg0.
+      if (!currentSink && methodDesc.args && methodDesc.args.length > 0 && methodDesc.args[0].sink) {
+        adopt(methodDesc.args[0].sink, methodDesc.args[0].severity, methodDesc.args[0].exploit);
+      }
+      if (!currentSink && methodDesc.restSink && methodDesc.restSink.sink) {
+        adopt(methodDesc.restSink.sink, methodDesc.restSink.severity, methodDesc.restSink.exploit);
+      }
+      if (typeof methodDesc.returnType === 'string') {
+        typeName = methodDesc.returnType;
+        typeDesc = getType(db, typeName);
+      } else {
+        typeDesc = null;
+        break;
+      }
+      continue;
     }
-    if (typeof methodDesc.returnType === 'string') {
-      typeName = methodDesc.returnType;
-      typeDesc = db.types[typeName];
-    } else {
-      break;
+    // Traverse property segments (e.g. window.location.assign,
+    // navigator.serviceWorker.register) before looking up the
+    // terminal method or callable property.
+    const propDesc = lookupProp(db, typeName, seg);
+    if (propDesc && propDesc.readType) {
+      typeName = propDesc.readType;
+      typeDesc = getType(db, typeName);
+      if (isLast && propDesc.sink) {
+        adopt(propDesc.sink, propDesc.severity, propDesc.exploit);
+      }
+      continue;
     }
+    typeDesc = null;
+    break;
   }
   // Fall back to the terminal type's .call / .construct
   // descriptor — catches eval, setTimeout, new Function, etc.
   if (!currentSink && typeDesc) {
     const callDesc = typeDesc.call || typeDesc.construct;
     if (callDesc) {
-      if (callDesc.sink) adopt(callDesc.sink, callDesc.severity);
+      if (callDesc.sink) adopt(callDesc.sink, callDesc.severity, callDesc.exploit);
       else if (callDesc.args && callDesc.args.length > 0 && callDesc.args[0].sink) {
-        adopt(callDesc.args[0].sink, callDesc.args[0].severity);
+        adopt(callDesc.args[0].sink, callDesc.args[0].severity, callDesc.args[0].exploit);
+      } else if (callDesc.restSink && callDesc.restSink.sink) {
+        adopt(callDesc.restSink.sink, callDesc.restSink.severity, callDesc.restSink.exploit);
       }
     }
   }
   if (!currentSink || currentSeverity === 'safe') return null;
-  return {
+  const out = {
     type: currentSink,
     severity: currentSeverity,
-    prop: (splitDottedExpr(callExpr).pop() || '').replace(/\(.*$/, ''),
+    prop: (parts[parts.length - 1] || '').replace(/\(.*$/, ''),
   };
+  if (currentExploit) out.exploit = currentExploit;
+  return out;
 }
 
 // --- Navigation sink detection --------------------------------------------
@@ -486,7 +554,7 @@ function isNavSinkViaDB(db, expr, scope) {
       else if (rootHit.shadowed) return false;
     }
   }
-  if (!typeName) typeName = db.roots[rootName];
+  if (!typeName) typeName = getRoot(db, rootName);
   if (!typeName) return false;
   for (let i = 1; i < parts.length; i++) {
     const seg = parts[i];
@@ -523,8 +591,13 @@ function isNavSinkViaDB(db, expr, scope) {
 // via per-method descriptors (e.g. `DOMPurify.sanitize`).
 function isSanitizerCallViaDB(db, callExpr, scope) {
   if (!db || !callExpr) return false;
-  const parts = splitDottedExpr(callExpr);
-  const rootName = parts[0];
+  let expr = String(callExpr).trim();
+  if (/^new\s+/.test(expr)) expr = expr.replace(/^new\s+/, '');
+  const parts = splitDottedExpr(expr);
+  if (parts.length === 0) return false;
+  let rootName = parts[0];
+  const p0 = rootName.indexOf('(');
+  if (p0 >= 0) rootName = rootName.slice(0, p0);
   let typeName = null;
   if (scope) {
     const rootHit = scope(rootName);
@@ -533,23 +606,40 @@ function isSanitizerCallViaDB(db, callExpr, scope) {
       else if (rootHit.shadowed) return false;
     }
   }
-  if (!typeName) typeName = db.roots[rootName];
+  if (!typeName) typeName = getRoot(db, rootName);
   if (!typeName) return false;
-  const typeDesc = db.types[typeName];
   if (parts.length > 1) {
-    // Dotted method call: walk per-segment and check sanitizer
-    // flag on the terminal method descriptor.
+    // Dotted method call: walk per-segment (including property
+    // chains) and check sanitizer flag on the terminal descriptor.
     let cur = typeName;
     for (let i = 1; i < parts.length; i++) {
-      const md = lookupMethod(db, cur, parts[i]);
-      if (!md) return false;
-      if (i === parts.length - 1) return md.sanitizer === true;
-      if (typeof md.returnType !== 'string') return false;
-      cur = md.returnType;
+      let seg = parts[i];
+      const pi = seg.indexOf('(');
+      if (pi >= 0) seg = seg.slice(0, pi);
+      const isLast = (i === parts.length - 1);
+      const md = lookupMethod(db, cur, seg);
+      if (md) {
+        if (isLast) return md.sanitizer === true;
+        if (typeof md.returnType !== 'string') return false;
+        cur = md.returnType;
+        continue;
+      }
+      const pd = lookupProp(db, cur, seg);
+      if (pd && pd.readType) {
+        cur = pd.readType;
+        if (isLast) {
+          const td = getType(db, cur);
+          const cd = td && (td.call || td.construct);
+          return !!(cd && cd.sanitizer === true);
+        }
+        continue;
+      }
+      return false;
     }
     return false;
   }
   // Bare call: check .call / .construct sanitizer flag.
+  const typeDesc = getType(db, typeName);
   if (typeDesc) {
     const cd = typeDesc.call || typeDesc.construct;
     if (cd && cd.sanitizer === true) return true;
@@ -594,10 +684,10 @@ function resolveExprTypeViaDB(db, expr, scope) {
           else if (rootHit.shadowed) return null;
         }
       }
-      if (!typeName) typeName = db.roots[seg];
+      if (!typeName) typeName = getRoot(db, seg);
       if (!typeName) return null;
       if (isCall) {
-        const rootDesc = db.types[typeName];
+        const rootDesc = getType(db, typeName);
         const cd = rootDesc ? (rootDesc.call || rootDesc.construct) : null;
         if (!cd || typeof cd.returnType !== 'string') return null;
         typeName = cd.returnType;
@@ -647,10 +737,10 @@ function resolveInnerTypeViaDB(db, expr, scope) {
           else if (rootHit.shadowed) return null;
         }
       }
-      if (!typeName) typeName = db.roots[seg];
+      if (!typeName) typeName = getRoot(db, seg);
       if (!typeName) return null;
       if (isCall) {
-        const rootDesc = db.types[typeName];
+        const rootDesc = getType(db, typeName);
         const cd = rootDesc ? (rootDesc.call || rootDesc.construct) : null;
         if (!cd) return null;
         if (cd.innerType) innerType = cd.innerType;
@@ -691,20 +781,22 @@ function typeLUB(db, a, b) {
   if (!db || !a || !b) return null;
   if (a === b) return a;
   // Walk `a`'s extends chain collecting ancestors (inclusive
-  // of `a` itself).
+  // of `a` itself), guarding against malformed extends cycles.
   const ancestors = Object.create(null);
   let cur = a;
-  while (cur) {
+  while (cur && !ancestors[cur]) {
     ancestors[cur] = true;
-    const td = db.types[cur];
+    const td = getType(db, cur);
     cur = (td && td.extends) || null;
   }
   // Walk `b`'s extends chain; first hit wins (the most
   // specific common ancestor).
+  const visitedB = new Set();
   cur = b;
-  while (cur) {
+  while (cur && !visitedB.has(cur)) {
+    visitedB.add(cur);
     if (ancestors[cur]) return cur;
-    const td2 = db.types[cur];
+    const td2 = getType(db, cur);
     cur = (td2 && td2.extends) || null;
   }
   return null;
@@ -719,10 +811,11 @@ function typeLUB(db, a, b) {
 // descriptors count as "yes" here because the caller may still
 // want to look them up with tag-level precision.
 function propIsEverASink(db, propName) {
-  if (!db || !propName) return false;
+  if (!db || !propName || !db.types) return false;
   for (const tn in db.types) {
+    if (!hasOwn(db.types, tn)) continue;
     const td = db.types[tn];
-    if (td.props && td.props[propName] && td.props[propName].sink) return true;
+    if (td.props && hasOwn(td.props, propName) && td.props[propName].sink) return true;
   }
   return false;
 }

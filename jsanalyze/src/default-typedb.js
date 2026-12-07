@@ -237,7 +237,7 @@ const DEFAULT_TYPE_DB = {
         cookie:      { source: 'cookie',   readType: 'String', delivery: 'cookie'            },
         referrer:    { source: 'referrer', readType: 'String', delivery: 'referrer'          },
         domain:      { source: 'referrer', readType: 'String', sink: 'origin' },
-        location:    { readType: 'Location' },
+        location:    { readType: 'Location', sink: 'navigation', exploit: 'url-javascript-scheme' },
         body:        { readType: 'HTMLElement', domIdentity: 'singleton' },
         documentElement: { readType: 'HTMLElement', domIdentity: 'singleton' },
         head:        { readType: 'HTMLElement', domIdentity: 'singleton' },
@@ -248,24 +248,57 @@ const DEFAULT_TYPE_DB = {
         },
         createTextNode:    { returnType: 'Node' },
         createDocumentFragment: { returnType: 'DocumentFragment' },
+        createRange:       { returnType: 'Range' },
         getElementById:    { returnType: 'HTMLElement', domIdentity: 'arg:0' },
         getElementsByTagName: { returnType: 'HTMLCollection' },
         getElementsByClassName: { returnType: 'HTMLCollection' },
         querySelector:     { returnType: 'HTMLElement', domIdentity: 'arg:0' },
         querySelectorAll:  { returnType: 'NodeList' },
+        parseHTMLUnsafe:   { args: [{ sink: 'html', exploit: 'html-innerHTML' }], returnType: 'Document' },
         // document.write / writeln: streaming parser DOES execute
         // script tags in the written chunk — different exec
         // context from innerHTML.
-        write:   { args: [{ sink: 'html', exploit: 'html-document-write' }] },
-        writeln: { args: [{ sink: 'html', exploit: 'html-document-write' }] },
+        write:   { args: [{ sink: 'html', exploit: 'html-document-write' }], restSink: { sink: 'html', exploit: 'html-document-write' } },
+        writeln: { args: [{ sink: 'html', exploit: 'html-document-write' }], restSink: { sink: 'html', exploit: 'html-document-write' } },
+      },
+    },
+    Range: {
+      methods: {
+        createContextualFragment: { args: [{ sink: 'html', exploit: 'html-innerHTML' }], returnType: 'DocumentFragment' },
+      },
+    },
+    DOMParser: {
+      methods: {
+        parseFromString: { args: [{ sink: 'html', exploit: 'html-innerHTML' }, {}], returnType: 'Document' },
+      },
+    },
+    GlobalDOMParserCtor: {
+      construct: { returnType: 'DOMParser' },
+    },
+    Navigator: {
+      props: {
+        userAgent:     { readType: 'String' },
+        language:      { readType: 'String' },
+        platform:      { readType: 'String' },
+        serviceWorker: { readType: 'ServiceWorkerContainer' },
+      },
+      methods: {
+        sendBeacon: { args: [{}, {}] },
+      },
+    },
+    ServiceWorkerContainer: {
+      extends: 'EventTarget',
+      methods: {
+        register: { args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }, {}], returnType: 'Promise' },
       },
     },
     Window: {
       extends: 'EventTarget',
       props: {
-        location:       { readType: 'Location' },
+        location:       { readType: 'Location', sink: 'navigation', exploit: 'url-javascript-scheme' },
         name:           { source: 'window.name', readType: 'String', delivery: 'window-name' },
         document:       { readType: 'Document' },
+        navigator:      { readType: 'Navigator' },
         history:        { readType: 'History' },
         navigation:     { readType: 'Navigation' },
         localStorage:   { readType: 'Storage' },
@@ -277,6 +310,11 @@ const DEFAULT_TYPE_DB = {
         frames:         { readType: 'Window' },
       },
       methods: {
+        eval: { args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }] },
+        Function: {
+          args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
+          restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
+        },
         open: { args: [{ sink: 'navigation', severity: 'medium', exploit: 'url-javascript-scheme' }] },
         postMessage: {},
         // setTimeout / setInterval: arg 0 is either a string
@@ -331,6 +369,7 @@ const DEFAULT_TYPE_DB = {
       },
       methods: {
         insertAdjacentHTML: { args: [{}, { sink: 'html', exploit: 'html-innerHTML' }] },
+        setHTMLUnsafe:      { args: [{ sink: 'html', exploit: 'html-innerHTML' }] },
         setAttribute: {
           // arg[0] is the attribute name, arg[1] is its value. The
           // per-attr sink classification lives on db.attrSinks so
@@ -451,7 +490,7 @@ const DEFAULT_TYPE_DB = {
       iteratesType: 'HTMLElement',
       methods: {
         item:    { returnType: 'HTMLElement' },
-        forEach: { args: [{}] },
+        forEach: { args: [{ usesReceiverIteratesType: true }], callbackArgs: [0] },
         entries: {},
         keys:    {},
         values:  {},
@@ -498,12 +537,13 @@ const DEFAULT_TYPE_DB = {
         // resolution value, which is how taint reaches the
         // handler at all.
         then:    {
+          returnType: 'Promise',
           args: [{ usesReceiverInnerType: true }, {}],
           callbackArgs: [0, 1],
           callbackResolvesReceiver: true,
         },
-        catch:   { args: [{}], callbackArgs: [0] },
-        finally: { args: [{}], callbackArgs: [0] },
+        catch:   { returnType: 'Promise', args: [{}], callbackArgs: [0] },
+        finally: { returnType: 'Promise', args: [{}], callbackArgs: [0] },
       },
     },
     // ArrayBuffer / Object placeholder types.
@@ -567,12 +607,12 @@ const DEFAULT_TYPE_DB = {
         trimStart:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:trimStart' },
         trimEnd:     { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:trimEnd'   },
         charAt:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'charAt'      },
-        concat:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'concat'      },
+        concat:      { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'concat'      },
         repeat:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:repeat' },
-        replace:     { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'replace'     },
-        replaceAll:  { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'replaceAll'  },
-        padStart:    { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:padStart' },
-        padEnd:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:padEnd'   },
+        replace:     { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'replace'     },
+        replaceAll:  { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'replaceAll'  },
+        padStart:    { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'unmodelled:padStart' },
+        padEnd:      { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'unmodelled:padEnd'   },
         normalize:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:normalize' },
         split:       { preservesLabelsFromReceiver: true, smtOp: 'unmodelled:split' },
         indexOf:     { returnType: 'Int', smtOp: 'indexOf'   },
@@ -592,17 +632,23 @@ const DEFAULT_TYPE_DB = {
       call: { args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }] },
     },
     GlobalFunctionCtor: {
-      construct: { args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }, { sink: 'code', severity: 'high', exploit: 'js-expression' }] },
-      call:      { args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }, { sink: 'code', severity: 'high', exploit: 'js-expression' }] },
+      construct: {
+        args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
+        restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
+      },
+      call: {
+        args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
+        restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
+      },
     },
     GlobalSetTimeout: {
       // Arg 0 is either a code-string (sink: 'code') or a
       // callback function. callbackArgs: [0] tells the engine
       // to walk the callback when it's a function value.
-      call: { args: [{ sink: 'code', severity: 'high' }, {}], callbackArgs: [0] },
+      call: { args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }, {}], callbackArgs: [0] },
     },
     GlobalSetInterval: {
-      call: { args: [{ sink: 'code', severity: 'high' }, {}], callbackArgs: [0] },
+      call: { args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }, {}], callbackArgs: [0] },
     },
     GlobalFetch: {
       // `fetch(...)` returns Promise<Response>. The walker
@@ -631,6 +677,9 @@ const DEFAULT_TYPE_DB = {
     },
     GlobalURLCtor: {
       construct: { returnType: 'URL' },
+    },
+    GlobalURLSearchParamsCtor: {
+      construct: { returnType: 'URLSearchParams' },
     },
     // URL instances — props carry the `url` label because
     // constructing a URL from any string doesn't sanitize it.
@@ -707,7 +756,7 @@ const DEFAULT_TYPE_DB = {
         keys:   {},
         values: { source: 'network' },
         entries:{ source: 'network' },
-        forEach:{ args: [{}] },
+        forEach:{ args: [{}], callbackArgs: [0] },
       },
     },
     GlobalHeadersCtor: {
@@ -742,7 +791,7 @@ const DEFAULT_TYPE_DB = {
       },
     },
     GlobalWorkerCtor: {
-      construct: { args: [{ sink: 'url', severity: 'high' }], returnType: 'Worker' },
+      construct: { args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }], returnType: 'Worker' },
     },
     IDBObjectStore: {
       methods: {
@@ -760,35 +809,34 @@ const DEFAULT_TYPE_DB = {
         delete: {},
       },
     },
+    // Decoders propagate labels from argument 0 without falsely
+    // tainting pure string literals like `atob("aGVsbG8=")`.
     GlobalDecodeURIComponent: {
-      call: { source: 'url', returnType: 'String', preservesLabelsFromArg: 0 },
+      call: { returnType: 'String', preservesLabelsFromArg: 0 },
     },
     GlobalDecodeURI: {
-      call: { source: 'url', returnType: 'String', preservesLabelsFromArg: 0 },
+      call: { returnType: 'String', preservesLabelsFromArg: 0 },
     },
     GlobalAtob: {
-      call: { source: 'url', returnType: 'String', preservesLabelsFromArg: 0 },
+      call: { returnType: 'String', preservesLabelsFromArg: 0 },
     },
-    // Sanitizers: functions whose return type has no
-    // preservesLabelsFrom* field, so labels do not flow from
-    // the argument to the return. The engine treats a function
-    // without a preserve hint as label-stripping automatically.
-    // Sanitizers: `sanitizer: true` on the call descriptor
-    // marks the result as label-free regardless of arg taint.
-    // The walker's opaque-call path consults this flag.
-    GlobalEncodeURIComponent: { call: { returnType: 'String', sanitizer: true } },
-    GlobalEncodeURI:          { call: { returnType: 'String', sanitizer: true } },
-    GlobalEscape:             { call: { returnType: 'String', sanitizer: true } },
-    GlobalBtoa:               { call: { returnType: 'String', sanitizer: true } },
-    GlobalParseInt:           { call: { sanitizer: true } },
-    GlobalParseFloat:         { call: { sanitizer: true } },
-    GlobalNumber:             { call: { sanitizer: true } },
-    GlobalBoolean:            { call: { sanitizer: true } },
+    // Context-scoped sanitizers: `sanitizer: true` marks known
+    // sanitizers, and `sanitizes` lists which sink classes they
+    // actually neutralise (or `'all'` for numeric/boolean casts).
+    GlobalEncodeURIComponent: { call: { returnType: 'String', sanitizer: true, sanitizes: ['html', 'url', 'navigation'] } },
+    GlobalEncodeURI:          { call: { returnType: 'String', sanitizer: true, sanitizes: ['html'] } },
+    GlobalEscape:             { call: { returnType: 'String', sanitizer: true, sanitizes: ['html'] } },
+    GlobalBtoa:               { call: { returnType: 'String', sanitizer: true, sanitizes: ['html'] } },
+    GlobalParseInt:           { call: { sanitizer: true, sanitizes: 'all' } },
+    GlobalParseFloat:         { call: { sanitizer: true, sanitizes: 'all' } },
+    GlobalNumber:             { call: { sanitizer: true, sanitizes: 'all' } },
+    GlobalBoolean:            { call: { sanitizer: true, sanitizes: 'all' } },
     // DOMPurify is an object whose .sanitize() method neutralises
-    // HTML taint labels, yielding a string safe for innerHTML.
+    // HTML taint labels, yielding a string safe for innerHTML
+    // (but NOT for code/eval or navigation sinks).
     DOMPurify: {
       methods: {
-        sanitize: { returnType: 'String', sanitizer: true },
+        sanitize: { returnType: 'String', sanitizer: true, sanitizes: ['html'] },
       },
     },
   },
@@ -799,7 +847,7 @@ const DEFAULT_TYPE_DB = {
     location:       'Location',
     window:         'Window',
     document:       'Document',
-    navigator:      'Window',     // coarse; refine if needed
+    navigator:      'Navigator',
     history:        'History',
     navigation:     'Navigation',
     localStorage:   'Storage',
@@ -820,8 +868,9 @@ const DEFAULT_TYPE_DB = {
     FileReader:     'GlobalFileReaderCtor',
     WebSocket:      'GlobalWebSocketCtor',
     EventSource:    'GlobalEventSourceCtor',
+    DOMParser:      'GlobalDOMParserCtor',
     URL:              'GlobalURLCtor',
-    URLSearchParams:  'GlobalURLCtor',   // ctor also returns searchable
+    URLSearchParams:  'GlobalURLSearchParamsCtor',
     FormData:         'GlobalFormDataCtor',
     Headers:          'GlobalHeadersCtor',
     BroadcastChannel: 'GlobalBroadcastChannelCtor',
@@ -877,6 +926,9 @@ const DEFAULT_TYPE_DB = {
     ondrop: 'code', onscroll: 'code', onwheel: 'code',
     ontouchstart: 'code', ontouchend: 'code', ontouchmove: 'code',
     onanimationend: 'code', ontransitionend: 'code',
+    src: 'url', href: 'url', srcdoc: 'html',
+    action: 'url', formaction: 'url', data: 'url',
+    'xlink:href': 'url',
     style: 'css',
   },
 

@@ -54,6 +54,7 @@ const testFiles = [
   'legacy-replay.test.js',
   'smt-z3-hardening.test.js',
   'termination-soundness.test.js',
+  'transfer-typedb-refine.test.js',
 ];
 
 async function main() {

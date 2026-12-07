@@ -245,12 +245,14 @@ function updateName(scope, name, reg) {
   for (let i = scope.frames.length - 1; i >= 0; i--) {
     const b = scope.frames[i].bindings[name];
     if (b) {
-      scope.frames[i].bindings[name] = { reg, kind: b.kind };
+      scope.frames[i].bindings[name] = b.implicitGlobal
+        ? { reg, kind: b.kind, implicitGlobal: true }
+        : { reg, kind: b.kind };
       return { frameIndex: i, kind: b.kind };
     }
   }
   const fi = nearestFunctionFrame(scope);
-  scope.frames[fi].bindings[name] = { reg, kind: BIND.VAR };
+  scope.frames[fi].bindings[name] = { reg, kind: BIND.VAR, implicitGlobal: true };
   return { frameIndex: fi, kind: BIND.VAR };
 }
 
@@ -2983,6 +2985,7 @@ function reserveFunctionShell(ctx, node, loc) {
     p.type === 'Identifier' ? p.name : null
   );
   const fn = createFunction(ctx.module, node.id && node.id.name, params);
+  fn.parentId = ctx.currentFn ? ctx.currentFn.id : null;
   fn.paramNodes = node.params.slice();
   fn.isAsync = !!node.async;
   fn.isGenerator = !!node.generator;
@@ -3307,6 +3310,7 @@ function lowerExpressionIter(ctx, root) {
         emit(ctx.module, ctx.currentBlock, {
           op: OP.NEW, dest, ctor: ctorReg, args: argRegs,
           calleeName: task.calleeName || null,
+          spreadAt: task.spreadAt && task.spreadAt.length > 0 ? task.spreadAt.slice() : null,
         }, task.loc);
         results.push(dest);
         break;
@@ -3427,23 +3431,29 @@ function lowerExpressionIter(ctx, root) {
         const fields = new Map();
         const computedPairs = [];   // [ { keyReg, valReg } ]
         const spreadSources = [];   // [ reg ]
+        const entries = [];         // source-ordered property/computed/spread entries
         for (let i = 0; i < task.kinds.length; i++) {
           const k = task.kinds[i];
           if (k === 'prop' || k === 'shorthand') {
             const valReg = popped[pIdx++];
             const key = task.staticKeys[i];
-            if (key != null) fields.set(key, valReg);
+            if (key != null) {
+              fields.set(key, valReg);
+              entries.push({ kind: 'prop', key, valReg });
+            }
             continue;
           }
           if (k === 'computed') {
             const keyReg = popped[pIdx++];
             const valReg = popped[pIdx++];
             computedPairs.push({ keyReg, valReg });
+            entries.push({ kind: 'computed', keyReg, valReg });
             continue;
           }
           if (k === 'spread') {
             const srcReg = popped[pIdx++];
             spreadSources.push(srcReg);
+            entries.push({ kind: 'spread', reg: srcReg });
             continue;
           }
         }
@@ -3452,15 +3462,30 @@ function lowerExpressionIter(ctx, root) {
           op: OP.ALLOC, dest, kind: 'Object', fields,
           computed: computedPairs.length > 0 ? computedPairs : null,
           spreads: spreadSources.length > 0 ? spreadSources : null,
+          entries: entries.length > 0 ? entries : null,
         }, task.loc);
         results.push(dest);
         break;
       }
       case 'emit_assign': {
         // Simple identifier assignment: `x = expr`. The RHS register
-        // is on top of results. Bind x to it.
+        // is on top of results. Bind x to it, and emit OP.SET_GLOBAL
+        // when the target is an undeclared / implicit global (e.g.
+        // `location = url`, `onmessage = fn`).
         const rhsReg = results[results.length - 1];  // leave as final result
-        updateName(ctx.scope, task.name, rhsReg);
+        const existingBinding = lookupBinding(ctx.scope, task.name);
+        if (!existingBinding || existingBinding.implicitGlobal) {
+          emit(ctx.module, ctx.currentBlock, {
+            op: OP.SET_GLOBAL,
+            name: task.name,
+            value: rhsReg,
+          }, task.loc);
+          if (task.name !== 'location' && task.name !== 'window' && task.name !== 'document') {
+            updateName(ctx.scope, task.name, rhsReg);
+          }
+        } else {
+          updateName(ctx.scope, task.name, rhsReg);
+        }
         break;
       }
       case 'emit_assign_compound': {
@@ -4044,9 +4069,19 @@ function visitNode(ctx, node, tasks, results) {
                  node.callee.property && node.callee.property.type === 'Identifier') {
         calleeName = node.callee.property.name;
       }
-      tasks.push({ kind: 'emit_new', nArgs, loc, calleeName });
+      const spreadAt = [];
+      for (let i = 0; i < nArgs; i++) {
+        if (node.arguments[i] && node.arguments[i].type === 'SpreadElement') {
+          spreadAt.push(i);
+        }
+      }
+      tasks.push({ kind: 'emit_new', nArgs, loc, calleeName, spreadAt });
       for (let i = nArgs - 1; i >= 0; i--) {
-        tasks.push({ kind: 'visit', node: node.arguments[i] });
+        const arg = node.arguments[i];
+        tasks.push({
+          kind: 'visit',
+          node: (arg && arg.type === 'SpreadElement') ? arg.argument : arg,
+        });
       }
       tasks.push({ kind: 'visit', node: node.callee });
       return;

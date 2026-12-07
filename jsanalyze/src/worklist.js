@@ -766,10 +766,9 @@ function refineForBranch(state, condReg, defs, taken, db) {
     } else {
       return state;
     }
-    const actualOp = taken ? effOp : rangeOps[effOp].notTaken;
     const varValue = D.getReg(state, varReg);
     if (!varValue) return state;
-    const refined = D.refineNumericRange(varValue, actualOp, lit);
+    const refined = D.refineNumericRange(varValue, effOp, lit, !taken);
     if (refined === varValue) return state;
     return D.setReg(state, varReg, refined);
   }
@@ -797,6 +796,8 @@ function refineForBranch(state, condReg, defs, taken, db) {
   if (!varValue) return state;
 
   // --- typeof refinement ---
+  // `typeof x` always produces a string, so `==` and `===` against
+  // a string literal are identical.
   const varDef = defs.get(varReg);
   if (varDef && varDef.op === OP.UN_OP && varDef.operator === 'typeof' &&
       typeof lit === 'string') {
@@ -806,16 +807,21 @@ function refineForBranch(state, condReg, defs, taken, db) {
     let refined;
     if (isEq) {
       refined = taken
-        ? D.refineByType(innerValue, lit)
-        : D.refineNotByType(innerValue, lit);
+        ? D.refineByType(innerValue, lit, db)
+        : D.refineNotByType(innerValue, lit, db);
     } else {
       refined = taken
-        ? D.refineNotByType(innerValue, lit)
-        : D.refineByType(innerValue, lit);
+        ? D.refineNotByType(innerValue, lit, db)
+        : D.refineByType(innerValue, lit, db);
     }
     if (refined === innerValue) return state;
     return D.setReg(state, innerReg, refined);
   }
+
+  // Only apply strict value refinement to strict `===` / `!==`.
+  // Loose `==` / `!=` performs JS type coercions (`"1" == 1`,
+  // `null == undefined`, `"" == 0`) that strictEq would unsoundly refute.
+  if (op !== '===' && op !== '!==') return state;
 
   let refined;
   if (isEq) {

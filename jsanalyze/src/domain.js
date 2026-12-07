@@ -159,12 +159,115 @@ function withLabels(value, labels) {
 
 // Clone a value's envelope with a new labels field. All factory-
 // produced values are frozen; we can't mutate them, so we
-// reconstruct via a shallow copy. This is only called from
-// `withLabels` which has already computed the union.
+// reconstruct via a shallow copy. Adding raw labels clears any
+// prior `sanitizedFor` marker because the newly added taint has
+// not passed through a sanitizer.
 function cloneWithLabels(value, labels) {
   const base = Object.assign({}, value);
   base.labels = labels;
+  if (base.sanitizedFor) delete base.sanitizedFor;
   return Object.freeze(base);
+}
+
+// --- Context-scoped sanitizer metadata ----------------------------------
+//
+// Some sanitizers neutralize only specific sink classes (e.g.,
+// DOMPurify.sanitize neutralizes 'html' but NOT 'code' / eval;
+// encodeURI neutralizes 'html' but NOT 'navigation' / 'url'
+// because ':' survives). A Value carrying taint labels may also
+// carry a frozen `sanitizedFor: Set<string>` naming the sink
+// types it is safe for.
+//
+// Lattice ordering: more sanitized is LOWER (fewer sinks fire),
+// unsanitized (null / empty) is HIGHER.
+//   - a ⊑ b requires: if a has labels, then b.sanitizedFor ⊆ a.sanitizedFor.
+//   - mergeSanitizedFor(a, b): when only one operand carries
+//     labels, keep that operand's sanitizedFor (e.g.
+//     `"safe-" + encodeURIComponent(h)` stays safe for html/url);
+//     when both carry labels, intersect their sanitizedFor sets
+//     (e.g. `DOMPurify.sanitize(a) + b` loses 'html' safety).
+function freezeSanitizedFor(s) {
+  if (!s) return null;
+  if (s instanceof Set) {
+    if (s.size === 0) return null;
+    return Object.freeze(new Set(s));
+  }
+  if (Array.isArray(s)) {
+    if (s.length === 0) return null;
+    return Object.freeze(new Set(s));
+  }
+  return null;
+}
+
+function withSanitizedFor(value, sinks) {
+  if (!value || value.kind === V.BOTTOM) return value;
+  const san = freezeSanitizedFor(sinks);
+  if (!san && !value.sanitizedFor) return value;
+  if (value.kind === V.DISJUNCT) {
+    const newVariants = value.variants.map(v => withSanitizedFor(v, san));
+    return disjunct(newVariants, value.provenance);
+  }
+  const base = Object.assign({}, value);
+  if (san) base.sanitizedFor = san;
+  else delete base.sanitizedFor;
+  return Object.freeze(base);
+}
+
+function mergeSanitizedFor(a, b) {
+  const hasLA = !!(a && a.labels && a.labels.size > 0);
+  const hasLB = !!(b && b.labels && b.labels.size > 0);
+  if (!hasLA && !hasLB) return null;
+  if (hasLA && !hasLB) {
+    return (a.sanitizedFor && a.sanitizedFor.size > 0) ? a.sanitizedFor : null;
+  }
+  if (!hasLA && hasLB) {
+    return (b.sanitizedFor && b.sanitizedFor.size > 0) ? b.sanitizedFor : null;
+  }
+  const sa = a.sanitizedFor;
+  const sb = b.sanitizedFor;
+  if (!sa || sa.size === 0 || !sb || sb.size === 0) return null;
+  if (sa === sb) return sa;
+  const out = new Set();
+  for (const x of sa) {
+    if (sb.has(x)) out.add(x);
+  }
+  return out.size > 0 ? Object.freeze(out) : null;
+}
+
+function sanitizedForEqual(sa, sb) {
+  const aEmpty = !sa || sa.size === 0;
+  const bEmpty = !sb || sb.size === 0;
+  if (aEmpty && bEmpty) return true;
+  if (aEmpty !== bEmpty) return false;
+  if (sa === sb) return true;
+  if (sa.size !== sb.size) return false;
+  for (const x of sa) if (!sb.has(x)) return false;
+  return true;
+}
+
+function sanitizedForLeq(a, b) {
+  // If `a` carries no taint labels, `a` can fire on zero sinks,
+  // so it is below `b` regardless of `b.sanitizedFor`.
+  if (!a || !a.labels || a.labels.size === 0) return true;
+  const sb = b && b.sanitizedFor;
+  if (!sb || sb.size === 0) return true;
+  const sa = a.sanitizedFor;
+  if (!sa || sa.size === 0) return false;
+  if (sa === sb) return true;
+  if (sb.size > sa.size) return false;
+  for (const x of sb) {
+    if (!sa.has(x)) return false;
+  }
+  return true;
+}
+
+function attachMeta(val, ids, sanitizedFor) {
+  let out = val;
+  if (ids && ids.length > 0) out = withAssumptionIds(out, ids);
+  if (sanitizedFor && sanitizedFor.size > 0 && out && out.labels && out.labels.size > 0) {
+    out = withSanitizedFor(out, sanitizedFor);
+  }
+  return out;
 }
 
 // --- SMT formula attachment ---------------------------------------------
@@ -306,6 +409,16 @@ function valueFormula(value) {
 //
 // Refinement preserves labels, formulas, and provenance — only the
 // shape narrows.
+function preserveValueMeta(orig, narrowed) {
+  let out = narrowed;
+  if (orig.formula) out = withFormula(out, orig.formula);
+  if (orig.assumptionIds && orig.assumptionIds.length > 0) out = withAssumptionIds(out, orig.assumptionIds);
+  if (orig.sanitizedFor && orig.sanitizedFor.size > 0 && out.labels && out.labels.size > 0) {
+    out = withSanitizedFor(out, orig.sanitizedFor);
+  }
+  return out;
+}
+
 function refineEq(value, literal) {
   if (!value) return value;
   if (value.kind === V.BOTTOM) return value;
@@ -323,9 +436,9 @@ function refineEq(value, literal) {
   if (value.kind === V.ONE_OF) {
     for (const v of value.values) {
       if (strictEq(v, literal)) {
-        // Build a concrete with the same labels/provenance/formula.
+        // Build a concrete with the same labels/provenance/formula/meta.
         const c = concrete(literal, value.typeName, value.provenance, value.labels);
-        return value.formula ? withFormula(c, value.formula) : c;
+        return preserveValueMeta(value, c);
       }
     }
     return bottom();
@@ -336,40 +449,55 @@ function refineEq(value, literal) {
   return value;
 }
 
-// refineNumericRange(value, op, lit) — narrow a numeric
-// value to "values for which `value op lit` holds true",
+// Evaluate JS relational comparison `v op literal` without throwing
+// (handling string-to-number coercion, null, booleans, BigInt,
+// undefined, and NaN faithfully).
+function jsRelationalCompare(v, op, literal) {
+  if (typeof v === 'symbol') return false;
+  switch (op) {
+    case '<':  return v < literal;
+    case '<=': return v <= literal;
+    case '>':  return v > literal;
+    case '>=': return v >= literal;
+    default:   return true;
+  }
+}
+
+function invertRangeOp(op) {
+  switch (op) {
+    case '<':  return '>=';
+    case '<=': return '>';
+    case '>':  return '<=';
+    case '>=': return '<';
+    default:   return op;
+  }
+}
+
+// refineNumericRange(value, op, lit, negated) — narrow a value to
+// "values for which `value op lit` holds (or fails when negated)",
 // where `op` is one of '<', '<=', '>', '>=' and `lit` is
 // a concrete number. Used by refineForBranch when a
 // branch tests `x < N` or similar.
 //
 // Rules:
-//   CONCRETE(c) op lit → c if (c op lit) holds else Bottom
-//   ONE_OF([vs])       → filter vs to ones where (v op lit)
-//                        holds; collapse to Concrete when
-//                        one remains, Bottom when none
+//   CONCRETE(c) op lit → c if JS comparison matches else Bottom
+//   ONE_OF([vs])       → filter vs using JS comparison semantics
+//                        (preserving numeric strings like "2" < 5
+//                        and undefined/NaN on negated branches)
 //   INTERVAL(lo, hi)   → shrink the bound on the side the
-//                        comparison constrains
+//                        comparison constrains (integer -1/+1
+//                        adjustment only when both interval and
+//                        literal are known integers)
 //   OPAQUE / TOP       → unchanged (no lattice narrowing;
 //                        the path-condition formula tracks
 //                        the constraint for SMT)
-//
-// Integer assumption: the shrink is exact for integer
-// intervals (e.g. `i < 5` → hi = min(hi, 4)). For non-
-// integer lattices the shrink is conservative — we
-// intersect with the literal boundary and accept a
-// 1-wide overlap.
-function refineNumericRange(value, op, literal) {
+function refineNumericRange(value, op, literal, negated) {
   if (!value || value.kind === V.BOTTOM) return value;
   if (typeof literal !== 'number' || !Number.isFinite(literal)) return value;
+  const isNeg = !!negated;
   const satisfies = (v) => {
-    if (typeof v !== 'number') return false;
-    switch (op) {
-      case '<':  return v < literal;
-      case '<=': return v <= literal;
-      case '>':  return v > literal;
-      case '>=': return v >= literal;
-      default:   return true;
-    }
+    const res = jsRelationalCompare(v, op, literal);
+    return isNeg ? !res : res;
   };
   if (value.kind === V.CONCRETE) {
     return satisfies(value.value) ? value : bottom();
@@ -378,29 +506,19 @@ function refineNumericRange(value, op, literal) {
     const kept = value.values.filter(satisfies);
     if (kept.length === 0) return bottom();
     if (kept.length === 1) {
-      return concrete(kept[0], value.typeName, value.provenance, value.labels);
+      return preserveValueMeta(value, concrete(kept[0], value.typeName, value.provenance, value.labels));
     }
-    return oneOf(kept, value.typeName, value.provenance, value.labels);
+    return preserveValueMeta(value, oneOf(kept, value.typeName, value.provenance, value.labels));
   }
   if (value.kind === V.INTERVAL) {
+    // Intervals only hold real numbers (never NaN/undefined), so
+    // inverting the operator on the negated branch is exact.
+    const effOp = isNeg ? invertRangeOp(op) : op;
     let lo = value.lo;
     let hi = value.hi;
-    // Treat the interval as integer-valued when its finite
-    // bound(s) are integers. Widening can produce
-    // Interval(0, +Infinity) — +Infinity is not itself an
-    // integer per Number.isInteger, but the lattice still
-    // represents an integer range because the operand that
-    // grew was an integer. We detect this by checking the
-    // finite bounds. `Number.isInteger(Infinity) === false`,
-    // so the legacy check missed this case and produced
-    // off-by-one refinements like `Interval(0, +Inf) < 3 →
-    // Interval(0, 3)` instead of `Interval(0, 2)`.
-    const loFinite = Number.isFinite(lo);
-    const hiFinite = Number.isFinite(hi);
-    const loInt = !loFinite || Number.isInteger(lo);
-    const hiInt = !hiFinite || Number.isInteger(hi);
-    const isInt = loInt && hiInt && (loFinite || hiFinite);
-    switch (op) {
+    const isInt = value.isInt !== false && Number.isInteger(literal);
+    const nextIsInt = value.isInt !== false && Number.isInteger(literal);
+    switch (effOp) {
       case '<':
         hi = isInt ? Math.min(hi, literal - 1)
                    : Math.min(hi, literal);
@@ -418,12 +536,12 @@ function refineNumericRange(value, op, literal) {
     }
     if (lo > hi) return bottom();
     if (lo === hi && Number.isFinite(lo)) {
-      return concrete(lo, value.typeName, value.provenance, value.labels);
+      return preserveValueMeta(value, concrete(lo, value.typeName, value.provenance, value.labels));
     }
-    return interval(lo, hi, value.provenance, value.labels);
+    return preserveValueMeta(value, interval(lo, hi, value.provenance, value.labels, nextIsInt));
   }
   if (value.kind === V.DISJUNCT) {
-    return disjunctMap(value, (v) => refineNumericRange(v, op, literal));
+    return disjunctMap(value, (v) => refineNumericRange(v, op, literal, isNeg));
   }
   return value;
 }
@@ -445,10 +563,10 @@ function refineNeq(value, literal) {
     if (remaining.length === 0) return bottom();
     if (remaining.length === 1) {
       const c = concrete(remaining[0], value.typeName, value.provenance, value.labels);
-      return value.formula ? withFormula(c, value.formula) : c;
+      return preserveValueMeta(value, c);
     }
     const o = oneOf(remaining, value.typeName, value.provenance, value.labels);
-    return value.formula ? withFormula(o, value.formula) : o;
+    return preserveValueMeta(value, o);
   }
   return value;
 }
@@ -488,11 +606,11 @@ function strictEq(a, b) {
 //   StrPattern:  typeof === 'string'
 //   Disjunct:    map over variants
 //   Top/Bottom:  unchanged
-function refineByType(value, typeStr) {
+function refineByType(value, typeStr, db) {
   if (!value) return value;
   if (value.kind === V.BOTTOM) return value;
   if (value.kind === V.DISJUNCT) {
-    return disjunctMap(value, (v) => refineByType(v, typeStr));
+    return disjunctMap(value, (v) => refineByType(v, typeStr, db));
   }
   if (value.kind === V.CONCRETE) {
     return jsTypeof(value.value) === typeStr ? value : bottom();
@@ -505,16 +623,21 @@ function refineByType(value, typeStr) {
     if (remaining.length === 0) return bottom();
     if (remaining.length === 1) {
       const c = concrete(remaining[0], value.typeName, value.provenance, value.labels);
-      return value.formula ? withFormula(c, value.formula) : c;
+      return preserveValueMeta(value, c);
     }
-    return oneOf(remaining, value.typeName, value.provenance, value.labels);
+    return preserveValueMeta(value, oneOf(remaining, value.typeName, value.provenance, value.labels));
   }
-  if (value.kind === V.OBJECT)  return typeStr === 'object' ? value : bottom();
-  if (value.kind === V.CLOSURE) return typeStr === 'function' ? value : bottom();
+  if (value.kind === V.OBJECT) {
+    const t = (value.typeName && value.typeName.startsWith('class:')) ? 'function' : 'object';
+    return typeStr === t ? value : bottom();
+  }
+  if (value.kind === V.CLOSURE || value.boundCall || value.boundMethod) {
+    return typeStr === 'function' ? value : bottom();
+  }
   if (value.kind === V.INTERVAL)    return typeStr === 'number' ? value : bottom();
   if (value.kind === V.STR_PATTERN) return typeStr === 'string' ? value : bottom();
   if (value.kind === V.OPAQUE && value.typeName) {
-    const expected = typeNameToTypeof(value.typeName);
+    const expected = typeNameToTypeof(value.typeName, db);
     if (expected && expected !== typeStr) return bottom();
     return value;
   }
@@ -522,11 +645,11 @@ function refineByType(value, typeStr) {
   return value;
 }
 
-function refineNotByType(value, typeStr) {
+function refineNotByType(value, typeStr, db) {
   if (!value) return value;
   if (value.kind === V.BOTTOM) return value;
   if (value.kind === V.DISJUNCT) {
-    return disjunctMap(value, (v) => refineNotByType(v, typeStr));
+    return disjunctMap(value, (v) => refineNotByType(v, typeStr, db));
   }
   if (value.kind === V.CONCRETE) {
     return jsTypeof(value.value) === typeStr ? bottom() : value;
@@ -539,16 +662,21 @@ function refineNotByType(value, typeStr) {
     if (remaining.length === 0) return bottom();
     if (remaining.length === 1) {
       const c = concrete(remaining[0], value.typeName, value.provenance, value.labels);
-      return value.formula ? withFormula(c, value.formula) : c;
+      return preserveValueMeta(value, c);
     }
-    return oneOf(remaining, value.typeName, value.provenance, value.labels);
+    return preserveValueMeta(value, oneOf(remaining, value.typeName, value.provenance, value.labels));
   }
-  if (value.kind === V.OBJECT)  return typeStr === 'object' ? bottom() : value;
-  if (value.kind === V.CLOSURE) return typeStr === 'function' ? bottom() : value;
+  if (value.kind === V.OBJECT) {
+    const t = (value.typeName && value.typeName.startsWith('class:')) ? 'function' : 'object';
+    return typeStr === t ? bottom() : value;
+  }
+  if (value.kind === V.CLOSURE || value.boundCall || value.boundMethod) {
+    return typeStr === 'function' ? bottom() : value;
+  }
   if (value.kind === V.INTERVAL)    return typeStr === 'number' ? bottom() : value;
   if (value.kind === V.STR_PATTERN) return typeStr === 'string' ? bottom() : value;
   if (value.kind === V.OPAQUE && value.typeName) {
-    const expected = typeNameToTypeof(value.typeName);
+    const expected = typeNameToTypeof(value.typeName, db);
     if (expected && expected === typeStr) return bottom();
     return value;
   }
@@ -562,21 +690,52 @@ function jsTypeof(v) {
   return typeof v;
 }
 
-// typeNameToTypeof — best-effort map from a TypeDB type name to
-// the JS typeof category of values of that type. DOM / host types
-// all map to 'object'. Primitive wrappers map to their category.
-function typeNameToTypeof(typeName) {
-  if (!typeName) return null;
+// typeNameToTypeof — map a TypeDB type name to the JS typeof
+// category of values of that type, or null if unknown. Callable
+// globals (`Global*`, `class:*`, or TypeDB descriptors with
+// `.call`/`.construct`) map to `'function'`; `Int` / `Bool` map
+// to `'number'` / `'boolean'`.
+function typeNameToTypeof(typeName, db) {
+  if (!typeName || typeof typeName !== 'string') return null;
   if (typeName === 'string' || typeName === 'String') return 'string';
-  if (typeName === 'number' || typeName === 'Number') return 'number';
-  if (typeName === 'boolean' || typeName === 'Boolean') return 'boolean';
+  if (typeName === 'number' || typeName === 'Number' || typeName === 'Int') return 'number';
+  if (typeName === 'boolean' || typeName === 'Boolean' || typeName === 'Bool') return 'boolean';
   if (typeName === 'undefined') return 'undefined';
   if (typeName === 'function' || typeName === 'Function') return 'function';
   if (typeName === 'bigint' || typeName === 'BigInt') return 'bigint';
   if (typeName === 'symbol' || typeName === 'Symbol') return 'symbol';
   if (typeName === 'null') return 'object';
-  // Everything else is 'object' (DOM types, host objects, etc.)
+  if (typeName === 'unknown' || typeName === 'any') return null;
+  if (typeName.startsWith('Global') || typeName.startsWith('class:')) return 'function';
+  if (db && db.types) {
+    if (Object.prototype.hasOwnProperty.call(db.types, typeName)) {
+      const td = db.types[typeName];
+      if (td && (td.call || td.construct)) return 'function';
+      return 'object';
+    }
+    if (typeName === 'Object' || typeName === 'Array' || typeName === 'RegExp' ||
+        typeName === 'Date' || typeName === 'Map' || typeName === 'Set' ||
+        typeName === 'Error' || typeName === 'Promise') {
+      return 'object';
+    }
+    return null;
+  }
+  // Without a TypeDB, named DOM/host/builtin types default to 'object'.
   return 'object';
+}
+
+function isPrimitiveTypeName(tn) {
+  return tn === 'string' || tn === 'String' ||
+         tn === 'number' || tn === 'Number' || tn === 'Int' ||
+         tn === 'boolean' || tn === 'Boolean' || tn === 'Bool' ||
+         tn === 'undefined' || tn === 'null' ||
+         tn === 'bigint' || tn === 'BigInt' ||
+         tn === 'symbol' || tn === 'Symbol';
+}
+
+function hasTypeInDB(db, name) {
+  return !!(db && db.types && typeof name === 'string' &&
+    Object.prototype.hasOwnProperty.call(db.types, name));
 }
 
 // --- instanceof refinement ----------------------------------------------
@@ -595,6 +754,11 @@ function typeNameToTypeof(typeName) {
 //   if (el instanceof HTMLAnchorElement) {
 //       el.href = ...;   // only the anchor variant survives here
 //   }
+//
+// Superclass→subclass narrowing (e.g. `HTMLElement` tested with
+// `instanceof HTMLAnchorElement`) narrows `typeName` to the
+// subclass rather than returning Bottom, and unknown/user class
+// hierarchies are preserved conservatively.
 function refineInstanceof(value, ctorName, db) {
   if (!value) return value;
   if (value.kind === V.BOTTOM) return value;
@@ -605,8 +769,38 @@ function refineInstanceof(value, ctorName, db) {
   if (value.kind === V.ONE_OF)   return bottom();  // all-primitive collapse
   if (value.kind === V.INTERVAL || value.kind === V.STR_PATTERN) return bottom();
   if (value.kind === V.OBJECT || value.kind === V.OPAQUE || value.kind === V.CLOSURE) {
+    if (isPrimitiveTypeName(value.typeName)) return bottom();
+    if (ctorName === 'Object') return value;
+    if (ctorName === 'Function') {
+      if (value.kind === V.CLOSURE) return value;
+      if (value.kind === V.OBJECT) return bottom();
+      const cat = typeNameToTypeof(value.typeName, db);
+      if (cat === 'function') return value;
+      if (cat === 'object') return bottom();
+      return value;
+    }
     if (!value.typeName) return value;     // unknown — preserve
     if (typeChainIncludes(db, value.typeName, ctorName)) return value;
+    // Superclass → subclass narrowing (e.g., HTMLElement → HTMLAnchorElement):
+    // the runtime value can be a more specific subtype; narrow typeName.
+    if (typeChainIncludes(db, ctorName, value.typeName)) {
+      const narrowed = Object.assign({}, value);
+      narrowed.typeName = ctorName;
+      return Object.freeze(narrowed);
+    }
+    if (value.typeName === 'Object') {
+      if (hasTypeInDB(db, ctorName)) {
+        const narrowed = Object.assign({}, value);
+        narrowed.typeName = ctorName;
+        return Object.freeze(narrowed);
+      }
+      return value;
+    }
+    // User classes or types not modelled in the TypeDB: preserve
+    // conservatively rather than killing reachable branches.
+    if (!hasTypeInDB(db, value.typeName) || !hasTypeInDB(db, ctorName)) {
+      return value;
+    }
     return bottom();
   }
   return value;
@@ -624,6 +818,7 @@ function refineNotInstanceof(value, ctorName, db) {
       value.kind === V.INTERVAL || value.kind === V.STR_PATTERN) {
     return value;
   }
+  if (value.kind === V.CLOSURE && ctorName === 'Function') return bottom();
   if (value.kind === V.OBJECT || value.kind === V.OPAQUE || value.kind === V.CLOSURE) {
     if (!value.typeName) return value;
     if (typeChainIncludes(db, value.typeName, ctorName)) return bottom();
@@ -644,6 +839,7 @@ function typeChainIncludes(db, typeName, ctorName) {
   while (cur && !seen.has(cur)) {
     seen.add(cur);
     if (cur === ctorName) return true;
+    if (!Object.prototype.hasOwnProperty.call(db.types, cur)) return false;
     const desc = db.types[cur];
     if (!desc) return false;
     if (desc.interfaces) {
@@ -720,13 +916,19 @@ function oneOf(values, typeName, provenance, labels) {
   });
 }
 
-function interval(lo, hi, provenance, labels) {
+function interval(lo, hi, provenance, labels, isInt) {
   if (Number.isNaN(lo) || Number.isNaN(hi) || lo > hi) {
     throw new Error('domain: invalid interval [' + lo + ', ' + hi + ']');
   }
+  const loFinite = Number.isFinite(lo);
+  const hiFinite = Number.isFinite(hi);
+  const resolvedIsInt = (typeof isInt === 'boolean')
+    ? isInt
+    : ((!loFinite || Number.isInteger(lo)) && (!hiFinite || Number.isInteger(hi)) && (loFinite || hiFinite));
   return Object.freeze({
     kind: V.INTERVAL,
     lo, hi,
+    isInt: resolvedIsInt,
     typeName: 'number',
     provenance: freezeProvenance(provenance),
     labels: freezeLabels(labels),
@@ -815,6 +1017,7 @@ function mergeDuplicateVariant(a, b) {
   if (a === b) return a;
   const mergedLabels = unionLabels(a, b);
   const mergedIds = unionAssumptionIds(a, b);
+  const mergedSan = mergeSanitizedFor(a, b);
   const prov = mergeProvenance(a, b);
   let out = a;
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
@@ -823,18 +1026,20 @@ function mergeDuplicateVariant(a, b) {
     const base = Object.assign({}, a);
     base.provenance = prov;
     base.labels = mergedLabels;
+    if (a.kind === V.INTERVAL && b.kind === V.INTERVAL) {
+      base.isInt = a.isInt !== false && b.isInt !== false;
+    }
     if (a.domCell !== b.domCell) delete base.domCell;
     if (a.formula && b.formula && a.formula.expr === b.formula.expr) {
       base.formula = a.formula;
     } else {
       delete base.formula;
     }
+    if (mergedSan && mergedLabels.size > 0) base.sanitizedFor = mergedSan;
+    else delete base.sanitizedFor;
     out = Object.freeze(base);
   }
-  if (mergedIds && mergedIds.length > 0) {
-    out = withAssumptionIds(out, mergedIds);
-  }
-  return out;
+  return attachMeta(out, mergedIds, mergedSan);
 }
 
 // Disjunct factory. Variants must be Values. The factory:
@@ -854,18 +1059,35 @@ function disjunct(variants, provenance) {
     if (!v) continue;
     if (v.kind === V.BOTTOM) continue;
     if (v.kind === V.TOP) {
-      // Absorbing element — union both labels and assumptionIds.
+      // Absorbing element — union labels/assumptionIds and intersect sanitizedFor.
       const labelsAcc = new Set();
       const idsAcc = new Set();
+      let sanAcc = undefined;
       for (const w of variants) {
-        if (w && w.labels) for (const l of w.labels) labelsAcc.add(l);
-        if (w && w.assumptionIds) for (const id of w.assumptionIds) idsAcc.add(id);
+        if (!w || w.kind === V.BOTTOM) continue;
+        if (w.labels && w.labels.size > 0) {
+          for (const l of w.labels) labelsAcc.add(l);
+          if (sanAcc === undefined) {
+            sanAcc = (w.sanitizedFor && w.sanitizedFor.size > 0) ? w.sanitizedFor : null;
+          } else if (sanAcc !== null) {
+            const ws = w.sanitizedFor;
+            if (!ws || ws.size === 0) {
+              sanAcc = null;
+            } else {
+              const inter = new Set();
+              for (const x of sanAcc) if (ws.has(x)) inter.add(x);
+              sanAcc = inter.size > 0 ? Object.freeze(inter) : null;
+            }
+          }
+        }
+        if (w.assumptionIds) for (const id of w.assumptionIds) idsAcc.add(id);
       }
-      return top(
+      const t = top(
         provenance || (v.provenance || []),
         labelsAcc.size > 0 ? Object.freeze(labelsAcc) : EMPTY_LABELS,
         idsAcc.size > 0 ? Array.from(idsAcc) : null
       );
+      return (sanAcc && sanAcc.size > 0) ? withSanitizedFor(t, sanAcc) : t;
     }
     if (v.kind === V.DISJUNCT) {
       for (const inner of v.variants) flat.push(inner);
@@ -891,12 +1113,26 @@ function disjunct(variants, provenance) {
 
   if (unique.length === 1) return unique[0];
 
-  // Compute the union of variant labels for the disjunct envelope.
+  // Compute the union of variant labels for the disjunct envelope,
+  // and intersect `sanitizedFor` across all tainted variants.
   let unionLabelsSet = null;
+  let sanAcc = undefined;
   for (const v of unique) {
     if (v.labels && v.labels.size > 0) {
       if (!unionLabelsSet) unionLabelsSet = new Set(v.labels);
       else for (const l of v.labels) unionLabelsSet.add(l);
+      if (sanAcc === undefined) {
+        sanAcc = (v.sanitizedFor && v.sanitizedFor.size > 0) ? v.sanitizedFor : null;
+      } else if (sanAcc !== null) {
+        const vs = v.sanitizedFor;
+        if (!vs || vs.size === 0) {
+          sanAcc = null;
+        } else {
+          const inter = new Set();
+          for (const x of sanAcc) if (vs.has(x)) inter.add(x);
+          sanAcc = inter.size > 0 ? Object.freeze(inter) : null;
+        }
+      }
     }
   }
   const labelsOut = unionLabelsSet ? Object.freeze(unionLabelsSet) : EMPTY_LABELS;
@@ -930,14 +1166,16 @@ function disjunct(variants, provenance) {
     return ka < kb ? -1 : ka > kb ? 1 : 0;
   });
 
-  return Object.freeze({
+  const env = {
     kind: V.DISJUNCT,
     variants: Object.freeze(unique),
     typeName: null,        // Disjuncts don't have a single typeName
     provenance: provOut,
     labels: labelsOut,
     assumptionIds: idsOut,
-  });
+  };
+  if (sanAcc && sanAcc.size > 0) env.sanitizedFor = sanAcc;
+  return Object.freeze(env);
 }
 
 // Structural key for a Value variant. Two variants with the same
@@ -1002,38 +1240,42 @@ function valueFingerprint(v) {
   const labelPart = (v.labels && v.labels.size > 0)
     ? ':L[' + Array.from(v.labels).sort().join(',') + ']'
     : '';
+  const sanPart = (v.sanitizedFor && v.sanitizedFor.size > 0)
+    ? ':S[' + Array.from(v.sanitizedFor).sort().join(',') + ']'
+    : '';
   const formPart = (v.formula && v.formula.expr)
     ? ':F[' + v.formula.expr + ']'
     : '';
+  const metaPart = labelPart + sanPart;
   switch (k) {
     case V.BOTTOM:   return '_';
-    case V.TOP:      return 'T' + labelPart + formPart;
-    case V.CONCRETE: return 'c:' + canonKey(v.value) + labelPart;
-    case V.ONE_OF:   return 'o:' + (v.values || []).map(canonKey).sort().join(',') + labelPart + formPart;
-    case V.INTERVAL: return 'i:' + v.lo + ':' + v.hi + labelPart + formPart;
+    case V.TOP:      return 'T' + metaPart + formPart;
+    case V.CONCRETE: return 'c:' + canonKey(v.value) + metaPart;
+    case V.ONE_OF:   return 'o:' + (v.values || []).map(canonKey).sort().join(',') + metaPart + formPart;
+    case V.INTERVAL: return 'i:' + v.lo + ':' + v.hi + (v.isInt === false ? ':f' : '') + metaPart + formPart;
     case V.STR_PATTERN: {
       const p = v.pattern || {};
-      return 's:' + JSON.stringify(p.prefix || '') + ':' + JSON.stringify(p.suffix || '') + labelPart + formPart;
+      return 's:' + JSON.stringify(p.prefix || '') + ':' + JSON.stringify(p.suffix || '') + metaPart + formPart;
     }
     case V.OPAQUE: {
       const cellPart = v.domCell ? ':D[' + v.domCell + ']' : '';
       const idsPart = (v.assumptionIds && v.assumptionIds.length > 0)
         ? ':A[' + v.assumptionIds.join(',') + ']'
         : '';
-      return 'O:' + (v.typeName || '?') + cellPart + idsPart + labelPart + formPart;
+      return 'O:' + (v.typeName || '?') + cellPart + idsPart + metaPart + formPart;
     }
-    case V.OBJECT:   return 'R:' + v.objId + ':' + (v.typeName || '?') + labelPart;
+    case V.OBJECT:   return 'R:' + v.objId + ':' + (v.typeName || '?') + metaPart;
     case V.CLOSURE: {
       const capPart = (v.captures && v.captures.length > 0)
         ? ':C[' + v.captures.map(c => (c ? (c.innerReg + '=' + valueFingerprint(c.value)) : '_')).join(',') + ']'
         : '';
-      return 'f:' + v.functionId + capPart + labelPart;
+      return 'f:' + v.functionId + capPart + metaPart;
     }
     case V.DISJUNCT: {
       const parts = v.variants.map(valueFingerprint).sort();
-      return 'D[' + parts.join('|') + ']' + labelPart + formPart;
+      return 'D[' + parts.join('|') + ']' + metaPart + formPart;
     }
-    default: return String(k) + labelPart;
+    default: return String(k) + metaPart;
   }
 }
 
@@ -1041,12 +1283,6 @@ function freezeProvenance(p) {
   if (!p) return Object.freeze([]);
   if (Array.isArray(p)) return Object.freeze(p.slice());
   return Object.freeze([p]);
-}
-
-// Helper: attach merged assumptionIds to a constructed Value.
-function attachMergedIds(val, ids) {
-  if (!ids || ids.length === 0) return val;
-  return withAssumptionIds(val, ids);
 }
 
 // Helper: true iff all labels in `a` are present in `b`.
@@ -1074,8 +1310,9 @@ function widen(a, b) {
   if (!b || b.kind === V.BOTTOM) return a;
   const mergedLabels = unionLabels(a, b);
   const mergedIds = unionAssumptionIds(a, b);
+  const mergedSan = mergeSanitizedFor(a, b);
   if (a.kind === V.TOP || b.kind === V.TOP) {
-    return top(mergeProvenance(a, b), mergedLabels, mergedIds);
+    return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan);
   }
 
   // Disjunct widening: group numeric and same-typed primitive
@@ -1134,7 +1371,7 @@ function widen(a, b) {
       for (const v of aStrs) other.push(v);
       for (const v of bStrs) other.push(v);
     }
-    return attachMergedIds(disjunct(other, mergeProvenance(a, b)), mergedIds);
+    return attachMeta(disjunct(other, mergeProvenance(a, b)), mergedIds, null);
   }
 
   // Numeric widening path.
@@ -1142,6 +1379,7 @@ function widen(a, b) {
   const bRange = numericRange(b);
   if (aRange && bRange) {
     const prov = mergeProvenance(a, b);
+    const bothInt = aRange.isInt && bRange.isInt;
     if (aRange.lo === bRange.lo && aRange.hi === bRange.hi) {
       return join(a, b);
     }
@@ -1154,7 +1392,7 @@ function widen(a, b) {
     if (widenedLo === aRange.lo && widenedHi === aRange.hi) {
       return join(a, b);
     }
-    return attachMergedIds(makeNumericRange(widenedLo, widenedHi, prov, mergedLabels), mergedIds);
+    return attachMeta(makeNumericRange(widenedLo, widenedHi, prov, mergedLabels, bothInt), mergedIds, mergedSan);
   }
 
   // Non-numeric OneOf widening: if β ⊆ α, keep α (with merged
@@ -1170,53 +1408,56 @@ function widen(a, b) {
     }
     if (subsumed) {
       if (mergedLabels === (a.labels || EMPTY_LABELS) &&
+          sanitizedForEqual(a.sanitizedFor, mergedSan) &&
           (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
         return a;
       }
-      return attachMergedIds(oneOf(a.values, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
+      return attachMeta(oneOf(a.values, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
     }
-    return top(mergeProvenance(a, b), mergedLabels, mergedIds);
+    return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan);
   }
   if (a.kind === V.CONCRETE && b.kind === V.ONE_OF && a.typeName === b.typeName) {
     const aKey = canonKey(a.value);
     const allInA = b.values.every(v => canonKey(v) === aKey);
     if (allInA) {
-      return attachMergedIds(concrete(a.value, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
+      return attachMeta(concrete(a.value, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
     }
-    return top(mergeProvenance(a, b), mergedLabels, mergedIds);
+    return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan);
   }
 
   return join(a, b);
 }
 
-// Helper: coerce a number-shaped value to an (lo, hi) pair
-// or return null if it isn't a numeric lattice element.
+// Helper: coerce a number-shaped value to an (lo, hi, isInt)
+// record or return null if it isn't a numeric lattice element.
 function numericRange(v) {
   if (!v) return null;
   if (v.kind === V.CONCRETE && typeof v.value === 'number' &&
       Number.isFinite(v.value)) {
-    return { lo: v.value, hi: v.value };
+    return { lo: v.value, hi: v.value, isInt: Number.isInteger(v.value) };
   }
   if (v.kind === V.ONE_OF && v.typeName === 'number') {
     let lo = Number.POSITIVE_INFINITY, hi = Number.NEGATIVE_INFINITY;
+    let allInt = true;
     for (const x of v.values) {
       if (typeof x !== 'number' || !Number.isFinite(x)) return null;
+      if (!Number.isInteger(x)) allInt = false;
       if (x < lo) lo = x;
       if (x > hi) hi = x;
     }
-    return lo <= hi ? { lo, hi } : null;
+    return lo <= hi ? { lo, hi, isInt: allInt } : null;
   }
   if (v.kind === V.INTERVAL) {
-    return { lo: v.lo, hi: v.hi };
+    return { lo: v.lo, hi: v.hi, isInt: v.isInt !== false };
   }
   return null;
 }
 
-function makeNumericRange(lo, hi, provenance, labels) {
+function makeNumericRange(lo, hi, provenance, labels, isInt) {
   if (lo === hi && Number.isFinite(lo)) {
     return concrete(lo, 'number', provenance, labels);
   }
-  return interval(lo, hi, provenance, labels);
+  return interval(lo, hi, provenance, labels, isInt);
 }
 
 function join(a, b) {
@@ -1224,15 +1465,16 @@ function join(a, b) {
   if (!b || b.kind === V.BOTTOM) return a;
   const mergedLabels = unionLabels(a, b);
   const mergedIds = unionAssumptionIds(a, b);
+  const mergedSan = mergeSanitizedFor(a, b);
   if (a.kind === V.TOP || b.kind === V.TOP) {
-    return top(mergeProvenance(a, b), mergedLabels, mergedIds);
+    return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan);
   }
 
   // --- Disjunct fan-out ---
   if (a.kind === V.DISJUNCT || b.kind === V.DISJUNCT) {
     const aVariants = a.kind === V.DISJUNCT ? a.variants : [a];
     const bVariants = b.kind === V.DISJUNCT ? b.variants : [b];
-    return attachMergedIds(disjunct(aVariants.concat(bVariants), mergeProvenance(a, b)), mergedIds);
+    return attachMeta(disjunct(aVariants.concat(bVariants), mergeProvenance(a, b)), mergedIds, null);
   }
 
   // Opaque + Opaque: preserve monotonicity — if one side has
@@ -1248,80 +1490,85 @@ function join(a, b) {
     const ids = aIds.slice();
     for (const i of bIds) if (!seen.has(i)) { seen.add(i); ids.push(i); }
     const tn = (a.typeName && b.typeName && a.typeName === b.typeName) ? a.typeName : null;
-    const merged = opaque(ids, tn, mergeProvenance(a, b), mergedLabels);
-    return (a.domCell && a.domCell === b.domCell)
-      ? withDomCell(merged, a.domCell)
-      : merged;
+    let merged = opaque(ids, tn, mergeProvenance(a, b), mergedLabels);
+    if (a.domCell && a.domCell === b.domCell) {
+      merged = withDomCell(merged, a.domCell);
+    }
+    return attachMeta(merged, null, mergedSan);
   }
   if (a.kind === V.OPAQUE || b.kind === V.OPAQUE) {
     return disjunct([a, b], mergeProvenance(a, b));
   }
-  // Same concrete value → propagate labels & assumptionIds.
+  // Same concrete value → propagate labels, assumptionIds, sanitizedFor.
   if (a.kind === V.CONCRETE && b.kind === V.CONCRETE && canonKey(a.value) === canonKey(b.value)) {
     if (mergedLabels === (a.labels || EMPTY_LABELS) &&
+        sanitizedForEqual(a.sanitizedFor, mergedSan) &&
         (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
       return a;
     }
-    return attachMergedIds(concrete(a.value, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
+    return attachMeta(concrete(a.value, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
   }
   if (a.kind === V.CONCRETE && b.kind === V.CONCRETE) {
     if (typeof a.value === typeof b.value) {
-      return attachMergedIds(oneOf([a.value, b.value], a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
+      return attachMeta(oneOf([a.value, b.value], a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
   if (a.kind === V.ONE_OF && b.kind === V.CONCRETE) {
     if (a.typeName && a.typeName === b.typeName) {
-      return attachMergedIds(oneOf(a.values.concat([b.value]), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
+      return attachMeta(oneOf(a.values.concat([b.value]), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
   if (a.kind === V.CONCRETE && b.kind === V.ONE_OF) {
     if (b.typeName && a.typeName === b.typeName) {
-      return attachMergedIds(oneOf(b.values.concat([a.value]), b.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
+      return attachMeta(oneOf(b.values.concat([a.value]), b.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
   if (a.kind === V.ONE_OF && b.kind === V.ONE_OF) {
     if (a.typeName && a.typeName === b.typeName) {
-      return attachMergedIds(oneOf(a.values.concat(b.values), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
+      return attachMeta(oneOf(a.values.concat(b.values), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
-  // Interval merges (guard NaN; handle OneOf-of-numbers + Interval).
+  // Interval merges (guard NaN; preserve isInt only if both sides are integer-valued).
   if (a.kind === V.INTERVAL && b.kind === V.INTERVAL) {
-    return attachMergedIds(
-      interval(Math.min(a.lo, b.lo), Math.max(a.hi, b.hi), mergeProvenance(a, b), mergedLabels),
-      mergedIds
+    const bothInt = a.isInt !== false && b.isInt !== false;
+    return attachMeta(
+      interval(Math.min(a.lo, b.lo), Math.max(a.hi, b.hi), mergeProvenance(a, b), mergedLabels, bothInt),
+      mergedIds, mergedSan
     );
   }
   if (a.kind === V.CONCRETE && typeof a.value === 'number' && !Number.isNaN(a.value) && b.kind === V.INTERVAL) {
-    return attachMergedIds(
-      interval(Math.min(a.value, b.lo), Math.max(a.value, b.hi), mergeProvenance(a, b), mergedLabels),
-      mergedIds
+    const bothInt = Number.isInteger(a.value) && b.isInt !== false;
+    return attachMeta(
+      interval(Math.min(a.value, b.lo), Math.max(a.value, b.hi), mergeProvenance(a, b), mergedLabels, bothInt),
+      mergedIds, mergedSan
     );
   }
   if (b.kind === V.CONCRETE && typeof b.value === 'number' && !Number.isNaN(b.value) && a.kind === V.INTERVAL) {
-    return attachMergedIds(
-      interval(Math.min(b.value, a.lo), Math.max(b.value, a.hi), mergeProvenance(a, b), mergedLabels),
-      mergedIds
+    const bothInt = Number.isInteger(b.value) && a.isInt !== false;
+    return attachMeta(
+      interval(Math.min(b.value, a.lo), Math.max(b.value, a.hi), mergeProvenance(a, b), mergedLabels, bothInt),
+      mergedIds, mergedSan
     );
   }
   if (a.kind === V.ONE_OF && b.kind === V.INTERVAL) {
     const ar = numericRange(a);
     if (ar) {
-      return attachMergedIds(
-        interval(Math.min(ar.lo, b.lo), Math.max(ar.hi, b.hi), mergeProvenance(a, b), mergedLabels),
-        mergedIds
+      return attachMeta(
+        interval(Math.min(ar.lo, b.lo), Math.max(ar.hi, b.hi), mergeProvenance(a, b), mergedLabels, ar.isInt && b.isInt !== false),
+        mergedIds, mergedSan
       );
     }
   }
   if (b.kind === V.ONE_OF && a.kind === V.INTERVAL) {
     const br = numericRange(b);
     if (br) {
-      return attachMergedIds(
-        interval(Math.min(br.lo, a.lo), Math.max(br.hi, a.hi), mergeProvenance(a, b), mergedLabels),
-        mergedIds
+      return attachMeta(
+        interval(Math.min(br.lo, a.lo), Math.max(br.hi, a.hi), mergeProvenance(a, b), mergedLabels, br.isInt && a.isInt !== false),
+        mergedIds, mergedSan
       );
     }
   }
@@ -1329,10 +1576,11 @@ function join(a, b) {
   if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
     if (a.objId === b.objId) {
       if (mergedLabels === (a.labels || EMPTY_LABELS) &&
+          sanitizedForEqual(a.sanitizedFor, mergedSan) &&
           (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
         return a;
       }
-      return attachMergedIds(objectRef(a.objId, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
+      return attachMeta(objectRef(a.objId, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
@@ -1340,9 +1588,9 @@ function join(a, b) {
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
     if (a.functionId === b.functionId) {
       const joinedCaps = joinClosureCaptures(a.captures, b.captures);
-      return attachMergedIds(
+      return attachMeta(
         closure(a.functionId, joinedCaps, mergeProvenance(a, b), mergedLabels),
-        mergedIds
+        mergedIds, mergedSan
       );
     }
     return disjunct([a, b], mergeProvenance(a, b));
@@ -1368,6 +1616,7 @@ function leq(a, b) {
   if (!a || a.kind === V.BOTTOM) return true;
   if (!b || b.kind === V.BOTTOM) return a.kind === V.BOTTOM;
   if (!labelsLeq(a, b)) return false;
+  if (!sanitizedForLeq(a, b)) return false;
   if (b.kind === V.TOP) return true;
   if (a.kind === V.TOP) return false;
 
@@ -1391,13 +1640,19 @@ function leq(a, b) {
     return a.values.every(v => bkeys.has(canonKey(v)));
   }
   if (a.kind === V.INTERVAL && b.kind === V.INTERVAL) {
+    if (b.isInt !== false && a.isInt === false) return false;
     return a.lo >= b.lo && a.hi <= b.hi;
   }
   if (a.kind === V.CONCRETE && typeof a.value === 'number' && !Number.isNaN(a.value) && b.kind === V.INTERVAL) {
+    if (b.isInt !== false && !Number.isInteger(a.value)) return false;
     return a.value >= b.lo && a.value <= b.hi;
   }
   if (a.kind === V.ONE_OF && b.kind === V.INTERVAL) {
-    return a.values.length > 0 && a.values.every(v => typeof v === 'number' && !Number.isNaN(v) && v >= b.lo && v <= b.hi);
+    return a.values.length > 0 && a.values.every(v =>
+      typeof v === 'number' && !Number.isNaN(v) &&
+      (b.isInt === false || Number.isInteger(v)) &&
+      v >= b.lo && v <= b.hi
+    );
   }
   if (a.kind === V.STR_PATTERN && b.kind === V.STR_PATTERN) {
     return JSON.stringify(a.pattern) === JSON.stringify(b.pattern);
@@ -1488,7 +1743,7 @@ function truthiness(v) {
     case V.CONCRETE: {
       const x = v.value;
       if (x === null || x === undefined) return false;
-      if (x === 0 || x === '' || x === false || Number.isNaN(x)) return false;
+      if (x === 0 || x === 0n || x === '' || x === false || Number.isNaN(x)) return false;
       return true;
     }
     case V.ONE_OF: {
@@ -2252,6 +2507,7 @@ module.exports = {
   disjunct, disjunctMap, disjunctVariants, variantKey,
   join, widen, leq, equals, truthiness,
   withLabels, unionLabels, freezeLabels, EMPTY_LABELS,
+  withSanitizedFor, mergeSanitizedFor,
   withFormula, withAssumptionIds, withDomCell, valueFormula,
   refineEq, refineNeq, refineNumericRange, refineByType, refineNotByType,
   refineInstanceof, refineNotInstanceof, typeChainIncludes,
