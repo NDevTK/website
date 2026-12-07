@@ -282,9 +282,9 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       continue;
     }
     const solveCandidate = async (candFormula) => {
-      if (candFormula.expr && candFormula.expr.indexOf('(js.atob ') !== -1 &&
+      if (candFormula.expr && hasSymbolicDecoder(candFormula.expr) &&
           typeof Z3.getModelWithStatus === 'function') {
-        return await solveWithAtobReduction(candFormula, timeoutMs, 0);
+        return await solveWithDecoderReduction(candFormula, timeoutMs, 0);
       }
       if (typeof Z3.getModelWithStatus === 'function') {
         return await Z3.getModelWithStatus(candFormula, timeoutMs);
@@ -550,12 +550,56 @@ function encodeBase64Latin1ForPoc(raw) {
   return out;
 }
 
+const SYMBOLIC_DECODER_TAGS = [
+  { tag: '(js.atob ', op: 'atob' },
+  { tag: '(js.decodeURIComponent ', op: 'decodeURIComponent' },
+  { tag: '(js.decodeURI ', op: 'decodeURI' },
+];
+
+function hasSymbolicDecoder(expr) {
+  if (typeof expr !== 'string') return false;
+  for (let i = 0; i < SYMBOLIC_DECODER_TAGS.length; i++) {
+    if (expr.indexOf(SYMBOLIC_DECODER_TAGS[i].tag) !== -1) return true;
+  }
+  return false;
+}
+
+// Compute valid encoded input candidates for a symbolic decoder `op` whose
+// runtime result must equal `decoded`. Returns an array of mathematically
+// verified candidate inputs (or null if `decoded` cannot be encoded, e.g.
+// non-Latin-1 input to `atob` or lone surrogate to `encodeURIComponent`).
+function encodeDecoderCandidatesForPoc(op, decoded) {
+  if (typeof decoded !== 'string') return null;
+  if (op === 'atob') {
+    const b64 = encodeBase64Latin1ForPoc(decoded);
+    return b64 === null ? null : [b64];
+  }
+  if (op === 'decodeURIComponent' || op === 'decodeURI') {
+    let encoded = null;
+    try {
+      encoded = op === 'decodeURIComponent'
+        ? encodeURIComponent(decoded)
+        : encodeURI(decoded);
+    } catch (_) {
+      return null;
+    }
+    const candidates = [encoded];
+    // Sound raw fallback: when `decoded` contains no '%', `decodeURI*(decoded)`
+    // returns `decoded` verbatim, satisfying guards that inspect unescaped chars
+    // like `if (raw.startsWith("<")) decodeURIComponent(raw)`.
+    if (encoded !== decoded && decoded.indexOf('%') === -1) {
+      candidates.push(decoded);
+    }
+    return candidates;
+  }
+  return null;
+}
+
 // Scan `expr` left-to-right (skipping string literals and `|...|` symbols)
-// and replace every outermost `(js.atob INNER)` with a fresh SMT string
-// symbol `|__atob_<depth>_<k>|`, deduplicating identical `INNER` expressions.
-function replaceOutermostAtob(expr, depth) {
-  const TAG = '(js.atob ';
-  const innerToSym = new Map();
+// and replace every outermost `(js.<decoder> INNER)` with a fresh SMT string
+// symbol `|__dec_<depth>_<k>|`, deduplicating identical `(op, INNER)` pairs.
+function replaceOutermostDecoder(expr, depth) {
+  const keyToSym = new Map();
   const entries = [];
   let out = '';
   let i = 0;
@@ -581,17 +625,27 @@ function replaceOutermostAtob(expr, depth) {
       out += expr.slice(start, i);
       continue;
     }
-    if (expr.startsWith(TAG, i)) {
-      const arg = readSmtSexp(expr, i + TAG.length);
+    let matched = null;
+    if (ch === '(') {
+      for (let t = 0; t < SYMBOLIC_DECODER_TAGS.length; t++) {
+        if (expr.startsWith(SYMBOLIC_DECODER_TAGS[t].tag, i)) {
+          matched = SYMBOLIC_DECODER_TAGS[t];
+          break;
+        }
+      }
+    }
+    if (matched) {
+      const arg = readSmtSexp(expr, i + matched.tag.length);
       if (arg) {
         let close = arg.next;
         while (close < expr.length && expr[close] === ' ') close++;
         if (close < expr.length && expr[close] === ')') {
-          let symName = innerToSym.get(arg.expr);
+          const dedupKey = matched.op + '\0' + arg.expr;
+          let symName = keyToSym.get(dedupKey);
           if (!symName) {
-            symName = '__atob_' + depth + '_' + entries.length;
-            innerToSym.set(arg.expr, symName);
-            entries.push({ symName, innerExpr: arg.expr });
+            symName = '__dec_' + depth + '_' + entries.length;
+            keyToSym.set(dedupKey, symName);
+            entries.push({ symName, op: matched.op, innerExpr: arg.expr });
           }
           out += '|' + symName + '|';
           i = close + 1;
@@ -795,18 +849,22 @@ async function resolveVirtualDecoderRoots(witness, solveFormula, symbolTable, so
   return { status: 'sat', model: merged };
 }
 
-// Two-step SMT Base64 solver for `(js.atob INNER)`:
-//   Step 1: Replace each outermost `(js.atob INNER)` with a fresh string
-//           symbol `|__atob_d_k|` and solve with Z3.
-//   Step 2: Base64-encode each solved decoded value `v_k` to `b64_k`, pin
-//           `|__atob_d_k|` to `v_k`, conjoin `(= INNER "b64_k")`, and solve
-//           (recursively, supporting nested `atob(atob(x))`).
-async function solveWithAtobReduction(formula, timeoutMs, depth) {
+// Two-step SMT decoder solver for `(js.atob INNER)`, `(js.decodeURIComponent INNER)`,
+// and `(js.decodeURI INNER)`:
+//   Step 1: Replace each outermost `(js.<decoder> INNER)` with a fresh string
+//           symbol `|__dec_d_k|` and solve with Z3.
+//   Step 2: Encode each solved decoded value `v_k` using the decoder's inverse
+//           (`btoa`, `encodeURIComponent`, `encodeURI`, plus sound raw fallback
+//           for percent-free strings), pin `|__dec_d_k|` to `v_k`, conjoin
+//           `(= INNER "enc_k")`, and solve recursively (supporting arbitrarily
+//           nested compositions like `atob(decodeURIComponent(x))` or
+//           `decodeURIComponent(atob(x))`).
+async function solveWithDecoderReduction(formula, timeoutMs, depth) {
   if (!formula || typeof formula.expr !== 'string' ||
-      depth > 4 || formula.expr.indexOf('(js.atob ') === -1) {
+      depth > 4 || !hasSymbolicDecoder(formula.expr)) {
     return await Z3.getModelWithStatus(formula, timeoutMs);
   }
-  const rep = replaceOutermostAtob(formula.expr, depth);
+  const rep = replaceOutermostDecoder(formula.expr, depth);
   if (rep.entries.length === 0) {
     return await Z3.getModelWithStatus(formula, timeoutMs);
   }
@@ -829,7 +887,7 @@ async function solveWithAtobReduction(formula, timeoutMs, depth) {
     const decoded = typeof step1Res.model[e.symName] === 'string'
       ? step1Res.model[e.symName]
       : '';
-    if (encodeBase64Latin1ForPoc(decoded) === null) {
+    if (encodeDecoderCandidatesForPoc(e.op, decoded) === null) {
       needAsciiRetry = true;
       break;
     }
@@ -846,36 +904,63 @@ async function solveWithAtobReduction(formula, timeoutMs, depth) {
   }
 
   let concreteExpr = rep.expr;
-  const eqConstraints = [];
+  const entrySpecs = [];
   for (const e of rep.entries) {
     const decoded = typeof step1Res.model[e.symName] === 'string'
       ? step1Res.model[e.symName]
       : '';
-    const b64 = encodeBase64Latin1ForPoc(decoded);
-    if (b64 === null) {
+    const candidates = encodeDecoderCandidatesForPoc(e.op, decoded);
+    if (!candidates || candidates.length === 0) {
       return { status: 'unknown', model: null };
     }
     const decodedLit = SMT.mkConst(decoded).expr;
-    const b64Lit = SMT.mkConst(b64).expr;
     concreteExpr = concreteExpr.split('|' + e.symName + '|').join(decodedLit);
-    eqConstraints.push('(= ' + e.innerExpr + ' ' + b64Lit + ')');
+    entrySpecs.push({ entry: e, candidates });
   }
 
-  const step2Expr = '(and ' + concreteExpr + ' ' + eqConstraints.join(' ') + ')';
-  const step2Res = await solveWithAtobReduction(
-    { expr: step2Expr, sorts: formula.sorts || Object.create(null), isBool: true },
-    timeoutMs,
-    depth + 1
-  );
-  if (step2Res && step2Res.status === 'sat' && step2Res.model) {
-    const cleanModel = Object.create(null);
-    for (const k of Object.keys(step2Res.model)) {
-      if (k.startsWith('__atob_')) continue;
-      cleanModel[k] = step2Res.model[k];
+  // Build candidate assignments: primary first (percent-encoded / base64), then
+  // all-secondary (raw percent-free strings for URI decoders) and per-entry
+  // toggles if needed.
+  const plans = [entrySpecs.map(() => 0)];
+  const hasSecondary = entrySpecs.some(s => s.candidates.length > 1);
+  if (hasSecondary) {
+    plans.push(entrySpecs.map(s => (s.candidates.length > 1 ? 1 : 0)));
+    if (entrySpecs.length > 1) {
+      for (let i = 0; i < entrySpecs.length; i++) {
+        if (entrySpecs[i].candidates.length > 1) {
+          const plan = entrySpecs.map(() => 0);
+          plan[i] = 1;
+          plans.push(plan);
+        }
+      }
     }
-    return { status: 'sat', model: cleanModel };
   }
-  return step2Res;
+
+  let lastRes = { status: 'unsat', model: null };
+  for (const plan of plans) {
+    const eqConstraints = [];
+    for (let i = 0; i < entrySpecs.length; i++) {
+      const enc = entrySpecs[i].candidates[plan[i]];
+      const encLit = SMT.mkConst(enc).expr;
+      eqConstraints.push('(= ' + entrySpecs[i].entry.innerExpr + ' ' + encLit + ')');
+    }
+    const step2Expr = '(and ' + concreteExpr + ' ' + eqConstraints.join(' ') + ')';
+    const step2Res = await solveWithDecoderReduction(
+      { expr: step2Expr, sorts: formula.sorts || Object.create(null), isBool: true },
+      timeoutMs,
+      depth + 1
+    );
+    if (step2Res && step2Res.status === 'sat' && step2Res.model) {
+      const cleanModel = Object.create(null);
+      for (const k of Object.keys(step2Res.model)) {
+        if (k.startsWith('__dec_')) continue;
+        cleanModel[k] = step2Res.model[k];
+      }
+      return { status: 'sat', model: cleanModel };
+    }
+    lastRes = step2Res || lastRes;
+  }
+  return lastRes;
 }
 
 function buildDirectBindings(flow, payload) {

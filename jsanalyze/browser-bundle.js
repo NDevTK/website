@@ -20838,6 +20838,25 @@ function propLookupForVariant(ctx, state, obj, instr, loc) {
         ));
       }
     }
+    if (cell && cell.fields && cell.fields.__urlParamsBacked__ &&
+        typeof instr.propName === 'string' && instr.propName.length > 0 &&
+        !instr.propName.startsWith('__')) {
+      const paramName = instr.propName;
+      const chainIds = obj.assumptionIds ? obj.assumptionIds.slice() : [];
+      const assumption = ctx.assumptions.raise(
+        REASONS.ATTACKER_INPUT,
+        'Object.fromEntries(URLSearchParams).' + paramName + ' reads attacker-controlled query parameter',
+        loc,
+        { affects: paramName, chain: chainIds.length > 0 ? chainIds : undefined }
+      );
+      chainIds.push(assumption.id);
+      recordSourceDelivery(ctx, 'url', 'location-search', assumption.id, paramName);
+      const sym = allocSourceSym(
+        ctx, 'url', loc, 'URLSearchParams.get:' + paramName, 'String', 'page',
+        { delivery: 'location-search', queryParam: paramName, typeName: 'URLSearchParams', prop: 'get' }
+      );
+      return D.withFormula(D.opaque(chainIds, 'String', loc, ['url']), sym);
+    }
     if (obj.labels && obj.labels.size > 0) {
       return D.opaque(obj.assumptionIds || [], null, loc, obj.labels);
     }
@@ -20971,6 +20990,14 @@ function propLookupForVariant(ctx, state, obj, instr, loc) {
           D.opaque(obj.assumptionIds || [], 'Function', loc, obj.labels),
           { boundMethod: { ownerType: obj.typeName, methodName: instr.propName } }
         ));
+      }
+      if (obj.typeName === 'HTMLCollection' && instr.propName !== 'length' &&
+          instr.propName !== 'constructor' && instr.propName !== 'toString' &&
+          !instr.propName.startsWith('__')) {
+        const elemType = iteratedElementTypeForValue(ctx, obj);
+        if (elemType) {
+          return D.opaque(obj.assumptionIds || [], elemType, loc, obj.labels);
+        }
       }
     }
     // No TypeDB info. If the receiver has a source formula AND
@@ -21165,6 +21192,12 @@ async function indexLookupForVariant(ctx, state, obj, instr, loc) {
     if (cell && cell.fields && cell.fields[keyStr] !== undefined) {
       return D.setReg(state, instr.dest, cell.fields[keyStr]);
     }
+    if (cell && cell.fields && cell.fields.__urlParamsBacked__) {
+      const v = propLookupForVariant(ctx, state, obj, {
+        object: instr.object, propName: keyStr, dest: instr.dest,
+      }, loc);
+      return D.setReg(state, instr.dest, v);
+    }
     if (obj.labels && obj.labels.size > 0) {
       return D.setReg(state, instr.dest, D.opaque(obj.assumptionIds || [], null, loc, obj.labels));
     }
@@ -21336,9 +21369,14 @@ async function indexLookupForVariant(ctx, state, obj, instr, loc) {
       let joined = null;
       for (const k in cell.fields) {
         if (isArrayCell && k === 'length') continue;
+        if (k === '__urlParamsBacked__') continue;
         const fv = cell.fields[k];
         if (!fv) continue;
         joined = joined ? D.join(joined, fv) : fv;
+      }
+      if (cell.fields.__urlParamsBacked__) {
+        const upv = D.opaque(obj.assumptionIds || [], 'String', loc, ['url']);
+        joined = joined ? D.join(joined, upv) : upv;
       }
       if (joined) {
         if (isArrayCell) {
@@ -21705,7 +21743,8 @@ function snapshotCallArg(state, val, seenObjIds) {
     for (const k in cell.fields) {
       if (k.startsWith('__proto_') || k === '__parent__' || k === '__ownerUrl__' ||
           k === '__tainted__' || k === '__proxyTarget__' || k === '__proxyHandler__' ||
-          k === '__any__' || k === '__keys__' || k === '__peerPort__' || k === '__channelName__') continue;
+          k === '__any__' || k === '__keys__' || k === '__peerPort__' || k === '__channelName__' ||
+          k === '__urlParamsBacked__') continue;
       props[k] = snapshotCallArg(state, cell.fields[k], seenObjIds);
     }
     seenObjIds.delete(val.objId);
@@ -22408,6 +22447,52 @@ function applyObjectSpreadIntoFields(state, fields, srcVal, metaOut) {
   }
 }
 
+function collectWebPairEntries(ctx, state, val, loc) {
+  if (!val) return null;
+  let kind = null;
+  let cell = null;
+  if (val.kind === D.V.OBJECT && val.objId) {
+    cell = D.overlayGet(state.heap, val.objId);
+    if (cell && (cell.kind === 'URLSearchParams' || cell.kind === 'FormData' || cell.kind === 'Headers')) {
+      kind = cell.kind;
+    }
+  } else if (val.kind === D.V.OPAQUE &&
+      (val.typeName === 'URLSearchParams' || val.typeName === 'FormData' || val.typeName === 'Headers')) {
+    kind = val.typeName;
+  }
+  if (!kind) return null;
+  const prefix = kind === 'URLSearchParams' ? 'p:' : (kind === 'FormData' ? 'f:' : 'h:');
+  const fallbackLabel = kind === 'URLSearchParams' ? 'url'
+    : (kind === 'FormData' ? 'postMessage' : 'network');
+  const entries = [];
+  let hasTainted = !cell;
+  if (cell && cell.fields) {
+    for (const k in cell.fields) {
+      if (k === '__tainted__') { hasTainted = true; continue; }
+      if (k === '__any__') {
+        entries.push({ key: D.opaque([], 'String', loc), val: cell.fields[k] });
+        continue;
+      }
+      if (k.startsWith(prefix)) {
+        entries.push({ key: D.concrete(k.slice(prefix.length), 'string', loc), val: cell.fields[k] });
+      }
+    }
+  }
+  const chainIds = val.assumptionIds ? val.assumptionIds.slice() : [];
+  const taintedLabels = mergeLabelSets(val.labels, Object.freeze(new Set([fallbackLabel])));
+  if (hasTainted && kind === 'URLSearchParams') {
+    const a = ctx.assumptions.raise(
+      sourceLabelToReason('url'),
+      'iterating URLSearchParams yields attacker-controlled query entries',
+      loc,
+      { chain: chainIds.length > 0 ? chainIds : undefined }
+    );
+    chainIds.push(a.id);
+    recordSourceDelivery(ctx, 'url', 'location-search', a.id);
+  }
+  return { kind, entries, hasTainted, fallbackLabel, chainIds, taintedLabels };
+}
+
 function applyAlloc(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
   const objId = siteObjId(ctx, state, instr, 'a');
@@ -22571,7 +22656,24 @@ function applyAlloc(ctx, state, instr) {
       }
       const srcVal = unwrapPromiseValue(D.getReg(state, spreadByPos.get(pos)));
       const srcVariants = D.disjunctVariants(srcVal);
-      if (srcVariants.length === 1 && srcVariants[0].kind === D.V.OBJECT) {
+      const webSingle = srcVariants.length === 1 ? collectWebPairEntries(ctx, state, srcVariants[0], loc) : null;
+      if (webSingle) {
+        for (let k = 0; k < webSingle.entries.length; k++) {
+          const pair = allocArrayFromValues(
+            ctx, state, instr, 'ws' + k, [webSingle.entries[k].key, webSingle.entries[k].val], 2, loc
+          );
+          state = pair.state;
+          rebuilt[String(outIdx)] = pair.ref;
+          outIdx++;
+        }
+        if (webSingle.hasTainted) {
+          const tv = D.opaque(webSingle.chainIds, 'String', loc, webSingle.taintedLabels);
+          const pair = allocArrayFromValues(ctx, state, instr, 'wst', [tv, tv], 2, loc);
+          state = pair.state;
+          rebuilt[String(outIdx)] = pair.ref;
+          outIdx++;
+        }
+      } else if (srcVariants.length === 1 && srcVariants[0].kind === D.V.OBJECT) {
         const srcCell = D.overlayGet(state.heap, srcVariants[0].objId);
         if (srcCell && (srcCell.kind === 'Set' || srcCell.kind === 'Generator')) {
           const se = collectSetElements(srcCell);
@@ -22609,7 +22711,25 @@ function applyAlloc(ctx, state, instr) {
         // all reachable elements / labels so taint is never dropped.
         let joinedElem = null;
         for (const sv of srcVariants) {
-          if (sv.kind === D.V.OBJECT) {
+          const wv = collectWebPairEntries(ctx, state, sv, loc);
+          if (wv) {
+            let jk = null;
+            let jv = null;
+            for (const ent of wv.entries) {
+              jk = jk ? D.join(jk, ent.key) : ent.key;
+              jv = jv ? D.join(jv, ent.val) : ent.val;
+            }
+            if (wv.hasTainted) {
+              const tv = D.opaque(wv.chainIds, 'String', loc, wv.taintedLabels);
+              jk = jk ? D.join(jk, tv) : tv;
+              jv = jv ? D.join(jv, tv) : tv;
+            }
+            if (jv) {
+              const pair = allocArrayFromValues(ctx, state, instr, 'wsm', [jk || jv, jv], 2, loc);
+              state = pair.state;
+              joinedElem = joinedElem ? D.join(joinedElem, pair.ref) : pair.ref;
+            }
+          } else if (sv.kind === D.V.OBJECT) {
             const srcCell = D.overlayGet(state.heap, sv.objId);
             if (srcCell && srcCell.fields) {
               for (const k in srcCell.fields) {
@@ -24271,7 +24391,26 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
         const objId = siteObjId(ctx, state, instr, 'of');
         const fields = Object.create(null);
         let objLabels = D.EMPTY_LABELS;
-        if (arg && arg.kind === D.V.OBJECT && arg.objId) {
+        let objChainIds = [];
+        const web = collectWebPairEntries(ctx, state, arg, loc);
+        if (web) {
+          for (const ent of web.entries) {
+            if (ent.key && ent.key.kind === D.V.CONCRETE && ent.key.value != null) {
+              const ks = String(ent.key.value);
+              fields[ks] = fields[ks] ? D.join(fields[ks], ent.val) : ent.val;
+            } else if (ent.val && ent.val.labels && ent.val.labels.size > 0) {
+              objLabels = mergeLabelSets(objLabels, ent.val.labels);
+            }
+          }
+          if (web.hasTainted) {
+            if (web.chainIds.length > 0) objChainIds = web.chainIds;
+            if (web.kind === 'URLSearchParams') {
+              fields.__urlParamsBacked__ = D.concrete(true, 'boolean', loc);
+            } else {
+              objLabels = mergeLabelSets(objLabels, web.taintedLabels);
+            }
+          }
+        } else if (arg && arg.kind === D.V.OBJECT && arg.objId) {
           const c = D.overlayGet(state.heap, arg.objId);
           if (isMapCell(arg, c)) {
             const me = collectMapEntries(c, loc);
@@ -24319,6 +24458,7 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
         state = writeHeapCell(state, objId, cell);
         let ref = D.objectRef(objId, null, loc);
         if (objLabels.size > 0) ref = D.withLabels(ref, objLabels);
+        if (objChainIds.length > 0) ref = D.withAssumptionIds(ref, objChainIds);
         return { state, value: ref };
       }
       case 'create': {
@@ -24887,7 +25027,7 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
       return { state, value: hrefVal };
     }
 
-    // --- 4d4. Live URLSearchParams instance mutations (`set`, `append`, `toString`) ---
+    // --- 4d4. Live URLSearchParams instance mutations (`set`, `append`, `delete`, `toString`) ---
     if (mCell && (mCell.kind === 'URLSearchParams' || tv.typeName === 'URLSearchParams')) {
       if (m === 'set' || m === 'append') {
         const keyArg = unwrapPromiseValue(effectiveArgs[0]);
@@ -24898,6 +25038,10 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
           : '__any__';
         if (m === 'set' && !weak && slot !== '__any__') {
           nf[slot] = valArg;
+        } else if (m === 'append' && slot !== '__any__' && !hasOwn(nf, slot) && nf.__tainted__) {
+          const priorTaint = D.opaque(tv.assumptionIds || [], 'String', loc,
+            mergeLabelSets(tv.labels, Object.freeze(new Set(['url']))));
+          nf[slot] = D.join(priorTaint, valArg);
         } else {
           nf[slot] = nf[slot] ? D.join(nf[slot], valArg) : valArg;
         }
@@ -24919,6 +25063,19 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
             const nextSearch = D.opaque(searchReached.chainIds, 'String', loc, searchReached.labels);
             state = writeHeapField(state, ownerIdVal.value, 'href', nextHref);
             state = writeHeapField(state, ownerIdVal.value, 'search', nextSearch);
+          }
+        }
+        return { state, value: D.concrete(undefined, undefined, loc) };
+      }
+      if (m === 'delete') {
+        const keyArg = unwrapPromiseValue(effectiveArgs[0]);
+        if (!weak && keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
+          const slot = 'p:' + String(keyArg.value);
+          if (mCell.fields && hasOwn(mCell.fields, slot)) {
+            const nf = Object.assign(Object.create(null), mCell.fields);
+            delete nf[slot];
+            const nc = Object.freeze(Object.assign({}, mCell, { fields: Object.freeze(nf) }));
+            state = replaceHeapCell(state, tv.objId, nc, false);
           }
         }
         return { state, value: D.concrete(undefined, undefined, loc) };
@@ -25087,8 +25244,10 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
           }
         }
       }
+      if (storedVal) {
+        return { state, value: storedVal };
+      }
       if (isFromSafeHeap) {
-        if (storedVal) return { state, value: storedVal };
         return { state, value: D.concrete(null, 'null', loc) };
       }
       const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
@@ -25105,8 +25264,7 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
         ctx, 'url', loc, 'URLSearchParams.get:' + paramName, 'String', 'page',
         { delivery: deliv, queryParam: paramName, typeName: 'URLSearchParams', prop: 'get' }
       );
-      let out = D.withFormula(D.opaque(chainIds, 'String', loc, ['url']), sym);
-      if (storedVal) out = D.join(out, storedVal);
+      const out = D.withFormula(D.opaque(chainIds, 'String', loc, ['url']), sym);
       return { state, value: out };
     }
   }
@@ -25193,7 +25351,25 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
       const mapThis = effectiveArgs[2] || D.concrete(undefined, undefined, loc);
       let elems = [];
       let exact = true;
-      if (iter && iter.kind === D.V.OBJECT && iter.objId) {
+      const web = collectWebPairEntries(ctx, state, iter, loc);
+      if (web) {
+        exact = !web.hasTainted;
+        for (let i = 0; i < web.entries.length; i++) {
+          const pair = allocArrayFromValues(
+            ctx, state, instr, 'afw' + i,
+            [web.entries[i].key, web.entries[i].val], 2, loc
+          );
+          state = pair.state;
+          elems.push(pair.ref);
+        }
+        if (web.hasTainted) {
+          const kVal = D.opaque(web.chainIds, 'String', loc, web.taintedLabels);
+          const vVal = D.opaque(web.chainIds, 'String', loc, web.taintedLabels);
+          const pair = allocArrayFromValues(ctx, state, instr, 'afwt', [kVal, vVal], 2, loc);
+          state = pair.state;
+          elems.push(pair.ref);
+        }
+      } else if (iter && iter.kind === D.V.OBJECT && iter.objId) {
         const c = D.overlayGet(state.heap, iter.objId);
         if (isArrayCell(iter, c)) {
           const info = inspectArrayCell(c);
@@ -25693,6 +25869,72 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
   return { state, value: urlRef };
 }
 
+const URI_RESERVED_DECODE = ';/?:@&=+$,#';
+
+function hexNibble(code) {
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 65 && code <= 70) return code - 55;
+  if (code >= 97 && code <= 102) return code - 87;
+  return -1;
+}
+
+function hexByteAt(s, pos) {
+  if (pos + 2 >= s.length || s.charCodeAt(pos) !== 37) return -1;
+  const hi = hexNibble(s.charCodeAt(pos + 1));
+  const lo = hexNibble(s.charCodeAt(pos + 2));
+  return (hi < 0 || lo < 0) ? -1 : ((hi << 4) | lo);
+}
+
+// Pure-JS ECMA-262 Decode(string, reservedSet) implementation without throwing.
+// Returns the decoded string or null if `raw` contains an invalid % escape or
+// malformed UTF-8 sequence.
+function decodeUriSafe(raw, isComponent) {
+  if (typeof raw !== 'string') return null;
+  let out = '';
+  let i = 0;
+  while (i < raw.length) {
+    if (raw.charCodeAt(i) !== 37) {
+      out += raw[i++];
+      continue;
+    }
+    const b0 = hexByteAt(raw, i);
+    if (b0 < 0) return null;
+    if (b0 < 0x80) {
+      const ch = String.fromCharCode(b0);
+      out += (!isComponent && URI_RESERVED_DECODE.indexOf(ch) !== -1)
+        ? raw.slice(i, i + 3)
+        : ch;
+      i += 3;
+    } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+      const b1 = hexByteAt(raw, i + 3);
+      if (b1 < 0 || (b1 & 0xC0) !== 0x80) return null;
+      out += String.fromCodePoint(((b0 & 0x1F) << 6) | (b1 & 0x3F));
+      i += 6;
+    } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+      const b1 = hexByteAt(raw, i + 3);
+      const b2 = hexByteAt(raw, i + 6);
+      if (b1 < 0 || b2 < 0 || (b1 & 0xC0) !== 0x80 || (b2 & 0xC0) !== 0x80) return null;
+      if ((b0 === 0xE0 && b1 < 0xA0) || (b0 === 0xED && b1 >= 0xA0)) return null;
+      out += String.fromCodePoint(((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F));
+      i += 9;
+    } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+      const b1 = hexByteAt(raw, i + 3);
+      const b2 = hexByteAt(raw, i + 6);
+      const b3 = hexByteAt(raw, i + 9);
+      if (b1 < 0 || b2 < 0 || b3 < 0 ||
+          (b1 & 0xC0) !== 0x80 || (b2 & 0xC0) !== 0x80 || (b3 & 0xC0) !== 0x80) return null;
+      if ((b0 === 0xF0 && b1 < 0x90) || (b0 === 0xF4 && b1 >= 0x90)) return null;
+      out += String.fromCodePoint(
+        ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+      );
+      i += 12;
+    } else {
+      return null;
+    }
+  }
+  return out;
+}
+
 function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {
   if (callee && callee.kind === D.V.CLOSURE) return null;
   const isWinThis = !thisValue ||
@@ -25730,6 +25972,40 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
     if (argF && argF.expr && argF.stringResult) {
       out = D.withFormula(out, {
         expr: '(js.atob ' + argF.expr + ')',
+        sorts: argF.sorts || Object.create(null),
+        isBool: false,
+        stringResult: true,
+      });
+    }
+    return { state, value: out };
+  }
+
+  if ((callee && callee.typeName === 'GlobalDecodeURIComponent') ||
+      (callee && callee.typeName === 'GlobalDecodeURI') ||
+      ((effectiveName === 'decodeURIComponent' || effectiveName === 'decodeURI') && isWinThis)) {
+    const isComponent = (callee && callee.typeName === 'GlobalDecodeURIComponent') ||
+      effectiveName === 'decodeURIComponent';
+    const opName = isComponent ? 'decodeURIComponent' : 'decodeURI';
+    const arg = unwrapPromiseValue(effectiveArgs[0]);
+    if (!arg || arg.kind === D.V.BOTTOM) {
+      return { state, value: D.opaque([], 'String', loc) };
+    }
+    if (arg.kind === D.V.CONCRETE && typeof arg.value === 'string') {
+      const decoded = decodeUriSafe(arg.value, isComponent);
+      if (decoded !== null) {
+        let out = D.concrete(decoded, 'string', loc, arg.labels);
+        if (arg.assumptionIds && arg.assumptionIds.length > 0) {
+          out = D.withAssumptionIds(out, arg.assumptionIds);
+        }
+        return { state, value: out };
+      }
+    }
+    const reached = collectReachableHeapTaint(state, [arg]);
+    let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+    const argF = formulaForValue(ctx, arg, loc);
+    if (argF && argF.expr && argF.stringResult) {
+      out = D.withFormula(out, {
+        expr: '(js.' + opName + ' ' + argF.expr + ')',
         sorts: argF.sorts || Object.create(null),
         isBool: false,
         stringResult: true,
@@ -26521,7 +26797,7 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
     const tagArg = callName === 'getElementsByTagNameNS' ? argStrings[1] : argStrings[0];
     const tagType = tagArg && db.tagMap ? db.tagMap[tagArg.toLowerCase()] : null;
     if (tagType && dbType(db, tagType)) inferredInnerTypes = [tagType];
-  } else if (callName === 'item' && returnType === 'HTMLElement' && thisValue) {
+  } else if ((callName === 'item' || callName === 'namedItem') && returnType === 'HTMLElement' && thisValue) {
     const itemTypes = [];
     const seenItem = new Set();
     for (const tv of D.disjunctVariants(thisValue)) {
@@ -27462,6 +27738,85 @@ async function applyConstructCore(ctx, state, instr, ctorValue, effectiveArgs, l
       if (reached.chainIds.length > 0) fdRef = D.withAssumptionIds(fdRef, reached.chainIds);
     }
     return D.setReg(state, instr.dest, fdRef);
+  }
+
+  // Builtin `new URLSearchParams(init?)` — live heap cell supporting exact
+  // concrete string / object / pair-array initialization and `.set()`/`.delete()`
+  // overrides alongside tainted `location.search` query-param attribution.
+  if (ctorValue && (ctorValue.typeName === 'GlobalURLSearchParamsCtor' || ctorValue.globalName === 'URLSearchParams')) {
+    const initArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+    const spId = siteObjId(ctx, state, instr, 'nusp');
+    const spFields = Object.create(null);
+    let initTainted = false;
+    if (initArg && initArg.kind !== D.V.BOTTOM &&
+        !(initArg.kind === D.V.CONCRETE && (initArg.value === undefined || initArg.value === null))) {
+      if (initArg.kind === D.V.CONCRETE && typeof initArg.value === 'string') {
+        const parsedSp = new URLSearchParams(initArg.value);
+        for (const pair of parsedSp) {
+          const slot = 'p:' + pair[0];
+          let v = D.concrete(pair[1], 'string', loc, initArg.labels);
+          if (initArg.assumptionIds && initArg.assumptionIds.length > 0) {
+            v = D.withAssumptionIds(v, initArg.assumptionIds);
+          }
+          spFields[slot] = spFields[slot] ? D.join(spFields[slot], v) : v;
+        }
+      } else if (initArg.kind === D.V.OBJECT && initArg.objId) {
+        const ic = D.overlayGet(state.heap, initArg.objId);
+        if (ic && ic.kind === 'URLSearchParams' && ic.fields) {
+          for (const k in ic.fields) {
+            if (k === '__ownerUrl__') continue;
+            if (k === '__tainted__') { initTainted = true; continue; }
+            spFields[k] = ic.fields[k];
+          }
+        } else if (ic && isArrayCell(initArg, ic)) {
+          const info = inspectArrayCell(ic);
+          for (const k in info.fields) {
+            if (k === 'length') continue;
+            const entry = info.fields[k];
+            if (entry && entry.kind === D.V.OBJECT && entry.objId) {
+              const ec = D.overlayGet(state.heap, entry.objId);
+              if (ec && ec.fields) {
+                const kVal = ec.fields['0'];
+                const vVal = ec.fields['1'] || D.concrete('', 'string', loc);
+                if (kVal && kVal.kind === D.V.CONCRETE && kVal.value != null) {
+                  const slot = 'p:' + String(kVal.value);
+                  spFields[slot] = spFields[slot] ? D.join(spFields[slot], vVal) : vVal;
+                } else {
+                  spFields.__any__ = spFields.__any__ ? D.join(spFields.__any__, vVal) : vVal;
+                }
+              }
+            }
+          }
+        } else if (ic && ic.fields) {
+          for (const k in ic.fields) {
+            if (k.startsWith('__')) continue;
+            const slot = 'p:' + k;
+            spFields[slot] = spFields[slot] ? D.join(spFields[slot], ic.fields[k]) : ic.fields[k];
+          }
+        } else {
+          initTainted = true;
+        }
+      } else {
+        initTainted = true;
+      }
+    }
+    if (initTainted) {
+      spFields.__tainted__ = D.concrete(true, 'boolean', loc);
+    }
+    const spCell = Object.freeze({
+      kind: 'URLSearchParams',
+      fields: Object.freeze(spFields),
+      typeName: 'URLSearchParams',
+      origin: loc,
+    });
+    state = writeHeapCell(state, spId, spCell);
+    let spRef = D.objectRef(spId, 'URLSearchParams', loc);
+    const reached = collectReachableHeapTaint(state, effectiveArgs);
+    if (reached.labels.size > 0) {
+      spRef = D.withLabels(spRef, reached.labels);
+      if (reached.chainIds.length > 0) spRef = D.withAssumptionIds(spRef, reached.chainIds);
+    }
+    return D.setReg(state, instr.dest, spRef);
   }
 
   // Builtin `new XMLHttpRequest()` — unique live cell so `open`,
@@ -33775,9 +34130,9 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       continue;
     }
     const solveCandidate = async (candFormula) => {
-      if (candFormula.expr && candFormula.expr.indexOf('(js.atob ') !== -1 &&
+      if (candFormula.expr && hasSymbolicDecoder(candFormula.expr) &&
           typeof Z3.getModelWithStatus === 'function') {
-        return await solveWithAtobReduction(candFormula, timeoutMs, 0);
+        return await solveWithDecoderReduction(candFormula, timeoutMs, 0);
       }
       if (typeof Z3.getModelWithStatus === 'function') {
         return await Z3.getModelWithStatus(candFormula, timeoutMs);
@@ -34043,12 +34398,56 @@ function encodeBase64Latin1ForPoc(raw) {
   return out;
 }
 
+const SYMBOLIC_DECODER_TAGS = [
+  { tag: '(js.atob ', op: 'atob' },
+  { tag: '(js.decodeURIComponent ', op: 'decodeURIComponent' },
+  { tag: '(js.decodeURI ', op: 'decodeURI' },
+];
+
+function hasSymbolicDecoder(expr) {
+  if (typeof expr !== 'string') return false;
+  for (let i = 0; i < SYMBOLIC_DECODER_TAGS.length; i++) {
+    if (expr.indexOf(SYMBOLIC_DECODER_TAGS[i].tag) !== -1) return true;
+  }
+  return false;
+}
+
+// Compute valid encoded input candidates for a symbolic decoder `op` whose
+// runtime result must equal `decoded`. Returns an array of mathematically
+// verified candidate inputs (or null if `decoded` cannot be encoded, e.g.
+// non-Latin-1 input to `atob` or lone surrogate to `encodeURIComponent`).
+function encodeDecoderCandidatesForPoc(op, decoded) {
+  if (typeof decoded !== 'string') return null;
+  if (op === 'atob') {
+    const b64 = encodeBase64Latin1ForPoc(decoded);
+    return b64 === null ? null : [b64];
+  }
+  if (op === 'decodeURIComponent' || op === 'decodeURI') {
+    let encoded = null;
+    try {
+      encoded = op === 'decodeURIComponent'
+        ? encodeURIComponent(decoded)
+        : encodeURI(decoded);
+    } catch (_) {
+      return null;
+    }
+    const candidates = [encoded];
+    // Sound raw fallback: when `decoded` contains no '%', `decodeURI*(decoded)`
+    // returns `decoded` verbatim, satisfying guards that inspect unescaped chars
+    // like `if (raw.startsWith("<")) decodeURIComponent(raw)`.
+    if (encoded !== decoded && decoded.indexOf('%') === -1) {
+      candidates.push(decoded);
+    }
+    return candidates;
+  }
+  return null;
+}
+
 // Scan `expr` left-to-right (skipping string literals and `|...|` symbols)
-// and replace every outermost `(js.atob INNER)` with a fresh SMT string
-// symbol `|__atob_<depth>_<k>|`, deduplicating identical `INNER` expressions.
-function replaceOutermostAtob(expr, depth) {
-  const TAG = '(js.atob ';
-  const innerToSym = new Map();
+// and replace every outermost `(js.<decoder> INNER)` with a fresh SMT string
+// symbol `|__dec_<depth>_<k>|`, deduplicating identical `(op, INNER)` pairs.
+function replaceOutermostDecoder(expr, depth) {
+  const keyToSym = new Map();
   const entries = [];
   let out = '';
   let i = 0;
@@ -34074,17 +34473,27 @@ function replaceOutermostAtob(expr, depth) {
       out += expr.slice(start, i);
       continue;
     }
-    if (expr.startsWith(TAG, i)) {
-      const arg = readSmtSexp(expr, i + TAG.length);
+    let matched = null;
+    if (ch === '(') {
+      for (let t = 0; t < SYMBOLIC_DECODER_TAGS.length; t++) {
+        if (expr.startsWith(SYMBOLIC_DECODER_TAGS[t].tag, i)) {
+          matched = SYMBOLIC_DECODER_TAGS[t];
+          break;
+        }
+      }
+    }
+    if (matched) {
+      const arg = readSmtSexp(expr, i + matched.tag.length);
       if (arg) {
         let close = arg.next;
         while (close < expr.length && expr[close] === ' ') close++;
         if (close < expr.length && expr[close] === ')') {
-          let symName = innerToSym.get(arg.expr);
+          const dedupKey = matched.op + '\0' + arg.expr;
+          let symName = keyToSym.get(dedupKey);
           if (!symName) {
-            symName = '__atob_' + depth + '_' + entries.length;
-            innerToSym.set(arg.expr, symName);
-            entries.push({ symName, innerExpr: arg.expr });
+            symName = '__dec_' + depth + '_' + entries.length;
+            keyToSym.set(dedupKey, symName);
+            entries.push({ symName, op: matched.op, innerExpr: arg.expr });
           }
           out += '|' + symName + '|';
           i = close + 1;
@@ -34288,18 +34697,22 @@ async function resolveVirtualDecoderRoots(witness, solveFormula, symbolTable, so
   return { status: 'sat', model: merged };
 }
 
-// Two-step SMT Base64 solver for `(js.atob INNER)`:
-//   Step 1: Replace each outermost `(js.atob INNER)` with a fresh string
-//           symbol `|__atob_d_k|` and solve with Z3.
-//   Step 2: Base64-encode each solved decoded value `v_k` to `b64_k`, pin
-//           `|__atob_d_k|` to `v_k`, conjoin `(= INNER "b64_k")`, and solve
-//           (recursively, supporting nested `atob(atob(x))`).
-async function solveWithAtobReduction(formula, timeoutMs, depth) {
+// Two-step SMT decoder solver for `(js.atob INNER)`, `(js.decodeURIComponent INNER)`,
+// and `(js.decodeURI INNER)`:
+//   Step 1: Replace each outermost `(js.<decoder> INNER)` with a fresh string
+//           symbol `|__dec_d_k|` and solve with Z3.
+//   Step 2: Encode each solved decoded value `v_k` using the decoder's inverse
+//           (`btoa`, `encodeURIComponent`, `encodeURI`, plus sound raw fallback
+//           for percent-free strings), pin `|__dec_d_k|` to `v_k`, conjoin
+//           `(= INNER "enc_k")`, and solve recursively (supporting arbitrarily
+//           nested compositions like `atob(decodeURIComponent(x))` or
+//           `decodeURIComponent(atob(x))`).
+async function solveWithDecoderReduction(formula, timeoutMs, depth) {
   if (!formula || typeof formula.expr !== 'string' ||
-      depth > 4 || formula.expr.indexOf('(js.atob ') === -1) {
+      depth > 4 || !hasSymbolicDecoder(formula.expr)) {
     return await Z3.getModelWithStatus(formula, timeoutMs);
   }
-  const rep = replaceOutermostAtob(formula.expr, depth);
+  const rep = replaceOutermostDecoder(formula.expr, depth);
   if (rep.entries.length === 0) {
     return await Z3.getModelWithStatus(formula, timeoutMs);
   }
@@ -34322,7 +34735,7 @@ async function solveWithAtobReduction(formula, timeoutMs, depth) {
     const decoded = typeof step1Res.model[e.symName] === 'string'
       ? step1Res.model[e.symName]
       : '';
-    if (encodeBase64Latin1ForPoc(decoded) === null) {
+    if (encodeDecoderCandidatesForPoc(e.op, decoded) === null) {
       needAsciiRetry = true;
       break;
     }
@@ -34339,36 +34752,63 @@ async function solveWithAtobReduction(formula, timeoutMs, depth) {
   }
 
   let concreteExpr = rep.expr;
-  const eqConstraints = [];
+  const entrySpecs = [];
   for (const e of rep.entries) {
     const decoded = typeof step1Res.model[e.symName] === 'string'
       ? step1Res.model[e.symName]
       : '';
-    const b64 = encodeBase64Latin1ForPoc(decoded);
-    if (b64 === null) {
+    const candidates = encodeDecoderCandidatesForPoc(e.op, decoded);
+    if (!candidates || candidates.length === 0) {
       return { status: 'unknown', model: null };
     }
     const decodedLit = SMT.mkConst(decoded).expr;
-    const b64Lit = SMT.mkConst(b64).expr;
     concreteExpr = concreteExpr.split('|' + e.symName + '|').join(decodedLit);
-    eqConstraints.push('(= ' + e.innerExpr + ' ' + b64Lit + ')');
+    entrySpecs.push({ entry: e, candidates });
   }
 
-  const step2Expr = '(and ' + concreteExpr + ' ' + eqConstraints.join(' ') + ')';
-  const step2Res = await solveWithAtobReduction(
-    { expr: step2Expr, sorts: formula.sorts || Object.create(null), isBool: true },
-    timeoutMs,
-    depth + 1
-  );
-  if (step2Res && step2Res.status === 'sat' && step2Res.model) {
-    const cleanModel = Object.create(null);
-    for (const k of Object.keys(step2Res.model)) {
-      if (k.startsWith('__atob_')) continue;
-      cleanModel[k] = step2Res.model[k];
+  // Build candidate assignments: primary first (percent-encoded / base64), then
+  // all-secondary (raw percent-free strings for URI decoders) and per-entry
+  // toggles if needed.
+  const plans = [entrySpecs.map(() => 0)];
+  const hasSecondary = entrySpecs.some(s => s.candidates.length > 1);
+  if (hasSecondary) {
+    plans.push(entrySpecs.map(s => (s.candidates.length > 1 ? 1 : 0)));
+    if (entrySpecs.length > 1) {
+      for (let i = 0; i < entrySpecs.length; i++) {
+        if (entrySpecs[i].candidates.length > 1) {
+          const plan = entrySpecs.map(() => 0);
+          plan[i] = 1;
+          plans.push(plan);
+        }
+      }
     }
-    return { status: 'sat', model: cleanModel };
   }
-  return step2Res;
+
+  let lastRes = { status: 'unsat', model: null };
+  for (const plan of plans) {
+    const eqConstraints = [];
+    for (let i = 0; i < entrySpecs.length; i++) {
+      const enc = entrySpecs[i].candidates[plan[i]];
+      const encLit = SMT.mkConst(enc).expr;
+      eqConstraints.push('(= ' + entrySpecs[i].entry.innerExpr + ' ' + encLit + ')');
+    }
+    const step2Expr = '(and ' + concreteExpr + ' ' + eqConstraints.join(' ') + ')';
+    const step2Res = await solveWithDecoderReduction(
+      { expr: step2Expr, sorts: formula.sorts || Object.create(null), isBool: true },
+      timeoutMs,
+      depth + 1
+    );
+    if (step2Res && step2Res.status === 'sat' && step2Res.model) {
+      const cleanModel = Object.create(null);
+      for (const k of Object.keys(step2Res.model)) {
+        if (k.startsWith('__dec_')) continue;
+        cleanModel[k] = step2Res.model[k];
+      }
+      return { status: 'sat', model: cleanModel };
+    }
+    lastRes = step2Res || lastRes;
+  }
+  return lastRes;
 }
 
 function buildDirectBindings(flow, payload) {

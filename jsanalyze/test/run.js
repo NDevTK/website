@@ -70,6 +70,7 @@ const testFiles = [
   'es2025-clone-atob-poc.test.js',
   'composed-decoders-precision.test.js',
   'html-dom-schema.test.js',
+  'iterables-decodeuri-collections.test.js',
 ];
 
 async function main() {
