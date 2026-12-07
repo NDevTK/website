@@ -389,7 +389,8 @@ function buildModule(source, filename) {
 //   orderedNames  — Array<string> of filenames to lower, in order
 //   moduleName    — display name for the module (the first
 //                   filename in the list by default)
-function buildProjectModule(files, orderedNames, moduleName) {
+function buildProjectModule(files, orderedNames, moduleName, opts) {
+  opts = opts || {};
   const module = createModule(moduleName || orderedNames[0] || '<project>');
   const topFn = createFunction(module, '<top>', []);
   module.top = topFn;
@@ -413,12 +414,14 @@ function buildProjectModule(files, orderedNames, moduleName) {
     _hoistedFnNodes: new Map(),
     _callInstrs: [],
     _nextSuperId: 1,
+    _moduleExports: new Map(),
+    _projectFileSet: new Set(orderedNames),
   };
 
   // Parse all files first so cross-file top-level declarations
   // (var, let, const, class, function) share a single hoisted
-  // top-level scope while preserving each file's own `ctx.filename`
-  // for source-location attribution.
+  // top-level scope for classic scripts, or isolated per-module
+  // frames with explicit import/export wiring for ES modules.
   const parsedFiles = [];
   for (const fname of orderedNames) {
     const src = files[fname];
@@ -428,15 +431,27 @@ function buildProjectModule(files, orderedNames, moduleName) {
   }
 
   ctx._work = [];
-  for (let fi = parsedFiles.length - 1; fi >= 0; fi--) {
-    const { fname, ast } = parsedFiles[fi];
-    for (let i = ast.body.length - 1; i >= 0; i--) {
-      ctx._work.push({ kind: 'prog_after_stmt' });
-      ctx._work.push({ kind: 'lower_stmt', node: ast.body[i] });
+  if (opts.isEsModuleGroup) {
+    for (let fi = parsedFiles.length - 1; fi >= 0; fi--) {
+      const { fname, ast } = parsedFiles[fi];
+      ctx._work.push({ kind: 'module_exit', fname });
+      for (let i = ast.body.length - 1; i >= 0; i--) {
+        ctx._work.push({ kind: 'prog_after_stmt' });
+        ctx._work.push({ kind: 'lower_stmt', node: ast.body[i] });
+      }
+      ctx._work.push({ kind: 'module_enter', fname, bodyNodes: ast.body });
     }
-    ctx._work.push({ kind: 'set_filename', filename: fname });
+  } else {
+    for (let fi = parsedFiles.length - 1; fi >= 0; fi--) {
+      const { fname, ast } = parsedFiles[fi];
+      for (let i = ast.body.length - 1; i >= 0; i--) {
+        ctx._work.push({ kind: 'prog_after_stmt' });
+        ctx._work.push({ kind: 'lower_stmt', node: ast.body[i] });
+      }
+      ctx._work.push({ kind: 'set_filename', filename: fname });
+    }
+    ctx._work.push({ kind: 'hoist_project_decls', parsedFiles });
   }
-  ctx._work.push({ kind: 'hoist_project_decls', parsedFiles });
   drainWork(ctx);
 
   if (ctx.fn) {
@@ -683,6 +698,47 @@ function stepStmtTask(ctx, task) {
       return;
     }
     case 'set_filename':         ctx.filename = task.filename; return;
+    case 'module_enter': {
+      ctx.filename = task.fname;
+      pushFunctionFrame(ctx.scope, ctx.module);
+      if (ctx._moduleExports && !ctx._moduleExports.has(task.fname)) {
+        ctx._moduleExports.set(task.fname, Object.create(null));
+      }
+      hoistDeclarationsStep(ctx, { bodyNodes: task.bodyNodes });
+      return;
+    }
+    case 'module_exit': {
+      if (ctx.fn && ctx.scope.frames.length > 0) {
+        recordDyingFrameSlots(ctx.fn, ctx.scope.frames[ctx.scope.frames.length - 1]);
+      }
+      popFrame(ctx.scope);
+      return;
+    }
+    case 'record_named_export_decl': {
+      const exportsMap = ensureModuleExports(ctx, task.fname);
+      const decl = task.decl;
+      if (decl && (decl.type === 'FunctionDeclaration' || decl.type === 'ClassDeclaration') &&
+          decl.id && decl.id.name) {
+        const reg = lookupName(ctx.scope, decl.id.name);
+        if (reg != null) exportsMap[decl.id.name] = reg;
+      } else if (decl && decl.type === 'VariableDeclaration') {
+        const names = new Set();
+        for (const d of decl.declarations || []) {
+          if (d && d.id) collectPatternIdentifiers(d.id, names);
+        }
+        for (const nm of names) {
+          const reg = lookupName(ctx.scope, nm);
+          if (reg != null) exportsMap[nm] = reg;
+        }
+      }
+      return;
+    }
+    case 'record_default_export_decl': {
+      const exportsMap = ensureModuleExports(ctx, task.fname);
+      const reg = lookupName(ctx.scope, task.name);
+      if (reg != null) exportsMap['default'] = reg;
+      return;
+    }
     case 'after_stmt':           return afterStmtStep(ctx);
     case 'prog_after_stmt':      return progAfterStmtStep(ctx);
     case 'if_after_then':        return ifAfterThenStep(ctx, task);
@@ -874,8 +930,11 @@ function collectPatternIdentifiers(pattern, out) {
 // statement list without descending into nested block scopes.
 function collectDirectLexicalNames(nodes, out) {
   const seen = new Set();
-  for (const n of nodes) {
-    if (!n) continue;
+  for (const raw of nodes) {
+    if (!raw) continue;
+    const n = ((raw.type === 'ExportNamedDeclaration' || raw.type === 'ExportDefaultDeclaration') && raw.declaration)
+      ? raw.declaration
+      : raw;
     if (n.type === 'VariableDeclaration' && (n.kind === 'let' || n.kind === 'const')) {
       const kind = n.kind === 'const' ? BIND.CONST : BIND.LET;
       const names = new Set();
@@ -906,6 +965,10 @@ function collectHoistedVarNames(nodes, out) {
   while (stack.length > 0) {
     const n = stack.pop();
     if (!n) continue;
+    if (n.type === 'ExportNamedDeclaration' && n.declaration) {
+      stack.push(n.declaration);
+      continue;
+    }
     if (n.type === 'VariableDeclaration' && n.kind === 'var') {
       for (const d of n.declarations) {
         if (d && d.id) collectPatternIdentifiers(d.id, out);
@@ -972,6 +1035,10 @@ function collectHoistedFunctionDecls(nodes, out) {
   while (stack.length > 0) {
     const n = stack.pop();
     if (!n) continue;
+    if ((n.type === 'ExportNamedDeclaration' || n.type === 'ExportDefaultDeclaration') && n.declaration) {
+      stack.push(n.declaration);
+      continue;
+    }
     if (n.type === 'FunctionDeclaration') {
       out.push(n);
       continue;
@@ -1057,6 +1124,10 @@ function lowerStatement(ctx, node) {
     case 'ThrowStatement':     return lowerThrow(ctx, node, loc);
     case 'WithStatement':      return lowerWith(ctx, node, loc);
     case 'SwitchStatement':    return beginSwitch(ctx, node, loc);
+    case 'ImportDeclaration':  return lowerImportDeclaration(ctx, node, loc);
+    case 'ExportNamedDeclaration':   return lowerExportNamedDeclaration(ctx, node, loc);
+    case 'ExportDefaultDeclaration': return lowerExportDefaultDeclaration(ctx, node, loc);
+    case 'ExportAllDeclaration':     return lowerExportAllDeclaration(ctx, node, loc);
     case 'EmptyStatement':      return;
     case 'UnimplementedStatement': {
       const dest = newRegister(ctx.module);
@@ -1071,6 +1142,208 @@ function lowerStatement(ctx, node) {
     }
     default:
       return lowerUnimplementedStmt(ctx, node, loc);
+  }
+}
+
+// Pure path resolution for local ES module relative/root-relative specifiers.
+// Returns the matching key in `fileSet` (a Set or plain Object) or null.
+function resolveRelativeModulePath(fromFile, specifier, fileSet) {
+  if (!specifier || !fileSet) return null;
+  let cleaned = String(specifier).trim();
+  if (!cleaned) return null;
+  // Bare package specifiers (`"react"`, `"m"`) and URLs (`"https://..."`)
+  // are external dependencies, not local workspace files.
+  if (!cleaned.startsWith('./') && !cleaned.startsWith('../') && !cleaned.startsWith('/')) {
+    return null;
+  }
+  const qIdx = cleaned.indexOf('?');
+  if (qIdx >= 0) cleaned = cleaned.slice(0, qIdx);
+  const hIdx = cleaned.indexOf('#');
+  if (hIdx >= 0) cleaned = cleaned.slice(0, hIdx);
+  if (!cleaned) return null;
+  const hasFile = (k) => (fileSet instanceof Set ? fileSet.has(k) : Object.prototype.hasOwnProperty.call(fileSet, k));
+  const isRootRel = cleaned.startsWith('/');
+  const baseParts = isRootRel
+    ? []
+    : String(fromFile || '').replace(/\\/g, '/').split('/').slice(0, -1);
+  const relParts = cleaned.replace(/\\/g, '/').split('/');
+  const out = baseParts.slice();
+  for (const seg of relParts) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (out.length > 0) out.pop();
+    } else {
+      out.push(seg);
+    }
+  }
+  const base = out.join('/');
+  if (!base) return null;
+  const candidates = [
+    base,
+    base + '.js',
+    base + '.mjs',
+    base + '.cjs',
+    base + '/index.js',
+    base + '/index.mjs',
+  ];
+  for (const c of candidates) {
+    if (hasFile(c)) return c;
+  }
+  return null;
+}
+
+function ensureModuleExports(ctx, fname) {
+  if (!ctx._moduleExports) ctx._moduleExports = new Map();
+  let map = ctx._moduleExports.get(fname);
+  if (!map) {
+    map = Object.create(null);
+    ctx._moduleExports.set(fname, map);
+  }
+  return map;
+}
+
+function allocNamespaceObjectReg(ctx, depExports, loc) {
+  const dest = newRegister(ctx.module);
+  const fields = new Map();
+  for (const k in depExports) {
+    if (depExports[k] != null) fields.set(k, depExports[k]);
+  }
+  emit(ctx.module, ctx.currentBlock, {
+    op: OP.ALLOC, dest, kind: 'Object', fields,
+  }, loc);
+  return dest;
+}
+
+function lowerImportDeclaration(ctx, node, loc) {
+  const spec = node.source && typeof node.source.value === 'string' ? node.source.value : '';
+  const targetFile = resolveRelativeModulePath(ctx.filename, spec, ctx._projectFileSet);
+  const depExports = (targetFile && ctx._moduleExports) ? ctx._moduleExports.get(targetFile) : null;
+  const specs = node.specifiers || [];
+  if (!depExports) {
+    // External or unbundled module import: emit an explicit soundness
+    // assumption so callers see the boundary, and bind each imported
+    // identifier to an Opaque register so downstream code still walks.
+    const baseDest = newRegister(ctx.module);
+    emit(ctx.module, ctx.currentBlock, {
+      op: OP.OPAQUE,
+      dest: baseDest,
+      reason: REASONS.UNIMPLEMENTED,
+      details: 'unresolved external module import: ' + JSON.stringify(spec),
+      affects: null,
+    }, loc);
+    for (const s of specs) {
+      if (s && s.local && s.local.name) {
+        defineLexical(ctx.scope, s.local.name, baseDest, BIND.CONST);
+      }
+    }
+    return;
+  }
+  for (const s of specs) {
+    if (!s || !s.local || !s.local.name) continue;
+    if (s.type === 'ImportNamespaceSpecifier') {
+      const nsReg = allocNamespaceObjectReg(ctx, depExports, loc);
+      defineLexical(ctx.scope, s.local.name, nsReg, BIND.CONST);
+    } else if (s.type === 'ImportDefaultSpecifier') {
+      let reg = depExports['default'];
+      if (reg == null) {
+        reg = newRegister(ctx.module);
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.CONST, dest: reg, value: undefined,
+        }, loc);
+      }
+      defineLexical(ctx.scope, s.local.name, reg, BIND.CONST);
+    } else if (s.type === 'ImportSpecifier') {
+      const impName = s.imported && s.imported.name ? s.imported.name : s.local.name;
+      let reg = depExports[impName];
+      if (reg == null) {
+        reg = newRegister(ctx.module);
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.CONST, dest: reg, value: undefined,
+        }, loc);
+      }
+      defineLexical(ctx.scope, s.local.name, reg, BIND.CONST);
+    }
+  }
+}
+
+function lowerExportNamedDeclaration(ctx, node, loc) {
+  const exportsMap = ensureModuleExports(ctx, ctx.filename);
+  if (node.declaration) {
+    ctx._work.push({ kind: 'record_named_export_decl', decl: node.declaration, fname: ctx.filename });
+    ctx._work.push({ kind: 'lower_stmt', node: node.declaration });
+    return;
+  }
+  const specs = node.specifiers || [];
+  if (node.source && typeof node.source.value === 'string') {
+    const targetFile = resolveRelativeModulePath(ctx.filename, node.source.value, ctx._projectFileSet);
+    const depExports = (targetFile && ctx._moduleExports) ? ctx._moduleExports.get(targetFile) : null;
+    if (!depExports) {
+      const dest = newRegister(ctx.module);
+      emit(ctx.module, ctx.currentBlock, {
+        op: OP.OPAQUE,
+        dest,
+        reason: REASONS.UNIMPLEMENTED,
+        details: 'unresolved external module re-export: ' + JSON.stringify(node.source.value),
+        affects: null,
+      }, loc);
+      for (const s of specs) {
+        if (s && s.exported && s.exported.name) exportsMap[s.exported.name] = dest;
+      }
+      return;
+    }
+    for (const s of specs) {
+      if (!s || !s.local || !s.exported) continue;
+      if (depExports[s.local.name] != null) {
+        exportsMap[s.exported.name] = depExports[s.local.name];
+      }
+    }
+    return;
+  }
+  for (const s of specs) {
+    if (!s || !s.local || !s.exported) continue;
+    const reg = lookupName(ctx.scope, s.local.name);
+    if (reg != null) exportsMap[s.exported.name] = reg;
+  }
+}
+
+function lowerExportDefaultDeclaration(ctx, node, loc) {
+  const exportsMap = ensureModuleExports(ctx, ctx.filename);
+  const decl = node.declaration;
+  if (!decl) return;
+  if ((decl.type === 'FunctionDeclaration' || decl.type === 'ClassDeclaration') &&
+      decl.id && decl.id.name) {
+    ctx._work.push({ kind: 'record_default_export_decl', name: decl.id.name, fname: ctx.filename });
+    ctx._work.push({ kind: 'lower_stmt', node: decl });
+    return;
+  }
+  const reg = lowerExpression(ctx, decl);
+  exportsMap['default'] = reg;
+}
+
+function lowerExportAllDeclaration(ctx, node, loc) {
+  const exportsMap = ensureModuleExports(ctx, ctx.filename);
+  const spec = node.source && typeof node.source.value === 'string' ? node.source.value : '';
+  const targetFile = resolveRelativeModulePath(ctx.filename, spec, ctx._projectFileSet);
+  const depExports = (targetFile && ctx._moduleExports) ? ctx._moduleExports.get(targetFile) : null;
+  if (!depExports) {
+    const dest = newRegister(ctx.module);
+    emit(ctx.module, ctx.currentBlock, {
+      op: OP.OPAQUE,
+      dest,
+      reason: REASONS.UNIMPLEMENTED,
+      details: 'unresolved external module export *: ' + JSON.stringify(spec),
+      affects: null,
+    }, loc);
+    if (node.exported && node.exported.name) exportsMap[node.exported.name] = dest;
+    return;
+  }
+  if (node.exported && node.exported.name) {
+    exportsMap[node.exported.name] = allocNamespaceObjectReg(ctx, depExports, loc);
+    return;
+  }
+  for (const k in depExports) {
+    if (k === 'default') continue;
+    exportsMap[k] = depExports[k];
   }
 }
 
@@ -5532,6 +5805,7 @@ module.exports = {
   TERMINATOR_KINDS,
   buildModule,
   buildProjectModule,
+  resolveRelativeModulePath,
   createModule,
   createFunction,
   createBlock,

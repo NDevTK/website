@@ -1806,21 +1806,62 @@ async function applyGetProp(ctx, state, instr) {
   if (!PROMISE_METHODS.has(instr.propName)) {
     obj = unwrapPromiseValue(obj);
   }
-  // Accessor path: only taken when some receiver variant
-  // actually has a getter for this name, so the plain
+  // Accessor / Proxy path: only taken when some receiver variant
+  // has a getter for this name or is a Proxy cell, so the plain
   // data-property path below is bit-for-bit what it always was.
   const variants = D.disjunctVariants(obj);
-  let hasAccessor = false;
+  let hasSpecial = false;
   for (const v of variants) {
     if (accessorClosures(state, v, GETTER_PREFIX, instr.propName).length > 0) {
-      hasAccessor = true;
+      hasSpecial = true;
       break;
     }
+    if (v && v.kind === D.V.OBJECT && v.objId) {
+      const vc = D.overlayGet(state.heap, v.objId);
+      if (vc && vc.kind === 'Proxy') {
+        hasSpecial = true;
+        break;
+      }
+    }
   }
-  if (hasAccessor) {
+  if (hasSpecial) {
     let joined = null;
     let newState = state;
     for (const variant of variants) {
+      const vc = (variant && variant.kind === D.V.OBJECT && variant.objId)
+        ? D.overlayGet(newState.heap, variant.objId)
+        : null;
+      if (vc && vc.kind === 'Proxy' && vc.fields) {
+        const pTarget = vc.fields.__proxyTarget__;
+        const pHandler = vc.fields.__proxyHandler__;
+        const getTrap = getProxyTrap(newState, pHandler, 'get');
+        if (getTrap) {
+          const r = await invokeCalleeValue(
+            ctx, newState, instr, getTrap, pHandler,
+            [pTarget, D.concrete(instr.propName, 'string', loc), variant], loc
+          );
+          newState = r.state;
+          if (r.value && r.value.kind !== D.V.BOTTOM) {
+            joined = joined ? D.join(joined, r.value) : r.value;
+          }
+        } else if (pTarget) {
+          for (const tv of D.disjunctVariants(pTarget)) {
+            const tGetters = accessorClosures(newState, tv, GETTER_PREFIX, instr.propName);
+            if (tGetters.length > 0) {
+              for (const g of tGetters) {
+                const r = await invokeAccessor(ctx, newState, g, tv, [], loc);
+                newState = r.state;
+                const v = r.value || D.concrete(undefined, undefined, loc);
+                if (v && v.kind !== D.V.BOTTOM) joined = joined ? D.join(joined, v) : v;
+              }
+            } else {
+              const v = propLookupForVariant(ctx, newState, tv, instr, loc);
+              if (v && v.kind !== D.V.BOTTOM) joined = joined ? D.join(joined, v) : v;
+            }
+          }
+        }
+        continue;
+      }
       const getters = accessorClosures(newState, variant, GETTER_PREFIX, instr.propName);
       if (getters.length > 0) {
         for (const getter of getters) {
@@ -1843,6 +1884,15 @@ async function applyGetProp(ctx, state, instr) {
   const result = D.disjunctMap(obj, (variant) =>
     propLookupForVariant(ctx, state, variant, instr, loc));
   return D.setReg(state, instr.dest, result);
+}
+
+function getProxyTrap(state, handlerVal, trapName) {
+  if (!handlerVal || handlerVal.kind !== D.V.OBJECT || !handlerVal.objId) return null;
+  const hc = D.overlayGet(state.heap, handlerVal.objId);
+  if (!hc || !hc.fields) return null;
+  const trap = hc.fields[trapName];
+  return (trap && trap.kind !== D.V.BOTTOM &&
+    !(trap.kind === D.V.CONCRETE && trap.value == null)) ? trap : null;
 }
 
 // Resolve a single (non-disjunct) receiver variant against a
@@ -2153,6 +2203,27 @@ async function applyGetIndex(ctx, state, instr) {
 // new state, so the caller can join across variants.
 async function indexLookupForVariant(ctx, state, obj, instr, loc) {
   const key = D.getReg(state, instr.key);
+
+  // Proxy computed index access (`proxy[k]`): invoke `handler.get` trap if
+  // present, otherwise forward to `__proxyTarget__`.
+  if (obj && obj.kind === D.V.OBJECT && obj.objId) {
+    const pCell = D.overlayGet(state.heap, obj.objId);
+    if (pCell && pCell.kind === 'Proxy' && pCell.fields) {
+      const pTarget = pCell.fields.__proxyTarget__;
+      const pHandler = pCell.fields.__proxyHandler__;
+      const getTrap = getProxyTrap(state, pHandler, 'get');
+      if (getTrap) {
+        const r = await invokeCalleeValue(
+          ctx, state, instr, getTrap, pHandler,
+          [pTarget, key || D.concrete(undefined, undefined, loc), obj], loc
+        );
+        return D.setReg(r.state, instr.dest, r.value);
+      }
+      if (pTarget) {
+        return await indexLookupForVariant(ctx, state, pTarget, instr, loc);
+      }
+    }
+  }
 
   // Case 1: concrete heap object, concrete scalar key.
   // Honour getters before falling back to direct field lookup.
@@ -2484,6 +2555,21 @@ async function writePropCore(ctx, state, obj, propName, val, loc, forceWeak) {
     if (handledBySetter.has(variant)) continue;
     if (variant && variant.kind === D.V.OBJECT) {
       const cell = D.overlayGet(newState.heap, variant.objId);
+      if (cell && cell.kind === 'Proxy' && cell.fields) {
+        const pTarget = cell.fields.__proxyTarget__;
+        const pHandler = cell.fields.__proxyHandler__;
+        const setTrap = getProxyTrap(newState, pHandler, 'set');
+        if (setTrap) {
+          const r = await invokeCalleeValue(
+            ctx, newState, { _id: 'proxy_set' }, setTrap, pHandler,
+            [pTarget, D.concrete(propName, 'string', loc), val, variant], loc
+          );
+          newState = r.state;
+        } else if (pTarget) {
+          newState = await writePropCore(ctx, newState, pTarget, propName, val, loc, useWeak);
+        }
+        continue;
+      }
       const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
       const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
       newState = writeHeapField(newState, variant.objId, propName, writeVal);
@@ -2586,7 +2672,8 @@ function snapshotCallArg(state, val, seenObjIds) {
     seenObjIds.add(val.objId);
     const props = Object.create(null);
     for (const k in cell.fields) {
-      if (k.startsWith('__proto_') || k === '__parent__' || k === '__ownerUrl__' || k === '__tainted__') continue;
+      if (k.startsWith('__proto_') || k === '__parent__' || k === '__ownerUrl__' ||
+          k === '__tainted__' || k === '__proxyTarget__' || k === '__proxyHandler__') continue;
       props[k] = snapshotCallArg(state, cell.fields[k], seenObjIds);
     }
     seenObjIds.delete(val.objId);
@@ -4639,6 +4726,45 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
           }
           return { state, value: tv };
         }
+        case 'copyWithin': {
+          const nf = Object.create(null);
+          for (const k in info.fields) nf[k] = info.fields[k];
+          const tArg = effectiveArgs[0];
+          const sArg = effectiveArgs[1];
+          const eArg = effectiveArgs[2];
+          if (info.exactLen !== null &&
+              tArg && tArg.kind === D.V.CONCRETE && typeof tArg.value === 'number' &&
+              (!sArg || (sArg.kind === D.V.CONCRETE && typeof sArg.value === 'number')) &&
+              (!eArg || (eArg.kind === D.V.CONCRETE && (typeof eArg.value === 'number' || eArg.value === undefined)))) {
+            const len = info.exactLen;
+            let to = Math.trunc(tArg.value);
+            let from = sArg ? Math.trunc(sArg.value) : 0;
+            let fin = (eArg && typeof eArg.value === 'number') ? Math.trunc(eArg.value) : len;
+            to = to < 0 ? Math.max(len + to, 0) : Math.min(to, len);
+            from = from < 0 ? Math.max(len + from, 0) : Math.min(from, len);
+            fin = fin < 0 ? Math.max(len + fin, 0) : Math.min(fin, len);
+            const count = Math.min(fin - from, len - to);
+            const snap = [];
+            for (let i = 0; i < count; i++) {
+              snap.push(hasOwn(info.fields, String(from + i))
+                ? info.fields[String(from + i)]
+                : D.concrete(undefined, undefined, loc));
+            }
+            for (let i = 0; i < count; i++) {
+              const dstKey = String(to + i);
+              nf[dstKey] = weak && hasOwn(nf, dstKey) ? D.join(nf[dstKey], snap[i]) : snap[i];
+            }
+          } else if (info.joinedElems) {
+            for (const k of info.numKeys) {
+              nf[String(k)] = D.join(nf[String(k)], info.joinedElems);
+            }
+          }
+          const newCell = Object.freeze({
+            kind: 'Array', fields: Object.freeze(nf), typeName: 'Array', origin: cell.origin,
+          });
+          state = replaceHeapCell(state, tv.objId, newCell, weak);
+          return { state, value: tv };
+        }
         case 'forEach':
         case 'map':
         case 'filter':
@@ -4993,6 +5119,52 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
                 if (setterFn) nf[SETTER_PREFIX + ks + ACCESSOR_SUFFIX] = setterFn;
                 const nc = Object.freeze(Object.assign({}, tc, { fields: Object.freeze(nf) }));
                 state = replaceHeapCell(state, tgt.objId, nc, w);
+              }
+            }
+          }
+        }
+        return { state, value: target };
+      }
+      case 'defineProperties': {
+        const target = unwrapPromiseValue(effectiveArgs[0]);
+        const propsObj = unwrapPromiseValue(effectiveArgs[1]);
+        if (!target || target.kind === D.V.BOTTOM) {
+          return { state, value: D.concrete(undefined, undefined, loc) };
+        }
+        if (propsObj && propsObj.kind === D.V.OBJECT && propsObj.objId) {
+          const pc = D.overlayGet(state.heap, propsObj.objId);
+          if (pc && pc.fields) {
+            const targetVariants = D.disjunctVariants(target);
+            const w = targetVariants.length > 1;
+            for (const ks in pc.fields) {
+              if (ks.startsWith('__')) continue;
+              const descVal = unwrapPromiseValue(pc.fields[ks]);
+              let propVal = null;
+              let getterFn = null;
+              let setterFn = null;
+              if (descVal && descVal.kind === D.V.OBJECT && descVal.objId) {
+                const dc = D.overlayGet(state.heap, descVal.objId);
+                if (dc && dc.fields) {
+                  if (hasOwn(dc.fields, 'value')) propVal = dc.fields.value;
+                  if (hasOwn(dc.fields, 'get')) getterFn = dc.fields.get;
+                  if (hasOwn(dc.fields, 'set')) setterFn = dc.fields.set;
+                }
+              }
+              for (const tgt of targetVariants) {
+                if (propVal) {
+                  state = await writePropCore(ctx, state, tgt, ks, propVal, loc, w);
+                }
+                if ((getterFn || setterFn) && tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
+                  const tc = D.overlayGet(state.heap, tgt.objId);
+                  if (tc && tc.fields) {
+                    const nf = Object.assign(Object.create(null), tc.fields);
+                    if (!w) delete nf[ks];
+                    if (getterFn) nf[GETTER_PREFIX + ks + ACCESSOR_SUFFIX] = getterFn;
+                    if (setterFn) nf[SETTER_PREFIX + ks + ACCESSOR_SUFFIX] = setterFn;
+                    const nc = Object.freeze(Object.assign({}, tc, { fields: Object.freeze(nf) }));
+                    state = replaceHeapCell(state, tgt.objId, nc, w);
+                  }
+                }
               }
             }
           }
@@ -6150,7 +6322,8 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
       typeName: resolved.targetType || null,
       prop: callName,
     };
-    if (desc.delivery === 'localStorage' && argStrings && argStrings[0]) {
+    if ((desc.delivery === 'localStorage' || desc.delivery === 'sessionStorage') &&
+        argStrings && argStrings[0]) {
       symMeta.storageKey = argStrings[0];
     }
     sourceSym = allocSourceSym(
@@ -6762,6 +6935,33 @@ async function applyNew(ctx, state, instr) {
       if (reached.chainIds.length > 0) reqRef = D.withAssumptionIds(reqRef, reached.chainIds);
     }
     return D.setReg(state, instr.dest, reqRef);
+  }
+
+  // Builtin `new Proxy(target, handler)` — live Proxy cell forwarding
+  // property/index reads and writes through `handler.get`/`handler.set` traps
+  // or directly to `target`.
+  if (ctorValue && ctorValue.globalName === 'Proxy') {
+    const pTarget = unwrapPromiseValue(effectiveArgs[0]) || D.concrete(undefined, undefined, loc);
+    const pHandler = unwrapPromiseValue(effectiveArgs[1]) || D.concrete(undefined, undefined, loc);
+    const proxyId = siteObjId(ctx, state, instr, 'pxy');
+    const pFields = Object.freeze({
+      __proxyTarget__: pTarget,
+      __proxyHandler__: pHandler,
+    });
+    const pType = (pTarget && pTarget.typeName) || null;
+    const pCell = Object.freeze({
+      kind: 'Proxy',
+      fields: pFields,
+      typeName: pType,
+      origin: loc,
+    });
+    state = writeHeapCell(state, proxyId, pCell);
+    let pRef = D.objectRef(proxyId, pType, loc);
+    if (pTarget && pTarget.labels && pTarget.labels.size > 0) {
+      pRef = D.withLabels(pRef, pTarget.labels);
+      if (pTarget.assumptionIds) pRef = D.withAssumptionIds(pRef, pTarget.assumptionIds);
+    }
+    return D.setReg(state, instr.dest, pRef);
   }
 
   // Class objects: when a class is lowered via ClassDeclaration,

@@ -692,12 +692,22 @@ const DEFAULT_TYPE_DB = {
       // binding directly yields the `storage` label — matches
       // the legacy TAINT_SOURCES entries for those roots.
       selfSource: 'storage',
+      delivery: 'localStorage',
       methods: {
         getItem:    { source: 'storage', returnType: 'String', delivery: 'localStorage' },
         setItem:    {},
         removeItem: {},
         clear:      {},
-        key:        {},
+        key:        { source: 'storage', returnType: 'String', delivery: 'localStorage' },
+      },
+    },
+    SessionStorage: {
+      extends: 'Storage',
+      selfSource: 'storage',
+      delivery: 'sessionStorage',
+      methods: {
+        getItem:    { source: 'storage', returnType: 'String', delivery: 'sessionStorage' },
+        key:        { source: 'storage', returnType: 'String', delivery: 'sessionStorage' },
       },
     },
     Document: {
@@ -787,7 +797,7 @@ const DEFAULT_TYPE_DB = {
         history:        { readType: 'History' },
         navigation:     { readType: 'Navigation' },
         localStorage:   { readType: 'Storage' },
-        sessionStorage: { readType: 'Storage' },
+        sessionStorage: { readType: 'SessionStorage' },
         top:            { readType: 'Window' },
         parent:         { readType: 'Window' },
         opener:         { readType: 'Window' },
@@ -1408,6 +1418,23 @@ const DEFAULT_TYPE_DB = {
         args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }, {}],
       },
     },
+    MessagePort: {
+      extends: 'EventTarget',
+      methods: {
+        postMessage: { args: [{}] },
+        start: {},
+        close: {},
+      },
+    },
+    MessageChannel: {
+      props: {
+        port1: { readType: 'MessagePort' },
+        port2: { readType: 'MessagePort' },
+      },
+    },
+    GlobalMessageChannelCtor: {
+      construct: { returnType: 'MessageChannel' },
+    },
   },
 
   // Root name → type. Applied when the name is not shadowed by an
@@ -1420,7 +1447,7 @@ const DEFAULT_TYPE_DB = {
     history:        'History',
     navigation:     'Navigation',
     localStorage:   'Storage',
-    sessionStorage: 'Storage',
+    sessionStorage: 'SessionStorage',
     top:            'Window',
     parent:         'Window',
     opener:         'Window',
@@ -1450,6 +1477,7 @@ const DEFAULT_TYPE_DB = {
     FormData:         'GlobalFormDataCtor',
     Headers:          'GlobalHeadersCtor',
     BroadcastChannel: 'GlobalBroadcastChannelCtor',
+    MessageChannel:   'GlobalMessageChannelCtor',
     Worker:            'GlobalWorkerCtor',
     SharedWorker:      'GlobalSharedWorkerCtor',
     caches:         'CacheStorage',
@@ -6783,7 +6811,7 @@ function remapLocationField(obj, inlineOrigin) {
   }
 }
 
-const { buildModule, buildProjectModule } = require('./ir.js');
+const { buildModule, buildProjectModule, resolveRelativeModulePath } = require('./ir.js');
 const { analyseFunction } = require('./worklist.js');
 const { AssumptionTracker, REASONS, SEVERITIES, DEFAULT_ACCEPT } = require('./assumptions.js');
 const D = require('./domain.js');
@@ -6954,7 +6982,9 @@ async function analyze(input, options) {
           idx++;
           extracted[synth] = aligned;
           inlineOrigin[synth] = filename;
-          group.push(synth);
+          if (!isModuleScriptAttrs(t.attrs)) {
+            group.push(synth);
+          }
         }
         i = j;
         continue;
@@ -7047,12 +7077,96 @@ async function analyze(input, options) {
       const grp = htmlScriptGroups[htmlFile];
       if (grp.length > 1) {
         for (const s of grp) groupedSynths.add(s);
-        walkUnits.push({ name: grp[0], order: grp });
+        walkUnits.push({ name: grp[0], order: grp, isEsModuleGroup: false });
       }
     }
+
+    // Group ES module files connected by relative `import` / `export ... from`
+    // edges into topologically ordered module graphs (dependencies before
+    // importers) so cross-file named/default/namespace/re-export bindings wire
+    // up automatically without requiring callers to pass `options.project`.
+    const depMap = new Map();
+    const undir = new Map();
+    const esNodes = new Set();
     for (const fn of Object.keys(workingFiles)) {
       if (groupedSynths.has(fn)) continue;
-      walkUnits.push({ name: fn, order: null });
+      const deps = extractStaticModuleDeps(fn, workingFiles[fn], workingFiles);
+      if (deps.length > 0) {
+        const filteredDeps = deps.filter(d => !groupedSynths.has(d));
+        if (filteredDeps.length > 0) {
+          depMap.set(fn, filteredDeps);
+          esNodes.add(fn);
+          if (!undir.has(fn)) undir.set(fn, new Set());
+          for (const d of filteredDeps) {
+            esNodes.add(d);
+            undir.get(fn).add(d);
+            if (!undir.has(d)) undir.set(d, new Set());
+            undir.get(d).add(fn);
+          }
+        }
+      }
+    }
+    const visitedComp = new Set();
+    for (const seed of esNodes) {
+      if (visitedComp.has(seed)) continue;
+      // Collect connected component via BFS.
+      const comp = [];
+      const queue = [seed];
+      visitedComp.add(seed);
+      while (queue.length > 0) {
+        const cur = queue.shift();
+        comp.push(cur);
+        const nbrs = undir.get(cur);
+        if (nbrs) {
+          for (const nb of nbrs) {
+            if (!visitedComp.has(nb)) {
+              visitedComp.add(nb);
+              queue.push(nb);
+            }
+          }
+        }
+      }
+      // Topological sort (post-order DFS over `depMap`, gracefully breaking cycles).
+      const ordered = [];
+      const perm = new Set();
+      const temp = new Set();
+      for (const node of comp) {
+        if (perm.has(node)) continue;
+        const dfsStack = [{ name: node, expanded: false }];
+        while (dfsStack.length > 0) {
+          const item = dfsStack.pop();
+          if (item.expanded) {
+            if (!perm.has(item.name)) {
+              perm.add(item.name);
+              temp.delete(item.name);
+              ordered.push(item.name);
+            }
+            continue;
+          }
+          if (perm.has(item.name) || temp.has(item.name)) continue;
+          temp.add(item.name);
+          dfsStack.push({ name: item.name, expanded: true });
+          const deps = depMap.get(item.name) || [];
+          for (let di = deps.length - 1; di >= 0; di--) {
+            if (!perm.has(deps[di]) && !temp.has(deps[di])) {
+              dfsStack.push({ name: deps[di], expanded: false });
+            }
+          }
+        }
+      }
+      if (ordered.length > 1) {
+        for (const m of ordered) groupedSynths.add(m);
+        walkUnits.push({
+          name: ordered[ordered.length - 1],
+          order: ordered,
+          isEsModuleGroup: true,
+        });
+      }
+    }
+
+    for (const fn of Object.keys(workingFiles)) {
+      if (groupedSynths.has(fn)) continue;
+      walkUnits.push({ name: fn, order: null, isEsModuleGroup: false });
     }
   }
 
@@ -7068,7 +7182,9 @@ async function analyze(input, options) {
         for (const p of unit.order) {
           if (workingFiles[p] != null) projectFiles[p] = workingFiles[p];
         }
-        module = buildProjectModule(projectFiles, unit.order, filename);
+        module = buildProjectModule(projectFiles, unit.order, filename, {
+          isEsModuleGroup: !!unit.isEsModuleGroup,
+        });
       } else {
         module = buildModule(workingFiles[filename], filename);
       }
@@ -7554,6 +7670,23 @@ function resolveLocalScriptPath(htmlFilename, srcAttr, files) {
   return null;
 }
 
+function extractStaticModuleDeps(filename, source, workingFiles) {
+  if (!source || (source.indexOf('import') < 0 && source.indexOf('export') < 0)) return [];
+  const deps = [];
+  const seen = new Set();
+  const re = /(?:^|[;\n\r])\s*(?:import\s+['"]([^'"\n\r]+)['"]|(?:import|export)\s+[^;'"]*\bfrom\s*['"]([^'"\n\r]+)['"])/g;
+  let m;
+  while ((m = re.exec(source)) !== null) {
+    const spec = m[1] || m[2];
+    const resolved = resolveRelativeModulePath(filename, spec, workingFiles);
+    if (resolved && resolved !== filename && !seen.has(resolved)) {
+      seen.add(resolved);
+      deps.push(resolved);
+    }
+  }
+  return deps;
+}
+
 function projectValue(v) {
   if (!v) return { kind: 'opaque', assumptionIds: [], provenance: [] };
   if (v.kind === 'bottom') return { kind: 'opaque', assumptionIds: [], provenance: [] };
@@ -7982,7 +8115,8 @@ function buildModule(source, filename) {
 //   orderedNames  — Array<string> of filenames to lower, in order
 //   moduleName    — display name for the module (the first
 //                   filename in the list by default)
-function buildProjectModule(files, orderedNames, moduleName) {
+function buildProjectModule(files, orderedNames, moduleName, opts) {
+  opts = opts || {};
   const module = createModule(moduleName || orderedNames[0] || '<project>');
   const topFn = createFunction(module, '<top>', []);
   module.top = topFn;
@@ -8006,12 +8140,14 @@ function buildProjectModule(files, orderedNames, moduleName) {
     _hoistedFnNodes: new Map(),
     _callInstrs: [],
     _nextSuperId: 1,
+    _moduleExports: new Map(),
+    _projectFileSet: new Set(orderedNames),
   };
 
   // Parse all files first so cross-file top-level declarations
   // (var, let, const, class, function) share a single hoisted
-  // top-level scope while preserving each file's own `ctx.filename`
-  // for source-location attribution.
+  // top-level scope for classic scripts, or isolated per-module
+  // frames with explicit import/export wiring for ES modules.
   const parsedFiles = [];
   for (const fname of orderedNames) {
     const src = files[fname];
@@ -8021,15 +8157,27 @@ function buildProjectModule(files, orderedNames, moduleName) {
   }
 
   ctx._work = [];
-  for (let fi = parsedFiles.length - 1; fi >= 0; fi--) {
-    const { fname, ast } = parsedFiles[fi];
-    for (let i = ast.body.length - 1; i >= 0; i--) {
-      ctx._work.push({ kind: 'prog_after_stmt' });
-      ctx._work.push({ kind: 'lower_stmt', node: ast.body[i] });
+  if (opts.isEsModuleGroup) {
+    for (let fi = parsedFiles.length - 1; fi >= 0; fi--) {
+      const { fname, ast } = parsedFiles[fi];
+      ctx._work.push({ kind: 'module_exit', fname });
+      for (let i = ast.body.length - 1; i >= 0; i--) {
+        ctx._work.push({ kind: 'prog_after_stmt' });
+        ctx._work.push({ kind: 'lower_stmt', node: ast.body[i] });
+      }
+      ctx._work.push({ kind: 'module_enter', fname, bodyNodes: ast.body });
     }
-    ctx._work.push({ kind: 'set_filename', filename: fname });
+  } else {
+    for (let fi = parsedFiles.length - 1; fi >= 0; fi--) {
+      const { fname, ast } = parsedFiles[fi];
+      for (let i = ast.body.length - 1; i >= 0; i--) {
+        ctx._work.push({ kind: 'prog_after_stmt' });
+        ctx._work.push({ kind: 'lower_stmt', node: ast.body[i] });
+      }
+      ctx._work.push({ kind: 'set_filename', filename: fname });
+    }
+    ctx._work.push({ kind: 'hoist_project_decls', parsedFiles });
   }
-  ctx._work.push({ kind: 'hoist_project_decls', parsedFiles });
   drainWork(ctx);
 
   if (ctx.fn) {
@@ -8276,6 +8424,47 @@ function stepStmtTask(ctx, task) {
       return;
     }
     case 'set_filename':         ctx.filename = task.filename; return;
+    case 'module_enter': {
+      ctx.filename = task.fname;
+      pushFunctionFrame(ctx.scope, ctx.module);
+      if (ctx._moduleExports && !ctx._moduleExports.has(task.fname)) {
+        ctx._moduleExports.set(task.fname, Object.create(null));
+      }
+      hoistDeclarationsStep(ctx, { bodyNodes: task.bodyNodes });
+      return;
+    }
+    case 'module_exit': {
+      if (ctx.fn && ctx.scope.frames.length > 0) {
+        recordDyingFrameSlots(ctx.fn, ctx.scope.frames[ctx.scope.frames.length - 1]);
+      }
+      popFrame(ctx.scope);
+      return;
+    }
+    case 'record_named_export_decl': {
+      const exportsMap = ensureModuleExports(ctx, task.fname);
+      const decl = task.decl;
+      if (decl && (decl.type === 'FunctionDeclaration' || decl.type === 'ClassDeclaration') &&
+          decl.id && decl.id.name) {
+        const reg = lookupName(ctx.scope, decl.id.name);
+        if (reg != null) exportsMap[decl.id.name] = reg;
+      } else if (decl && decl.type === 'VariableDeclaration') {
+        const names = new Set();
+        for (const d of decl.declarations || []) {
+          if (d && d.id) collectPatternIdentifiers(d.id, names);
+        }
+        for (const nm of names) {
+          const reg = lookupName(ctx.scope, nm);
+          if (reg != null) exportsMap[nm] = reg;
+        }
+      }
+      return;
+    }
+    case 'record_default_export_decl': {
+      const exportsMap = ensureModuleExports(ctx, task.fname);
+      const reg = lookupName(ctx.scope, task.name);
+      if (reg != null) exportsMap['default'] = reg;
+      return;
+    }
     case 'after_stmt':           return afterStmtStep(ctx);
     case 'prog_after_stmt':      return progAfterStmtStep(ctx);
     case 'if_after_then':        return ifAfterThenStep(ctx, task);
@@ -8467,8 +8656,11 @@ function collectPatternIdentifiers(pattern, out) {
 // statement list without descending into nested block scopes.
 function collectDirectLexicalNames(nodes, out) {
   const seen = new Set();
-  for (const n of nodes) {
-    if (!n) continue;
+  for (const raw of nodes) {
+    if (!raw) continue;
+    const n = ((raw.type === 'ExportNamedDeclaration' || raw.type === 'ExportDefaultDeclaration') && raw.declaration)
+      ? raw.declaration
+      : raw;
     if (n.type === 'VariableDeclaration' && (n.kind === 'let' || n.kind === 'const')) {
       const kind = n.kind === 'const' ? BIND.CONST : BIND.LET;
       const names = new Set();
@@ -8499,6 +8691,10 @@ function collectHoistedVarNames(nodes, out) {
   while (stack.length > 0) {
     const n = stack.pop();
     if (!n) continue;
+    if (n.type === 'ExportNamedDeclaration' && n.declaration) {
+      stack.push(n.declaration);
+      continue;
+    }
     if (n.type === 'VariableDeclaration' && n.kind === 'var') {
       for (const d of n.declarations) {
         if (d && d.id) collectPatternIdentifiers(d.id, out);
@@ -8565,6 +8761,10 @@ function collectHoistedFunctionDecls(nodes, out) {
   while (stack.length > 0) {
     const n = stack.pop();
     if (!n) continue;
+    if ((n.type === 'ExportNamedDeclaration' || n.type === 'ExportDefaultDeclaration') && n.declaration) {
+      stack.push(n.declaration);
+      continue;
+    }
     if (n.type === 'FunctionDeclaration') {
       out.push(n);
       continue;
@@ -8650,6 +8850,10 @@ function lowerStatement(ctx, node) {
     case 'ThrowStatement':     return lowerThrow(ctx, node, loc);
     case 'WithStatement':      return lowerWith(ctx, node, loc);
     case 'SwitchStatement':    return beginSwitch(ctx, node, loc);
+    case 'ImportDeclaration':  return lowerImportDeclaration(ctx, node, loc);
+    case 'ExportNamedDeclaration':   return lowerExportNamedDeclaration(ctx, node, loc);
+    case 'ExportDefaultDeclaration': return lowerExportDefaultDeclaration(ctx, node, loc);
+    case 'ExportAllDeclaration':     return lowerExportAllDeclaration(ctx, node, loc);
     case 'EmptyStatement':      return;
     case 'UnimplementedStatement': {
       const dest = newRegister(ctx.module);
@@ -8664,6 +8868,208 @@ function lowerStatement(ctx, node) {
     }
     default:
       return lowerUnimplementedStmt(ctx, node, loc);
+  }
+}
+
+// Pure path resolution for local ES module relative/root-relative specifiers.
+// Returns the matching key in `fileSet` (a Set or plain Object) or null.
+function resolveRelativeModulePath(fromFile, specifier, fileSet) {
+  if (!specifier || !fileSet) return null;
+  let cleaned = String(specifier).trim();
+  if (!cleaned) return null;
+  // Bare package specifiers (`"react"`, `"m"`) and URLs (`"https://..."`)
+  // are external dependencies, not local workspace files.
+  if (!cleaned.startsWith('./') && !cleaned.startsWith('../') && !cleaned.startsWith('/')) {
+    return null;
+  }
+  const qIdx = cleaned.indexOf('?');
+  if (qIdx >= 0) cleaned = cleaned.slice(0, qIdx);
+  const hIdx = cleaned.indexOf('#');
+  if (hIdx >= 0) cleaned = cleaned.slice(0, hIdx);
+  if (!cleaned) return null;
+  const hasFile = (k) => (fileSet instanceof Set ? fileSet.has(k) : Object.prototype.hasOwnProperty.call(fileSet, k));
+  const isRootRel = cleaned.startsWith('/');
+  const baseParts = isRootRel
+    ? []
+    : String(fromFile || '').replace(/\\/g, '/').split('/').slice(0, -1);
+  const relParts = cleaned.replace(/\\/g, '/').split('/');
+  const out = baseParts.slice();
+  for (const seg of relParts) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (out.length > 0) out.pop();
+    } else {
+      out.push(seg);
+    }
+  }
+  const base = out.join('/');
+  if (!base) return null;
+  const candidates = [
+    base,
+    base + '.js',
+    base + '.mjs',
+    base + '.cjs',
+    base + '/index.js',
+    base + '/index.mjs',
+  ];
+  for (const c of candidates) {
+    if (hasFile(c)) return c;
+  }
+  return null;
+}
+
+function ensureModuleExports(ctx, fname) {
+  if (!ctx._moduleExports) ctx._moduleExports = new Map();
+  let map = ctx._moduleExports.get(fname);
+  if (!map) {
+    map = Object.create(null);
+    ctx._moduleExports.set(fname, map);
+  }
+  return map;
+}
+
+function allocNamespaceObjectReg(ctx, depExports, loc) {
+  const dest = newRegister(ctx.module);
+  const fields = new Map();
+  for (const k in depExports) {
+    if (depExports[k] != null) fields.set(k, depExports[k]);
+  }
+  emit(ctx.module, ctx.currentBlock, {
+    op: OP.ALLOC, dest, kind: 'Object', fields,
+  }, loc);
+  return dest;
+}
+
+function lowerImportDeclaration(ctx, node, loc) {
+  const spec = node.source && typeof node.source.value === 'string' ? node.source.value : '';
+  const targetFile = resolveRelativeModulePath(ctx.filename, spec, ctx._projectFileSet);
+  const depExports = (targetFile && ctx._moduleExports) ? ctx._moduleExports.get(targetFile) : null;
+  const specs = node.specifiers || [];
+  if (!depExports) {
+    // External or unbundled module import: emit an explicit soundness
+    // assumption so callers see the boundary, and bind each imported
+    // identifier to an Opaque register so downstream code still walks.
+    const baseDest = newRegister(ctx.module);
+    emit(ctx.module, ctx.currentBlock, {
+      op: OP.OPAQUE,
+      dest: baseDest,
+      reason: REASONS.UNIMPLEMENTED,
+      details: 'unresolved external module import: ' + JSON.stringify(spec),
+      affects: null,
+    }, loc);
+    for (const s of specs) {
+      if (s && s.local && s.local.name) {
+        defineLexical(ctx.scope, s.local.name, baseDest, BIND.CONST);
+      }
+    }
+    return;
+  }
+  for (const s of specs) {
+    if (!s || !s.local || !s.local.name) continue;
+    if (s.type === 'ImportNamespaceSpecifier') {
+      const nsReg = allocNamespaceObjectReg(ctx, depExports, loc);
+      defineLexical(ctx.scope, s.local.name, nsReg, BIND.CONST);
+    } else if (s.type === 'ImportDefaultSpecifier') {
+      let reg = depExports['default'];
+      if (reg == null) {
+        reg = newRegister(ctx.module);
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.CONST, dest: reg, value: undefined,
+        }, loc);
+      }
+      defineLexical(ctx.scope, s.local.name, reg, BIND.CONST);
+    } else if (s.type === 'ImportSpecifier') {
+      const impName = s.imported && s.imported.name ? s.imported.name : s.local.name;
+      let reg = depExports[impName];
+      if (reg == null) {
+        reg = newRegister(ctx.module);
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.CONST, dest: reg, value: undefined,
+        }, loc);
+      }
+      defineLexical(ctx.scope, s.local.name, reg, BIND.CONST);
+    }
+  }
+}
+
+function lowerExportNamedDeclaration(ctx, node, loc) {
+  const exportsMap = ensureModuleExports(ctx, ctx.filename);
+  if (node.declaration) {
+    ctx._work.push({ kind: 'record_named_export_decl', decl: node.declaration, fname: ctx.filename });
+    ctx._work.push({ kind: 'lower_stmt', node: node.declaration });
+    return;
+  }
+  const specs = node.specifiers || [];
+  if (node.source && typeof node.source.value === 'string') {
+    const targetFile = resolveRelativeModulePath(ctx.filename, node.source.value, ctx._projectFileSet);
+    const depExports = (targetFile && ctx._moduleExports) ? ctx._moduleExports.get(targetFile) : null;
+    if (!depExports) {
+      const dest = newRegister(ctx.module);
+      emit(ctx.module, ctx.currentBlock, {
+        op: OP.OPAQUE,
+        dest,
+        reason: REASONS.UNIMPLEMENTED,
+        details: 'unresolved external module re-export: ' + JSON.stringify(node.source.value),
+        affects: null,
+      }, loc);
+      for (const s of specs) {
+        if (s && s.exported && s.exported.name) exportsMap[s.exported.name] = dest;
+      }
+      return;
+    }
+    for (const s of specs) {
+      if (!s || !s.local || !s.exported) continue;
+      if (depExports[s.local.name] != null) {
+        exportsMap[s.exported.name] = depExports[s.local.name];
+      }
+    }
+    return;
+  }
+  for (const s of specs) {
+    if (!s || !s.local || !s.exported) continue;
+    const reg = lookupName(ctx.scope, s.local.name);
+    if (reg != null) exportsMap[s.exported.name] = reg;
+  }
+}
+
+function lowerExportDefaultDeclaration(ctx, node, loc) {
+  const exportsMap = ensureModuleExports(ctx, ctx.filename);
+  const decl = node.declaration;
+  if (!decl) return;
+  if ((decl.type === 'FunctionDeclaration' || decl.type === 'ClassDeclaration') &&
+      decl.id && decl.id.name) {
+    ctx._work.push({ kind: 'record_default_export_decl', name: decl.id.name, fname: ctx.filename });
+    ctx._work.push({ kind: 'lower_stmt', node: decl });
+    return;
+  }
+  const reg = lowerExpression(ctx, decl);
+  exportsMap['default'] = reg;
+}
+
+function lowerExportAllDeclaration(ctx, node, loc) {
+  const exportsMap = ensureModuleExports(ctx, ctx.filename);
+  const spec = node.source && typeof node.source.value === 'string' ? node.source.value : '';
+  const targetFile = resolveRelativeModulePath(ctx.filename, spec, ctx._projectFileSet);
+  const depExports = (targetFile && ctx._moduleExports) ? ctx._moduleExports.get(targetFile) : null;
+  if (!depExports) {
+    const dest = newRegister(ctx.module);
+    emit(ctx.module, ctx.currentBlock, {
+      op: OP.OPAQUE,
+      dest,
+      reason: REASONS.UNIMPLEMENTED,
+      details: 'unresolved external module export *: ' + JSON.stringify(spec),
+      affects: null,
+    }, loc);
+    if (node.exported && node.exported.name) exportsMap[node.exported.name] = dest;
+    return;
+  }
+  if (node.exported && node.exported.name) {
+    exportsMap[node.exported.name] = allocNamespaceObjectReg(ctx, depExports, loc);
+    return;
+  }
+  for (const k in depExports) {
+    if (k === 'default') continue;
+    exportsMap[k] = depExports[k];
   }
 }
 
@@ -13125,6 +13531,7 @@ module.exports = {
   TERMINATOR_KINDS,
   buildModule,
   buildProjectModule,
+  resolveRelativeModulePath,
   createModule,
   createFunction,
   createBlock,
@@ -15783,6 +16190,16 @@ function parseStatement(lexer) {
       case 'finish_func_decl':
         finishFuncDecl(task, outputs);
         break;
+      case 'finish_export_named': {
+        const decl = outputs.pop();
+        outputs.push(mkExportNamedDeclaration(decl, [], null, task.startTok, decl));
+        break;
+      }
+      case 'finish_export_default': {
+        const decl = outputs.pop();
+        outputs.push(mkExportDefaultDeclaration(decl, task.startTok, decl));
+        break;
+      }
       default:
         throw new Error('parse: unknown task kind ' + task.kind);
     }
@@ -16096,15 +16513,15 @@ function beginStatement(lexer, tasks, outputs) {
   }
 
   // --- ES module export declarations ---
-  // Unwrap `export function/class/var/let/const/default ...` so the
-  // exported declaration and every statement after it are analysed.
   if (label === 'export') {
+    const startTok = t;
     const n2 = lexer.peek2();
     if (n2) {
       const nl = n2.type.label;
       if (nl === 'function' || nl === 'class' || nl === 'var' || nl === 'const' ||
           (nl === 'name' && (n2.value === 'let' || n2.value === 'async'))) {
         lexer.advance(); // consume `export`
+        tasks.push({ kind: 'finish_export_named', startTok });
         tasks.push({ kind: 'parse_stmt' });
         return;
       }
@@ -16112,29 +16529,54 @@ function beginStatement(lexer, tasks, outputs) {
         lexer.advance(); // consume `export`
         lexer.advance(); // consume `default`
         const after = lexer.peek();
-        if (after && (after.type.label === 'function' || after.type.label === 'class' ||
-            (after.type.label === 'name' && after.value === 'async' &&
-             !lexer.hasNewlineBeforePeek2() &&
-             lexer.peek2() && lexer.peek2().type.label === 'function'))) {
-          tasks.push({ kind: 'parse_stmt' });
-          return;
+        if (after && after.type.label === 'function') {
+          const p2 = lexer.peek2();
+          if (p2 && p2.type.label === 'name') {
+            tasks.push({ kind: 'finish_export_default', startTok });
+            tasks.push({ kind: 'parse_stmt' });
+            return;
+          }
+        } else if (after && after.type.label === 'class') {
+          const p2 = lexer.peek2();
+          if (p2 && p2.type.label === 'name') {
+            tasks.push({ kind: 'finish_export_default', startTok });
+            tasks.push({ kind: 'parse_stmt' });
+            return;
+          }
         }
         const expr = parseExpression(lexer);
         if (lexer.peek() && lexer.peek().type.label === ';') lexer.advance();
-        outputs.push(mkExpressionStatement(expr));
+        outputs.push(mkExportDefaultDeclaration(expr, startTok, expr));
         return;
+      }
+      if (nl === '*') {
+        const node = parseExportAllDeclaration(lexer, startTok);
+        if (node) { outputs.push(node); return; }
+      }
+      if (nl === '{') {
+        const node = parseExportSpecifierList(lexer, startTok);
+        if (node) { outputs.push(node); return; }
       }
     }
   }
 
   // Dynamic `import(url)` or `import.meta` at statement start: parse
-  // as an ExpressionStatement rather than skipping as an import decl.
+  // as an ExpressionStatement rather than an ImportDeclaration.
   if (label === 'import' && lexer.peek2() &&
       (lexer.peek2().type.label === '(' || lexer.peek2().type.label === '.')) {
     const expr = parseCommaExpression(lexer);
     if (lexer.peek() && lexer.peek().type.label === ';') lexer.advance();
     outputs.push(mkExpressionStatement(expr));
     return;
+  }
+
+  // --- ES module import declarations ---
+  if (label === 'import') {
+    const node = parseImportDeclaration(lexer, t);
+    if (node) {
+      outputs.push(node);
+      return;
+    }
   }
 
   // Keywords not yet implemented: skip to the next `;`, newline
@@ -16218,6 +16660,253 @@ function skipToNextStatementBoundary(lexer) {
     consumed++;
   }
   return last;
+}
+
+function mkModuleSpanLoc(startTok, endObj) {
+  if (!startTok || !startTok.loc) return null;
+  const endLoc = (endObj && endObj.loc && endObj.loc.end) ? endObj.loc.end : startTok.loc.end;
+  return { start: startTok.loc.start, end: endLoc };
+}
+
+function mkImportDeclaration(specifiers, source, startTok, endObj) {
+  return {
+    type: 'ImportDeclaration',
+    specifiers,
+    source,
+    loc: mkModuleSpanLoc(startTok, endObj),
+    start: startTok ? startTok.start : 0,
+    end: (endObj && endObj.end != null) ? endObj.end : (startTok ? startTok.end : 0),
+  };
+}
+
+function mkExportNamedDeclaration(declaration, specifiers, source, startTok, endObj) {
+  return {
+    type: 'ExportNamedDeclaration',
+    declaration: declaration || null,
+    specifiers: specifiers || [],
+    source: source || null,
+    loc: mkModuleSpanLoc(startTok, endObj),
+    start: startTok ? startTok.start : 0,
+    end: (endObj && endObj.end != null) ? endObj.end : (startTok ? startTok.end : 0),
+  };
+}
+
+function mkExportDefaultDeclaration(declaration, startTok, endObj) {
+  return {
+    type: 'ExportDefaultDeclaration',
+    declaration,
+    loc: mkModuleSpanLoc(startTok, endObj),
+    start: startTok ? startTok.start : 0,
+    end: (endObj && endObj.end != null) ? endObj.end : (startTok ? startTok.end : 0),
+  };
+}
+
+function mkExportAllDeclaration(source, exported, startTok, endObj) {
+  return {
+    type: 'ExportAllDeclaration',
+    source,
+    exported: exported || null,
+    loc: mkModuleSpanLoc(startTok, endObj),
+    start: startTok ? startTok.start : 0,
+    end: (endObj && endObj.end != null) ? endObj.end : (startTok ? startTok.end : 0),
+  };
+}
+
+function readModuleExportName(lexer) {
+  const t = lexer.peek();
+  if (!t) return null;
+  if (t.type.label === 'string') {
+    lexer.advance();
+    return { name: String(t.value), tok: t };
+  }
+  if (t.type.label === 'name' || t.type.keyword) {
+    lexer.advance();
+    return { name: t.value != null ? String(t.value) : String(t.type.label), tok: t };
+  }
+  return null;
+}
+
+function skipOptionalImportAttributes(lexer) {
+  const t = lexer.peek();
+  if (!t) return null;
+  const isAttrKw = (t.type.label === 'with') || (t.type.label === 'name' && t.value === 'assert');
+  if (!isAttrKw) return null;
+  const n2 = lexer.peek2();
+  if (!n2 || n2.type.label !== '{') return null;
+  lexer.advance(); // consume `with` / `assert`
+  let depth = 0;
+  let last = null;
+  while (!lexer.eof()) {
+    const cur = lexer.advance();
+    last = cur;
+    if (cur.type.label === '{') depth++;
+    else if (cur.type.label === '}') {
+      depth--;
+      if (depth === 0) break;
+    }
+  }
+  return last;
+}
+
+function parseImportDeclaration(lexer, startTok) {
+  lexer.advance(); // consume `import`
+  const specifiers = [];
+  const next = lexer.peek();
+  if (!next) return null;
+
+  // Side-effect import: `import './poly.js';`
+  if (next.type.label === 'string') {
+    const srcTok = lexer.advance();
+    let endObj = srcTok;
+    const attrEnd = skipOptionalImportAttributes(lexer);
+    if (attrEnd) endObj = attrEnd;
+    if (lexer.peek() && lexer.peek().type.label === ';') endObj = lexer.advance();
+    return mkImportDeclaration(specifiers, mkLiteral(srcTok.value, srcTok), startTok, endObj);
+  }
+
+  // Optional default binding: `import def ...`
+  if (next.type.label === 'name') {
+    const defTok = lexer.advance();
+    specifiers.push({
+      type: 'ImportDefaultSpecifier',
+      local: mkIdentifier(defTok.value, defTok),
+    });
+    if (lexer.peek() && lexer.peek().type.label === ',') {
+      lexer.advance();
+    }
+  }
+
+  // Optional namespace or named bindings.
+  const cur = lexer.peek();
+  if (cur && cur.type.label === '*') {
+    lexer.advance(); // `*`
+    const asTok = lexer.peek();
+    if (asTok && asTok.type.label === 'name' && asTok.value === 'as') {
+      lexer.advance();
+    }
+    const local = readModuleExportName(lexer);
+    if (local) {
+      specifiers.push({
+        type: 'ImportNamespaceSpecifier',
+        local: mkIdentifier(local.name, local.tok),
+      });
+    }
+  } else if (cur && cur.type.label === '{') {
+    lexer.advance(); // `{`
+    while (!lexer.eof()) {
+      const p = lexer.peek();
+      if (!p || p.type.label === '}') {
+        if (p) lexer.advance();
+        break;
+      }
+      const imp = readModuleExportName(lexer);
+      if (!imp) break;
+      let loc = imp;
+      const maybeAs = lexer.peek();
+      if (maybeAs && maybeAs.type.label === 'name' && maybeAs.value === 'as') {
+        lexer.advance();
+        const aliased = readModuleExportName(lexer);
+        if (aliased) loc = aliased;
+      }
+      specifiers.push({
+        type: 'ImportSpecifier',
+        imported: mkIdentifier(imp.name, imp.tok),
+        local: mkIdentifier(loc.name, loc.tok),
+      });
+      if (lexer.peek() && lexer.peek().type.label === ',') {
+        lexer.advance();
+      }
+    }
+  }
+
+  const fromTok = lexer.peek();
+  if (fromTok && fromTok.type.label === 'name' && fromTok.value === 'from') {
+    lexer.advance();
+  }
+  const srcTok = lexer.peek();
+  if (!srcTok || srcTok.type.label !== 'string') {
+    const endTok = skipToNextStatementBoundary(lexer);
+    return mkUnimplementedStatement('import', startTok, endTok);
+  }
+  lexer.advance();
+  let endObj = srcTok;
+  const attrEnd = skipOptionalImportAttributes(lexer);
+  if (attrEnd) endObj = attrEnd;
+  if (lexer.peek() && lexer.peek().type.label === ';') endObj = lexer.advance();
+  return mkImportDeclaration(specifiers, mkLiteral(srcTok.value, srcTok), startTok, endObj);
+}
+
+function parseExportAllDeclaration(lexer, startTok) {
+  lexer.advance(); // `export`
+  lexer.advance(); // `*`
+  let exported = null;
+  const maybeAs = lexer.peek();
+  if (maybeAs && maybeAs.type.label === 'name' && maybeAs.value === 'as') {
+    lexer.advance();
+    const nm = readModuleExportName(lexer);
+    if (nm) exported = mkIdentifier(nm.name, nm.tok);
+  }
+  const fromTok = lexer.peek();
+  if (fromTok && fromTok.type.label === 'name' && fromTok.value === 'from') {
+    lexer.advance();
+  }
+  const srcTok = lexer.peek();
+  if (!srcTok || srcTok.type.label !== 'string') {
+    const endTok = skipToNextStatementBoundary(lexer);
+    return mkUnimplementedStatement('export', startTok, endTok);
+  }
+  lexer.advance();
+  let endObj = srcTok;
+  const attrEnd = skipOptionalImportAttributes(lexer);
+  if (attrEnd) endObj = attrEnd;
+  if (lexer.peek() && lexer.peek().type.label === ';') endObj = lexer.advance();
+  return mkExportAllDeclaration(mkLiteral(srcTok.value, srcTok), exported, startTok, endObj);
+}
+
+function parseExportSpecifierList(lexer, startTok) {
+  lexer.advance(); // `export`
+  lexer.advance(); // `{`
+  const specifiers = [];
+  let endObj = startTok;
+  while (!lexer.eof()) {
+    const p = lexer.peek();
+    if (!p || p.type.label === '}') {
+      if (p) endObj = lexer.advance();
+      break;
+    }
+    const loc = readModuleExportName(lexer);
+    if (!loc) break;
+    let exp = loc;
+    const maybeAs = lexer.peek();
+    if (maybeAs && maybeAs.type.label === 'name' && maybeAs.value === 'as') {
+      lexer.advance();
+      const aliased = readModuleExportName(lexer);
+      if (aliased) exp = aliased;
+    }
+    specifiers.push({
+      type: 'ExportSpecifier',
+      local: mkIdentifier(loc.name, loc.tok),
+      exported: mkIdentifier(exp.name, exp.tok),
+    });
+    if (lexer.peek() && lexer.peek().type.label === ',') {
+      lexer.advance();
+    }
+  }
+  let source = null;
+  const fromTok = lexer.peek();
+  if (fromTok && fromTok.type.label === 'name' && fromTok.value === 'from') {
+    lexer.advance();
+    const srcTok = lexer.peek();
+    if (srcTok && srcTok.type.label === 'string') {
+      lexer.advance();
+      source = mkLiteral(srcTok.value, srcTok);
+      endObj = srcTok;
+      const attrEnd = skipOptionalImportAttributes(lexer);
+      if (attrEnd) endObj = attrEnd;
+    }
+  }
+  if (lexer.peek() && lexer.peek().type.label === ';') endObj = lexer.advance();
+  return mkExportNamedDeclaration(null, specifiers, source, startTok, endObj);
 }
 
 function parseVarDeclarations(lexer, kind, startTok, outputs) {
@@ -19654,21 +20343,62 @@ async function applyGetProp(ctx, state, instr) {
   if (!PROMISE_METHODS.has(instr.propName)) {
     obj = unwrapPromiseValue(obj);
   }
-  // Accessor path: only taken when some receiver variant
-  // actually has a getter for this name, so the plain
+  // Accessor / Proxy path: only taken when some receiver variant
+  // has a getter for this name or is a Proxy cell, so the plain
   // data-property path below is bit-for-bit what it always was.
   const variants = D.disjunctVariants(obj);
-  let hasAccessor = false;
+  let hasSpecial = false;
   for (const v of variants) {
     if (accessorClosures(state, v, GETTER_PREFIX, instr.propName).length > 0) {
-      hasAccessor = true;
+      hasSpecial = true;
       break;
     }
+    if (v && v.kind === D.V.OBJECT && v.objId) {
+      const vc = D.overlayGet(state.heap, v.objId);
+      if (vc && vc.kind === 'Proxy') {
+        hasSpecial = true;
+        break;
+      }
+    }
   }
-  if (hasAccessor) {
+  if (hasSpecial) {
     let joined = null;
     let newState = state;
     for (const variant of variants) {
+      const vc = (variant && variant.kind === D.V.OBJECT && variant.objId)
+        ? D.overlayGet(newState.heap, variant.objId)
+        : null;
+      if (vc && vc.kind === 'Proxy' && vc.fields) {
+        const pTarget = vc.fields.__proxyTarget__;
+        const pHandler = vc.fields.__proxyHandler__;
+        const getTrap = getProxyTrap(newState, pHandler, 'get');
+        if (getTrap) {
+          const r = await invokeCalleeValue(
+            ctx, newState, instr, getTrap, pHandler,
+            [pTarget, D.concrete(instr.propName, 'string', loc), variant], loc
+          );
+          newState = r.state;
+          if (r.value && r.value.kind !== D.V.BOTTOM) {
+            joined = joined ? D.join(joined, r.value) : r.value;
+          }
+        } else if (pTarget) {
+          for (const tv of D.disjunctVariants(pTarget)) {
+            const tGetters = accessorClosures(newState, tv, GETTER_PREFIX, instr.propName);
+            if (tGetters.length > 0) {
+              for (const g of tGetters) {
+                const r = await invokeAccessor(ctx, newState, g, tv, [], loc);
+                newState = r.state;
+                const v = r.value || D.concrete(undefined, undefined, loc);
+                if (v && v.kind !== D.V.BOTTOM) joined = joined ? D.join(joined, v) : v;
+              }
+            } else {
+              const v = propLookupForVariant(ctx, newState, tv, instr, loc);
+              if (v && v.kind !== D.V.BOTTOM) joined = joined ? D.join(joined, v) : v;
+            }
+          }
+        }
+        continue;
+      }
       const getters = accessorClosures(newState, variant, GETTER_PREFIX, instr.propName);
       if (getters.length > 0) {
         for (const getter of getters) {
@@ -19691,6 +20421,15 @@ async function applyGetProp(ctx, state, instr) {
   const result = D.disjunctMap(obj, (variant) =>
     propLookupForVariant(ctx, state, variant, instr, loc));
   return D.setReg(state, instr.dest, result);
+}
+
+function getProxyTrap(state, handlerVal, trapName) {
+  if (!handlerVal || handlerVal.kind !== D.V.OBJECT || !handlerVal.objId) return null;
+  const hc = D.overlayGet(state.heap, handlerVal.objId);
+  if (!hc || !hc.fields) return null;
+  const trap = hc.fields[trapName];
+  return (trap && trap.kind !== D.V.BOTTOM &&
+    !(trap.kind === D.V.CONCRETE && trap.value == null)) ? trap : null;
 }
 
 // Resolve a single (non-disjunct) receiver variant against a
@@ -20001,6 +20740,27 @@ async function applyGetIndex(ctx, state, instr) {
 // new state, so the caller can join across variants.
 async function indexLookupForVariant(ctx, state, obj, instr, loc) {
   const key = D.getReg(state, instr.key);
+
+  // Proxy computed index access (`proxy[k]`): invoke `handler.get` trap if
+  // present, otherwise forward to `__proxyTarget__`.
+  if (obj && obj.kind === D.V.OBJECT && obj.objId) {
+    const pCell = D.overlayGet(state.heap, obj.objId);
+    if (pCell && pCell.kind === 'Proxy' && pCell.fields) {
+      const pTarget = pCell.fields.__proxyTarget__;
+      const pHandler = pCell.fields.__proxyHandler__;
+      const getTrap = getProxyTrap(state, pHandler, 'get');
+      if (getTrap) {
+        const r = await invokeCalleeValue(
+          ctx, state, instr, getTrap, pHandler,
+          [pTarget, key || D.concrete(undefined, undefined, loc), obj], loc
+        );
+        return D.setReg(r.state, instr.dest, r.value);
+      }
+      if (pTarget) {
+        return await indexLookupForVariant(ctx, state, pTarget, instr, loc);
+      }
+    }
+  }
 
   // Case 1: concrete heap object, concrete scalar key.
   // Honour getters before falling back to direct field lookup.
@@ -20332,6 +21092,21 @@ async function writePropCore(ctx, state, obj, propName, val, loc, forceWeak) {
     if (handledBySetter.has(variant)) continue;
     if (variant && variant.kind === D.V.OBJECT) {
       const cell = D.overlayGet(newState.heap, variant.objId);
+      if (cell && cell.kind === 'Proxy' && cell.fields) {
+        const pTarget = cell.fields.__proxyTarget__;
+        const pHandler = cell.fields.__proxyHandler__;
+        const setTrap = getProxyTrap(newState, pHandler, 'set');
+        if (setTrap) {
+          const r = await invokeCalleeValue(
+            ctx, newState, { _id: 'proxy_set' }, setTrap, pHandler,
+            [pTarget, D.concrete(propName, 'string', loc), val, variant], loc
+          );
+          newState = r.state;
+        } else if (pTarget) {
+          newState = await writePropCore(ctx, newState, pTarget, propName, val, loc, useWeak);
+        }
+        continue;
+      }
       const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
       const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
       newState = writeHeapField(newState, variant.objId, propName, writeVal);
@@ -20434,7 +21209,8 @@ function snapshotCallArg(state, val, seenObjIds) {
     seenObjIds.add(val.objId);
     const props = Object.create(null);
     for (const k in cell.fields) {
-      if (k.startsWith('__proto_') || k === '__parent__' || k === '__ownerUrl__' || k === '__tainted__') continue;
+      if (k.startsWith('__proto_') || k === '__parent__' || k === '__ownerUrl__' ||
+          k === '__tainted__' || k === '__proxyTarget__' || k === '__proxyHandler__') continue;
       props[k] = snapshotCallArg(state, cell.fields[k], seenObjIds);
     }
     seenObjIds.delete(val.objId);
@@ -22487,6 +23263,45 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
           }
           return { state, value: tv };
         }
+        case 'copyWithin': {
+          const nf = Object.create(null);
+          for (const k in info.fields) nf[k] = info.fields[k];
+          const tArg = effectiveArgs[0];
+          const sArg = effectiveArgs[1];
+          const eArg = effectiveArgs[2];
+          if (info.exactLen !== null &&
+              tArg && tArg.kind === D.V.CONCRETE && typeof tArg.value === 'number' &&
+              (!sArg || (sArg.kind === D.V.CONCRETE && typeof sArg.value === 'number')) &&
+              (!eArg || (eArg.kind === D.V.CONCRETE && (typeof eArg.value === 'number' || eArg.value === undefined)))) {
+            const len = info.exactLen;
+            let to = Math.trunc(tArg.value);
+            let from = sArg ? Math.trunc(sArg.value) : 0;
+            let fin = (eArg && typeof eArg.value === 'number') ? Math.trunc(eArg.value) : len;
+            to = to < 0 ? Math.max(len + to, 0) : Math.min(to, len);
+            from = from < 0 ? Math.max(len + from, 0) : Math.min(from, len);
+            fin = fin < 0 ? Math.max(len + fin, 0) : Math.min(fin, len);
+            const count = Math.min(fin - from, len - to);
+            const snap = [];
+            for (let i = 0; i < count; i++) {
+              snap.push(hasOwn(info.fields, String(from + i))
+                ? info.fields[String(from + i)]
+                : D.concrete(undefined, undefined, loc));
+            }
+            for (let i = 0; i < count; i++) {
+              const dstKey = String(to + i);
+              nf[dstKey] = weak && hasOwn(nf, dstKey) ? D.join(nf[dstKey], snap[i]) : snap[i];
+            }
+          } else if (info.joinedElems) {
+            for (const k of info.numKeys) {
+              nf[String(k)] = D.join(nf[String(k)], info.joinedElems);
+            }
+          }
+          const newCell = Object.freeze({
+            kind: 'Array', fields: Object.freeze(nf), typeName: 'Array', origin: cell.origin,
+          });
+          state = replaceHeapCell(state, tv.objId, newCell, weak);
+          return { state, value: tv };
+        }
         case 'forEach':
         case 'map':
         case 'filter':
@@ -22841,6 +23656,52 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
                 if (setterFn) nf[SETTER_PREFIX + ks + ACCESSOR_SUFFIX] = setterFn;
                 const nc = Object.freeze(Object.assign({}, tc, { fields: Object.freeze(nf) }));
                 state = replaceHeapCell(state, tgt.objId, nc, w);
+              }
+            }
+          }
+        }
+        return { state, value: target };
+      }
+      case 'defineProperties': {
+        const target = unwrapPromiseValue(effectiveArgs[0]);
+        const propsObj = unwrapPromiseValue(effectiveArgs[1]);
+        if (!target || target.kind === D.V.BOTTOM) {
+          return { state, value: D.concrete(undefined, undefined, loc) };
+        }
+        if (propsObj && propsObj.kind === D.V.OBJECT && propsObj.objId) {
+          const pc = D.overlayGet(state.heap, propsObj.objId);
+          if (pc && pc.fields) {
+            const targetVariants = D.disjunctVariants(target);
+            const w = targetVariants.length > 1;
+            for (const ks in pc.fields) {
+              if (ks.startsWith('__')) continue;
+              const descVal = unwrapPromiseValue(pc.fields[ks]);
+              let propVal = null;
+              let getterFn = null;
+              let setterFn = null;
+              if (descVal && descVal.kind === D.V.OBJECT && descVal.objId) {
+                const dc = D.overlayGet(state.heap, descVal.objId);
+                if (dc && dc.fields) {
+                  if (hasOwn(dc.fields, 'value')) propVal = dc.fields.value;
+                  if (hasOwn(dc.fields, 'get')) getterFn = dc.fields.get;
+                  if (hasOwn(dc.fields, 'set')) setterFn = dc.fields.set;
+                }
+              }
+              for (const tgt of targetVariants) {
+                if (propVal) {
+                  state = await writePropCore(ctx, state, tgt, ks, propVal, loc, w);
+                }
+                if ((getterFn || setterFn) && tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
+                  const tc = D.overlayGet(state.heap, tgt.objId);
+                  if (tc && tc.fields) {
+                    const nf = Object.assign(Object.create(null), tc.fields);
+                    if (!w) delete nf[ks];
+                    if (getterFn) nf[GETTER_PREFIX + ks + ACCESSOR_SUFFIX] = getterFn;
+                    if (setterFn) nf[SETTER_PREFIX + ks + ACCESSOR_SUFFIX] = setterFn;
+                    const nc = Object.freeze(Object.assign({}, tc, { fields: Object.freeze(nf) }));
+                    state = replaceHeapCell(state, tgt.objId, nc, w);
+                  }
+                }
               }
             }
           }
@@ -23998,7 +24859,8 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
       typeName: resolved.targetType || null,
       prop: callName,
     };
-    if (desc.delivery === 'localStorage' && argStrings && argStrings[0]) {
+    if ((desc.delivery === 'localStorage' || desc.delivery === 'sessionStorage') &&
+        argStrings && argStrings[0]) {
       symMeta.storageKey = argStrings[0];
     }
     sourceSym = allocSourceSym(
@@ -24610,6 +25472,33 @@ async function applyNew(ctx, state, instr) {
       if (reached.chainIds.length > 0) reqRef = D.withAssumptionIds(reqRef, reached.chainIds);
     }
     return D.setReg(state, instr.dest, reqRef);
+  }
+
+  // Builtin `new Proxy(target, handler)` — live Proxy cell forwarding
+  // property/index reads and writes through `handler.get`/`handler.set` traps
+  // or directly to `target`.
+  if (ctorValue && ctorValue.globalName === 'Proxy') {
+    const pTarget = unwrapPromiseValue(effectiveArgs[0]) || D.concrete(undefined, undefined, loc);
+    const pHandler = unwrapPromiseValue(effectiveArgs[1]) || D.concrete(undefined, undefined, loc);
+    const proxyId = siteObjId(ctx, state, instr, 'pxy');
+    const pFields = Object.freeze({
+      __proxyTarget__: pTarget,
+      __proxyHandler__: pHandler,
+    });
+    const pType = (pTarget && pTarget.typeName) || null;
+    const pCell = Object.freeze({
+      kind: 'Proxy',
+      fields: pFields,
+      typeName: pType,
+      origin: loc,
+    });
+    state = writeHeapCell(state, proxyId, pCell);
+    let pRef = D.objectRef(proxyId, pType, loc);
+    if (pTarget && pTarget.labels && pTarget.labels.size > 0) {
+      pRef = D.withLabels(pRef, pTarget.labels);
+      if (pTarget.assumptionIds) pRef = D.withAssumptionIds(pRef, pTarget.assumptionIds);
+    }
+    return D.setReg(state, instr.dest, pRef);
   }
 
   // Class objects: when a class is lowered via ClassDeclaration,
@@ -30015,6 +30904,11 @@ const DEFAULT_DELIVERY_EMITTERS = {
   'localStorage': (value, ctx) => ({
     setup: [
       'localStorage.setItem(' + jsRepr(ctx.storageKey || 'key') + ', ' + jsRepr(value) + ');',
+    ],
+  }),
+  'sessionStorage': (value, ctx) => ({
+    setup: [
+      'sessionStorage.setItem(' + jsRepr(ctx.storageKey || 'key') + ', ' + jsRepr(value) + ');',
     ],
   }),
   'cookie': (value, ctx) => ({

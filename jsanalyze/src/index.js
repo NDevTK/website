@@ -66,7 +66,7 @@ function remapLocationField(obj, inlineOrigin) {
   }
 }
 
-const { buildModule, buildProjectModule } = require('./ir.js');
+const { buildModule, buildProjectModule, resolveRelativeModulePath } = require('./ir.js');
 const { analyseFunction } = require('./worklist.js');
 const { AssumptionTracker, REASONS, SEVERITIES, DEFAULT_ACCEPT } = require('./assumptions.js');
 const D = require('./domain.js');
@@ -237,7 +237,9 @@ async function analyze(input, options) {
           idx++;
           extracted[synth] = aligned;
           inlineOrigin[synth] = filename;
-          group.push(synth);
+          if (!isModuleScriptAttrs(t.attrs)) {
+            group.push(synth);
+          }
         }
         i = j;
         continue;
@@ -330,12 +332,96 @@ async function analyze(input, options) {
       const grp = htmlScriptGroups[htmlFile];
       if (grp.length > 1) {
         for (const s of grp) groupedSynths.add(s);
-        walkUnits.push({ name: grp[0], order: grp });
+        walkUnits.push({ name: grp[0], order: grp, isEsModuleGroup: false });
       }
     }
+
+    // Group ES module files connected by relative `import` / `export ... from`
+    // edges into topologically ordered module graphs (dependencies before
+    // importers) so cross-file named/default/namespace/re-export bindings wire
+    // up automatically without requiring callers to pass `options.project`.
+    const depMap = new Map();
+    const undir = new Map();
+    const esNodes = new Set();
     for (const fn of Object.keys(workingFiles)) {
       if (groupedSynths.has(fn)) continue;
-      walkUnits.push({ name: fn, order: null });
+      const deps = extractStaticModuleDeps(fn, workingFiles[fn], workingFiles);
+      if (deps.length > 0) {
+        const filteredDeps = deps.filter(d => !groupedSynths.has(d));
+        if (filteredDeps.length > 0) {
+          depMap.set(fn, filteredDeps);
+          esNodes.add(fn);
+          if (!undir.has(fn)) undir.set(fn, new Set());
+          for (const d of filteredDeps) {
+            esNodes.add(d);
+            undir.get(fn).add(d);
+            if (!undir.has(d)) undir.set(d, new Set());
+            undir.get(d).add(fn);
+          }
+        }
+      }
+    }
+    const visitedComp = new Set();
+    for (const seed of esNodes) {
+      if (visitedComp.has(seed)) continue;
+      // Collect connected component via BFS.
+      const comp = [];
+      const queue = [seed];
+      visitedComp.add(seed);
+      while (queue.length > 0) {
+        const cur = queue.shift();
+        comp.push(cur);
+        const nbrs = undir.get(cur);
+        if (nbrs) {
+          for (const nb of nbrs) {
+            if (!visitedComp.has(nb)) {
+              visitedComp.add(nb);
+              queue.push(nb);
+            }
+          }
+        }
+      }
+      // Topological sort (post-order DFS over `depMap`, gracefully breaking cycles).
+      const ordered = [];
+      const perm = new Set();
+      const temp = new Set();
+      for (const node of comp) {
+        if (perm.has(node)) continue;
+        const dfsStack = [{ name: node, expanded: false }];
+        while (dfsStack.length > 0) {
+          const item = dfsStack.pop();
+          if (item.expanded) {
+            if (!perm.has(item.name)) {
+              perm.add(item.name);
+              temp.delete(item.name);
+              ordered.push(item.name);
+            }
+            continue;
+          }
+          if (perm.has(item.name) || temp.has(item.name)) continue;
+          temp.add(item.name);
+          dfsStack.push({ name: item.name, expanded: true });
+          const deps = depMap.get(item.name) || [];
+          for (let di = deps.length - 1; di >= 0; di--) {
+            if (!perm.has(deps[di]) && !temp.has(deps[di])) {
+              dfsStack.push({ name: deps[di], expanded: false });
+            }
+          }
+        }
+      }
+      if (ordered.length > 1) {
+        for (const m of ordered) groupedSynths.add(m);
+        walkUnits.push({
+          name: ordered[ordered.length - 1],
+          order: ordered,
+          isEsModuleGroup: true,
+        });
+      }
+    }
+
+    for (const fn of Object.keys(workingFiles)) {
+      if (groupedSynths.has(fn)) continue;
+      walkUnits.push({ name: fn, order: null, isEsModuleGroup: false });
     }
   }
 
@@ -351,7 +437,9 @@ async function analyze(input, options) {
         for (const p of unit.order) {
           if (workingFiles[p] != null) projectFiles[p] = workingFiles[p];
         }
-        module = buildProjectModule(projectFiles, unit.order, filename);
+        module = buildProjectModule(projectFiles, unit.order, filename, {
+          isEsModuleGroup: !!unit.isEsModuleGroup,
+        });
       } else {
         module = buildModule(workingFiles[filename], filename);
       }
@@ -835,6 +923,23 @@ function resolveLocalScriptPath(htmlFilename, srcAttr, files) {
     return cleaned;
   }
   return null;
+}
+
+function extractStaticModuleDeps(filename, source, workingFiles) {
+  if (!source || (source.indexOf('import') < 0 && source.indexOf('export') < 0)) return [];
+  const deps = [];
+  const seen = new Set();
+  const re = /(?:^|[;\n\r])\s*(?:import\s+['"]([^'"\n\r]+)['"]|(?:import|export)\s+[^;'"]*\bfrom\s*['"]([^'"\n\r]+)['"])/g;
+  let m;
+  while ((m = re.exec(source)) !== null) {
+    const spec = m[1] || m[2];
+    const resolved = resolveRelativeModulePath(filename, spec, workingFiles);
+    if (resolved && resolved !== filename && !seen.has(resolved)) {
+      seen.add(resolved);
+      deps.push(resolved);
+    }
+  }
+  return deps;
 }
 
 function projectValue(v) {

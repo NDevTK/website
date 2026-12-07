@@ -61,6 +61,7 @@ const testFiles = [
   'modern-web-collections.test.js',
   'poc-convert-upgrades.test.js',
   'async-gen-url-request.test.js',
+  'esm-proxy-storage.test.js',
 ];
 
 async function main() {

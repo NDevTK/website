@@ -44,16 +44,14 @@ const tests = [
     },
   },
   {
-    name: 'parseAuto: unsupported import becomes UnimplementedStatement',
+    name: 'parseAuto: ES module import parses as ImportDeclaration',
     fn: () => {
-      // ES module import/export are on the phase-7 roadmap. Until
-      // they're implemented the parser emits an explicit marker
-      // node so the IR builder can raise an `unimplemented`
-      // soundness assumption at the right location.
       const r = parseAuto('import x from "y";', 'x.js');
       assertEqual(r.ast.type, 'Program');
-      assertEqual(r.ast.body[0].type, 'UnimplementedStatement');
-      assertEqual(r.ast.body[0].kind, 'import');
+      assertEqual(r.ast.body[0].type, 'ImportDeclaration');
+      assertEqual(r.ast.body[0].specifiers.length, 1);
+      assertEqual(r.ast.body[0].specifiers[0].local.name, 'x');
+      assertEqual(r.ast.body[0].source.value, 'y');
     },
   },
   {

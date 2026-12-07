@@ -100,6 +100,11 @@ const DEFAULT_DELIVERY_EMITTERS = {
       'localStorage.setItem(' + jsRepr(ctx.storageKey || 'key') + ', ' + jsRepr(value) + ');',
     ],
   }),
+  'sessionStorage': (value, ctx) => ({
+    setup: [
+      'sessionStorage.setItem(' + jsRepr(ctx.storageKey || 'key') + ', ' + jsRepr(value) + ');',
+    ],
+  }),
   'cookie': (value, ctx) => ({
     setup: [
       'document.cookie = ' + jsRepr((ctx.cookieKey || 'key') + '=' + value) + ';',

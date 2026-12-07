@@ -220,12 +220,22 @@ const DEFAULT_TYPE_DB = {
       // binding directly yields the `storage` label — matches
       // the legacy TAINT_SOURCES entries for those roots.
       selfSource: 'storage',
+      delivery: 'localStorage',
       methods: {
         getItem:    { source: 'storage', returnType: 'String', delivery: 'localStorage' },
         setItem:    {},
         removeItem: {},
         clear:      {},
-        key:        {},
+        key:        { source: 'storage', returnType: 'String', delivery: 'localStorage' },
+      },
+    },
+    SessionStorage: {
+      extends: 'Storage',
+      selfSource: 'storage',
+      delivery: 'sessionStorage',
+      methods: {
+        getItem:    { source: 'storage', returnType: 'String', delivery: 'sessionStorage' },
+        key:        { source: 'storage', returnType: 'String', delivery: 'sessionStorage' },
       },
     },
     Document: {
@@ -315,7 +325,7 @@ const DEFAULT_TYPE_DB = {
         history:        { readType: 'History' },
         navigation:     { readType: 'Navigation' },
         localStorage:   { readType: 'Storage' },
-        sessionStorage: { readType: 'Storage' },
+        sessionStorage: { readType: 'SessionStorage' },
         top:            { readType: 'Window' },
         parent:         { readType: 'Window' },
         opener:         { readType: 'Window' },
@@ -936,6 +946,23 @@ const DEFAULT_TYPE_DB = {
         args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }, {}],
       },
     },
+    MessagePort: {
+      extends: 'EventTarget',
+      methods: {
+        postMessage: { args: [{}] },
+        start: {},
+        close: {},
+      },
+    },
+    MessageChannel: {
+      props: {
+        port1: { readType: 'MessagePort' },
+        port2: { readType: 'MessagePort' },
+      },
+    },
+    GlobalMessageChannelCtor: {
+      construct: { returnType: 'MessageChannel' },
+    },
   },
 
   // Root name → type. Applied when the name is not shadowed by an
@@ -948,7 +975,7 @@ const DEFAULT_TYPE_DB = {
     history:        'History',
     navigation:     'Navigation',
     localStorage:   'Storage',
-    sessionStorage: 'Storage',
+    sessionStorage: 'SessionStorage',
     top:            'Window',
     parent:         'Window',
     opener:         'Window',
@@ -978,6 +1005,7 @@ const DEFAULT_TYPE_DB = {
     FormData:         'GlobalFormDataCtor',
     Headers:          'GlobalHeadersCtor',
     BroadcastChannel: 'GlobalBroadcastChannelCtor',
+    MessageChannel:   'GlobalMessageChannelCtor',
     Worker:            'GlobalWorkerCtor',
     SharedWorker:      'GlobalSharedWorkerCtor',
     caches:         'CacheStorage',

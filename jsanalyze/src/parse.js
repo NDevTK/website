@@ -2641,6 +2641,16 @@ function parseStatement(lexer) {
       case 'finish_func_decl':
         finishFuncDecl(task, outputs);
         break;
+      case 'finish_export_named': {
+        const decl = outputs.pop();
+        outputs.push(mkExportNamedDeclaration(decl, [], null, task.startTok, decl));
+        break;
+      }
+      case 'finish_export_default': {
+        const decl = outputs.pop();
+        outputs.push(mkExportDefaultDeclaration(decl, task.startTok, decl));
+        break;
+      }
       default:
         throw new Error('parse: unknown task kind ' + task.kind);
     }
@@ -2954,15 +2964,15 @@ function beginStatement(lexer, tasks, outputs) {
   }
 
   // --- ES module export declarations ---
-  // Unwrap `export function/class/var/let/const/default ...` so the
-  // exported declaration and every statement after it are analysed.
   if (label === 'export') {
+    const startTok = t;
     const n2 = lexer.peek2();
     if (n2) {
       const nl = n2.type.label;
       if (nl === 'function' || nl === 'class' || nl === 'var' || nl === 'const' ||
           (nl === 'name' && (n2.value === 'let' || n2.value === 'async'))) {
         lexer.advance(); // consume `export`
+        tasks.push({ kind: 'finish_export_named', startTok });
         tasks.push({ kind: 'parse_stmt' });
         return;
       }
@@ -2970,29 +2980,54 @@ function beginStatement(lexer, tasks, outputs) {
         lexer.advance(); // consume `export`
         lexer.advance(); // consume `default`
         const after = lexer.peek();
-        if (after && (after.type.label === 'function' || after.type.label === 'class' ||
-            (after.type.label === 'name' && after.value === 'async' &&
-             !lexer.hasNewlineBeforePeek2() &&
-             lexer.peek2() && lexer.peek2().type.label === 'function'))) {
-          tasks.push({ kind: 'parse_stmt' });
-          return;
+        if (after && after.type.label === 'function') {
+          const p2 = lexer.peek2();
+          if (p2 && p2.type.label === 'name') {
+            tasks.push({ kind: 'finish_export_default', startTok });
+            tasks.push({ kind: 'parse_stmt' });
+            return;
+          }
+        } else if (after && after.type.label === 'class') {
+          const p2 = lexer.peek2();
+          if (p2 && p2.type.label === 'name') {
+            tasks.push({ kind: 'finish_export_default', startTok });
+            tasks.push({ kind: 'parse_stmt' });
+            return;
+          }
         }
         const expr = parseExpression(lexer);
         if (lexer.peek() && lexer.peek().type.label === ';') lexer.advance();
-        outputs.push(mkExpressionStatement(expr));
+        outputs.push(mkExportDefaultDeclaration(expr, startTok, expr));
         return;
+      }
+      if (nl === '*') {
+        const node = parseExportAllDeclaration(lexer, startTok);
+        if (node) { outputs.push(node); return; }
+      }
+      if (nl === '{') {
+        const node = parseExportSpecifierList(lexer, startTok);
+        if (node) { outputs.push(node); return; }
       }
     }
   }
 
   // Dynamic `import(url)` or `import.meta` at statement start: parse
-  // as an ExpressionStatement rather than skipping as an import decl.
+  // as an ExpressionStatement rather than an ImportDeclaration.
   if (label === 'import' && lexer.peek2() &&
       (lexer.peek2().type.label === '(' || lexer.peek2().type.label === '.')) {
     const expr = parseCommaExpression(lexer);
     if (lexer.peek() && lexer.peek().type.label === ';') lexer.advance();
     outputs.push(mkExpressionStatement(expr));
     return;
+  }
+
+  // --- ES module import declarations ---
+  if (label === 'import') {
+    const node = parseImportDeclaration(lexer, t);
+    if (node) {
+      outputs.push(node);
+      return;
+    }
   }
 
   // Keywords not yet implemented: skip to the next `;`, newline
@@ -3076,6 +3111,253 @@ function skipToNextStatementBoundary(lexer) {
     consumed++;
   }
   return last;
+}
+
+function mkModuleSpanLoc(startTok, endObj) {
+  if (!startTok || !startTok.loc) return null;
+  const endLoc = (endObj && endObj.loc && endObj.loc.end) ? endObj.loc.end : startTok.loc.end;
+  return { start: startTok.loc.start, end: endLoc };
+}
+
+function mkImportDeclaration(specifiers, source, startTok, endObj) {
+  return {
+    type: 'ImportDeclaration',
+    specifiers,
+    source,
+    loc: mkModuleSpanLoc(startTok, endObj),
+    start: startTok ? startTok.start : 0,
+    end: (endObj && endObj.end != null) ? endObj.end : (startTok ? startTok.end : 0),
+  };
+}
+
+function mkExportNamedDeclaration(declaration, specifiers, source, startTok, endObj) {
+  return {
+    type: 'ExportNamedDeclaration',
+    declaration: declaration || null,
+    specifiers: specifiers || [],
+    source: source || null,
+    loc: mkModuleSpanLoc(startTok, endObj),
+    start: startTok ? startTok.start : 0,
+    end: (endObj && endObj.end != null) ? endObj.end : (startTok ? startTok.end : 0),
+  };
+}
+
+function mkExportDefaultDeclaration(declaration, startTok, endObj) {
+  return {
+    type: 'ExportDefaultDeclaration',
+    declaration,
+    loc: mkModuleSpanLoc(startTok, endObj),
+    start: startTok ? startTok.start : 0,
+    end: (endObj && endObj.end != null) ? endObj.end : (startTok ? startTok.end : 0),
+  };
+}
+
+function mkExportAllDeclaration(source, exported, startTok, endObj) {
+  return {
+    type: 'ExportAllDeclaration',
+    source,
+    exported: exported || null,
+    loc: mkModuleSpanLoc(startTok, endObj),
+    start: startTok ? startTok.start : 0,
+    end: (endObj && endObj.end != null) ? endObj.end : (startTok ? startTok.end : 0),
+  };
+}
+
+function readModuleExportName(lexer) {
+  const t = lexer.peek();
+  if (!t) return null;
+  if (t.type.label === 'string') {
+    lexer.advance();
+    return { name: String(t.value), tok: t };
+  }
+  if (t.type.label === 'name' || t.type.keyword) {
+    lexer.advance();
+    return { name: t.value != null ? String(t.value) : String(t.type.label), tok: t };
+  }
+  return null;
+}
+
+function skipOptionalImportAttributes(lexer) {
+  const t = lexer.peek();
+  if (!t) return null;
+  const isAttrKw = (t.type.label === 'with') || (t.type.label === 'name' && t.value === 'assert');
+  if (!isAttrKw) return null;
+  const n2 = lexer.peek2();
+  if (!n2 || n2.type.label !== '{') return null;
+  lexer.advance(); // consume `with` / `assert`
+  let depth = 0;
+  let last = null;
+  while (!lexer.eof()) {
+    const cur = lexer.advance();
+    last = cur;
+    if (cur.type.label === '{') depth++;
+    else if (cur.type.label === '}') {
+      depth--;
+      if (depth === 0) break;
+    }
+  }
+  return last;
+}
+
+function parseImportDeclaration(lexer, startTok) {
+  lexer.advance(); // consume `import`
+  const specifiers = [];
+  const next = lexer.peek();
+  if (!next) return null;
+
+  // Side-effect import: `import './poly.js';`
+  if (next.type.label === 'string') {
+    const srcTok = lexer.advance();
+    let endObj = srcTok;
+    const attrEnd = skipOptionalImportAttributes(lexer);
+    if (attrEnd) endObj = attrEnd;
+    if (lexer.peek() && lexer.peek().type.label === ';') endObj = lexer.advance();
+    return mkImportDeclaration(specifiers, mkLiteral(srcTok.value, srcTok), startTok, endObj);
+  }
+
+  // Optional default binding: `import def ...`
+  if (next.type.label === 'name') {
+    const defTok = lexer.advance();
+    specifiers.push({
+      type: 'ImportDefaultSpecifier',
+      local: mkIdentifier(defTok.value, defTok),
+    });
+    if (lexer.peek() && lexer.peek().type.label === ',') {
+      lexer.advance();
+    }
+  }
+
+  // Optional namespace or named bindings.
+  const cur = lexer.peek();
+  if (cur && cur.type.label === '*') {
+    lexer.advance(); // `*`
+    const asTok = lexer.peek();
+    if (asTok && asTok.type.label === 'name' && asTok.value === 'as') {
+      lexer.advance();
+    }
+    const local = readModuleExportName(lexer);
+    if (local) {
+      specifiers.push({
+        type: 'ImportNamespaceSpecifier',
+        local: mkIdentifier(local.name, local.tok),
+      });
+    }
+  } else if (cur && cur.type.label === '{') {
+    lexer.advance(); // `{`
+    while (!lexer.eof()) {
+      const p = lexer.peek();
+      if (!p || p.type.label === '}') {
+        if (p) lexer.advance();
+        break;
+      }
+      const imp = readModuleExportName(lexer);
+      if (!imp) break;
+      let loc = imp;
+      const maybeAs = lexer.peek();
+      if (maybeAs && maybeAs.type.label === 'name' && maybeAs.value === 'as') {
+        lexer.advance();
+        const aliased = readModuleExportName(lexer);
+        if (aliased) loc = aliased;
+      }
+      specifiers.push({
+        type: 'ImportSpecifier',
+        imported: mkIdentifier(imp.name, imp.tok),
+        local: mkIdentifier(loc.name, loc.tok),
+      });
+      if (lexer.peek() && lexer.peek().type.label === ',') {
+        lexer.advance();
+      }
+    }
+  }
+
+  const fromTok = lexer.peek();
+  if (fromTok && fromTok.type.label === 'name' && fromTok.value === 'from') {
+    lexer.advance();
+  }
+  const srcTok = lexer.peek();
+  if (!srcTok || srcTok.type.label !== 'string') {
+    const endTok = skipToNextStatementBoundary(lexer);
+    return mkUnimplementedStatement('import', startTok, endTok);
+  }
+  lexer.advance();
+  let endObj = srcTok;
+  const attrEnd = skipOptionalImportAttributes(lexer);
+  if (attrEnd) endObj = attrEnd;
+  if (lexer.peek() && lexer.peek().type.label === ';') endObj = lexer.advance();
+  return mkImportDeclaration(specifiers, mkLiteral(srcTok.value, srcTok), startTok, endObj);
+}
+
+function parseExportAllDeclaration(lexer, startTok) {
+  lexer.advance(); // `export`
+  lexer.advance(); // `*`
+  let exported = null;
+  const maybeAs = lexer.peek();
+  if (maybeAs && maybeAs.type.label === 'name' && maybeAs.value === 'as') {
+    lexer.advance();
+    const nm = readModuleExportName(lexer);
+    if (nm) exported = mkIdentifier(nm.name, nm.tok);
+  }
+  const fromTok = lexer.peek();
+  if (fromTok && fromTok.type.label === 'name' && fromTok.value === 'from') {
+    lexer.advance();
+  }
+  const srcTok = lexer.peek();
+  if (!srcTok || srcTok.type.label !== 'string') {
+    const endTok = skipToNextStatementBoundary(lexer);
+    return mkUnimplementedStatement('export', startTok, endTok);
+  }
+  lexer.advance();
+  let endObj = srcTok;
+  const attrEnd = skipOptionalImportAttributes(lexer);
+  if (attrEnd) endObj = attrEnd;
+  if (lexer.peek() && lexer.peek().type.label === ';') endObj = lexer.advance();
+  return mkExportAllDeclaration(mkLiteral(srcTok.value, srcTok), exported, startTok, endObj);
+}
+
+function parseExportSpecifierList(lexer, startTok) {
+  lexer.advance(); // `export`
+  lexer.advance(); // `{`
+  const specifiers = [];
+  let endObj = startTok;
+  while (!lexer.eof()) {
+    const p = lexer.peek();
+    if (!p || p.type.label === '}') {
+      if (p) endObj = lexer.advance();
+      break;
+    }
+    const loc = readModuleExportName(lexer);
+    if (!loc) break;
+    let exp = loc;
+    const maybeAs = lexer.peek();
+    if (maybeAs && maybeAs.type.label === 'name' && maybeAs.value === 'as') {
+      lexer.advance();
+      const aliased = readModuleExportName(lexer);
+      if (aliased) exp = aliased;
+    }
+    specifiers.push({
+      type: 'ExportSpecifier',
+      local: mkIdentifier(loc.name, loc.tok),
+      exported: mkIdentifier(exp.name, exp.tok),
+    });
+    if (lexer.peek() && lexer.peek().type.label === ',') {
+      lexer.advance();
+    }
+  }
+  let source = null;
+  const fromTok = lexer.peek();
+  if (fromTok && fromTok.type.label === 'name' && fromTok.value === 'from') {
+    lexer.advance();
+    const srcTok = lexer.peek();
+    if (srcTok && srcTok.type.label === 'string') {
+      lexer.advance();
+      source = mkLiteral(srcTok.value, srcTok);
+      endObj = srcTok;
+      const attrEnd = skipOptionalImportAttributes(lexer);
+      if (attrEnd) endObj = attrEnd;
+    }
+  }
+  if (lexer.peek() && lexer.peek().type.label === ';') endObj = lexer.advance();
+  return mkExportNamedDeclaration(null, specifiers, source, startTok, endObj);
 }
 
 function parseVarDeclarations(lexer, kind, startTok, outputs) {

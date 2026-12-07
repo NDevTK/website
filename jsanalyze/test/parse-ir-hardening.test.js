@@ -99,8 +99,8 @@ const tests = [
         'import x from "y";\n document.body.innerHTML = location.hash;'
       ), 1);
       const ast = parseModule('import x from "y";\n var a = 1;', 'm.js');
-      assertEqual(ast.body[0].type, 'UnimplementedStatement');
-      assertEqual(ast.body[0].kind, 'import');
+      assertEqual(ast.body[0].type, 'ImportDeclaration');
+      assertEqual(ast.body[0].source.value, 'y');
       assertEqual(ast.body.length, 2);
       // Dynamic import(...) parses as a call expression, not skipped statement.
       const dynAst = parseModule('import("./mod.js");', 'd.js');
