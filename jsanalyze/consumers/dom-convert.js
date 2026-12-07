@@ -1850,12 +1850,12 @@ async function convertProject(files, options) {
       }
     }
     if (projOrder.length > 0) {
-      projects.push({ order: projOrder, files: projFiles });
+      projects.push({ page, order: projOrder, files: projFiles });
     }
   }
   for (const p of Object.keys(pendingJs)) {
     if (seenInProject.has(p)) continue;
-    projects.push({ order: [p], files: { [p]: pendingJs[p] } });
+    projects.push({ page: null, order: [p], files: { [p]: pendingJs[p] } });
   }
 
   // Track latest rewritten content per JS path so a shared script loaded by
@@ -1877,6 +1877,11 @@ async function convertProject(files, options) {
       typeDB: TDB,
       project: project.order,
     };
+    if (project.page && files[project.page]) {
+      analyzeOpts.htmlSchemaSources = [files[project.page]];
+    } else if (htmlPaths.length > 0) {
+      analyzeOpts.htmlSchemaSources = htmlPaths.map(hp => files[hp]);
+    }
     if (options.accept !== undefined) analyzeOpts.accept = options.accept;
     if (options.smtTimeoutMs !== undefined) analyzeOpts.smtTimeoutMs = options.smtTimeoutMs;
     if (options.z3 !== undefined) analyzeOpts.z3 = options.z3;

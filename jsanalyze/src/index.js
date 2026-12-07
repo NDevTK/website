@@ -191,6 +191,44 @@ async function analyze(input, options) {
   const extracted = Object.create(null);
   const inlineOrigin = Object.create(null);
   const htmlScriptGroups = Object.create(null);
+  const htmlDomIndex = {
+    byId: new Map(),
+    byClass: new Map(),
+    byName: new Map(),
+  };
+  function recordDomIndexTag(map, key, tag) {
+    if (!key || !tag) return;
+    let set = map.get(key);
+    if (!set) { set = new Set(); map.set(key, set); }
+    set.add(tag);
+  }
+  function indexHtmlDomTokens(toks) {
+    for (let ti = 0; ti < toks.length; ti++) {
+      const tok = toks[ti];
+      if ((tok.type !== 'start' && tok.type !== 'self') || !tok.tagName || !tok.attrs || tok.attrs.length === 0) continue;
+      const tagLower = tok.tagName.toLowerCase();
+      for (const attr of tok.attrs) {
+        if (!attr || !attr.name || !attr.value) continue;
+        const an = attr.name.toLowerCase();
+        if (an === 'id') {
+          recordDomIndexTag(htmlDomIndex.byId, attr.value.trim(), tagLower);
+        } else if (an === 'name') {
+          recordDomIndexTag(htmlDomIndex.byName, attr.value.trim(), tagLower);
+        } else if (an === 'class') {
+          for (const cls of attr.value.trim().split(/\s+/)) {
+            if (cls) recordDomIndexTag(htmlDomIndex.byClass, cls, tagLower);
+          }
+        }
+      }
+    }
+  }
+  if (Array.isArray(options.htmlSchemaSources)) {
+    for (const hs of options.htmlSchemaSources) {
+      if (typeof hs === 'string' && hs.length > 0) {
+        indexHtmlDomTokens(HTML.tokenize(hs));
+      }
+    }
+  }
   const JS_URL_ATTRS = new Set(['href', 'action', 'formaction', 'src', 'data', 'xlink:href']);
   const NON_JS_ASSET_RE = /\.(css|scss|less|sass|svg|json|txt|md|xml|map|wasm|png|jpe?g|gif|webp|ico|woff2?|ttf|otf|eot)$/i;
   for (const filename of Object.keys(files)) {
@@ -201,6 +239,7 @@ async function analyze(input, options) {
     }
     const htmlSource = files[filename];
     const toks = HTML.tokenize(htmlSource);
+    indexHtmlDomTokens(toks);
     let idx = 0;
     let hIdx = 0;
     const base = filename.replace(/\.html?$/i, '');
@@ -208,7 +247,7 @@ async function analyze(input, options) {
     const handlerSynths = [];
     for (let i = 0; i < toks.length; i++) {
       const t = toks[i];
-      if (t.type !== 'start') continue;
+      if (t.type !== 'start' && t.type !== 'self') continue;
       if (t.tagName === 'script') {
         const srcAttr = t.attrs && t.attrs.find(a => a.name === 'src');
         if (srcAttr) {
@@ -220,7 +259,7 @@ async function analyze(input, options) {
           }
           continue;
         }
-        if (!isExecutableScriptAttrs(t.attrs)) continue;
+        if (t.type !== 'start' || !isExecutableScriptAttrs(t.attrs)) continue;
         // Scan for the matching </script> and collect inner TEXT.
         let body = '';
         let bodyStart = -1;
@@ -560,6 +599,7 @@ async function analyze(input, options) {
       smtTimeoutMs,
       solverCheckPathSat,
       accept,
+      htmlDomIndex,
     };
 
     const initialState = D.createState();

@@ -728,6 +728,13 @@ const DEFAULT_TYPE_DB = {
         styleSheets:   { readType: 'StyleSheetList' },
         adoptedStyleSheets: { readType: 'StyleSheetList' },
         implementation: { readType: 'DOMImplementation' },
+        forms:         { readType: 'HTMLCollection', innerType: 'HTMLFormElement' },
+        links:         { readType: 'HTMLCollection', innerType: 'HTMLAnchorElement' },
+        anchors:       { readType: 'HTMLCollection', innerType: 'HTMLAnchorElement' },
+        scripts:       { readType: 'HTMLCollection', innerType: 'HTMLScriptElement' },
+        images:        { readType: 'HTMLCollection', innerType: 'HTMLImageElement' },
+        embeds:        { readType: 'HTMLCollection', innerType: 'HTMLEmbedElement' },
+        plugins:       { readType: 'HTMLCollection', innerType: 'HTMLEmbedElement' },
       },
       methods: {
         createElement: {
@@ -743,6 +750,7 @@ const DEFAULT_TYPE_DB = {
         getElementsByTagName: { returnType: 'HTMLCollection' },
         getElementsByTagNameNS: { returnType: 'HTMLCollection' },
         getElementsByClassName: { returnType: 'HTMLCollection' },
+        getElementsByName: { returnType: 'NodeList' },
         querySelector:     { returnType: 'HTMLElement', domIdentity: 'arg:0' },
         querySelectorAll:  { returnType: 'NodeList' },
         parseHTMLUnsafe:   { args: [{ sink: 'html', exploit: 'html-innerHTML' }], returnType: 'Document' },
@@ -7032,6 +7040,44 @@ async function analyze(input, options) {
   const extracted = Object.create(null);
   const inlineOrigin = Object.create(null);
   const htmlScriptGroups = Object.create(null);
+  const htmlDomIndex = {
+    byId: new Map(),
+    byClass: new Map(),
+    byName: new Map(),
+  };
+  function recordDomIndexTag(map, key, tag) {
+    if (!key || !tag) return;
+    let set = map.get(key);
+    if (!set) { set = new Set(); map.set(key, set); }
+    set.add(tag);
+  }
+  function indexHtmlDomTokens(toks) {
+    for (let ti = 0; ti < toks.length; ti++) {
+      const tok = toks[ti];
+      if ((tok.type !== 'start' && tok.type !== 'self') || !tok.tagName || !tok.attrs || tok.attrs.length === 0) continue;
+      const tagLower = tok.tagName.toLowerCase();
+      for (const attr of tok.attrs) {
+        if (!attr || !attr.name || !attr.value) continue;
+        const an = attr.name.toLowerCase();
+        if (an === 'id') {
+          recordDomIndexTag(htmlDomIndex.byId, attr.value.trim(), tagLower);
+        } else if (an === 'name') {
+          recordDomIndexTag(htmlDomIndex.byName, attr.value.trim(), tagLower);
+        } else if (an === 'class') {
+          for (const cls of attr.value.trim().split(/\s+/)) {
+            if (cls) recordDomIndexTag(htmlDomIndex.byClass, cls, tagLower);
+          }
+        }
+      }
+    }
+  }
+  if (Array.isArray(options.htmlSchemaSources)) {
+    for (const hs of options.htmlSchemaSources) {
+      if (typeof hs === 'string' && hs.length > 0) {
+        indexHtmlDomTokens(HTML.tokenize(hs));
+      }
+    }
+  }
   const JS_URL_ATTRS = new Set(['href', 'action', 'formaction', 'src', 'data', 'xlink:href']);
   const NON_JS_ASSET_RE = /\.(css|scss|less|sass|svg|json|txt|md|xml|map|wasm|png|jpe?g|gif|webp|ico|woff2?|ttf|otf|eot)$/i;
   for (const filename of Object.keys(files)) {
@@ -7042,6 +7088,7 @@ async function analyze(input, options) {
     }
     const htmlSource = files[filename];
     const toks = HTML.tokenize(htmlSource);
+    indexHtmlDomTokens(toks);
     let idx = 0;
     let hIdx = 0;
     const base = filename.replace(/\.html?$/i, '');
@@ -7049,7 +7096,7 @@ async function analyze(input, options) {
     const handlerSynths = [];
     for (let i = 0; i < toks.length; i++) {
       const t = toks[i];
-      if (t.type !== 'start') continue;
+      if (t.type !== 'start' && t.type !== 'self') continue;
       if (t.tagName === 'script') {
         const srcAttr = t.attrs && t.attrs.find(a => a.name === 'src');
         if (srcAttr) {
@@ -7061,7 +7108,7 @@ async function analyze(input, options) {
           }
           continue;
         }
-        if (!isExecutableScriptAttrs(t.attrs)) continue;
+        if (t.type !== 'start' || !isExecutableScriptAttrs(t.attrs)) continue;
         // Scan for the matching </script> and collect inner TEXT.
         let body = '';
         let bodyStart = -1;
@@ -7401,6 +7448,7 @@ async function analyze(input, options) {
       smtTimeoutMs,
       solverCheckPathSat,
       accept,
+      htmlDomIndex,
     };
 
     const initialState = D.createState();
@@ -20905,6 +20953,9 @@ function propLookupForVariant(ctx, state, obj, instr, loc) {
           }
         }
         let v = D.opaque(chainIds, resultType, loc, resultLabels);
+        if (desc.innerType) {
+          v = Object.freeze(Object.assign({}, v, { innerType: desc.innerType }));
+        }
         if (!desc.source && obj.sanitizedFor && v.labels && v.labels.size > 0) {
           v = D.withSanitizedFor(v, obj.sanitizedFor);
         }
@@ -26278,12 +26329,43 @@ function rightmostCompoundSelector(branch) {
 }
 
 // Resolve a static CSS selector string to the TypeDB element type
+function resolveDomIndexTagSet(db, tagSet) {
+  if (!db || !db.tagMap || !tagSet || tagSet.size === 0) return [];
+  const types = [];
+  const seen = new Set();
+  for (const tag of tagSet) {
+    const mapped = db.tagMap[tag];
+    const t = (mapped && dbType(db, mapped)) ? mapped : 'HTMLElement';
+    if (!seen.has(t)) {
+      seen.add(t);
+      types.push(t);
+    }
+  }
+  return types;
+}
+
+function intersectTagSets(sets) {
+  if (!sets || sets.length === 0) return null;
+  let cur = new Set(sets[0]);
+  for (let i = 1; i < sets.length; i++) {
+    const next = new Set();
+    for (const t of cur) {
+      if (sets[i].has(t)) next.add(t);
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+// Resolve a CSS selector to the concrete DOM element TypeDB type
 // names it can match (e.g. "a.btn" -> ["HTMLAnchorElement"],
 // "#main > iframe.embed" -> ["HTMLIFrameElement"],
 // "a, iframe" -> ["HTMLAnchorElement", "HTMLIFrameElement"]).
-// Returns an empty array when the selector gives no narrower type
-// than generic HTMLElement.
-function resolveSelectorElementTypes(db, selector) {
+// When no explicit tag is written in a compound selector (e.g.
+// "#preview", ".sandbox", "[name='login']"), consults the project's
+// `htmlDomIndex` extracted from `.html` files. Returns an empty array
+// when the selector gives no narrower type than generic HTMLElement.
+function resolveSelectorElementTypes(db, selector, htmlDomIndex) {
   if (!db || !db.tagMap || typeof selector !== 'string') return [];
   const queue = splitTopLevelSelectorList(selector);
   const visited = new Set();
@@ -26315,6 +26397,45 @@ function resolveSelectorElementTypes(db, selector) {
           specific.push(mapped);
         }
         continue;
+      }
+    }
+    // Cross-file HTML DOM schema resolution for tagless selectors
+    // (`#id`, `.class`, `[name="..."]`).
+    if (htmlDomIndex) {
+      const candidateSets = [];
+      const idMatches = compound.match(/#([a-zA-Z0-9_-]+)/g);
+      if (idMatches) {
+        for (const tok of idMatches) {
+          const ts = htmlDomIndex.byId && htmlDomIndex.byId.get(tok.slice(1));
+          if (ts && ts.size > 0) candidateSets.push(ts);
+        }
+      }
+      const clsMatches = compound.match(/\.([a-zA-Z0-9_-]+)/g);
+      if (clsMatches) {
+        for (const tok of clsMatches) {
+          const ts = htmlDomIndex.byClass && htmlDomIndex.byClass.get(tok.slice(1));
+          if (ts && ts.size > 0) candidateSets.push(ts);
+        }
+      }
+      const nameAttr = /\[\s*name\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s\]]+))\s*\]/i.exec(compound);
+      if (nameAttr) {
+        const nv = nameAttr[1] || nameAttr[2] || nameAttr[3];
+        const ts = nv && htmlDomIndex.byName && htmlDomIndex.byName.get(nv);
+        if (ts && ts.size > 0) candidateSets.push(ts);
+      }
+      if (candidateSets.length > 0) {
+        const intersected = intersectTagSets(candidateSets);
+        const resolved = resolveDomIndexTagSet(db, intersected);
+        const hasConcrete = resolved.some(t => t !== 'HTMLElement');
+        if (hasConcrete) {
+          for (const t of resolved) {
+            if (!seenTypes.has(t)) {
+              seenTypes.add(t);
+              specific.push(t);
+            }
+          }
+          continue;
+        }
       }
     }
     hasGeneric = true;
@@ -26351,25 +26472,50 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
   });
   let returnType = TDB.resolveReturnType(desc, argStrings);
 
-  // Selector & tag-name narrowing for DOM queries:
-  //   - `querySelector("a")` / `el.closest("form")` -> `HTMLAnchorElement` / `HTMLFormElement`
-  //   - `querySelectorAll("iframe")` -> `NodeList` with `innerType: 'HTMLIFrameElement'`
+  // Selector, HTML-schema, & tag-name narrowing for DOM queries:
+  //   - `querySelector("a")` / `querySelector("#preview")` / `el.closest("form")`
+  //   - `getElementById("preview")` / `getElementById("avatar")` via project HTML index
+  //   - `querySelectorAll("iframe")` / `getElementsByClassName("nav")` / `getElementsByName("login")`
   //   - `getElementsByTagName("script")` -> `HTMLCollection` with `innerType: 'HTMLScriptElement'`
   //   - `nodeList.item(0)` -> receiver's `innerType`
   const callName = resolved.prop || instr.methodName || instr.calleeName || '';
+  const domIdx = ctx.htmlDomIndex || null;
   let multiReturnTypes = null;
   let inferredInnerTypes = null;
   if ((callName === 'querySelector' || callName === 'closest') &&
       returnType === 'HTMLElement' && argStrings[0]) {
-    const selTypes = resolveSelectorElementTypes(db, argStrings[0]);
+    const selTypes = resolveSelectorElementTypes(db, argStrings[0], domIdx);
     if (selTypes.length === 1) {
       returnType = selTypes[0];
     } else if (selTypes.length > 1) {
       multiReturnTypes = selTypes;
     }
+  } else if (callName === 'getElementById' && returnType === 'HTMLElement' &&
+      argStrings[0] && domIdx && domIdx.byId) {
+    const tagSet = domIdx.byId.get(argStrings[0]);
+    const idTypes = resolveDomIndexTagSet(db, tagSet);
+    if (idTypes.length === 1) returnType = idTypes[0];
+    else if (idTypes.length > 1) multiReturnTypes = idTypes;
   } else if (callName === 'querySelectorAll' && returnType === 'NodeList' && argStrings[0]) {
-    const selTypes = resolveSelectorElementTypes(db, argStrings[0]);
+    const selTypes = resolveSelectorElementTypes(db, argStrings[0], domIdx);
     if (selTypes.length > 0) inferredInnerTypes = selTypes;
+  } else if (callName === 'getElementsByClassName' && returnType === 'HTMLCollection' &&
+      argStrings[0] && domIdx && domIdx.byClass) {
+    const classes = argStrings[0].trim().split(/\s+/).filter(Boolean);
+    const sets = [];
+    for (const cls of classes) {
+      const ts = domIdx.byClass.get(cls);
+      if (ts && ts.size > 0) sets.push(ts);
+    }
+    if (sets.length > 0) {
+      const clsTypes = resolveDomIndexTagSet(db, intersectTagSets(sets));
+      if (clsTypes.some(t => t !== 'HTMLElement')) inferredInnerTypes = clsTypes;
+    }
+  } else if (callName === 'getElementsByName' && returnType === 'NodeList' &&
+      argStrings[0] && domIdx && domIdx.byName) {
+    const tagSet = domIdx.byName.get(argStrings[0]);
+    const nameTypes = resolveDomIndexTagSet(db, tagSet);
+    if (nameTypes.some(t => t !== 'HTMLElement')) inferredInnerTypes = nameTypes;
   } else if ((callName === 'getElementsByTagName' || callName === 'getElementsByTagNameNS') &&
       returnType === 'HTMLCollection') {
     const tagArg = callName === 'getElementsByTagNameNS' ? argStrings[1] : argStrings[0];
@@ -32815,12 +32961,12 @@ async function convertProject(files, options) {
       }
     }
     if (projOrder.length > 0) {
-      projects.push({ order: projOrder, files: projFiles });
+      projects.push({ page, order: projOrder, files: projFiles });
     }
   }
   for (const p of Object.keys(pendingJs)) {
     if (seenInProject.has(p)) continue;
-    projects.push({ order: [p], files: { [p]: pendingJs[p] } });
+    projects.push({ page: null, order: [p], files: { [p]: pendingJs[p] } });
   }
 
   // Track latest rewritten content per JS path so a shared script loaded by
@@ -32842,6 +32988,11 @@ async function convertProject(files, options) {
       typeDB: TDB,
       project: project.order,
     };
+    if (project.page && files[project.page]) {
+      analyzeOpts.htmlSchemaSources = [files[project.page]];
+    } else if (htmlPaths.length > 0) {
+      analyzeOpts.htmlSchemaSources = htmlPaths.map(hp => files[hp]);
+    }
     if (options.accept !== undefined) analyzeOpts.accept = options.accept;
     if (options.smtTimeoutMs !== undefined) analyzeOpts.smtTimeoutMs = options.smtTimeoutMs;
     if (options.z3 !== undefined) analyzeOpts.z3 = options.z3;

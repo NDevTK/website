@@ -256,6 +256,13 @@ const DEFAULT_TYPE_DB = {
         styleSheets:   { readType: 'StyleSheetList' },
         adoptedStyleSheets: { readType: 'StyleSheetList' },
         implementation: { readType: 'DOMImplementation' },
+        forms:         { readType: 'HTMLCollection', innerType: 'HTMLFormElement' },
+        links:         { readType: 'HTMLCollection', innerType: 'HTMLAnchorElement' },
+        anchors:       { readType: 'HTMLCollection', innerType: 'HTMLAnchorElement' },
+        scripts:       { readType: 'HTMLCollection', innerType: 'HTMLScriptElement' },
+        images:        { readType: 'HTMLCollection', innerType: 'HTMLImageElement' },
+        embeds:        { readType: 'HTMLCollection', innerType: 'HTMLEmbedElement' },
+        plugins:       { readType: 'HTMLCollection', innerType: 'HTMLEmbedElement' },
       },
       methods: {
         createElement: {
@@ -271,6 +278,7 @@ const DEFAULT_TYPE_DB = {
         getElementsByTagName: { returnType: 'HTMLCollection' },
         getElementsByTagNameNS: { returnType: 'HTMLCollection' },
         getElementsByClassName: { returnType: 'HTMLCollection' },
+        getElementsByName: { returnType: 'NodeList' },
         querySelector:     { returnType: 'HTMLElement', domIdentity: 'arg:0' },
         querySelectorAll:  { returnType: 'NodeList' },
         parseHTMLUnsafe:   { args: [{ sink: 'html', exploit: 'html-innerHTML' }], returnType: 'Document' },

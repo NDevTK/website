@@ -234,8 +234,8 @@
             '  document.getElementById("themeBox").innerHTML = m[1];',
             '}',
             '',
-            '// Safe: <img src> is not an XSS sink even via setAttribute',
-            'document.querySelector("img#avatar").setAttribute("src", location.hash.slice(1));',
+            '// Safe: <img id="avatar"> resolved via index.html schema (not an XSS sink)',
+            'document.getElementById("avatar").setAttribute("src", location.hash.slice(1));',
             '',
             '// Live Headers + fetch endpoint discovery (with Copy cURL)',
             'const headers = new Headers({ "Accept": "application/json" });',
@@ -573,6 +573,23 @@
       diffEditor.setModel(diffModels);
     }
 
+    function diffButtonLabel() {
+      if (!canDiffActive()) return 'Diff';
+      var origLines = String(folderFiles[activeFile.path] || '').split('\n');
+      var modLines = String(outputFiles[activeFile.path] || '').split('\n');
+      var origSet = Object.create(null);
+      for (var i = 0; i < origLines.length; i++) {
+        origSet[origLines[i]] = (origSet[origLines[i]] || 0) + 1;
+      }
+      var changed = 0;
+      for (var j = 0; j < modLines.length; j++) {
+        var ln = modLines[j];
+        if (origSet[ln] > 0) origSet[ln]--;
+        else changed++;
+      }
+      return changed > 0 ? ('Diff (+' + changed + ')') : 'Diff';
+    }
+
     function setDiffMode(on) {
       var want = !!on && canDiffActive();
       diffMode = want;
@@ -583,7 +600,7 @@
       if (diffEl) diffEl.style.display = diffMode ? '' : 'none';
       if (diffBtn) {
         diffBtn.classList.toggle('active', diffMode);
-        diffBtn.textContent = diffMode ? 'Exit Diff' : 'Diff';
+        diffBtn.textContent = diffMode ? 'Exit Diff' : diffButtonLabel();
       }
       if (diffMode) {
         renderDiffEditor();
@@ -606,7 +623,7 @@
       if (diffBtn) {
         diffBtn.style.display = hasDiff ? '' : 'none';
         diffBtn.classList.toggle('active', diffMode && hasDiff);
-        diffBtn.textContent = (diffMode && hasDiff) ? 'Exit Diff' : 'Diff';
+        diffBtn.textContent = (diffMode && hasDiff) ? 'Exit Diff' : diffButtonLabel();
       }
       if (diffMode) {
         if (hasDiff) renderDiffEditor();
