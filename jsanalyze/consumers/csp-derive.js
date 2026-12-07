@@ -256,7 +256,22 @@ async function derive(input, options) {
 
     const connectIdx = matchConnectUrlArgIdx(callee);
     if (connectIdx >= 0) {
-      addOrigins(c.args[connectIdx], connectSrc, sources['connect-src'], c.site);
+      const arg = c.args[connectIdx];
+      if (arg && arg.kind === 'object' && arg.typeName === 'Request') {
+        const props = arg.props || arg.fields || null;
+        addOrigins(props && props.url ? props.url : arg, connectSrc, sources['connect-src'], c.site);
+      } else if (arg && arg.kind === 'disjunct' && Array.isArray(arg.variants)) {
+        for (const v of arg.variants) {
+          if (v && v.kind === 'object' && v.typeName === 'Request') {
+            const props = v.props || v.fields || null;
+            addOrigins(props && props.url ? props.url : v, connectSrc, sources['connect-src'], c.site);
+          } else {
+            addOrigins(v, connectSrc, sources['connect-src'], c.site);
+          }
+        }
+      } else {
+        addOrigins(arg, connectSrc, sources['connect-src'], c.site);
+      }
       continue;
     }
 

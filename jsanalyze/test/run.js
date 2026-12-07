@@ -60,6 +60,7 @@ const testFiles = [
   'browser-bridge-e2e.test.js',
   'modern-web-collections.test.js',
   'poc-convert-upgrades.test.js',
+  'async-gen-url-request.test.js',
 ];
 
 async function main() {

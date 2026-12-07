@@ -36,6 +36,7 @@ const OP = Object.freeze({
   CALL:         'Call',
   NEW:          'New',
   CAST:         'Cast',
+  YIELD:        'Yield',
   OPAQUE:       'Opaque',
 
   // Side-effecting (no dest)
@@ -4711,14 +4712,10 @@ function lowerExpressionIter(ctx, root) {
         break;
       }
       case 'emit_yield': {
-        results.pop();
+        const valReg = results.pop();
         const dest = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
-          op: OP.OPAQUE, dest,
-          reason: REASONS.UNIMPLEMENTED,
-          details: 'value of a `yield` expression is supplied by the ' +
-            'generator\'s consumer via next(), which is not modelled',
-          affects: null,
+          op: OP.YIELD, dest, value: valReg, delegate: !!task.delegate,
         }, task.loc);
         results.push(dest);
         break;
@@ -5041,12 +5038,11 @@ function visitNode(ctx, node, tasks, results) {
     }
     case 'YieldExpression': {
       if (node.argument) {
-        tasks.push({ kind: 'emit_yield', loc });
+        tasks.push({ kind: 'emit_yield', delegate: !!node.delegate, loc });
         tasks.push({ kind: 'visit', node: node.argument });
       } else {
-        tasks.push({ kind: 'emit_unimplemented_expr',
-          details: 'yield with no operand: resumption value is supplied by the generator\'s consumer',
-          loc });
+        tasks.push({ kind: 'emit_yield', delegate: false, loc });
+        tasks.push({ kind: 'emit_const', value: undefined, loc });
       }
       return;
     }

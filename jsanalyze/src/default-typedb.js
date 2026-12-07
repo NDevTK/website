@@ -339,8 +339,8 @@ const DEFAULT_TYPE_DB = {
         // (code sink — unsafe-eval path) OR a callback
         // function. The callback variant needs interprocedural
         // walking so any sink inside the timer body shows up.
-        setTimeout:  { args: [{ sink: 'code', exploit: 'js-expression' }], callbackArgs: [0] },
-        setInterval: { args: [{ sink: 'code', exploit: 'js-expression' }], callbackArgs: [0] },
+        setTimeout:  { args: [{ sink: 'code', exploit: 'js-expression' }], callbackArgs: [0], callbackExtraArgsFrom: 2 },
+        setInterval: { args: [{ sink: 'code', exploit: 'js-expression' }], callbackArgs: [0], callbackExtraArgsFrom: 2 },
         clearTimeout:  {},
         clearInterval: {},
         queueMicrotask: { args: [{}], callbackArgs: [0] },
@@ -589,8 +589,9 @@ const DEFAULT_TYPE_DB = {
           args: [{ usesReceiverInnerType: true }, {}],
           callbackArgs: [0, 1],
           callbackResolvesReceiver: true,
+          callbackRejectArg: 1,
         },
-        catch:   { returnType: 'Promise', args: [{}], callbackArgs: [0] },
+        catch:   { returnType: 'Promise', args: [{}], callbackArgs: [0], callbackRejectArg: 0 },
         finally: { returnType: 'Promise', args: [{}], callbackArgs: [0] },
       },
     },
@@ -693,10 +694,10 @@ const DEFAULT_TYPE_DB = {
       // Arg 0 is either a code-string (sink: 'code') or a
       // callback function. callbackArgs: [0] tells the engine
       // to walk the callback when it's a function value.
-      call: { args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }, {}], callbackArgs: [0] },
+      call: { args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }, {}], callbackArgs: [0], callbackExtraArgsFrom: 2 },
     },
     GlobalSetInterval: {
-      call: { args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }, {}], callbackArgs: [0] },
+      call: { args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }, {}], callbackArgs: [0], callbackExtraArgsFrom: 2 },
     },
     GlobalFetch: {
       // `fetch(...)` returns Promise<Response>. The walker
@@ -763,6 +764,10 @@ const DEFAULT_TYPE_DB = {
         protocol: { source: 'url', readType: 'String' },
         searchParams: { readType: 'URLSearchParams', delivery: 'location-search' },
       },
+      methods: {
+        toString: { returnType: 'String', preservesLabelsFromReceiver: true },
+        toJSON:   { returnType: 'String', preservesLabelsFromReceiver: true },
+      },
     },
     // URLSearchParams: iterating / reading query-string
     // values produces url-labelled strings.
@@ -774,6 +779,9 @@ const DEFAULT_TYPE_DB = {
         values:   { source: 'url', delivery: 'location-search' },
         entries:  { source: 'url', delivery: 'location-search' },
         has:      {},
+        set:      {},
+        append:   {},
+        delete:   {},
         toString: { source: 'url', returnType: 'String', delivery: 'location-search' },
       },
     },

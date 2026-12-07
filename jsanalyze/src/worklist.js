@@ -681,6 +681,24 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   }
   if (!exitState) exitState = initialState;
 
+  // Uncaught throws leaving the function (used by async functions
+  // to populate the returned Promise's `rejectionValue`).
+  let thrownValue = null;
+  for (const [blockId, block] of cfg.blocks) {
+    const t = block.terminator;
+    if (t && t.op === OP.THROW && t.value != null) {
+      const list = variantOutStates.get(blockId);
+      if (!list) continue;
+      for (const s of list) {
+        if (!s) continue;
+        const tv = D.getReg(s, t.value);
+        if (tv && tv.kind !== D.V.BOTTOM) {
+          thrownValue = thrownValue ? D.join(thrownValue, tv) : tv;
+        }
+      }
+    }
+  }
+
   // Record named variable value sets for `trace.mayBe` / `query.valueSetOf`.
   if (fn._finalScope && exitState && exitState.regs) {
     if (!ctx._fnMayBe) ctx._fnMayBe = Object.create(null);
@@ -703,6 +721,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     exitVariants,
     blockVariants,
     pathConds,
+    thrownValue,
   };
 }
 

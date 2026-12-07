@@ -119,12 +119,20 @@ async function trace(input, options) {
     const desc = matchFetchApi(c.callee);
     if (!desc) continue;
 
-    const urlValue = c.args[desc.urlArgIdx] || null;
+    const rawUrlArg = c.args[desc.urlArgIdx] || null;
+    const isReqObj = !!(rawUrlArg && rawUrlArg.kind === 'object' && rawUrlArg.typeName === 'Request');
+    const urlValue = isReqObj
+      ? (readInitFieldRaw(rawUrlArg, 'url') || rawUrlArg)
+      : rawUrlArg;
     const url = concreteString(urlValue);
     const queryKeys = extractQueryKeys(url);
     const urlLabels = valueLabels(urlValue);
 
     let method = 'GET';
+    if (isReqObj) {
+      const rm = readInitField(rawUrlArg, 'method');
+      if (rm && typeof rm === 'string') method = rm.toUpperCase();
+    }
     if (desc.methodArgIdx != null) {
       const m = concreteString(c.args[desc.methodArgIdx]);
       if (m) method = m.toUpperCase();
@@ -135,17 +143,19 @@ async function trace(input, options) {
     }
     if (desc.api === 'Beacon') method = 'POST';
 
-    let headers = null;
+    let headers = isReqObj ? canonicalizeHeaders(readInitFieldRaw(rawUrlArg, 'headers')) : null;
     if (desc.initArgIdx != null) {
       const init = c.args[desc.initArgIdx];
       const h = readInitFieldRaw(init, 'headers');
-      headers = canonicalizeHeaders(h);
+      const parsed = canonicalizeHeaders(h);
+      if (parsed) headers = parsed;
     }
 
-    let bodyValue = null;
+    let bodyValue = isReqObj ? readInitFieldRaw(rawUrlArg, 'body') : null;
     if (desc.initArgIdx != null) {
       const init = c.args[desc.initArgIdx];
-      bodyValue = readInitFieldRaw(init, 'body');
+      const initBody = readInitFieldRaw(init, 'body');
+      if (initBody != null) bodyValue = initBody;
     } else if (desc.bodyArgIdx != null) {
       bodyValue = c.args[desc.bodyArgIdx] || null;
     }

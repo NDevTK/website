@@ -1262,7 +1262,9 @@ function valueFingerprint(v) {
       const idsPart = (v.assumptionIds && v.assumptionIds.length > 0)
         ? ':A[' + v.assumptionIds.join(',') + ']'
         : '';
-      return 'O:' + (v.typeName || '?') + cellPart + idsPart + metaPart + formPart;
+      const resPart = v.resolutionValue ? ':PR[' + valueFingerprint(v.resolutionValue) + ']' : '';
+      const rejPart = v.rejectionValue ? ':PJ[' + valueFingerprint(v.rejectionValue) + ']' : '';
+      return 'O:' + (v.typeName || '?') + cellPart + idsPart + resPart + rejPart + metaPart + formPart;
     }
     case V.OBJECT:   return 'R:' + v.objId + ':' + (v.typeName || '?') + metaPart;
     case V.CLOSURE: {
@@ -1425,6 +1427,24 @@ function widen(a, b) {
     return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan);
   }
 
+  if (a.kind === V.OPAQUE && b.kind === V.OPAQUE &&
+      (!a.typeName || !b.typeName || a.typeName === b.typeName) &&
+      (a.resolutionValue || b.resolutionValue || a.rejectionValue || b.rejectionValue)) {
+    const base = join(a, b);
+    const extra = {};
+    if (a.resolutionValue && b.resolutionValue) {
+      extra.resolutionValue = widen(a.resolutionValue, b.resolutionValue);
+    } else if (a.resolutionValue || b.resolutionValue) {
+      extra.resolutionValue = a.resolutionValue || b.resolutionValue;
+    }
+    if (a.rejectionValue && b.rejectionValue) {
+      extra.rejectionValue = widen(a.rejectionValue, b.rejectionValue);
+    } else if (a.rejectionValue || b.rejectionValue) {
+      extra.rejectionValue = a.rejectionValue || b.rejectionValue;
+    }
+    return Object.freeze(Object.assign({}, base, extra));
+  }
+
   return join(a, b);
 }
 
@@ -1494,7 +1514,22 @@ function join(a, b) {
     if (a.domCell && a.domCell === b.domCell) {
       merged = withDomCell(merged, a.domCell);
     }
-    return attachMeta(merged, null, mergedSan);
+    merged = attachMeta(merged, null, mergedSan);
+    if (a.resolutionValue || b.resolutionValue || a.rejectionValue || b.rejectionValue) {
+      const extra = {};
+      if (a.resolutionValue || b.resolutionValue) {
+        extra.resolutionValue = (a.resolutionValue && b.resolutionValue)
+          ? join(a.resolutionValue, b.resolutionValue)
+          : (a.resolutionValue || b.resolutionValue);
+      }
+      if (a.rejectionValue || b.rejectionValue) {
+        extra.rejectionValue = (a.rejectionValue && b.rejectionValue)
+          ? join(a.rejectionValue, b.rejectionValue)
+          : (a.rejectionValue || b.rejectionValue);
+      }
+      merged = Object.freeze(Object.assign({}, merged, extra));
+    }
+    return merged;
   }
   if (a.kind === V.OPAQUE || b.kind === V.OPAQUE) {
     return disjunct([a, b], mergeProvenance(a, b));
@@ -1668,6 +1703,8 @@ function leq(a, b) {
     if (!a.assumptionIds.every(i => bids.has(i))) return false;
     if (b.typeName && a.typeName !== b.typeName) return false;
     if (b.domCell && a.domCell !== b.domCell) return false;
+    if (a.resolutionValue && (!b.resolutionValue || !leq(a.resolutionValue, b.resolutionValue))) return false;
+    if (a.rejectionValue && (!b.rejectionValue || !leq(a.rejectionValue, b.rejectionValue))) return false;
     return true;
   }
   return false;

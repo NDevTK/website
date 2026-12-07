@@ -1330,6 +1330,15 @@ function convertJsFile(jsSource, trace, filename) {
       text === 'Window.Function' ||
       (c.callee.methodName === 'Function' && c.callee.typeName === 'Window') ||
       (c.callee.calleeName === 'Function' && (!c.callee.typeName || c.callee.typeName === 'GlobalFunctionCtor'));
+    const timerName = (text === 'setTimeout' || text === 'Window.setTimeout' ||
+      ((c.callee.calleeName === 'setTimeout' || c.callee.methodName === 'setTimeout') &&
+       (!c.callee.typeName || c.callee.typeName === 'Window' || c.callee.typeName === 'GlobalSetTimeout')))
+      ? 'setTimeout'
+      : ((text === 'setInterval' || text === 'Window.setInterval' ||
+          ((c.callee.calleeName === 'setInterval' || c.callee.methodName === 'setInterval') &&
+           (!c.callee.typeName || c.callee.typeName === 'Window' || c.callee.typeName === 'GlobalSetInterval')))
+        ? 'setInterval'
+        : null);
     const isDocWrite =
       text === 'Document.write' || text === 'document.write' ||
       text === 'Document.writeln' || text === 'document.writeln';
@@ -1353,6 +1362,29 @@ function convertJsFile(jsSource, trace, filename) {
         end: c.site.endPos,
         replacement: '/* [blocked: Function constructor with dynamic argument] */ (function(){})',
       });
+      continue;
+    }
+    if (timerName) {
+      const arg0 = c.args[0];
+      const isCallable = !!(arg0 && (
+        arg0.kind === 'closure' ||
+        arg0.boundCall ||
+        arg0.boundMethod ||
+        arg0.typeName === 'Function'
+      ));
+      const isStringOrTaintedCode = !!(arg0 && !isCallable && (
+        (arg0.kind === 'concrete' && typeof arg0.value === 'string') ||
+        arg0.kind === 'strPattern' ||
+        (arg0.kind === 'oneOf' && Array.isArray(arg0.values) && arg0.values.some(v => typeof v === 'string')) ||
+        (arg0.labels && (arg0.labels.size > 0 || (Array.isArray(arg0.labels) && arg0.labels.length > 0)))
+      ));
+      if (isStringOrTaintedCode) {
+        replacements.push({
+          start: c.site.pos,
+          end: c.site.endPos,
+          replacement: '/* [blocked: ' + timerName + ' with string/tainted code argument] */ 0',
+        });
+      }
       continue;
     }
     if (isDocWrite) {
