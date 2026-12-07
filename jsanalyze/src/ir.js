@@ -2960,6 +2960,15 @@ function beginTry(ctx, node, loc) {
   }
 
   ctx.currentBlock = tryBlock;
+  if (catchBlock && isLiveOpenBlock(tryBlock)) {
+    emit(ctx.module, tryBlock, {
+      op: OP.OPAQUE,
+      dest: newRegister(ctx.module),
+      isCatchParam: true,
+      catchClearOnly: true,
+      affects: null,
+    }, loc);
+  }
   ctx._work.push({
     kind: 'finish_try_body',
     loc,
@@ -2994,8 +3003,11 @@ function finishTryBodyStep(ctx, task) {
 
   const normalTarget = task.finallyBlock || task.mergeBlock;
   let tryExitBranchedToCatch = false;
+  let tryNormalPred = tryExitBlock;
   if (tryFellThrough) {
     if (task.catchBlock) {
+      const tryNormalBlock = createBlock(ctx.module);
+      ctx.blocks.set(tryNormalBlock.id, tryNormalBlock);
       const condReg = newRegister(ctx.module);
       emit(ctx.module, tryExitBlock, {
         op: OP.OPAQUE,
@@ -3008,10 +3020,24 @@ function finishTryBodyStep(ctx, task) {
         op: OP.BRANCH,
         cond: condReg,
         trueTarget: task.catchBlock.id,
-        falseTarget: normalTarget.id,
+        falseTarget: tryNormalBlock.id,
       }, task.loc);
       addEdge(tryExitBlock, task.catchBlock);
-      addEdge(tryExitBlock, normalTarget);
+      addEdge(tryExitBlock, tryNormalBlock);
+      // On the non-throwing fall-through path, clear `__pendingThrown__` so
+      // an exception that was caught or didn't happen cannot leak past this try/catch.
+      emit(ctx.module, tryNormalBlock, {
+        op: OP.OPAQUE,
+        dest: newRegister(ctx.module),
+        isCatchParam: true,
+        catchClearOnly: true,
+        affects: null,
+      }, task.loc);
+      emit(ctx.module, tryNormalBlock, {
+        op: OP.JUMP, target: normalTarget.id,
+      }, task.loc);
+      addEdge(tryNormalBlock, normalTarget);
+      tryNormalPred = tryNormalBlock;
       tryExitBranchedToCatch = true;
     } else {
       emit(ctx.module, tryExitBlock, {
@@ -3062,17 +3088,14 @@ function finishTryBodyStep(ctx, task) {
     if (task.handler.param) {
       let paramReg;
       if (throwSources.length === 0) {
-        if (task.implicitErrReg != null) {
-          paramReg = task.implicitErrReg;
-        } else {
-          paramReg = newRegister(ctx.module);
-          emit(ctx.module, task.catchBlock, {
-            op: OP.OPAQUE, dest: paramReg,
-            reason: REASONS.ENVIRONMENTAL,
-            details: 'catch parameter binds an implicit runtime error — no explicit throw in try body',
-            affects: null,
-          }, task.loc);
-        }
+        paramReg = newRegister(ctx.module);
+        emit(ctx.module, task.catchBlock, {
+          op: OP.OPAQUE, dest: paramReg,
+          reason: REASONS.ENVIRONMENTAL,
+          isCatchParam: true,
+          details: 'catch parameter binds an implicit runtime or interprocedural error',
+          affects: null,
+        }, task.loc);
       } else if (implicitParamPreds.length === 0 && throwSources.length === 1) {
         paramReg = throwSources[0].reg;
       } else {
@@ -3085,32 +3108,50 @@ function finishTryBodyStep(ctx, task) {
           paramIncoming.push({ pred: ts.block.id, value: ts.reg });
         }
         if (implicitParamPreds.length > 0) {
-          let errReg = task.implicitErrReg;
-          if (errReg == null) {
-            errReg = newRegister(ctx.module);
-            // Emit on predBlock if open? predBlock already terminated;
-            // use a safe fallback register in catchBlock only if no Phi needed.
-          }
-          if (errReg != null) {
-            for (const impBlock of implicitParamPreds) {
-              if (seenParamPreds.has(impBlock.id)) continue;
-              seenParamPreds.add(impBlock.id);
-              paramIncoming.push({ pred: impBlock.id, value: errReg });
-            }
+          const errReg = task.implicitErrReg != null ? task.implicitErrReg : newRegister(ctx.module);
+          for (const impBlock of implicitParamPreds) {
+            if (seenParamPreds.has(impBlock.id)) continue;
+            seenParamPreds.add(impBlock.id);
+            paramIncoming.push({ pred: impBlock.id, value: errReg });
           }
         }
+        let phiReg;
         if (paramIncoming.length === 1) {
-          paramReg = paramIncoming[0].value;
+          phiReg = paramIncoming[0].value;
         } else {
-          paramReg = newRegister(ctx.module);
+          phiReg = newRegister(ctx.module);
           emit(ctx.module, task.catchBlock, {
             op: OP.PHI,
-            dest: paramReg,
+            dest: phiReg,
             incoming: paramIncoming,
           }, task.loc);
         }
+        if (implicitParamPreds.length > 0) {
+          paramReg = newRegister(ctx.module);
+          emit(ctx.module, task.catchBlock, {
+            op: OP.OPAQUE,
+            dest: paramReg,
+            reason: REASONS.ENVIRONMENTAL,
+            isCatchParam: true,
+            catchFallbackReg: phiReg,
+            details: 'catch parameter joins explicit and interprocedural throws',
+            affects: null,
+          }, task.loc);
+        } else {
+          paramReg = phiReg;
+        }
       }
       bindDestructuringTarget(ctx, task.handler.param, paramReg, BIND.LET, task.loc);
+    } else {
+      // Parameterless `catch {}`: clear any pending interprocedural throw so it
+      // does not leak out of the catch block to an enclosing try/catch.
+      emit(ctx.module, task.catchBlock, {
+        op: OP.OPAQUE,
+        dest: newRegister(ctx.module),
+        isCatchParam: true,
+        catchClearOnly: true,
+        affects: null,
+      }, task.loc);
     }
 
     ctx._work.push({
@@ -3120,7 +3161,7 @@ function finishTryBodyStep(ctx, task) {
       finallyBlock: task.finallyBlock,
       mergeBlock: task.mergeBlock,
       tryExitScope,
-      tryExitBlock,
+      tryExitBlock: tryNormalPred,
       tryFellThrough,
       finalizer: task.finalizer,
       entryScope: task.entryScope,

@@ -3030,6 +3030,20 @@ async function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, ca
       }
       for (const v of D.disjunctVariants(cbValue)) {
         if (v && v.kind === D.V.CLOSURE && v.functionId) {
+          if (eventName) {
+            if (!ctx._customEventListeners) ctx._customEventListeners = new Map();
+            let list = ctx._customEventListeners.get(eventName);
+            if (!list) { list = []; ctx._customEventListeners.set(eventName, list); }
+            if (!list.some(item => item.cb.functionId === v.functionId && item.loc === loc)) {
+              list.push({ cb: v, loc, instr, thisValue: tv || null });
+            }
+            if (!cbParamVal && ctx._dispatchedEvents && ctx._dispatchedEvents.has(eventName)) {
+              cbParamVal = ctx._dispatchedEvents.get(eventName);
+              if (!cbParamType && cbParamVal && cbParamVal.typeName) {
+                cbParamType = cbParamVal.typeName;
+              }
+            }
+          }
           await walkCallback(ctx, state, v, loc, cbParamType, handlerContext, cbParamVal, extraCbArgs);
         }
       }
@@ -4121,10 +4135,12 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
     const cbsAfter = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
     if (cacheAllowed && calleeResult && calleeResult.exitState &&
         isEmptyOverlayOver(calleeResult.exitState.heap, state.heap) &&
+        (!calleeResult.thrownHeap || isEmptyOverlayOver(calleeResult.thrownHeap, state.heap)) &&
         flowsAfter === flowsBefore && cbsAfter === cbsBefore) {
       calleeFn._summaryCache.set(cacheKey, {
         exitState: calleeResult.exitState,
         thrownValue: calleeResult.thrownValue || null,
+        thrownHeap: null,
       });
     }
   }
@@ -4141,6 +4157,14 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
     if (!isEmptyOverlayOver(calleeExitHeap, state.heap)) {
       state = D.withHeap(state, calleeExitHeap);
     }
+  }
+  if (calleeResult && calleeResult.thrownHeap &&
+      !isEmptyOverlayOver(calleeResult.thrownHeap, state.heap)) {
+    const mergedHeap = D.joinStates(
+      D.withHeap(D.createState(), state.heap),
+      D.withHeap(D.createState(), calleeResult.thrownHeap)
+    ).heap;
+    state = D.withHeap(state, mergedHeap);
   }
 
   // Generator functions return an iterable Generator object carrying all
@@ -4185,8 +4209,16 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
   const thrownValue = (calleeResult && calleeResult.thrownValue) || null;
   // An async function returns a Promise: `resolutionValue` carries what
   // the body returned and `rejectionValue` carries any uncaught `throw`.
+  // A synchronous function propagates its uncaught `thrownValue` into
+  // `__pendingThrown__` so an enclosing try/catch handler binds it.
   if (calleeFn.isAsync && (returnValue || thrownValue)) {
     returnValue = wrapPromiseValue(returnValue, loc, thrownValue);
+  } else if (!calleeFn.isAsync && thrownValue && thrownValue.kind !== D.V.BOTTOM) {
+    const prevThrown = D.getReg(state, '__pendingThrown__');
+    const nextThrown = (prevThrown && prevThrown.kind !== D.V.BOTTOM)
+      ? D.join(prevThrown, thrownValue)
+      : thrownValue;
+    state = D.setReg(state, '__pendingThrown__', nextThrown);
   }
   if (!returnValue) {
     returnValue = D.concrete(undefined, undefined, loc);
@@ -5348,6 +5380,13 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
       const callArgs = arrArg ? expandSpreadArgs(state, [arrArg], [0], loc) : [];
       return await invokeCalleeValue(ctx, state, instr, fnVal, thisArg, callArgs, loc);
     }
+    if (m === 'construct') {
+      const ctorVal = unwrapPromiseValue(effectiveArgs[0]);
+      const arrArg = effectiveArgs[1];
+      const callArgs = arrArg ? expandSpreadArgs(state, [arrArg], [0], loc) : [];
+      const nextState = await applyConstructCore(ctx, state, instr, ctorVal, callArgs, loc);
+      return { state: nextState, value: D.getReg(nextState, instr.dest) };
+    }
     if (m === 'deleteProperty') {
       const target = unwrapPromiseValue(effectiveArgs[0]);
       const keyVal = unwrapPromiseValue(effectiveArgs[1]);
@@ -5357,6 +5396,47 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
       }
       return { state, value: D.opaque([], 'Bool', loc) };
     }
+  }
+
+  // --- 4b2. EventTarget.dispatchEvent(ev) ---
+  if (m === 'dispatchEvent' && effectiveArgs.length >= 1) {
+    const evArg = unwrapPromiseValue(effectiveArgs[0]);
+    for (const evVar of D.disjunctVariants(evArg)) {
+      let evType = null;
+      let detailFp = '';
+      if (evVar && evVar.kind === D.V.OBJECT && evVar.objId) {
+        const ec = D.overlayGet(state.heap, evVar.objId);
+        const typeField = ec && ec.fields && ec.fields.type;
+        if (typeField && typeField.kind === D.V.CONCRETE && typeof typeField.value === 'string') {
+          evType = typeField.value;
+        }
+        if (ec && ec.fields && ec.fields.detail) {
+          detailFp = ':' + D.valueFingerprint(ec.fields.detail);
+        }
+      }
+      if (!evType) continue;
+      if (!ctx._dispatchedEvents) ctx._dispatchedEvents = new Map();
+      const prevEv = ctx._dispatchedEvents.get(evType);
+      ctx._dispatchedEvents.set(evType, prevEv ? D.join(prevEv, evVar) : evVar);
+      if (ctx._customEventListeners && ctx._customEventListeners.has(evType)) {
+        if (!ctx._dispatchedFired) ctx._dispatchedFired = new Set();
+        const listeners = ctx._customEventListeners.get(evType);
+        const evFp = D.valueFingerprint(evVar) + detailFp;
+        for (let li = 0; li < listeners.length; li++) {
+          const item = listeners[li];
+          const fireKey = evType + ':' + item.cb.functionId + ':' + evFp;
+          if (ctx._dispatchedFired.has(fireKey)) continue;
+          ctx._dispatchedFired.add(fireKey);
+          const r = await invokeCalleeValue(
+            ctx, state, item.instr || instr, item.cb,
+            item.thisValue || tv || D.concrete(undefined, undefined, loc),
+            [evVar], item.loc || loc
+          );
+          state = r.state;
+        }
+      }
+    }
+    return { state, value: D.opaque([], 'Bool', loc) };
   }
 
   // --- 4c. Map / WeakMap instance methods ---
@@ -7032,10 +7112,13 @@ function maybeEmitSinkFlowForCall(ctx, instr, thisValue, argValues, loc, callee,
 
 async function applyNew(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
-  let ctorValue = unwrapPromiseValue(D.getReg(state, instr.ctor));
+  const ctorValue = unwrapPromiseValue(D.getReg(state, instr.ctor));
   const rawArgValues = instr.args.map(r => D.getReg(state, r));
   const effectiveArgs = expandSpreadArgs(state, rawArgValues, instr.spreadAt, loc);
+  return await applyConstructCore(ctx, state, instr, ctorValue, effectiveArgs, loc);
+}
 
+async function applyConstructCore(ctx, state, instr, ctorValue, effectiveArgs, loc) {
   // Wave 12b: record every `new X(...)` as a call site too.
   // Consumers (fetch-trace, csp-derive) filter trace.calls
   // by callee name — `new WebSocket(...)`, `new Function(...)`,
@@ -7046,7 +7129,7 @@ async function applyNew(ctx, state, instr) {
   // view).
   const newInstr = {
     _id: instr._id,
-    calleeName: instr.calleeName || null,
+    calleeName: (instr.op === OP.NEW && instr.calleeName) ? instr.calleeName : (ctorValue && ctorValue.globalName) || null,
     methodName: null,
     thisArg: null,
     args: instr.args,
@@ -7357,6 +7440,44 @@ async function applyNew(ctx, state, instr) {
       if (reached.chainIds.length > 0) wRef = D.withAssumptionIds(wRef, reached.chainIds);
     }
     return D.setReg(state, instr.dest, wRef);
+  }
+
+  // Builtin `new CustomEvent(type, { detail })` / `new Event(type)`.
+  if (ctorValue && (ctorValue.globalName === 'CustomEvent' || ctorValue.globalName === 'Event')) {
+    const evCtorName = ctorValue.globalName;
+    const typeArg = unwrapPromiseValue(effectiveArgs[0]) || D.concrete('', 'string', loc);
+    const initArg = unwrapPromiseValue(effectiveArgs[1]);
+    const evFields = Object.create(null);
+    evFields.type = typeArg;
+    if (evCtorName === 'CustomEvent') {
+      let detailVal = null;
+      if (initArg && initArg.kind !== D.V.BOTTOM) {
+        for (const iv of D.disjunctVariants(initArg)) {
+          if (iv && iv.kind === D.V.OBJECT && iv.objId) {
+            const ic = D.overlayGet(state.heap, iv.objId);
+            if (ic && ic.fields && ic.fields.detail !== undefined) {
+              detailVal = detailVal ? D.join(detailVal, ic.fields.detail) : ic.fields.detail;
+            }
+          }
+        }
+      }
+      evFields.detail = detailVal || D.concrete(null, 'null', loc);
+    }
+    const evId = siteObjId(ctx, state, instr, 'cev');
+    const evCell = Object.freeze({
+      kind: 'Event',
+      fields: Object.freeze(evFields),
+      typeName: evCtorName,
+      origin: loc,
+    });
+    state = writeHeapCell(state, evId, evCell);
+    let evRef = D.objectRef(evId, evCtorName, loc);
+    const reached = collectReachableHeapTaint(state, effectiveArgs);
+    if (reached.labels.size > 0) {
+      evRef = D.withLabels(evRef, reached.labels);
+      if (reached.chainIds.length > 0) evRef = D.withAssumptionIds(evRef, reached.chainIds);
+    }
+    return D.setReg(state, instr.dest, evRef);
   }
 
   // Class objects: when a class is lowered via ClassDeclaration,
@@ -7726,6 +7847,22 @@ function applyCast(ctx, state, instr) {
 
 function applyOpaqueInstr(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
+  if (instr.isCatchParam) {
+    const pending = D.getReg(state, '__pendingThrown__');
+    state = D.setReg(state, '__pendingThrown__', D.bottom());
+    if (instr.catchClearOnly) return state;
+    if (pending && pending.kind !== D.V.BOTTOM) {
+      if (instr.catchFallbackReg != null) {
+        const fb = D.getReg(state, instr.catchFallbackReg);
+        const joined = (fb && fb.kind !== D.V.BOTTOM) ? D.join(fb, pending) : pending;
+        return D.setReg(state, instr.dest, joined);
+      }
+      return D.setReg(state, instr.dest, pending);
+    }
+    if (instr.catchFallbackReg != null) {
+      return D.setReg(state, instr.dest, D.getReg(state, instr.catchFallbackReg));
+    }
+  }
   const a = ctx.assumptions.raise(
     instr.reason || REASONS.UNIMPLEMENTED,
     instr.details || 'opaque value introduced by IR builder',

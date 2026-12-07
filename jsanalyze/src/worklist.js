@@ -682,8 +682,24 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   if (!exitState) exitState = initialState;
 
   // Uncaught throws leaving the function (used by async functions
-  // to populate the returned Promise's `rejectionValue`).
+  // to populate the returned Promise's `rejectionValue` and by
+  // callers' enclosing try/catch handlers). Also retain
+  // the throwing states' heap overlays (`thrownHeap`) so objects
+  // allocated just before `throw` (like `new Error(tainted)`) remain
+  // dereferenceable in the caller's exception handler.
   let thrownValue = null;
+  let thrownHeap = null;
+  const mergeThrownHeap = (h) => {
+    if (!h) return;
+    if (!thrownHeap) {
+      thrownHeap = h;
+    } else if (thrownHeap !== h) {
+      thrownHeap = D.joinStates(
+        D.withHeap(D.createState(), thrownHeap),
+        D.withHeap(D.createState(), h)
+      ).heap;
+    }
+  };
   for (const [blockId, block] of cfg.blocks) {
     const t = block.terminator;
     if (t && t.op === OP.THROW && t.value != null) {
@@ -694,8 +710,17 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         const tv = D.getReg(s, t.value);
         if (tv && tv.kind !== D.V.BOTTOM) {
           thrownValue = thrownValue ? D.join(thrownValue, tv) : tv;
+          mergeThrownHeap(s.heap);
         }
       }
+    }
+  }
+  for (const s of exitVariants) {
+    if (!s) continue;
+    const pt = D.getReg(s, '__pendingThrown__');
+    if (pt && pt.kind !== D.V.BOTTOM) {
+      thrownValue = thrownValue ? D.join(thrownValue, pt) : pt;
+      mergeThrownHeap(s.heap);
     }
   }
 
@@ -722,6 +747,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     blockVariants,
     pathConds,
     thrownValue,
+    thrownHeap,
   };
 }
 

@@ -253,6 +253,8 @@ const DEFAULT_TYPE_DB = {
         head:        { readType: 'HTMLElement', domIdentity: 'singleton' },
         activeElement: { readType: 'HTMLElement' },
         currentScript: { readType: 'HTMLScriptElement' },
+        styleSheets:   { readType: 'StyleSheetList' },
+        adoptedStyleSheets: { readType: 'StyleSheetList' },
         implementation: { readType: 'DOMImplementation' },
       },
       methods: {
@@ -272,11 +274,37 @@ const DEFAULT_TYPE_DB = {
         querySelector:     { returnType: 'HTMLElement', domIdentity: 'arg:0' },
         querySelectorAll:  { returnType: 'NodeList' },
         parseHTMLUnsafe:   { args: [{ sink: 'html', exploit: 'html-innerHTML' }], returnType: 'Document' },
+        execCommand: {
+          args: [{
+            sinkIfArgEquals: {
+              arg: 2,
+              values: {
+                inserthtml: { sink: 'html', severity: 'high', exploit: 'html-innerHTML' },
+              },
+            },
+          }, {}, {}],
+        },
         // document.write / writeln: streaming parser DOES execute
         // script tags in the written chunk — different exec
         // context from innerHTML.
         write:   { args: [{ sink: 'html', exploit: 'html-document-write' }], restSink: { sink: 'html', exploit: 'html-document-write' } },
         writeln: { args: [{ sink: 'html', exploit: 'html-document-write' }], restSink: { sink: 'html', exploit: 'html-document-write' } },
+      },
+    },
+    CSSStyleSheet: {
+      methods: {
+        insertRule:  { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }, {}] },
+        replace:     { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }], returnType: 'Promise', innerType: 'CSSStyleSheet' },
+        replaceSync: { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }] },
+      },
+    },
+    GlobalCSSStyleSheetCtor: {
+      construct: { returnType: 'CSSStyleSheet' },
+    },
+    StyleSheetList: {
+      iteratesType: 'CSSStyleSheet',
+      methods: {
+        item: { returnType: 'CSSStyleSheet' },
       },
     },
     DOMImplementation: {
@@ -400,6 +428,8 @@ const DEFAULT_TYPE_DB = {
       props: {
         innerHTML: { sink: 'html', exploit: 'html-innerHTML' },
         host:      { readType: 'HTMLElement' },
+        styleSheets:        { readType: 'StyleSheetList' },
+        adoptedStyleSheets: { readType: 'StyleSheetList' },
       },
       methods: {
         setHTMLUnsafe:    { args: [{ sink: 'html', exploit: 'html-innerHTML' }] },
@@ -1036,6 +1066,7 @@ const DEFAULT_TYPE_DB = {
     WebSocket:      'GlobalWebSocketCtor',
     EventSource:    'GlobalEventSourceCtor',
     DOMParser:      'GlobalDOMParserCtor',
+    CSSStyleSheet:  'GlobalCSSStyleSheetCtor',
     URL:              'GlobalURLCtor',
     URLSearchParams:  'GlobalURLSearchParamsCtor',
     FormData:         'GlobalFormDataCtor',

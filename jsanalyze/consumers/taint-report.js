@@ -274,13 +274,54 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
         note: 'path and value are unconstrained; direct delivery',
       };
     }
-    const res = typeof Z3.getModelWithStatus === 'function'
+    let res = typeof Z3.getModelWithStatus === 'function'
       ? await Z3.getModelWithStatus(formula, timeoutMs)
       : (() => { return null; })();
-    const status = res ? res.status : null;
-    const witness = res
+    let status = res ? res.status : null;
+    let witness = res
       ? (res.status === 'sat' ? res.model : null)
       : await Z3.getModel(formula, timeoutMs);
+    if (witness === null && status === 'unknown' &&
+        formula.expr && formula.expr.indexOf('(str.replace_all ') !== -1) {
+      // Sound no-op strengthening for Z3's incomplete `str.replace_all` solver:
+      // `not(str.contains(s, needle)) => str.replace_all(s, needle, repl) = s`.
+      // Any model satisfying the reduced formula + non-occurrence guards is a
+      // mathematically valid witness for the original `replaceAll` program.
+      const redVal = val ? reduceReplaceAllNoOp(val) : null;
+      const redPath = basePath ? reduceReplaceAllNoOp(basePath) : null;
+      const guards = [];
+      if (redVal) for (const g of redVal.guards) guards.push(g);
+      if (redPath) for (const g of redPath.guards) guards.push(g);
+      if (guards.length > 0) {
+        const allSorts = Object.assign(Object.create(null), formula.sorts);
+        const guardExpr = guards.length === 1 ? guards[0] : '(and ' + guards.join(' ') + ')';
+        const guardFormula = { expr: guardExpr, sorts: allSorts, isBool: true };
+        const baseReduced = redPath ? redPath.formula : null;
+        const valReduced = redVal ? redVal.formula : val;
+        const candidates = [];
+        if (valReduced && attempt.trigger === 'contains') {
+          const eqC = TRIGGERS.equals(valReduced, attempt.payload);
+          if (eqC) candidates.push(eqC);
+        }
+        if (valReduced) {
+          const origC = trig(valReduced, attempt.payload);
+          if (origC) candidates.push(origC);
+        }
+        if (candidates.length === 0) candidates.push(null);
+        for (const cand of candidates) {
+          let rf = guardFormula;
+          if (baseReduced) rf = SMT.mkAnd(baseReduced, rf);
+          if (cand) rf = SMT.mkAnd(rf, cand);
+          if (!rf || rf.incompatible) continue;
+          const r2 = await Z3.getModelWithStatus(rf, timeoutMs);
+          if (r2 && r2.status === 'sat' && r2.model) {
+            witness = r2.model;
+            status = 'sat';
+            break;
+          }
+        }
+      }
+    }
     if (witness === null) {
       if (status === 'unknown' || status === 'incompatible') {
         hadUnknownOrIncompatible = true;
@@ -325,6 +366,107 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     attempt: null,
     witness: null,
     note: 'all ' + attempts.length + ' exploit attempts UNSAT: ' + notes.join('; '),
+  };
+}
+
+// Advance past a single SMT-LIB s-expression starting at `start` (skipping
+// leading spaces), respecting balanced parens, `""`-escaped strings, and
+// `|...|` quoted symbols. Returns `{ expr, next }` or null if malformed.
+function readSmtSexp(s, start) {
+  let i = start;
+  while (i < s.length && s[i] === ' ') i++;
+  if (i >= s.length) return null;
+  const atomStart = i;
+  const ch0 = s[i];
+  if (ch0 === '(') {
+    let depth = 0;
+    let inStr = false;
+    let inPipe = false;
+    while (i < s.length) {
+      const ch = s[i];
+      if (inStr) {
+        if (ch === '"') {
+          if (i + 1 < s.length && s[i + 1] === '"') { i += 2; continue; }
+          inStr = false;
+        }
+      } else if (inPipe) {
+        if (ch === '|') inPipe = false;
+      } else if (ch === '"') {
+        inStr = true;
+      } else if (ch === '|') {
+        inPipe = true;
+      } else if (ch === '(') {
+        depth++;
+      } else if (ch === ')') {
+        depth--;
+        if (depth === 0) return { expr: s.slice(atomStart, i + 1), next: i + 1 };
+      }
+      i++;
+    }
+    return null;
+  }
+  if (ch0 === '"') {
+    i++;
+    while (i < s.length) {
+      if (s[i] === '"') {
+        if (i + 1 < s.length && s[i + 1] === '"') { i += 2; continue; }
+        return { expr: s.slice(atomStart, i + 1), next: i + 1 };
+      }
+      i++;
+    }
+    return null;
+  }
+  if (ch0 === '|') {
+    i++;
+    while (i < s.length) {
+      if (s[i] === '|') return { expr: s.slice(atomStart, i + 1), next: i + 1 };
+      i++;
+    }
+    return null;
+  }
+  while (i < s.length && s[i] !== ' ' && s[i] !== ')') i++;
+  return { expr: s.slice(atomStart, i), next: i };
+}
+
+// Replace every `(str.replace_all INNER NEEDLE REPL)` inside `formula` with
+// `INNER` (innermost-first) and collect the sound non-occurrence guards
+// `(not (str.contains INNER NEEDLE))`.
+function reduceReplaceAllNoOp(formula) {
+  if (!formula || typeof formula.expr !== 'string') {
+    return { formula, guards: [] };
+  }
+  const TAG = '(str.replace_all ';
+  let expr = formula.expr;
+  const guards = [];
+  const seenGuards = new Set();
+  while (true) {
+    const idx = expr.lastIndexOf(TAG);
+    if (idx === -1) break;
+    const a1 = readSmtSexp(expr, idx + TAG.length);
+    if (!a1) break;
+    const a2 = readSmtSexp(expr, a1.next);
+    if (!a2) break;
+    const a3 = readSmtSexp(expr, a2.next);
+    if (!a3) break;
+    let close = a3.next;
+    while (close < expr.length && expr[close] === ' ') close++;
+    if (close >= expr.length || expr[close] !== ')') break;
+    const guard = '(not (str.contains ' + a1.expr + ' ' + a2.expr + '))';
+    if (!seenGuards.has(guard)) {
+      seenGuards.add(guard);
+      guards.push(guard);
+    }
+    expr = expr.slice(0, idx) + a1.expr + expr.slice(close + 1);
+  }
+  if (guards.length === 0) return { formula, guards };
+  return {
+    formula: {
+      expr,
+      sorts: formula.sorts,
+      isBool: formula.isBool,
+      stringResult: formula.stringResult,
+    },
+    guards,
   };
 }
 

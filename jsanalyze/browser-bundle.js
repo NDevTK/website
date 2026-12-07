@@ -725,6 +725,8 @@ const DEFAULT_TYPE_DB = {
         head:        { readType: 'HTMLElement', domIdentity: 'singleton' },
         activeElement: { readType: 'HTMLElement' },
         currentScript: { readType: 'HTMLScriptElement' },
+        styleSheets:   { readType: 'StyleSheetList' },
+        adoptedStyleSheets: { readType: 'StyleSheetList' },
         implementation: { readType: 'DOMImplementation' },
       },
       methods: {
@@ -744,11 +746,37 @@ const DEFAULT_TYPE_DB = {
         querySelector:     { returnType: 'HTMLElement', domIdentity: 'arg:0' },
         querySelectorAll:  { returnType: 'NodeList' },
         parseHTMLUnsafe:   { args: [{ sink: 'html', exploit: 'html-innerHTML' }], returnType: 'Document' },
+        execCommand: {
+          args: [{
+            sinkIfArgEquals: {
+              arg: 2,
+              values: {
+                inserthtml: { sink: 'html', severity: 'high', exploit: 'html-innerHTML' },
+              },
+            },
+          }, {}, {}],
+        },
         // document.write / writeln: streaming parser DOES execute
         // script tags in the written chunk — different exec
         // context from innerHTML.
         write:   { args: [{ sink: 'html', exploit: 'html-document-write' }], restSink: { sink: 'html', exploit: 'html-document-write' } },
         writeln: { args: [{ sink: 'html', exploit: 'html-document-write' }], restSink: { sink: 'html', exploit: 'html-document-write' } },
+      },
+    },
+    CSSStyleSheet: {
+      methods: {
+        insertRule:  { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }, {}] },
+        replace:     { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }], returnType: 'Promise', innerType: 'CSSStyleSheet' },
+        replaceSync: { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }] },
+      },
+    },
+    GlobalCSSStyleSheetCtor: {
+      construct: { returnType: 'CSSStyleSheet' },
+    },
+    StyleSheetList: {
+      iteratesType: 'CSSStyleSheet',
+      methods: {
+        item: { returnType: 'CSSStyleSheet' },
       },
     },
     DOMImplementation: {
@@ -872,6 +900,8 @@ const DEFAULT_TYPE_DB = {
       props: {
         innerHTML: { sink: 'html', exploit: 'html-innerHTML' },
         host:      { readType: 'HTMLElement' },
+        styleSheets:        { readType: 'StyleSheetList' },
+        adoptedStyleSheets: { readType: 'StyleSheetList' },
       },
       methods: {
         setHTMLUnsafe:    { args: [{ sink: 'html', exploit: 'html-innerHTML' }] },
@@ -1508,6 +1538,7 @@ const DEFAULT_TYPE_DB = {
     WebSocket:      'GlobalWebSocketCtor',
     EventSource:    'GlobalEventSourceCtor',
     DOMParser:      'GlobalDOMParserCtor',
+    CSSStyleSheet:  'GlobalCSSStyleSheetCtor',
     URL:              'GlobalURLCtor',
     URLSearchParams:  'GlobalURLSearchParamsCtor',
     FormData:         'GlobalFormDataCtor',
@@ -10750,6 +10781,15 @@ function beginTry(ctx, node, loc) {
   }
 
   ctx.currentBlock = tryBlock;
+  if (catchBlock && isLiveOpenBlock(tryBlock)) {
+    emit(ctx.module, tryBlock, {
+      op: OP.OPAQUE,
+      dest: newRegister(ctx.module),
+      isCatchParam: true,
+      catchClearOnly: true,
+      affects: null,
+    }, loc);
+  }
   ctx._work.push({
     kind: 'finish_try_body',
     loc,
@@ -10784,8 +10824,11 @@ function finishTryBodyStep(ctx, task) {
 
   const normalTarget = task.finallyBlock || task.mergeBlock;
   let tryExitBranchedToCatch = false;
+  let tryNormalPred = tryExitBlock;
   if (tryFellThrough) {
     if (task.catchBlock) {
+      const tryNormalBlock = createBlock(ctx.module);
+      ctx.blocks.set(tryNormalBlock.id, tryNormalBlock);
       const condReg = newRegister(ctx.module);
       emit(ctx.module, tryExitBlock, {
         op: OP.OPAQUE,
@@ -10798,10 +10841,24 @@ function finishTryBodyStep(ctx, task) {
         op: OP.BRANCH,
         cond: condReg,
         trueTarget: task.catchBlock.id,
-        falseTarget: normalTarget.id,
+        falseTarget: tryNormalBlock.id,
       }, task.loc);
       addEdge(tryExitBlock, task.catchBlock);
-      addEdge(tryExitBlock, normalTarget);
+      addEdge(tryExitBlock, tryNormalBlock);
+      // On the non-throwing fall-through path, clear `__pendingThrown__` so
+      // an exception that was caught or didn't happen cannot leak past this try/catch.
+      emit(ctx.module, tryNormalBlock, {
+        op: OP.OPAQUE,
+        dest: newRegister(ctx.module),
+        isCatchParam: true,
+        catchClearOnly: true,
+        affects: null,
+      }, task.loc);
+      emit(ctx.module, tryNormalBlock, {
+        op: OP.JUMP, target: normalTarget.id,
+      }, task.loc);
+      addEdge(tryNormalBlock, normalTarget);
+      tryNormalPred = tryNormalBlock;
       tryExitBranchedToCatch = true;
     } else {
       emit(ctx.module, tryExitBlock, {
@@ -10852,17 +10909,14 @@ function finishTryBodyStep(ctx, task) {
     if (task.handler.param) {
       let paramReg;
       if (throwSources.length === 0) {
-        if (task.implicitErrReg != null) {
-          paramReg = task.implicitErrReg;
-        } else {
-          paramReg = newRegister(ctx.module);
-          emit(ctx.module, task.catchBlock, {
-            op: OP.OPAQUE, dest: paramReg,
-            reason: REASONS.ENVIRONMENTAL,
-            details: 'catch parameter binds an implicit runtime error — no explicit throw in try body',
-            affects: null,
-          }, task.loc);
-        }
+        paramReg = newRegister(ctx.module);
+        emit(ctx.module, task.catchBlock, {
+          op: OP.OPAQUE, dest: paramReg,
+          reason: REASONS.ENVIRONMENTAL,
+          isCatchParam: true,
+          details: 'catch parameter binds an implicit runtime or interprocedural error',
+          affects: null,
+        }, task.loc);
       } else if (implicitParamPreds.length === 0 && throwSources.length === 1) {
         paramReg = throwSources[0].reg;
       } else {
@@ -10875,32 +10929,50 @@ function finishTryBodyStep(ctx, task) {
           paramIncoming.push({ pred: ts.block.id, value: ts.reg });
         }
         if (implicitParamPreds.length > 0) {
-          let errReg = task.implicitErrReg;
-          if (errReg == null) {
-            errReg = newRegister(ctx.module);
-            // Emit on predBlock if open? predBlock already terminated;
-            // use a safe fallback register in catchBlock only if no Phi needed.
-          }
-          if (errReg != null) {
-            for (const impBlock of implicitParamPreds) {
-              if (seenParamPreds.has(impBlock.id)) continue;
-              seenParamPreds.add(impBlock.id);
-              paramIncoming.push({ pred: impBlock.id, value: errReg });
-            }
+          const errReg = task.implicitErrReg != null ? task.implicitErrReg : newRegister(ctx.module);
+          for (const impBlock of implicitParamPreds) {
+            if (seenParamPreds.has(impBlock.id)) continue;
+            seenParamPreds.add(impBlock.id);
+            paramIncoming.push({ pred: impBlock.id, value: errReg });
           }
         }
+        let phiReg;
         if (paramIncoming.length === 1) {
-          paramReg = paramIncoming[0].value;
+          phiReg = paramIncoming[0].value;
         } else {
-          paramReg = newRegister(ctx.module);
+          phiReg = newRegister(ctx.module);
           emit(ctx.module, task.catchBlock, {
             op: OP.PHI,
-            dest: paramReg,
+            dest: phiReg,
             incoming: paramIncoming,
           }, task.loc);
         }
+        if (implicitParamPreds.length > 0) {
+          paramReg = newRegister(ctx.module);
+          emit(ctx.module, task.catchBlock, {
+            op: OP.OPAQUE,
+            dest: paramReg,
+            reason: REASONS.ENVIRONMENTAL,
+            isCatchParam: true,
+            catchFallbackReg: phiReg,
+            details: 'catch parameter joins explicit and interprocedural throws',
+            affects: null,
+          }, task.loc);
+        } else {
+          paramReg = phiReg;
+        }
       }
       bindDestructuringTarget(ctx, task.handler.param, paramReg, BIND.LET, task.loc);
+    } else {
+      // Parameterless `catch {}`: clear any pending interprocedural throw so it
+      // does not leak out of the catch block to an enclosing try/catch.
+      emit(ctx.module, task.catchBlock, {
+        op: OP.OPAQUE,
+        dest: newRegister(ctx.module),
+        isCatchParam: true,
+        catchClearOnly: true,
+        affects: null,
+      }, task.loc);
     }
 
     ctx._work.push({
@@ -10910,7 +10982,7 @@ function finishTryBodyStep(ctx, task) {
       finallyBlock: task.finallyBlock,
       mergeBlock: task.mergeBlock,
       tryExitScope,
-      tryExitBlock,
+      tryExitBlock: tryNormalPred,
       tryFellThrough,
       finalizer: task.finalizer,
       entryScope: task.entryScope,
@@ -21680,6 +21752,20 @@ async function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, ca
       }
       for (const v of D.disjunctVariants(cbValue)) {
         if (v && v.kind === D.V.CLOSURE && v.functionId) {
+          if (eventName) {
+            if (!ctx._customEventListeners) ctx._customEventListeners = new Map();
+            let list = ctx._customEventListeners.get(eventName);
+            if (!list) { list = []; ctx._customEventListeners.set(eventName, list); }
+            if (!list.some(item => item.cb.functionId === v.functionId && item.loc === loc)) {
+              list.push({ cb: v, loc, instr, thisValue: tv || null });
+            }
+            if (!cbParamVal && ctx._dispatchedEvents && ctx._dispatchedEvents.has(eventName)) {
+              cbParamVal = ctx._dispatchedEvents.get(eventName);
+              if (!cbParamType && cbParamVal && cbParamVal.typeName) {
+                cbParamType = cbParamVal.typeName;
+              }
+            }
+          }
           await walkCallback(ctx, state, v, loc, cbParamType, handlerContext, cbParamVal, extraCbArgs);
         }
       }
@@ -22771,10 +22857,12 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
     const cbsAfter = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
     if (cacheAllowed && calleeResult && calleeResult.exitState &&
         isEmptyOverlayOver(calleeResult.exitState.heap, state.heap) &&
+        (!calleeResult.thrownHeap || isEmptyOverlayOver(calleeResult.thrownHeap, state.heap)) &&
         flowsAfter === flowsBefore && cbsAfter === cbsBefore) {
       calleeFn._summaryCache.set(cacheKey, {
         exitState: calleeResult.exitState,
         thrownValue: calleeResult.thrownValue || null,
+        thrownHeap: null,
       });
     }
   }
@@ -22791,6 +22879,14 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
     if (!isEmptyOverlayOver(calleeExitHeap, state.heap)) {
       state = D.withHeap(state, calleeExitHeap);
     }
+  }
+  if (calleeResult && calleeResult.thrownHeap &&
+      !isEmptyOverlayOver(calleeResult.thrownHeap, state.heap)) {
+    const mergedHeap = D.joinStates(
+      D.withHeap(D.createState(), state.heap),
+      D.withHeap(D.createState(), calleeResult.thrownHeap)
+    ).heap;
+    state = D.withHeap(state, mergedHeap);
   }
 
   // Generator functions return an iterable Generator object carrying all
@@ -22835,8 +22931,16 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
   const thrownValue = (calleeResult && calleeResult.thrownValue) || null;
   // An async function returns a Promise: `resolutionValue` carries what
   // the body returned and `rejectionValue` carries any uncaught `throw`.
+  // A synchronous function propagates its uncaught `thrownValue` into
+  // `__pendingThrown__` so an enclosing try/catch handler binds it.
   if (calleeFn.isAsync && (returnValue || thrownValue)) {
     returnValue = wrapPromiseValue(returnValue, loc, thrownValue);
+  } else if (!calleeFn.isAsync && thrownValue && thrownValue.kind !== D.V.BOTTOM) {
+    const prevThrown = D.getReg(state, '__pendingThrown__');
+    const nextThrown = (prevThrown && prevThrown.kind !== D.V.BOTTOM)
+      ? D.join(prevThrown, thrownValue)
+      : thrownValue;
+    state = D.setReg(state, '__pendingThrown__', nextThrown);
   }
   if (!returnValue) {
     returnValue = D.concrete(undefined, undefined, loc);
@@ -23998,6 +24102,13 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
       const callArgs = arrArg ? expandSpreadArgs(state, [arrArg], [0], loc) : [];
       return await invokeCalleeValue(ctx, state, instr, fnVal, thisArg, callArgs, loc);
     }
+    if (m === 'construct') {
+      const ctorVal = unwrapPromiseValue(effectiveArgs[0]);
+      const arrArg = effectiveArgs[1];
+      const callArgs = arrArg ? expandSpreadArgs(state, [arrArg], [0], loc) : [];
+      const nextState = await applyConstructCore(ctx, state, instr, ctorVal, callArgs, loc);
+      return { state: nextState, value: D.getReg(nextState, instr.dest) };
+    }
     if (m === 'deleteProperty') {
       const target = unwrapPromiseValue(effectiveArgs[0]);
       const keyVal = unwrapPromiseValue(effectiveArgs[1]);
@@ -24007,6 +24118,47 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
       }
       return { state, value: D.opaque([], 'Bool', loc) };
     }
+  }
+
+  // --- 4b2. EventTarget.dispatchEvent(ev) ---
+  if (m === 'dispatchEvent' && effectiveArgs.length >= 1) {
+    const evArg = unwrapPromiseValue(effectiveArgs[0]);
+    for (const evVar of D.disjunctVariants(evArg)) {
+      let evType = null;
+      let detailFp = '';
+      if (evVar && evVar.kind === D.V.OBJECT && evVar.objId) {
+        const ec = D.overlayGet(state.heap, evVar.objId);
+        const typeField = ec && ec.fields && ec.fields.type;
+        if (typeField && typeField.kind === D.V.CONCRETE && typeof typeField.value === 'string') {
+          evType = typeField.value;
+        }
+        if (ec && ec.fields && ec.fields.detail) {
+          detailFp = ':' + D.valueFingerprint(ec.fields.detail);
+        }
+      }
+      if (!evType) continue;
+      if (!ctx._dispatchedEvents) ctx._dispatchedEvents = new Map();
+      const prevEv = ctx._dispatchedEvents.get(evType);
+      ctx._dispatchedEvents.set(evType, prevEv ? D.join(prevEv, evVar) : evVar);
+      if (ctx._customEventListeners && ctx._customEventListeners.has(evType)) {
+        if (!ctx._dispatchedFired) ctx._dispatchedFired = new Set();
+        const listeners = ctx._customEventListeners.get(evType);
+        const evFp = D.valueFingerprint(evVar) + detailFp;
+        for (let li = 0; li < listeners.length; li++) {
+          const item = listeners[li];
+          const fireKey = evType + ':' + item.cb.functionId + ':' + evFp;
+          if (ctx._dispatchedFired.has(fireKey)) continue;
+          ctx._dispatchedFired.add(fireKey);
+          const r = await invokeCalleeValue(
+            ctx, state, item.instr || instr, item.cb,
+            item.thisValue || tv || D.concrete(undefined, undefined, loc),
+            [evVar], item.loc || loc
+          );
+          state = r.state;
+        }
+      }
+    }
+    return { state, value: D.opaque([], 'Bool', loc) };
   }
 
   // --- 4c. Map / WeakMap instance methods ---
@@ -25682,10 +25834,13 @@ function maybeEmitSinkFlowForCall(ctx, instr, thisValue, argValues, loc, callee,
 
 async function applyNew(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
-  let ctorValue = unwrapPromiseValue(D.getReg(state, instr.ctor));
+  const ctorValue = unwrapPromiseValue(D.getReg(state, instr.ctor));
   const rawArgValues = instr.args.map(r => D.getReg(state, r));
   const effectiveArgs = expandSpreadArgs(state, rawArgValues, instr.spreadAt, loc);
+  return await applyConstructCore(ctx, state, instr, ctorValue, effectiveArgs, loc);
+}
 
+async function applyConstructCore(ctx, state, instr, ctorValue, effectiveArgs, loc) {
   // Wave 12b: record every `new X(...)` as a call site too.
   // Consumers (fetch-trace, csp-derive) filter trace.calls
   // by callee name — `new WebSocket(...)`, `new Function(...)`,
@@ -25696,7 +25851,7 @@ async function applyNew(ctx, state, instr) {
   // view).
   const newInstr = {
     _id: instr._id,
-    calleeName: instr.calleeName || null,
+    calleeName: (instr.op === OP.NEW && instr.calleeName) ? instr.calleeName : (ctorValue && ctorValue.globalName) || null,
     methodName: null,
     thisArg: null,
     args: instr.args,
@@ -26007,6 +26162,44 @@ async function applyNew(ctx, state, instr) {
       if (reached.chainIds.length > 0) wRef = D.withAssumptionIds(wRef, reached.chainIds);
     }
     return D.setReg(state, instr.dest, wRef);
+  }
+
+  // Builtin `new CustomEvent(type, { detail })` / `new Event(type)`.
+  if (ctorValue && (ctorValue.globalName === 'CustomEvent' || ctorValue.globalName === 'Event')) {
+    const evCtorName = ctorValue.globalName;
+    const typeArg = unwrapPromiseValue(effectiveArgs[0]) || D.concrete('', 'string', loc);
+    const initArg = unwrapPromiseValue(effectiveArgs[1]);
+    const evFields = Object.create(null);
+    evFields.type = typeArg;
+    if (evCtorName === 'CustomEvent') {
+      let detailVal = null;
+      if (initArg && initArg.kind !== D.V.BOTTOM) {
+        for (const iv of D.disjunctVariants(initArg)) {
+          if (iv && iv.kind === D.V.OBJECT && iv.objId) {
+            const ic = D.overlayGet(state.heap, iv.objId);
+            if (ic && ic.fields && ic.fields.detail !== undefined) {
+              detailVal = detailVal ? D.join(detailVal, ic.fields.detail) : ic.fields.detail;
+            }
+          }
+        }
+      }
+      evFields.detail = detailVal || D.concrete(null, 'null', loc);
+    }
+    const evId = siteObjId(ctx, state, instr, 'cev');
+    const evCell = Object.freeze({
+      kind: 'Event',
+      fields: Object.freeze(evFields),
+      typeName: evCtorName,
+      origin: loc,
+    });
+    state = writeHeapCell(state, evId, evCell);
+    let evRef = D.objectRef(evId, evCtorName, loc);
+    const reached = collectReachableHeapTaint(state, effectiveArgs);
+    if (reached.labels.size > 0) {
+      evRef = D.withLabels(evRef, reached.labels);
+      if (reached.chainIds.length > 0) evRef = D.withAssumptionIds(evRef, reached.chainIds);
+    }
+    return D.setReg(state, instr.dest, evRef);
   }
 
   // Class objects: when a class is lowered via ClassDeclaration,
@@ -26376,6 +26569,22 @@ function applyCast(ctx, state, instr) {
 
 function applyOpaqueInstr(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
+  if (instr.isCatchParam) {
+    const pending = D.getReg(state, '__pendingThrown__');
+    state = D.setReg(state, '__pendingThrown__', D.bottom());
+    if (instr.catchClearOnly) return state;
+    if (pending && pending.kind !== D.V.BOTTOM) {
+      if (instr.catchFallbackReg != null) {
+        const fb = D.getReg(state, instr.catchFallbackReg);
+        const joined = (fb && fb.kind !== D.V.BOTTOM) ? D.join(fb, pending) : pending;
+        return D.setReg(state, instr.dest, joined);
+      }
+      return D.setReg(state, instr.dest, pending);
+    }
+    if (instr.catchFallbackReg != null) {
+      return D.setReg(state, instr.dest, D.getReg(state, instr.catchFallbackReg));
+    }
+  }
   const a = ctx.assumptions.raise(
     instr.reason || REASONS.UNIMPLEMENTED,
     instr.details || 'opaque value introduced by IR builder',
@@ -27953,8 +28162,24 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   if (!exitState) exitState = initialState;
 
   // Uncaught throws leaving the function (used by async functions
-  // to populate the returned Promise's `rejectionValue`).
+  // to populate the returned Promise's `rejectionValue` and by
+  // callers' enclosing try/catch handlers). Also retain
+  // the throwing states' heap overlays (`thrownHeap`) so objects
+  // allocated just before `throw` (like `new Error(tainted)`) remain
+  // dereferenceable in the caller's exception handler.
   let thrownValue = null;
+  let thrownHeap = null;
+  const mergeThrownHeap = (h) => {
+    if (!h) return;
+    if (!thrownHeap) {
+      thrownHeap = h;
+    } else if (thrownHeap !== h) {
+      thrownHeap = D.joinStates(
+        D.withHeap(D.createState(), thrownHeap),
+        D.withHeap(D.createState(), h)
+      ).heap;
+    }
+  };
   for (const [blockId, block] of cfg.blocks) {
     const t = block.terminator;
     if (t && t.op === OP.THROW && t.value != null) {
@@ -27965,8 +28190,17 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         const tv = D.getReg(s, t.value);
         if (tv && tv.kind !== D.V.BOTTOM) {
           thrownValue = thrownValue ? D.join(thrownValue, tv) : tv;
+          mergeThrownHeap(s.heap);
         }
       }
+    }
+  }
+  for (const s of exitVariants) {
+    if (!s) continue;
+    const pt = D.getReg(s, '__pendingThrown__');
+    if (pt && pt.kind !== D.V.BOTTOM) {
+      thrownValue = thrownValue ? D.join(thrownValue, pt) : pt;
+      mergeThrownHeap(s.heap);
     }
   }
 
@@ -27993,6 +28227,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     blockVariants,
     pathConds,
     thrownValue,
+    thrownHeap,
   };
 }
 
@@ -31830,13 +32065,54 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
         note: 'path and value are unconstrained; direct delivery',
       };
     }
-    const res = typeof Z3.getModelWithStatus === 'function'
+    let res = typeof Z3.getModelWithStatus === 'function'
       ? await Z3.getModelWithStatus(formula, timeoutMs)
       : (() => { return null; })();
-    const status = res ? res.status : null;
-    const witness = res
+    let status = res ? res.status : null;
+    let witness = res
       ? (res.status === 'sat' ? res.model : null)
       : await Z3.getModel(formula, timeoutMs);
+    if (witness === null && status === 'unknown' &&
+        formula.expr && formula.expr.indexOf('(str.replace_all ') !== -1) {
+      // Sound no-op strengthening for Z3's incomplete `str.replace_all` solver:
+      // `not(str.contains(s, needle)) => str.replace_all(s, needle, repl) = s`.
+      // Any model satisfying the reduced formula + non-occurrence guards is a
+      // mathematically valid witness for the original `replaceAll` program.
+      const redVal = val ? reduceReplaceAllNoOp(val) : null;
+      const redPath = basePath ? reduceReplaceAllNoOp(basePath) : null;
+      const guards = [];
+      if (redVal) for (const g of redVal.guards) guards.push(g);
+      if (redPath) for (const g of redPath.guards) guards.push(g);
+      if (guards.length > 0) {
+        const allSorts = Object.assign(Object.create(null), formula.sorts);
+        const guardExpr = guards.length === 1 ? guards[0] : '(and ' + guards.join(' ') + ')';
+        const guardFormula = { expr: guardExpr, sorts: allSorts, isBool: true };
+        const baseReduced = redPath ? redPath.formula : null;
+        const valReduced = redVal ? redVal.formula : val;
+        const candidates = [];
+        if (valReduced && attempt.trigger === 'contains') {
+          const eqC = TRIGGERS.equals(valReduced, attempt.payload);
+          if (eqC) candidates.push(eqC);
+        }
+        if (valReduced) {
+          const origC = trig(valReduced, attempt.payload);
+          if (origC) candidates.push(origC);
+        }
+        if (candidates.length === 0) candidates.push(null);
+        for (const cand of candidates) {
+          let rf = guardFormula;
+          if (baseReduced) rf = SMT.mkAnd(baseReduced, rf);
+          if (cand) rf = SMT.mkAnd(rf, cand);
+          if (!rf || rf.incompatible) continue;
+          const r2 = await Z3.getModelWithStatus(rf, timeoutMs);
+          if (r2 && r2.status === 'sat' && r2.model) {
+            witness = r2.model;
+            status = 'sat';
+            break;
+          }
+        }
+      }
+    }
     if (witness === null) {
       if (status === 'unknown' || status === 'incompatible') {
         hadUnknownOrIncompatible = true;
@@ -31881,6 +32157,107 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     attempt: null,
     witness: null,
     note: 'all ' + attempts.length + ' exploit attempts UNSAT: ' + notes.join('; '),
+  };
+}
+
+// Advance past a single SMT-LIB s-expression starting at `start` (skipping
+// leading spaces), respecting balanced parens, `""`-escaped strings, and
+// `|...|` quoted symbols. Returns `{ expr, next }` or null if malformed.
+function readSmtSexp(s, start) {
+  let i = start;
+  while (i < s.length && s[i] === ' ') i++;
+  if (i >= s.length) return null;
+  const atomStart = i;
+  const ch0 = s[i];
+  if (ch0 === '(') {
+    let depth = 0;
+    let inStr = false;
+    let inPipe = false;
+    while (i < s.length) {
+      const ch = s[i];
+      if (inStr) {
+        if (ch === '"') {
+          if (i + 1 < s.length && s[i + 1] === '"') { i += 2; continue; }
+          inStr = false;
+        }
+      } else if (inPipe) {
+        if (ch === '|') inPipe = false;
+      } else if (ch === '"') {
+        inStr = true;
+      } else if (ch === '|') {
+        inPipe = true;
+      } else if (ch === '(') {
+        depth++;
+      } else if (ch === ')') {
+        depth--;
+        if (depth === 0) return { expr: s.slice(atomStart, i + 1), next: i + 1 };
+      }
+      i++;
+    }
+    return null;
+  }
+  if (ch0 === '"') {
+    i++;
+    while (i < s.length) {
+      if (s[i] === '"') {
+        if (i + 1 < s.length && s[i + 1] === '"') { i += 2; continue; }
+        return { expr: s.slice(atomStart, i + 1), next: i + 1 };
+      }
+      i++;
+    }
+    return null;
+  }
+  if (ch0 === '|') {
+    i++;
+    while (i < s.length) {
+      if (s[i] === '|') return { expr: s.slice(atomStart, i + 1), next: i + 1 };
+      i++;
+    }
+    return null;
+  }
+  while (i < s.length && s[i] !== ' ' && s[i] !== ')') i++;
+  return { expr: s.slice(atomStart, i), next: i };
+}
+
+// Replace every `(str.replace_all INNER NEEDLE REPL)` inside `formula` with
+// `INNER` (innermost-first) and collect the sound non-occurrence guards
+// `(not (str.contains INNER NEEDLE))`.
+function reduceReplaceAllNoOp(formula) {
+  if (!formula || typeof formula.expr !== 'string') {
+    return { formula, guards: [] };
+  }
+  const TAG = '(str.replace_all ';
+  let expr = formula.expr;
+  const guards = [];
+  const seenGuards = new Set();
+  while (true) {
+    const idx = expr.lastIndexOf(TAG);
+    if (idx === -1) break;
+    const a1 = readSmtSexp(expr, idx + TAG.length);
+    if (!a1) break;
+    const a2 = readSmtSexp(expr, a1.next);
+    if (!a2) break;
+    const a3 = readSmtSexp(expr, a2.next);
+    if (!a3) break;
+    let close = a3.next;
+    while (close < expr.length && expr[close] === ' ') close++;
+    if (close >= expr.length || expr[close] !== ')') break;
+    const guard = '(not (str.contains ' + a1.expr + ' ' + a2.expr + '))';
+    if (!seenGuards.has(guard)) {
+      seenGuards.add(guard);
+      guards.push(guard);
+    }
+    expr = expr.slice(0, idx) + a1.expr + expr.slice(close + 1);
+  }
+  if (guards.length === 0) return { formula, guards };
+  return {
+    formula: {
+      expr,
+      sorts: formula.sorts,
+      isBool: formula.isBool,
+      stringResult: formula.stringResult,
+    },
+    guards,
   };
 }
 

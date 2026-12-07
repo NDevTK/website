@@ -64,6 +64,7 @@ const testFiles = [
   'esm-proxy-storage.test.js',
   'selector-dom-sarif.test.js',
   'crossframe-svg-es2024.test.js',
+  'exceptions-events-smt.test.js',
 ];
 
 async function main() {
