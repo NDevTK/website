@@ -145,6 +145,57 @@
           ].join('\n'),
         },
       },
+      'es-modules': {
+        label: 'Demo: ES Modules + Proxy + sessionStorage',
+        files: {
+          'index.html': [
+            '<!DOCTYPE html>',
+            '<html>',
+            '<body>',
+            '  <a class="nav-link" href="#">Profile</a>',
+            '  <div id="card"></div>',
+            '  <iframe class="preview"></iframe>',
+            '  <script type="module" src="./main.js"></script>',
+            '</body>',
+            '</html>',
+          ].join('\n'),
+          'store.js': [
+            'export function readSessionPref(key) {',
+            '  return sessionStorage.getItem(key);',
+            '}',
+            '',
+            'export function wrapConfig(base) {',
+            '  return new Proxy(base, {',
+            '    get(target, prop) {',
+            '      return target[prop];',
+            '    },',
+            '  });',
+            '}',
+          ].join('\n'),
+          'renderer.js': [
+            'export function renderCard(html) {',
+            '  document.getElementById("card").innerHTML = "<section>" + html + "</section>";',
+            '}',
+            '',
+            'export function updateTargets(nextUrl, frameUrl) {',
+            '  document.querySelector("a.nav-link").href = nextUrl;',
+            '  document.querySelector("iframe.preview").src = frameUrl;',
+            '}',
+          ].join('\n'),
+          'main.js': [
+            'import { readSessionPref, wrapConfig } from "./store.js";',
+            'import { renderCard, updateTargets } from "./renderer.js";',
+            '',
+            'const cfg = wrapConfig({',
+            '  bio: readSessionPref("user_bio"),',
+            '  next: location.hash.slice(1),',
+            '});',
+            '',
+            'renderCard(cfg.bio);',
+            'updateTargets(cfg.next, cfg.next);',
+          ].join('\n'),
+        },
+      },
     };
 
     var editor = monaco.editor.create(document.getElementById('editor'), {
@@ -190,6 +241,7 @@
     var diffModels = null;
     var activeTab = 'taint';
     var activeSeverityFilter = 'all';
+    var fileFilterQuery = '';
     var contextUrl = '';  // forwarded to the taint-report consumer's PoC builder
     var initTimer = null;
 
@@ -309,16 +361,36 @@
       renderOutputList();
     }
 
+    function matchesFileFilter(path) {
+      var q = fileFilterQuery.trim().toLowerCase();
+      if (!q) return true;
+      return String(path).toLowerCase().indexOf(q) !== -1;
+    }
+
+    function appendEmptyHint(container, text) {
+      var hint = document.createElement('div');
+      hint.className = 'empty-hint';
+      hint.textContent = text;
+      container.appendChild(hint);
+    }
+
     function renderInputList() {
       var container = document.getElementById('fileList');
       var countEl = document.getElementById('fileCount');
-      var paths = Object.keys(folderFiles).sort();
-      countEl.textContent = paths.length ? String(paths.length) : '';
-      if (!paths.length) {
-        container.innerHTML = '<div class="empty-hint">No files</div>';
+      var allPaths = Object.keys(folderFiles).sort();
+      var paths = fileFilterQuery.trim() ? allPaths.filter(matchesFileFilter) : allPaths;
+      countEl.textContent = allPaths.length
+        ? (fileFilterQuery.trim() ? paths.length + '/' + allPaths.length : String(allPaths.length))
+        : '';
+      container.textContent = '';
+      if (!allPaths.length) {
+        appendEmptyHint(container, 'No files');
         return;
       }
-      container.innerHTML = '';
+      if (!paths.length) {
+        appendEmptyHint(container, 'No matching files');
+        return;
+      }
       paths.forEach(function (path) {
         var el = document.createElement('div');
         el.className = 'file-item' +
@@ -352,13 +424,20 @@
     function renderOutputList() {
       var container = document.getElementById('outputList');
       var countEl = document.getElementById('outputCount');
-      var paths = Object.keys(outputFiles).sort();
-      countEl.textContent = paths.length ? String(paths.length) : '';
-      if (!paths.length) {
-        container.innerHTML = '<div class="empty-hint">Converted files appear here after analysis</div>';
+      var allPaths = Object.keys(outputFiles).sort();
+      var paths = fileFilterQuery.trim() ? allPaths.filter(matchesFileFilter) : allPaths;
+      countEl.textContent = allPaths.length
+        ? (fileFilterQuery.trim() ? paths.length + '/' + allPaths.length : String(allPaths.length))
+        : '';
+      container.textContent = '';
+      if (!allPaths.length) {
+        appendEmptyHint(container, 'Converted files appear here after analysis');
         return;
       }
-      container.innerHTML = '';
+      if (!paths.length) {
+        appendEmptyHint(container, 'No matching files');
+        return;
+      }
       paths.forEach(function (path) {
         var el = document.createElement('div');
         el.className = 'file-item' +
@@ -686,6 +765,138 @@
       };
     }
 
+    function sarifLevelForSeverity(sev) {
+      if (sev === 'critical' || sev === 'high') return 'error';
+      if (sev === 'medium') return 'warning';
+      return 'note';
+    }
+
+    function buildSarifReport(report) {
+      var src = report || {
+        taint: taintResults,
+        mode: analysisMode,
+        contextUrl: contextUrl || 'https://example.com/',
+        partial: analysisPartial,
+        warnings: analysisWarnings,
+      };
+      var findings = (src.taint && src.taint.findings) ? src.taint.findings : [];
+      var rulesMap = {};
+      var rules = [];
+      var results = [];
+
+      for (var i = 0; i < findings.length; i++) {
+        var f = findings[i];
+        var sinkObj = (f.sink && typeof f.sink === 'object') ? f.sink : null;
+        var kind = (sinkObj && sinkObj.kind) || f.sinkKind || 'taint';
+        var sinkLabel = (sinkObj && sinkObj.prop)
+          ? ((sinkObj.targetType ? sinkObj.targetType + '.' : '') + sinkObj.prop)
+          : (typeof f.sink === 'string' ? f.sink : kind);
+        var ruleId = 'jsanalyze/' + kind;
+        var level = sarifLevelForSeverity(f.severity || 'medium');
+        if (!rulesMap[ruleId]) {
+          rulesMap[ruleId] = true;
+          rules.push({
+            id: ruleId,
+            name: 'TaintFlow_' + kind.replace(/[^a-zA-Z0-9_]/g, '_'),
+            shortDescription: {
+              text: 'Untrusted data reaches ' + kind + ' sink',
+            },
+            defaultConfiguration: { level: level },
+            properties: {
+              tags: ['security', 'dom-xss', kind],
+            },
+          });
+        }
+
+        var sourcesText = (f.sources && f.sources.length) ? f.sources.join(', ') : 'untrusted source';
+        var msg = 'Tainted data from ' + sourcesText + ' flows into ' + sinkLabel + '.';
+        if (f.poc && f.poc.verdict === 'synthesised' && f.poc.reproducer) {
+          msg += ' Synthesized PoC (' + (f.poc.attempt || kind) + '): ' + f.poc.reproducer;
+        }
+
+        var fLoc = f.location || {};
+        var startLine = (typeof fLoc.line === 'number' && fLoc.line > 0) ? fLoc.line : 1;
+        var startCol = (typeof fLoc.col === 'number' && fLoc.col >= 0) ? (fLoc.col + 1) : 1;
+        var artifactUri = f.file || 'index.html';
+
+        var entry = {
+          ruleId: ruleId,
+          level: level,
+          message: { text: msg },
+          locations: [{
+            physicalLocation: {
+              artifactLocation: { uri: artifactUri },
+              region: {
+                startLine: startLine,
+                startColumn: startCol,
+              },
+            },
+          }],
+          properties: {
+            severity: f.severity || 'medium',
+            sinkKind: kind,
+            sink: sinkLabel,
+            sources: f.sources || [],
+            verdict: (f.poc && f.poc.verdict) || null,
+            poc: f.poc || null,
+          },
+        };
+
+        if (f.path && Array.isArray(f.path.steps) && f.path.steps.length > 0) {
+          var threadLocations = [];
+          for (var si = 0; si < f.path.steps.length; si++) {
+            var step = f.path.steps[si];
+            if (!step) continue;
+            var sLoc = step.location || {};
+            var stepLine = (typeof sLoc.line === 'number' && sLoc.line > 0) ? sLoc.line : startLine;
+            var stepCol = (typeof sLoc.col === 'number' && sLoc.col >= 0) ? (sLoc.col + 1) : 1;
+            var stepTag = step.kind === 'assumption' ? (step.reason || 'assumption') : (step.kind || 'step');
+            threadLocations.push({
+              location: {
+                physicalLocation: {
+                  artifactLocation: { uri: sLoc.file || artifactUri },
+                  region: { startLine: stepLine, startColumn: stepCol },
+                },
+                message: {
+                  text: '[' + stepTag + '] ' + (step.detail || stepTag),
+                },
+              },
+            });
+          }
+          if (threadLocations.length > 0) {
+            entry.codeFlows = [{
+              threadFlows: [{ locations: threadLocations }],
+            }];
+          }
+        }
+
+        results.push(entry);
+      }
+
+      return {
+        $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
+        version: '2.1.0',
+        runs: [{
+          tool: {
+            driver: {
+              name: 'jsanalyze',
+              informationUri: 'https://github.com/NDevTK/website',
+              rules: rules,
+            },
+          },
+          invocations: [{
+            executionSuccessful: !src.partial,
+            properties: {
+              mode: src.mode || 'precise',
+              contextUrl: src.contextUrl || 'https://example.com/',
+              warnings: src.warnings || [],
+            },
+          }],
+          results: results,
+        }],
+      };
+    }
+
     function createExportJsonButton() {
       const btn = document.createElement('button');
       btn.className = 'copy-exploit';
@@ -697,6 +908,22 @@
           'jsanalyze-report.json',
           JSON.stringify(buildJsonReport(), null, 2),
           'application/json'
+        );
+      });
+      return btn;
+    }
+
+    function createExportSarifButton() {
+      const btn = document.createElement('button');
+      btn.className = 'copy-exploit';
+      btn.textContent = 'Export SARIF';
+      btn.title = 'Download findings and provenance traces as OASIS SARIF 2.1.0 (compatible with GitHub Code Scanning and IDE SARIF viewers)';
+      btn.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        downloadFile(
+          'jsanalyze-report.sarif',
+          JSON.stringify(buildSarifReport(), null, 2),
+          'application/sarif+json'
         );
       });
       return btn;
@@ -718,6 +945,7 @@
           sp0.className = 'spacer';
           emptyBar.appendChild(sp0);
           emptyBar.appendChild(createExportJsonButton());
+          emptyBar.appendChild(createExportSarifButton());
           container.appendChild(emptyBar);
         }
         var hint = document.createElement('div');
@@ -740,7 +968,7 @@
         activeSeverityFilter = 'all';
       }
 
-      // Panel toolbar: severity filters (when >1 finding) + Export JSON.
+      // Panel toolbar: severity filters (when >1 finding) + Export JSON / SARIF.
       var bar = document.createElement('div');
       bar.className = 'panel-toolbar';
       if (allFindings.length > 1) {
@@ -769,6 +997,7 @@
       barSpacer.className = 'spacer';
       bar.appendChild(barSpacer);
       bar.appendChild(createExportJsonButton());
+      bar.appendChild(createExportSarifButton());
       container.appendChild(bar);
 
       var f = activeSeverityFilter === 'all'
@@ -1444,12 +1673,23 @@
       if (ev.key === 'Enter') { ev.preventDefault(); applyContextUrl(); }
     });
 
+    // --- Sidebar file filter -------------------------------------------
+    var fileFilterInput = document.getElementById('fileFilter');
+    if (fileFilterInput) {
+      fileFilterInput.addEventListener('input', function () {
+        fileFilterQuery = fileFilterInput.value || '';
+        renderFileList();
+      });
+    }
+
     // --- Shared project loader -----------------------------------------
     async function loadProjectFiles(filesMap, label) {
       if (diffMode) setDiffMode(false);
       folderFiles = filesMap;
       outputFiles = {};
       activeSeverityFilter = 'all';
+      fileFilterQuery = '';
+      if (fileFilterInput) fileFilterInput.value = '';
       currentFolderLabel = label || '';
       document.getElementById('folderName').textContent = currentFolderLabel;
       renderFileList();

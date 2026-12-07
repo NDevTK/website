@@ -174,17 +174,38 @@ function mkLiteral(value, raw, tok) {
   };
 }
 
+function nodeOuterStart(node) {
+  if (!node) return 0;
+  return node._outerStart != null ? node._outerStart : (node.start || 0);
+}
+
+function nodeOuterEnd(node) {
+  if (!node) return 0;
+  return node._outerEnd != null ? node._outerEnd : (node.end || 0);
+}
+
+function nodeOuterStartLoc(node) {
+  if (!node) return null;
+  return node._outerStartLoc || (node.loc && node.loc.start) || null;
+}
+
+function nodeOuterEndLoc(node) {
+  if (!node) return null;
+  return node._outerEndLoc || (node.loc && node.loc.end) || null;
+}
+
 function mkUnary(operator, argument, prefix, tok) {
+  const endLoc = nodeOuterEndLoc(argument);
   return {
     type: 'UnaryExpression',
     operator,
     prefix: prefix !== false,
     argument,
-    loc: tok && tok.loc && argument.loc
-      ? { start: tok.loc.start, end: argument.loc.end }
+    loc: tok && tok.loc && endLoc
+      ? { start: tok.loc.start, end: endLoc }
       : null,
     start: tok ? tok.start : 0,
-    end:   argument ? argument.end : 0,
+    end:   nodeOuterEnd(argument),
   };
 }
 
@@ -204,59 +225,67 @@ function mkUpdate(operator, argument, prefix, tok) {
 }
 
 function mkMember(object, property, computed) {
+  const startLoc = nodeOuterStartLoc(object);
+  const endLoc = nodeOuterEndLoc(property);
   return {
     type: 'MemberExpression',
     object,
     property,
     computed: !!computed,
     optional: false,
-    loc: object.loc && property.loc
-      ? { start: object.loc.start, end: property.loc.end }
+    loc: startLoc && endLoc
+      ? { start: startLoc, end: endLoc }
       : null,
-    start: object.start || 0,
-    end:   property.end || 0,
+    start: nodeOuterStart(object),
+    end:   nodeOuterEnd(property),
   };
 }
 
 function mkCall(callee, args, endPos) {
+  const startLoc = nodeOuterStartLoc(callee);
+  const endLoc = nodeOuterEndLoc(callee);
   return {
     type: 'CallExpression',
     callee,
     arguments: args,
     optional: false,
-    loc: callee.loc
-      ? { start: callee.loc.start, end: callee.loc.end }
+    loc: startLoc
+      ? { start: startLoc, end: endLoc || startLoc }
       : null,
-    start: callee.start || 0,
-    end:   endPos || callee.end || 0,
+    start: nodeOuterStart(callee),
+    end:   endPos || nodeOuterEnd(callee),
   };
 }
 
 function mkAssign(operator, left, right) {
+  const startLoc = nodeOuterStartLoc(left);
+  const endLoc = nodeOuterEndLoc(right);
   return {
     type: 'AssignmentExpression',
     operator,
     left,
     right,
-    loc: left.loc && right.loc
-      ? { start: left.loc.start, end: right.loc.end }
+    loc: startLoc && endLoc
+      ? { start: startLoc, end: endLoc }
       : null,
-    start: left.start || 0,
-    end:   right.end   || 0,
+    start: nodeOuterStart(left),
+    end:   nodeOuterEnd(right),
   };
 }
 
 function mkConditional(test, consequent, alternate) {
+  const startLoc = nodeOuterStartLoc(test);
+  const endLoc = nodeOuterEndLoc(alternate);
   return {
     type: 'ConditionalExpression',
     test,
     consequent,
     alternate,
-    loc: test.loc && alternate.loc
-      ? { start: test.loc.start, end: alternate.loc.end }
+    loc: startLoc && endLoc
+      ? { start: startLoc, end: endLoc }
       : null,
-    start: test.start || 0,
-    end:   alternate.end || 0,
+    start: nodeOuterStart(test),
+    end:   nodeOuterEnd(alternate),
   };
 }
 
@@ -701,6 +730,7 @@ function runExprMachine(lexer, rootMode) {
   }
 
   function finishParen(frame) {
+    const closeTok = lexer.peek();
     expect(lexer, ')');
     noIn = frame.savedNoIn;
     frames.pop();
@@ -714,11 +744,30 @@ function runExprMachine(lexer, rootMode) {
         throw parseError(lexer, 'rest element outside a parameter list');
       }
     }
-    if (frame.items.length === 1) {
-      deliver(frame.items[0]);
-    } else {
-      deliver(mkSequenceExpression(frame.items));
+    const inner = frame.items.length === 1
+      ? frame.items[0]
+      : mkSequenceExpression(frame.items);
+    if (inner && frame.startTok) {
+      Object.defineProperty(inner, '_outerStart', {
+        value: frame.startTok.start, configurable: true, writable: true,
+      });
+      if (frame.startTok.loc && frame.startTok.loc.start) {
+        Object.defineProperty(inner, '_outerStartLoc', {
+          value: frame.startTok.loc.start, configurable: true, writable: true,
+        });
+      }
     }
+    if (inner && closeTok) {
+      Object.defineProperty(inner, '_outerEnd', {
+        value: closeTok.end, configurable: true, writable: true,
+      });
+      if (closeTok.loc && closeTok.loc.end) {
+        Object.defineProperty(inner, '_outerEndLoc', {
+          value: closeTok.loc.end, configurable: true, writable: true,
+        });
+      }
+    }
+    deliver(inner);
   }
 
   function stepCallArgsNext(frame) {

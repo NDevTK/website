@@ -713,14 +713,72 @@ const tests = [
 
       assert(htmlSrc.includes('id="demoPreset"') &&
              htmlSrc.includes('id="toggleDiffView"') &&
-             htmlSrc.includes('id="diffEditor"'),
-        'M10 controls present in analyzer/index.html');
+             htmlSrc.includes('id="diffEditor"') &&
+             htmlSrc.includes('id="fileFilter"') &&
+             htmlSrc.includes('value="es-modules"'),
+        'M10/M13 controls present in analyzer/index.html');
       assert(monacoSrc.includes('createDiffEditor') &&
              monacoSrc.includes('buildJsonReport') &&
+             monacoSrc.includes('buildSarifReport') &&
              monacoSrc.includes('Export JSON') &&
+             monacoSrc.includes('Export SARIF') &&
              monacoSrc.includes('Show Trace') &&
              monacoSrc.includes('DEMO_PRESETS'),
-        'M10 diff editor, JSON export, provenance trace, and demo presets present in analyzer/monaco-init.js');
+        'M10/M13 diff editor, JSON/SARIF export, provenance trace, and demo presets present in analyzer/monaco-init.js');
+    },
+  },
+
+  {
+    name: 'M13: es-modules demo preset and buildSarifReport produce valid OASIS SARIF 2.1.0 with codeFlows',
+    async fn() {
+      const monacoSrc = fs.readFileSync(MONACO_INIT_PATH, 'utf8');
+      const defLine = monacoSrc.split('\n').find(l => l.includes('var defaultInput = '));
+      const pStart = monacoSrc.indexOf('var DEMO_PRESETS = {');
+      const pEnd = monacoSrc.indexOf('\n    var editor =', pStart);
+      const presets = vm.runInNewContext(defLine + '\n' + monacoSrc.slice(pStart, pEnd) + '\nDEMO_PRESETS;');
+      assert(presets['es-modules'], 'es-modules preset present in DEMO_PRESETS');
+
+      const { sandbox } = createBrowserSandbox();
+      const esmRes = await sandbox.__runAllConsumers(presets['es-modules'].files);
+      assert(!esmRes.partial, 'es-modules preset should complete cleanly');
+      const sinkProps = esmRes.taint.findings.map(f => f.sink.targetType + '.' + f.sink.prop);
+      assert(sinkProps.includes('HTMLElement.innerHTML'),
+        'es-modules should detect sessionStorage -> Proxy -> innerHTML: ' + JSON.stringify(sinkProps));
+      assert(sinkProps.includes('HTMLAnchorElement.href'),
+        'es-modules should detect querySelector("a.nav-link").href: ' + JSON.stringify(sinkProps));
+      assert(sinkProps.includes('HTMLIFrameElement.src'),
+        'es-modules should detect querySelector("iframe.preview").src: ' + JSON.stringify(sinkProps));
+      const ssFinding = esmRes.taint.findings.find(f => f.sink.prop === 'innerHTML');
+      assert(ssFinding && ssFinding.poc && ssFinding.poc.reproducer.includes('sessionStorage.setItem("user_bio"'),
+        'es-modules innerHTML PoC should use sessionStorage.setItem("user_bio", ...), got:\n' +
+        (ssFinding && ssFinding.poc && ssFinding.poc.reproducer));
+
+      // Extract and run sarifLevelForSeverity + buildSarifReport on real findings.
+      const sStart = monacoSrc.indexOf('function sarifLevelForSeverity(');
+      const sEnd = monacoSrc.indexOf('\n    function createExportJsonButton(', sStart);
+      assert(sStart > 0 && sEnd > sStart, 'buildSarifReport extracted cleanly from monaco-init.js');
+      const buildSarif = vm.runInNewContext(monacoSrc.slice(sStart, sEnd) + '\nbuildSarifReport;');
+      const sarif = buildSarif({
+        taint: esmRes.taint,
+        mode: 'precise',
+        contextUrl: 'https://example.com/',
+        partial: esmRes.partial,
+        warnings: [],
+      });
+      assertEqual(sarif.version, '2.1.0', 'SARIF version 2.1.0');
+      assertEqual(sarif.runs.length, 1, '1 SARIF run');
+      assertEqual(sarif.runs[0].tool.driver.name, 'jsanalyze', 'SARIF driver name');
+      assert(sarif.runs[0].tool.driver.rules.length >= 2, 'SARIF rules populated');
+      assertEqual(sarif.runs[0].results.length, esmRes.taint.findings.length, '1 SARIF result per finding');
+      for (const r of sarif.runs[0].results) {
+        assert(r.ruleId && r.ruleId.startsWith('jsanalyze/'), 'ruleId starts with jsanalyze/');
+        assert(['error', 'warning', 'note'].includes(r.level), 'valid SARIF level');
+        const loc = r.locations[0].physicalLocation;
+        assert(loc.artifactLocation.uri && loc.region.startLine >= 1 && loc.region.startColumn >= 1,
+          'valid 1-indexed SARIF physicalLocation');
+        assert(r.codeFlows && r.codeFlows[0].threadFlows[0].locations.length >= 2,
+          'SARIF result carries provenance codeFlows');
+      }
     },
   },
 ];

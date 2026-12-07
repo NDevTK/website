@@ -62,6 +62,7 @@ const testFiles = [
   'poc-convert-upgrades.test.js',
   'async-gen-url-request.test.js',
   'esm-proxy-storage.test.js',
+  'selector-dom-sarif.test.js',
 ];
 
 async function main() {

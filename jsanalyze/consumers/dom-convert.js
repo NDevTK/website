@@ -1322,25 +1322,32 @@ function convertJsFile(jsSource, trace, filename) {
   for (const c of trace.calls || []) {
     if (!matchesFile(c.site)) continue;
     const text = c.callee.text;
+    const calleeValType = c.callee.value && c.callee.value.typeName;
     const isEval = text === 'eval' ||
       text === 'Window.eval' ||
+      calleeValType === 'GlobalEval' ||
       (c.callee.methodName === 'eval' && c.callee.typeName === 'Window') ||
       (c.callee.calleeName === 'eval' && !c.callee.typeName);
     const isFunctionCtor = text === 'Function' ||
       text === 'Window.Function' ||
+      calleeValType === 'GlobalFunctionCtor' ||
       (c.callee.methodName === 'Function' && c.callee.typeName === 'Window') ||
       (c.callee.calleeName === 'Function' && (!c.callee.typeName || c.callee.typeName === 'GlobalFunctionCtor'));
     const timerName = (text === 'setTimeout' || text === 'Window.setTimeout' ||
+      calleeValType === 'GlobalSetTimeout' ||
       ((c.callee.calleeName === 'setTimeout' || c.callee.methodName === 'setTimeout') &&
        (!c.callee.typeName || c.callee.typeName === 'Window' || c.callee.typeName === 'GlobalSetTimeout')))
       ? 'setTimeout'
       : ((text === 'setInterval' || text === 'Window.setInterval' ||
+          calleeValType === 'GlobalSetInterval' ||
           ((c.callee.calleeName === 'setInterval' || c.callee.methodName === 'setInterval') &&
            (!c.callee.typeName || c.callee.typeName === 'Window' || c.callee.typeName === 'GlobalSetInterval')))
         ? 'setInterval'
         : null);
     const isDocWrite =
       text === 'Document.write' || text === 'document.write' ||
+      text === 'Document.writeln' || text === 'document.writeln';
+    const isDocWriteln =
       text === 'Document.writeln' || text === 'document.writeln';
     const isSetAttr = c.callee.methodName === 'setAttribute';
 
@@ -1389,13 +1396,55 @@ function convertJsFile(jsSource, trace, filename) {
     }
     if (isDocWrite) {
       const arg0 = c.args[0];
-      if (!arg0 || arg0.kind !== 'concrete' || typeof arg0.value !== 'string') continue;
-      replacements.push({
-        start: c.site.pos,
-        end: c.site.endPos,
-        replacement: 'document.body.appendChild(document.createTextNode(' +
-          JSON.stringify(arg0.value) + '))',
-      });
+      if (arg0 && arg0.kind === 'concrete' && typeof arg0.value === 'string') {
+        replacements.push({
+          start: c.site.pos,
+          end: c.site.endPos,
+          replacement: 'document.body.appendChild(document.createTextNode(' +
+            JSON.stringify(arg0.value) + '))',
+        });
+        continue;
+      }
+      // Dynamic HTML template passed to document.write/writeln → DocumentFragment.
+      if (c.args.length === 1 && typeof HtmlTemplates.extractCallArgTemplate === 'function') {
+        const tpl = HtmlTemplates.extractCallArgTemplate(
+          jsSource, c.site.pos, 0, filename || '<input>.js', astCache
+        );
+        let body = null;
+        if (tpl && tpl.kind === 'concrete' && tpl.nodes) {
+          body = emitDomCalls(tpl.nodes, '__f');
+        } else if (tpl && tpl.kind === 'child' && tpl.child) {
+          body = emitChildBlock(tpl.child, '__f', jsSource).join('\n');
+        }
+        if (body) {
+          const rawRewrite = {
+            start: c.site.pos,
+            end: c.site.endPos,
+            replacement: 'var __f = document.createDocumentFragment();\n' + body + '\ndocument.body.appendChild(__f);',
+            isMultiStmt: true,
+            singleSite: true,
+          };
+          const siteCtx = siteContextByPos[c.site.pos + ':' + c.site.endPos] || null;
+          replacements.push(wrapReplacementForContext(rawRewrite, siteCtx));
+          continue;
+        }
+      }
+      // Bare dynamic/tainted document.write(expr) → safe createTextNode.
+      const callSlice = sliceStatement(jsSource, c.site);
+      const callMatch = callSlice && callSlice.match(/^[\s\S]+?\(([\s\S]*)\)\s*;?$/);
+      if (callMatch) {
+        const rawArgs = splitTopLevelCallArgs(callMatch[1]);
+        if (rawArgs.length >= 1) {
+          const textExpr = rawArgs.length === 1
+            ? 'String(' + rawArgs[0] + ')' + (isDocWriteln ? ' + "\\n"' : '')
+            : '[' + rawArgs.join(', ') + '].join("")' + (isDocWriteln ? ' + "\\n"' : '');
+          replacements.push({
+            start: c.site.pos,
+            end: c.site.endPos,
+            replacement: 'document.body.appendChild(document.createTextNode(' + textExpr + '))',
+          });
+        }
+      }
       continue;
     }
     if (isSetAttr) {

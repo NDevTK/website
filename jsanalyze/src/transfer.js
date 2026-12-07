@@ -493,6 +493,12 @@ function iteratedElementType(ctx, typeName) {
   return (desc && desc.iteratesType) || null;
 }
 
+function iteratedElementTypeForValue(ctx, v) {
+  if (!v) return null;
+  if (v.innerType && dbType(ctx.typeDB, v.innerType)) return v.innerType;
+  return v.typeName ? iteratedElementType(ctx, v.typeName) : null;
+}
+
 // domStateField — resolve the cell field a `domStateRead` /
 // `domStateWrite` descriptor addresses, e.g. `attr:data-token`
 // for `setAttribute("data-token", v)`. Returns null when the key
@@ -2408,7 +2414,9 @@ async function indexLookupForVariant(ctx, state, obj, instr, loc) {
   }
 
   if (obj && obj.kind === D.V.OPAQUE) {
-    const elemType = iteratedElementType(ctx, obj.typeName);
+    const elemType = (obj.innerType && dbType(ctx.typeDB, obj.innerType))
+      ? obj.innerType
+      : iteratedElementType(ctx, obj.typeName);
     // Concrete key on an Opaque receiver: numeric indexing on a typed
     // iterable (`NodeList[0]`, `HTMLCollection[0]`, `FileList[0]`)
     // yields `iteratesType`; named property access (`document["cookie"]`,
@@ -2940,10 +2948,11 @@ async function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, ca
         cbParamType = (cbParamVal && cbParamVal.typeName) ? cbParamVal.typeName : null;
       }
       // Typed iterable callback (`NodeList.forEach(el => ...)`):
-      // supply the receiver's `iteratesType` (e.g. `HTMLElement`).
+      // prefer the receiver's selector-narrowed `innerType` before
+      // falling back to generic `iteratesType` (e.g. `HTMLElement`).
       if (!cbParamType && desc.args && desc.args[idx] &&
-          desc.args[idx].usesReceiverIteratesType && tv && tv.typeName) {
-        const iterType = iteratedElementType(ctx, tv.typeName);
+          desc.args[idx].usesReceiverIteratesType && tv) {
+        const iterType = iteratedElementTypeForValue(ctx, tv);
         if (iterType) cbParamType = iterType;
       }
       for (const v of D.disjunctVariants(cbValue)) {
@@ -3436,7 +3445,7 @@ function applyAlloc(ctx, state, instr) {
           if (curIdx > outIdx) outIdx = curIdx;
         }
       } else if (sv && (sv.kind === D.V.OPAQUE || sv.kind === D.V.TOP)) {
-        const elemType = iteratedElementType(ctx, sv.typeName);
+        const elemType = iteratedElementTypeForValue(ctx, sv);
         const elemVal = D.opaque(sv.assumptionIds || [], elemType, loc, sv.labels);
         fields['0'] = fields['0'] !== undefined ? D.join(fields['0'], elemVal) : elemVal;
         if (outIdx < 1) outIdx = 1;
@@ -3526,7 +3535,7 @@ function applyAlloc(ctx, state, instr) {
               }
             }
           } else if (sv.kind === D.V.OPAQUE || sv.kind === D.V.TOP) {
-            const elemType = iteratedElementType(ctx, sv.typeName);
+            const elemType = iteratedElementTypeForValue(ctx, sv);
             const e = D.opaque(sv.assumptionIds || [], elemType, loc, sv.labels);
             joinedElem = joinedElem ? D.join(joinedElem, e) : e;
           } else if (sv.kind === D.V.CONCRETE && typeof sv.value === 'string') {
@@ -5611,9 +5620,14 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
         }
       } else if (iter) {
         exact = false;
-        const iterType = iter.typeName ? iteratedElementType(ctx, iter.typeName) : null;
-        const reached = collectReachableHeapTaint(state, [iter]);
-        elems.push(D.opaque(reached.chainIds, iterType, loc, reached.labels));
+        let joined = null;
+        for (const iv of D.disjunctVariants(iter)) {
+          const iterType = iteratedElementTypeForValue(ctx, iv);
+          const reached = collectReachableHeapTaint(state, [iv]);
+          const e = D.opaque(reached.chainIds, iterType, loc, reached.labels);
+          joined = joined ? D.join(joined, e) : e;
+        }
+        if (joined) elems.push(joined);
       }
       if (mapFn && mapFn.kind !== D.V.BOTTOM && !(mapFn.kind === D.V.CONCRETE && mapFn.value == null)) {
         const mapped = [];
@@ -6150,6 +6164,113 @@ function applySmtCallOp(op, recv, args) {
   }
 }
 
+// Split a CSS selector list on top-level commas (outside brackets,
+// parentheses, and quoted attribute values).
+function splitTopLevelSelectorList(sel) {
+  const parts = [];
+  let start = 0;
+  let paren = 0;
+  let bracket = 0;
+  let quote = null;
+  for (let i = 0; i < sel.length; i++) {
+    const ch = sel[i];
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '\'' || ch === '"') { quote = ch; continue; }
+    if (ch === '[') { bracket++; continue; }
+    if (ch === ']' && bracket > 0) { bracket--; continue; }
+    if (ch === '(') { paren++; continue; }
+    if (ch === ')' && paren > 0) { paren--; continue; }
+    if (ch === ',' && paren === 0 && bracket === 0) {
+      parts.push(sel.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(sel.slice(start).trim());
+  return parts;
+}
+
+// Extract the rightmost compound selector of a single complex
+// selector (everything after the last top-level combinator:
+// whitespace, '>', '+', or '~').
+function rightmostCompoundSelector(branch) {
+  let lastBreak = -1;
+  let paren = 0;
+  let bracket = 0;
+  let quote = null;
+  for (let i = 0; i < branch.length; i++) {
+    const ch = branch[i];
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '\'' || ch === '"') { quote = ch; continue; }
+    if (ch === '[') { bracket++; continue; }
+    if (ch === ']' && bracket > 0) { bracket--; continue; }
+    if (ch === '(') { paren++; continue; }
+    if (ch === ')' && paren > 0) { paren--; continue; }
+    if (paren === 0 && bracket === 0 &&
+        (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' ||
+         ch === '>' || ch === '+' || ch === '~')) {
+      lastBreak = i;
+    }
+  }
+  return branch.slice(lastBreak + 1).trim();
+}
+
+// Resolve a static CSS selector string to the TypeDB element type
+// names it can match (e.g. "a.btn" -> ["HTMLAnchorElement"],
+// "#main > iframe.embed" -> ["HTMLIFrameElement"],
+// "a, iframe" -> ["HTMLAnchorElement", "HTMLIFrameElement"]).
+// Returns an empty array when the selector gives no narrower type
+// than generic HTMLElement.
+function resolveSelectorElementTypes(db, selector) {
+  if (!db || !db.tagMap || typeof selector !== 'string') return [];
+  const queue = splitTopLevelSelectorList(selector);
+  const visited = new Set();
+  const specific = [];
+  const seenTypes = new Set();
+  let hasGeneric = false;
+  for (let qi = 0; qi < queue.length; qi++) {
+    const raw = queue[qi];
+    if (!raw || visited.has(raw)) continue;
+    visited.add(raw);
+    const compound = rightmostCompoundSelector(raw);
+    if (!compound) continue;
+    // Unwrap top-level `:is(...)` / `:where(...)` compound selectors.
+    const isWhere = /^:(?:is|where)\(([\s\S]+)\)$/.exec(compound);
+    if (isWhere && isWhere[1].length < raw.length) {
+      const innerParts = splitTopLevelSelectorList(isWhere[1]);
+      for (const ip of innerParts) {
+        if (ip && !visited.has(ip)) queue.push(ip);
+      }
+      continue;
+    }
+    // Optional XML namespace prefix (`svg|a`, `*|a`) followed by tag.
+    const m = /^(?:(?:[a-zA-Z0-9_-]+|\*)?\|)?([a-zA-Z][a-zA-Z0-9-]*)/.exec(compound);
+    if (m) {
+      const mapped = db.tagMap[m[1].toLowerCase()];
+      if (mapped && dbType(db, mapped)) {
+        if (!seenTypes.has(mapped)) {
+          seenTypes.add(mapped);
+          specific.push(mapped);
+        }
+        continue;
+      }
+    }
+    hasGeneric = true;
+  }
+  if (specific.length === 0) return [];
+  if (hasGeneric && !seenTypes.has('HTMLElement') && dbType(db, 'HTMLElement')) {
+    specific.push('HTMLElement');
+  }
+  return specific;
+}
+
 // --- Resolve a call's return value via the TypeDB ------------------------
 //
 // Returns a Value (the typed return) or null if the callee
@@ -6173,7 +6294,45 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
     if (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') return v.value;
     return null;
   });
-  const returnType = TDB.resolveReturnType(desc, argStrings);
+  let returnType = TDB.resolveReturnType(desc, argStrings);
+
+  // Selector & tag-name narrowing for DOM queries:
+  //   - `querySelector("a")` / `el.closest("form")` -> `HTMLAnchorElement` / `HTMLFormElement`
+  //   - `querySelectorAll("iframe")` -> `NodeList` with `innerType: 'HTMLIFrameElement'`
+  //   - `getElementsByTagName("script")` -> `HTMLCollection` with `innerType: 'HTMLScriptElement'`
+  //   - `nodeList.item(0)` -> receiver's `innerType`
+  const callName = resolved.prop || instr.methodName || instr.calleeName || '';
+  let multiReturnTypes = null;
+  let inferredInnerTypes = null;
+  if ((callName === 'querySelector' || callName === 'closest') &&
+      returnType === 'HTMLElement' && argStrings[0]) {
+    const selTypes = resolveSelectorElementTypes(db, argStrings[0]);
+    if (selTypes.length === 1) {
+      returnType = selTypes[0];
+    } else if (selTypes.length > 1) {
+      multiReturnTypes = selTypes;
+    }
+  } else if (callName === 'querySelectorAll' && returnType === 'NodeList' && argStrings[0]) {
+    const selTypes = resolveSelectorElementTypes(db, argStrings[0]);
+    if (selTypes.length > 0) inferredInnerTypes = selTypes;
+  } else if ((callName === 'getElementsByTagName' || callName === 'getElementsByTagNameNS') &&
+      returnType === 'HTMLCollection') {
+    const tagArg = callName === 'getElementsByTagNameNS' ? argStrings[1] : argStrings[0];
+    const tagType = tagArg && db.tagMap ? db.tagMap[tagArg.toLowerCase()] : null;
+    if (tagType && dbType(db, tagType)) inferredInnerTypes = [tagType];
+  } else if (callName === 'item' && returnType === 'HTMLElement' && thisValue) {
+    const itemTypes = [];
+    const seenItem = new Set();
+    for (const tv of D.disjunctVariants(thisValue)) {
+      const it = iteratedElementTypeForValue(ctx, tv);
+      if (it && !seenItem.has(it)) {
+        seenItem.add(it);
+        itemTypes.push(it);
+      }
+    }
+    if (itemTypes.length === 1) returnType = itemTypes[0];
+    else if (itemTypes.length > 1) multiReturnTypes = itemTypes;
+  }
 
   // Named DOM-state accessor (`el.getAttribute("data-x")`): when
   // analyzed code wrote that key through the matching writer, the
@@ -6300,10 +6459,10 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
   let sourceSym = null;
   if (desc.source) {
     const reason = sourceLabelToReason(desc.source);
-    const callName = resolved.prop || instr.methodName || instr.calleeName || '<call>';
+    const srcCallName = resolved.prop || instr.methodName || instr.calleeName || '<call>';
     const assumption = ctx.assumptions.raise(
       reason,
-      'call result of `' + callName + '` carries source label `' + desc.source + '`',
+      'call result of `' + srcCallName + '` carries source label `' + desc.source + '`',
       loc,
       { chain: chainIds.length > 0 ? chainIds : undefined }
     );
@@ -6313,14 +6472,14 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
       recordSourceDelivery(ctx, desc.source, desc.delivery, assumption.id);
     }
     const keyArg0 = argStrings && argStrings[0] ? ':' + argStrings[0] : '';
-    const disc = (resolved.targetType ? resolved.targetType + '.' : '') + callName + keyArg0;
+    const disc = (resolved.targetType ? resolved.targetType + '.' : '') + srcCallName + keyArg0;
     const scope = desc.sourceScope != null
       ? desc.sourceScope
       : (EPHEMERAL_SOURCE_LABELS.has(desc.source) ? 'call' : 'page');
     const symMeta = {
       delivery: desc.delivery || null,
       typeName: resolved.targetType || null,
-      prop: callName,
+      prop: srcCallName,
     };
     if ((desc.delivery === 'localStorage' || desc.delivery === 'sessionStorage') &&
         argStrings && argStrings[0]) {
@@ -6386,13 +6545,13 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
       if (derived) {
         result = D.withFormula(result, derived);
       } else {
-        const callName = resolved.prop || instr.methodName || instr.calleeName || '<call>';
+        const smtCallName = resolved.prop || instr.methodName || instr.calleeName || '<call>';
         const opLabel = desc.smtOp.indexOf('unmodelled:') === 0
           ? desc.smtOp.slice('unmodelled:'.length)
           : desc.smtOp;
         const a = ctx.assumptions.raise(
           REASONS.UNSOLVABLE_MATH,
-          'SMT model for `' + callName + '` (op: ' + opLabel + ') ' +
+          'SMT model for `' + smtCallName + '` (op: ' + opLabel + ') ' +
           'not yet implemented; downstream PoC synthesis on this ' +
           'value will fall back to the demo payload for its sink kind',
           loc,
@@ -6403,6 +6562,23 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
         result = D.withAssumptionIds(result, [a.id]);
       }
     }
+  }
+
+  // Fan out comma-separated selector types (`querySelector("a, iframe")`
+  // or `querySelectorAll("a, iframe")`) into a Disjunct of typed Opaques
+  // so downstream sinks on every matching element type are detected.
+  if (multiReturnTypes && multiReturnTypes.length > 1) {
+    result = D.disjunct(
+      multiReturnTypes.map(tn => Object.freeze(Object.assign({}, result, { typeName: tn }))),
+      loc
+    );
+  } else if (inferredInnerTypes && inferredInnerTypes.length === 1 && !result.innerType) {
+    result = Object.freeze(Object.assign({}, result, { innerType: inferredInnerTypes[0] }));
+  } else if (inferredInnerTypes && inferredInnerTypes.length > 1 && !result.innerType) {
+    result = D.disjunct(
+      inferredInnerTypes.map(it => Object.freeze(Object.assign({}, result, { innerType: it }))),
+      loc
+    );
   }
 
   if (trackedDomAcc && hasUntrackedDom) {

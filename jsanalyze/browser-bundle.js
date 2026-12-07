@@ -723,6 +723,7 @@ const DEFAULT_TYPE_DB = {
         body:        { readType: 'HTMLElement', domIdentity: 'singleton' },
         documentElement: { readType: 'HTMLElement', domIdentity: 'singleton' },
         head:        { readType: 'HTMLElement', domIdentity: 'singleton' },
+        implementation: { readType: 'DOMImplementation' },
       },
       methods: {
         createElement: {
@@ -742,6 +743,12 @@ const DEFAULT_TYPE_DB = {
         // context from innerHTML.
         write:   { args: [{ sink: 'html', exploit: 'html-document-write' }], restSink: { sink: 'html', exploit: 'html-document-write' } },
         writeln: { args: [{ sink: 'html', exploit: 'html-document-write' }], restSink: { sink: 'html', exploit: 'html-document-write' } },
+      },
+    },
+    DOMImplementation: {
+      methods: {
+        createHTMLDocument: { returnType: 'Document' },
+        createDocument:     { returnType: 'Document' },
       },
     },
     GlobalDocumentCtor: {
@@ -2851,7 +2858,7 @@ function variantKey(v) {
     case V.OPAQUE:
       // Include the assumption chain because two opaque results
       // from different sources should remain distinct.
-      return 'X:' + (v.typeName || '') + ':[' + (v.assumptionIds || []).join(',') + ']';
+      return 'X:' + (v.typeName || '') + (v.innerType ? '<' + v.innerType + '>' : '') + ':[' + (v.assumptionIds || []).join(',') + ']';
     case V.DISJUNCT: {
       const ks = [];
       for (const x of v.variants) ks.push(variantKey(x));
@@ -2911,13 +2918,14 @@ function valueFingerprint(v) {
       return 's:' + JSON.stringify(p.prefix || '') + ':' + JSON.stringify(p.suffix || '') + metaPart + formPart;
     }
     case V.OPAQUE: {
+      const innerPart = v.innerType ? ':I[' + v.innerType + ']' : '';
       const cellPart = v.domCell ? ':D[' + v.domCell + ']' : '';
       const idsPart = (v.assumptionIds && v.assumptionIds.length > 0)
         ? ':A[' + v.assumptionIds.join(',') + ']'
         : '';
       const resPart = v.resolutionValue ? ':PR[' + valueFingerprint(v.resolutionValue) + ']' : '';
       const rejPart = v.rejectionValue ? ':PJ[' + valueFingerprint(v.rejectionValue) + ']' : '';
-      return 'O:' + (v.typeName || '?') + cellPart + idsPart + resPart + rejPart + metaPart + formPart;
+      return 'O:' + (v.typeName || '?') + innerPart + cellPart + idsPart + resPart + rejPart + metaPart + formPart;
     }
     case V.OBJECT:   return 'R:' + v.objId + ':' + (v.typeName || '?') + metaPart;
     case V.CLOSURE: {
@@ -3082,6 +3090,7 @@ function widen(a, b) {
 
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE &&
       (!a.typeName || !b.typeName || a.typeName === b.typeName) &&
+      (!a.innerType || !b.innerType || a.innerType === b.innerType) &&
       (a.resolutionValue || b.resolutionValue || a.rejectionValue || b.rejectionValue)) {
     const base = join(a, b);
     const extra = {};
@@ -3159,11 +3168,18 @@ function join(a, b) {
     if (a.typeName && b.typeName && a.typeName !== b.typeName) {
       return disjunct([a, b], mergeProvenance(a, b));
     }
+    if (a.typeName && a.typeName === b.typeName &&
+        a.innerType && b.innerType && a.innerType !== b.innerType) {
+      return disjunct([a, b], mergeProvenance(a, b));
+    }
     const seen = new Set(aIds);
     const ids = aIds.slice();
     for (const i of bIds) if (!seen.has(i)) { seen.add(i); ids.push(i); }
     const tn = (a.typeName && b.typeName && a.typeName === b.typeName) ? a.typeName : null;
     let merged = opaque(ids, tn, mergeProvenance(a, b), mergedLabels);
+    if (a.innerType && b.innerType && a.innerType === b.innerType) {
+      merged = Object.freeze(Object.assign({}, merged, { innerType: a.innerType }));
+    }
     if (a.domCell && a.domCell === b.domCell) {
       merged = withDomCell(merged, a.domCell);
     }
@@ -3355,6 +3371,7 @@ function leq(a, b) {
     const bids = new Set(b.assumptionIds);
     if (!a.assumptionIds.every(i => bids.has(i))) return false;
     if (b.typeName && a.typeName !== b.typeName) return false;
+    if (b.innerType && a.innerType !== b.innerType) return false;
     if (b.domCell && a.domCell !== b.domCell) return false;
     if (a.resolutionValue && (!b.resolutionValue || !leq(a.resolutionValue, b.resolutionValue))) return false;
     if (a.rejectionValue && (!b.rejectionValue || !leq(a.rejectionValue, b.rejectionValue))) return false;
@@ -13723,17 +13740,38 @@ function mkLiteral(value, raw, tok) {
   };
 }
 
+function nodeOuterStart(node) {
+  if (!node) return 0;
+  return node._outerStart != null ? node._outerStart : (node.start || 0);
+}
+
+function nodeOuterEnd(node) {
+  if (!node) return 0;
+  return node._outerEnd != null ? node._outerEnd : (node.end || 0);
+}
+
+function nodeOuterStartLoc(node) {
+  if (!node) return null;
+  return node._outerStartLoc || (node.loc && node.loc.start) || null;
+}
+
+function nodeOuterEndLoc(node) {
+  if (!node) return null;
+  return node._outerEndLoc || (node.loc && node.loc.end) || null;
+}
+
 function mkUnary(operator, argument, prefix, tok) {
+  const endLoc = nodeOuterEndLoc(argument);
   return {
     type: 'UnaryExpression',
     operator,
     prefix: prefix !== false,
     argument,
-    loc: tok && tok.loc && argument.loc
-      ? { start: tok.loc.start, end: argument.loc.end }
+    loc: tok && tok.loc && endLoc
+      ? { start: tok.loc.start, end: endLoc }
       : null,
     start: tok ? tok.start : 0,
-    end:   argument ? argument.end : 0,
+    end:   nodeOuterEnd(argument),
   };
 }
 
@@ -13753,59 +13791,67 @@ function mkUpdate(operator, argument, prefix, tok) {
 }
 
 function mkMember(object, property, computed) {
+  const startLoc = nodeOuterStartLoc(object);
+  const endLoc = nodeOuterEndLoc(property);
   return {
     type: 'MemberExpression',
     object,
     property,
     computed: !!computed,
     optional: false,
-    loc: object.loc && property.loc
-      ? { start: object.loc.start, end: property.loc.end }
+    loc: startLoc && endLoc
+      ? { start: startLoc, end: endLoc }
       : null,
-    start: object.start || 0,
-    end:   property.end || 0,
+    start: nodeOuterStart(object),
+    end:   nodeOuterEnd(property),
   };
 }
 
 function mkCall(callee, args, endPos) {
+  const startLoc = nodeOuterStartLoc(callee);
+  const endLoc = nodeOuterEndLoc(callee);
   return {
     type: 'CallExpression',
     callee,
     arguments: args,
     optional: false,
-    loc: callee.loc
-      ? { start: callee.loc.start, end: callee.loc.end }
+    loc: startLoc
+      ? { start: startLoc, end: endLoc || startLoc }
       : null,
-    start: callee.start || 0,
-    end:   endPos || callee.end || 0,
+    start: nodeOuterStart(callee),
+    end:   endPos || nodeOuterEnd(callee),
   };
 }
 
 function mkAssign(operator, left, right) {
+  const startLoc = nodeOuterStartLoc(left);
+  const endLoc = nodeOuterEndLoc(right);
   return {
     type: 'AssignmentExpression',
     operator,
     left,
     right,
-    loc: left.loc && right.loc
-      ? { start: left.loc.start, end: right.loc.end }
+    loc: startLoc && endLoc
+      ? { start: startLoc, end: endLoc }
       : null,
-    start: left.start || 0,
-    end:   right.end   || 0,
+    start: nodeOuterStart(left),
+    end:   nodeOuterEnd(right),
   };
 }
 
 function mkConditional(test, consequent, alternate) {
+  const startLoc = nodeOuterStartLoc(test);
+  const endLoc = nodeOuterEndLoc(alternate);
   return {
     type: 'ConditionalExpression',
     test,
     consequent,
     alternate,
-    loc: test.loc && alternate.loc
-      ? { start: test.loc.start, end: alternate.loc.end }
+    loc: startLoc && endLoc
+      ? { start: startLoc, end: endLoc }
       : null,
-    start: test.start || 0,
-    end:   alternate.end || 0,
+    start: nodeOuterStart(test),
+    end:   nodeOuterEnd(alternate),
   };
 }
 
@@ -14250,6 +14296,7 @@ function runExprMachine(lexer, rootMode) {
   }
 
   function finishParen(frame) {
+    const closeTok = lexer.peek();
     expect(lexer, ')');
     noIn = frame.savedNoIn;
     frames.pop();
@@ -14263,11 +14310,30 @@ function runExprMachine(lexer, rootMode) {
         throw parseError(lexer, 'rest element outside a parameter list');
       }
     }
-    if (frame.items.length === 1) {
-      deliver(frame.items[0]);
-    } else {
-      deliver(mkSequenceExpression(frame.items));
+    const inner = frame.items.length === 1
+      ? frame.items[0]
+      : mkSequenceExpression(frame.items);
+    if (inner && frame.startTok) {
+      Object.defineProperty(inner, '_outerStart', {
+        value: frame.startTok.start, configurable: true, writable: true,
+      });
+      if (frame.startTok.loc && frame.startTok.loc.start) {
+        Object.defineProperty(inner, '_outerStartLoc', {
+          value: frame.startTok.loc.start, configurable: true, writable: true,
+        });
+      }
     }
+    if (inner && closeTok) {
+      Object.defineProperty(inner, '_outerEnd', {
+        value: closeTok.end, configurable: true, writable: true,
+      });
+      if (closeTok.loc && closeTok.loc.end) {
+        Object.defineProperty(inner, '_outerEndLoc', {
+          value: closeTok.loc.end, configurable: true, writable: true,
+        });
+      }
+    }
+    deliver(inner);
   }
 
   function stepCallArgsNext(frame) {
@@ -19030,6 +19096,12 @@ function iteratedElementType(ctx, typeName) {
   return (desc && desc.iteratesType) || null;
 }
 
+function iteratedElementTypeForValue(ctx, v) {
+  if (!v) return null;
+  if (v.innerType && dbType(ctx.typeDB, v.innerType)) return v.innerType;
+  return v.typeName ? iteratedElementType(ctx, v.typeName) : null;
+}
+
 // domStateField — resolve the cell field a `domStateRead` /
 // `domStateWrite` descriptor addresses, e.g. `attr:data-token`
 // for `setAttribute("data-token", v)`. Returns null when the key
@@ -20945,7 +21017,9 @@ async function indexLookupForVariant(ctx, state, obj, instr, loc) {
   }
 
   if (obj && obj.kind === D.V.OPAQUE) {
-    const elemType = iteratedElementType(ctx, obj.typeName);
+    const elemType = (obj.innerType && dbType(ctx.typeDB, obj.innerType))
+      ? obj.innerType
+      : iteratedElementType(ctx, obj.typeName);
     // Concrete key on an Opaque receiver: numeric indexing on a typed
     // iterable (`NodeList[0]`, `HTMLCollection[0]`, `FileList[0]`)
     // yields `iteratesType`; named property access (`document["cookie"]`,
@@ -21477,10 +21551,11 @@ async function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, ca
         cbParamType = (cbParamVal && cbParamVal.typeName) ? cbParamVal.typeName : null;
       }
       // Typed iterable callback (`NodeList.forEach(el => ...)`):
-      // supply the receiver's `iteratesType` (e.g. `HTMLElement`).
+      // prefer the receiver's selector-narrowed `innerType` before
+      // falling back to generic `iteratesType` (e.g. `HTMLElement`).
       if (!cbParamType && desc.args && desc.args[idx] &&
-          desc.args[idx].usesReceiverIteratesType && tv && tv.typeName) {
-        const iterType = iteratedElementType(ctx, tv.typeName);
+          desc.args[idx].usesReceiverIteratesType && tv) {
+        const iterType = iteratedElementTypeForValue(ctx, tv);
         if (iterType) cbParamType = iterType;
       }
       for (const v of D.disjunctVariants(cbValue)) {
@@ -21973,7 +22048,7 @@ function applyAlloc(ctx, state, instr) {
           if (curIdx > outIdx) outIdx = curIdx;
         }
       } else if (sv && (sv.kind === D.V.OPAQUE || sv.kind === D.V.TOP)) {
-        const elemType = iteratedElementType(ctx, sv.typeName);
+        const elemType = iteratedElementTypeForValue(ctx, sv);
         const elemVal = D.opaque(sv.assumptionIds || [], elemType, loc, sv.labels);
         fields['0'] = fields['0'] !== undefined ? D.join(fields['0'], elemVal) : elemVal;
         if (outIdx < 1) outIdx = 1;
@@ -22063,7 +22138,7 @@ function applyAlloc(ctx, state, instr) {
               }
             }
           } else if (sv.kind === D.V.OPAQUE || sv.kind === D.V.TOP) {
-            const elemType = iteratedElementType(ctx, sv.typeName);
+            const elemType = iteratedElementTypeForValue(ctx, sv);
             const e = D.opaque(sv.assumptionIds || [], elemType, loc, sv.labels);
             joinedElem = joinedElem ? D.join(joinedElem, e) : e;
           } else if (sv.kind === D.V.CONCRETE && typeof sv.value === 'string') {
@@ -24148,9 +24223,14 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
         }
       } else if (iter) {
         exact = false;
-        const iterType = iter.typeName ? iteratedElementType(ctx, iter.typeName) : null;
-        const reached = collectReachableHeapTaint(state, [iter]);
-        elems.push(D.opaque(reached.chainIds, iterType, loc, reached.labels));
+        let joined = null;
+        for (const iv of D.disjunctVariants(iter)) {
+          const iterType = iteratedElementTypeForValue(ctx, iv);
+          const reached = collectReachableHeapTaint(state, [iv]);
+          const e = D.opaque(reached.chainIds, iterType, loc, reached.labels);
+          joined = joined ? D.join(joined, e) : e;
+        }
+        if (joined) elems.push(joined);
       }
       if (mapFn && mapFn.kind !== D.V.BOTTOM && !(mapFn.kind === D.V.CONCRETE && mapFn.value == null)) {
         const mapped = [];
@@ -24687,6 +24767,113 @@ function applySmtCallOp(op, recv, args) {
   }
 }
 
+// Split a CSS selector list on top-level commas (outside brackets,
+// parentheses, and quoted attribute values).
+function splitTopLevelSelectorList(sel) {
+  const parts = [];
+  let start = 0;
+  let paren = 0;
+  let bracket = 0;
+  let quote = null;
+  for (let i = 0; i < sel.length; i++) {
+    const ch = sel[i];
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '\'' || ch === '"') { quote = ch; continue; }
+    if (ch === '[') { bracket++; continue; }
+    if (ch === ']' && bracket > 0) { bracket--; continue; }
+    if (ch === '(') { paren++; continue; }
+    if (ch === ')' && paren > 0) { paren--; continue; }
+    if (ch === ',' && paren === 0 && bracket === 0) {
+      parts.push(sel.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(sel.slice(start).trim());
+  return parts;
+}
+
+// Extract the rightmost compound selector of a single complex
+// selector (everything after the last top-level combinator:
+// whitespace, '>', '+', or '~').
+function rightmostCompoundSelector(branch) {
+  let lastBreak = -1;
+  let paren = 0;
+  let bracket = 0;
+  let quote = null;
+  for (let i = 0; i < branch.length; i++) {
+    const ch = branch[i];
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '\'' || ch === '"') { quote = ch; continue; }
+    if (ch === '[') { bracket++; continue; }
+    if (ch === ']' && bracket > 0) { bracket--; continue; }
+    if (ch === '(') { paren++; continue; }
+    if (ch === ')' && paren > 0) { paren--; continue; }
+    if (paren === 0 && bracket === 0 &&
+        (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' ||
+         ch === '>' || ch === '+' || ch === '~')) {
+      lastBreak = i;
+    }
+  }
+  return branch.slice(lastBreak + 1).trim();
+}
+
+// Resolve a static CSS selector string to the TypeDB element type
+// names it can match (e.g. "a.btn" -> ["HTMLAnchorElement"],
+// "#main > iframe.embed" -> ["HTMLIFrameElement"],
+// "a, iframe" -> ["HTMLAnchorElement", "HTMLIFrameElement"]).
+// Returns an empty array when the selector gives no narrower type
+// than generic HTMLElement.
+function resolveSelectorElementTypes(db, selector) {
+  if (!db || !db.tagMap || typeof selector !== 'string') return [];
+  const queue = splitTopLevelSelectorList(selector);
+  const visited = new Set();
+  const specific = [];
+  const seenTypes = new Set();
+  let hasGeneric = false;
+  for (let qi = 0; qi < queue.length; qi++) {
+    const raw = queue[qi];
+    if (!raw || visited.has(raw)) continue;
+    visited.add(raw);
+    const compound = rightmostCompoundSelector(raw);
+    if (!compound) continue;
+    // Unwrap top-level `:is(...)` / `:where(...)` compound selectors.
+    const isWhere = /^:(?:is|where)\(([\s\S]+)\)$/.exec(compound);
+    if (isWhere && isWhere[1].length < raw.length) {
+      const innerParts = splitTopLevelSelectorList(isWhere[1]);
+      for (const ip of innerParts) {
+        if (ip && !visited.has(ip)) queue.push(ip);
+      }
+      continue;
+    }
+    // Optional XML namespace prefix (`svg|a`, `*|a`) followed by tag.
+    const m = /^(?:(?:[a-zA-Z0-9_-]+|\*)?\|)?([a-zA-Z][a-zA-Z0-9-]*)/.exec(compound);
+    if (m) {
+      const mapped = db.tagMap[m[1].toLowerCase()];
+      if (mapped && dbType(db, mapped)) {
+        if (!seenTypes.has(mapped)) {
+          seenTypes.add(mapped);
+          specific.push(mapped);
+        }
+        continue;
+      }
+    }
+    hasGeneric = true;
+  }
+  if (specific.length === 0) return [];
+  if (hasGeneric && !seenTypes.has('HTMLElement') && dbType(db, 'HTMLElement')) {
+    specific.push('HTMLElement');
+  }
+  return specific;
+}
+
 // --- Resolve a call's return value via the TypeDB ------------------------
 //
 // Returns a Value (the typed return) or null if the callee
@@ -24710,7 +24897,45 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
     if (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') return v.value;
     return null;
   });
-  const returnType = TDB.resolveReturnType(desc, argStrings);
+  let returnType = TDB.resolveReturnType(desc, argStrings);
+
+  // Selector & tag-name narrowing for DOM queries:
+  //   - `querySelector("a")` / `el.closest("form")` -> `HTMLAnchorElement` / `HTMLFormElement`
+  //   - `querySelectorAll("iframe")` -> `NodeList` with `innerType: 'HTMLIFrameElement'`
+  //   - `getElementsByTagName("script")` -> `HTMLCollection` with `innerType: 'HTMLScriptElement'`
+  //   - `nodeList.item(0)` -> receiver's `innerType`
+  const callName = resolved.prop || instr.methodName || instr.calleeName || '';
+  let multiReturnTypes = null;
+  let inferredInnerTypes = null;
+  if ((callName === 'querySelector' || callName === 'closest') &&
+      returnType === 'HTMLElement' && argStrings[0]) {
+    const selTypes = resolveSelectorElementTypes(db, argStrings[0]);
+    if (selTypes.length === 1) {
+      returnType = selTypes[0];
+    } else if (selTypes.length > 1) {
+      multiReturnTypes = selTypes;
+    }
+  } else if (callName === 'querySelectorAll' && returnType === 'NodeList' && argStrings[0]) {
+    const selTypes = resolveSelectorElementTypes(db, argStrings[0]);
+    if (selTypes.length > 0) inferredInnerTypes = selTypes;
+  } else if ((callName === 'getElementsByTagName' || callName === 'getElementsByTagNameNS') &&
+      returnType === 'HTMLCollection') {
+    const tagArg = callName === 'getElementsByTagNameNS' ? argStrings[1] : argStrings[0];
+    const tagType = tagArg && db.tagMap ? db.tagMap[tagArg.toLowerCase()] : null;
+    if (tagType && dbType(db, tagType)) inferredInnerTypes = [tagType];
+  } else if (callName === 'item' && returnType === 'HTMLElement' && thisValue) {
+    const itemTypes = [];
+    const seenItem = new Set();
+    for (const tv of D.disjunctVariants(thisValue)) {
+      const it = iteratedElementTypeForValue(ctx, tv);
+      if (it && !seenItem.has(it)) {
+        seenItem.add(it);
+        itemTypes.push(it);
+      }
+    }
+    if (itemTypes.length === 1) returnType = itemTypes[0];
+    else if (itemTypes.length > 1) multiReturnTypes = itemTypes;
+  }
 
   // Named DOM-state accessor (`el.getAttribute("data-x")`): when
   // analyzed code wrote that key through the matching writer, the
@@ -24837,10 +25062,10 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
   let sourceSym = null;
   if (desc.source) {
     const reason = sourceLabelToReason(desc.source);
-    const callName = resolved.prop || instr.methodName || instr.calleeName || '<call>';
+    const srcCallName = resolved.prop || instr.methodName || instr.calleeName || '<call>';
     const assumption = ctx.assumptions.raise(
       reason,
-      'call result of `' + callName + '` carries source label `' + desc.source + '`',
+      'call result of `' + srcCallName + '` carries source label `' + desc.source + '`',
       loc,
       { chain: chainIds.length > 0 ? chainIds : undefined }
     );
@@ -24850,14 +25075,14 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
       recordSourceDelivery(ctx, desc.source, desc.delivery, assumption.id);
     }
     const keyArg0 = argStrings && argStrings[0] ? ':' + argStrings[0] : '';
-    const disc = (resolved.targetType ? resolved.targetType + '.' : '') + callName + keyArg0;
+    const disc = (resolved.targetType ? resolved.targetType + '.' : '') + srcCallName + keyArg0;
     const scope = desc.sourceScope != null
       ? desc.sourceScope
       : (EPHEMERAL_SOURCE_LABELS.has(desc.source) ? 'call' : 'page');
     const symMeta = {
       delivery: desc.delivery || null,
       typeName: resolved.targetType || null,
-      prop: callName,
+      prop: srcCallName,
     };
     if ((desc.delivery === 'localStorage' || desc.delivery === 'sessionStorage') &&
         argStrings && argStrings[0]) {
@@ -24923,13 +25148,13 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
       if (derived) {
         result = D.withFormula(result, derived);
       } else {
-        const callName = resolved.prop || instr.methodName || instr.calleeName || '<call>';
+        const smtCallName = resolved.prop || instr.methodName || instr.calleeName || '<call>';
         const opLabel = desc.smtOp.indexOf('unmodelled:') === 0
           ? desc.smtOp.slice('unmodelled:'.length)
           : desc.smtOp;
         const a = ctx.assumptions.raise(
           REASONS.UNSOLVABLE_MATH,
-          'SMT model for `' + callName + '` (op: ' + opLabel + ') ' +
+          'SMT model for `' + smtCallName + '` (op: ' + opLabel + ') ' +
           'not yet implemented; downstream PoC synthesis on this ' +
           'value will fall back to the demo payload for its sink kind',
           loc,
@@ -24940,6 +25165,23 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
         result = D.withAssumptionIds(result, [a.id]);
       }
     }
+  }
+
+  // Fan out comma-separated selector types (`querySelector("a, iframe")`
+  // or `querySelectorAll("a, iframe")`) into a Disjunct of typed Opaques
+  // so downstream sinks on every matching element type are detected.
+  if (multiReturnTypes && multiReturnTypes.length > 1) {
+    result = D.disjunct(
+      multiReturnTypes.map(tn => Object.freeze(Object.assign({}, result, { typeName: tn }))),
+      loc
+    );
+  } else if (inferredInnerTypes && inferredInnerTypes.length === 1 && !result.innerType) {
+    result = Object.freeze(Object.assign({}, result, { innerType: inferredInnerTypes[0] }));
+  } else if (inferredInnerTypes && inferredInnerTypes.length > 1 && !result.innerType) {
+    result = D.disjunct(
+      inferredInnerTypes.map(it => Object.freeze(Object.assign({}, result, { innerType: it }))),
+      loc
+    );
   }
 
   if (trackedDomAcc && hasUntrackedDom) {
@@ -28546,18 +28788,23 @@ async function derive(input, options) {
       needsUnsafeInline = true;
     }
 
-    // unsafe-eval detection: eval, window.eval, Function, and setTimeout/setInterval
-    // when arg0 is a string OR a non-callable opaque/dynamic value.
+    // unsafe-eval detection: eval, window.eval, indirect (0, eval),
+    // Function, and setTimeout/setInterval when arg0 is a string OR
+    // a non-callable opaque/dynamic value.
+    const calleeValType = callee.value && callee.value.typeName;
     const isEval = text === 'eval' || text === 'Window.eval' ||
+      calleeValType === 'GlobalEval' ||
       (calleeName === 'eval' && (!typeName || typeName === 'Window' || typeName === 'GlobalEval')) ||
       (methodName === 'eval' && typeName === 'Window');
     const isFuncCtor = text === 'Function' || text === 'Window.Function' ||
+      calleeValType === 'GlobalFunctionCtor' ||
       (calleeName === 'Function' && (!typeName || typeName === 'Window' || typeName === 'GlobalFunctionCtor')) ||
       (methodName === 'Function' && typeName === 'Window');
     if (isEval || isFuncCtor) {
       needsUnsafeEval = true;
     } else if (text === 'setTimeout' || text === 'setInterval' ||
                text === 'Window.setTimeout' || text === 'Window.setInterval' ||
+               calleeValType === 'GlobalSetTimeout' || calleeValType === 'GlobalSetInterval' ||
                ((calleeName === 'setTimeout' || calleeName === 'setInterval' ||
                  methodName === 'setTimeout' || methodName === 'setInterval') &&
                 (!typeName || typeName === 'Window' || typeName === 'GlobalSetTimeout' || typeName === 'GlobalSetInterval'))) {
@@ -30178,25 +30425,32 @@ function convertJsFile(jsSource, trace, filename) {
   for (const c of trace.calls || []) {
     if (!matchesFile(c.site)) continue;
     const text = c.callee.text;
+    const calleeValType = c.callee.value && c.callee.value.typeName;
     const isEval = text === 'eval' ||
       text === 'Window.eval' ||
+      calleeValType === 'GlobalEval' ||
       (c.callee.methodName === 'eval' && c.callee.typeName === 'Window') ||
       (c.callee.calleeName === 'eval' && !c.callee.typeName);
     const isFunctionCtor = text === 'Function' ||
       text === 'Window.Function' ||
+      calleeValType === 'GlobalFunctionCtor' ||
       (c.callee.methodName === 'Function' && c.callee.typeName === 'Window') ||
       (c.callee.calleeName === 'Function' && (!c.callee.typeName || c.callee.typeName === 'GlobalFunctionCtor'));
     const timerName = (text === 'setTimeout' || text === 'Window.setTimeout' ||
+      calleeValType === 'GlobalSetTimeout' ||
       ((c.callee.calleeName === 'setTimeout' || c.callee.methodName === 'setTimeout') &&
        (!c.callee.typeName || c.callee.typeName === 'Window' || c.callee.typeName === 'GlobalSetTimeout')))
       ? 'setTimeout'
       : ((text === 'setInterval' || text === 'Window.setInterval' ||
+          calleeValType === 'GlobalSetInterval' ||
           ((c.callee.calleeName === 'setInterval' || c.callee.methodName === 'setInterval') &&
            (!c.callee.typeName || c.callee.typeName === 'Window' || c.callee.typeName === 'GlobalSetInterval')))
         ? 'setInterval'
         : null);
     const isDocWrite =
       text === 'Document.write' || text === 'document.write' ||
+      text === 'Document.writeln' || text === 'document.writeln';
+    const isDocWriteln =
       text === 'Document.writeln' || text === 'document.writeln';
     const isSetAttr = c.callee.methodName === 'setAttribute';
 
@@ -30245,13 +30499,55 @@ function convertJsFile(jsSource, trace, filename) {
     }
     if (isDocWrite) {
       const arg0 = c.args[0];
-      if (!arg0 || arg0.kind !== 'concrete' || typeof arg0.value !== 'string') continue;
-      replacements.push({
-        start: c.site.pos,
-        end: c.site.endPos,
-        replacement: 'document.body.appendChild(document.createTextNode(' +
-          JSON.stringify(arg0.value) + '))',
-      });
+      if (arg0 && arg0.kind === 'concrete' && typeof arg0.value === 'string') {
+        replacements.push({
+          start: c.site.pos,
+          end: c.site.endPos,
+          replacement: 'document.body.appendChild(document.createTextNode(' +
+            JSON.stringify(arg0.value) + '))',
+        });
+        continue;
+      }
+      // Dynamic HTML template passed to document.write/writeln → DocumentFragment.
+      if (c.args.length === 1 && typeof HtmlTemplates.extractCallArgTemplate === 'function') {
+        const tpl = HtmlTemplates.extractCallArgTemplate(
+          jsSource, c.site.pos, 0, filename || '<input>.js', astCache
+        );
+        let body = null;
+        if (tpl && tpl.kind === 'concrete' && tpl.nodes) {
+          body = emitDomCalls(tpl.nodes, '__f');
+        } else if (tpl && tpl.kind === 'child' && tpl.child) {
+          body = emitChildBlock(tpl.child, '__f', jsSource).join('\n');
+        }
+        if (body) {
+          const rawRewrite = {
+            start: c.site.pos,
+            end: c.site.endPos,
+            replacement: 'var __f = document.createDocumentFragment();\n' + body + '\ndocument.body.appendChild(__f);',
+            isMultiStmt: true,
+            singleSite: true,
+          };
+          const siteCtx = siteContextByPos[c.site.pos + ':' + c.site.endPos] || null;
+          replacements.push(wrapReplacementForContext(rawRewrite, siteCtx));
+          continue;
+        }
+      }
+      // Bare dynamic/tainted document.write(expr) → safe createTextNode.
+      const callSlice = sliceStatement(jsSource, c.site);
+      const callMatch = callSlice && callSlice.match(/^[\s\S]+?\(([\s\S]*)\)\s*;?$/);
+      if (callMatch) {
+        const rawArgs = splitTopLevelCallArgs(callMatch[1]);
+        if (rawArgs.length >= 1) {
+          const textExpr = rawArgs.length === 1
+            ? 'String(' + rawArgs[0] + ')' + (isDocWriteln ? ' + "\\n"' : '')
+            : '[' + rawArgs.join(', ') + '].join("")' + (isDocWriteln ? ' + "\\n"' : '');
+          replacements.push({
+            start: c.site.pos,
+            end: c.site.endPos,
+            replacement: 'document.body.appendChild(document.createTextNode(' + textExpr + '))',
+          });
+        }
+      }
       continue;
     }
     if (isSetAttr) {

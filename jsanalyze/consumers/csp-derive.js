@@ -292,18 +292,23 @@ async function derive(input, options) {
       needsUnsafeInline = true;
     }
 
-    // unsafe-eval detection: eval, window.eval, Function, and setTimeout/setInterval
-    // when arg0 is a string OR a non-callable opaque/dynamic value.
+    // unsafe-eval detection: eval, window.eval, indirect (0, eval),
+    // Function, and setTimeout/setInterval when arg0 is a string OR
+    // a non-callable opaque/dynamic value.
+    const calleeValType = callee.value && callee.value.typeName;
     const isEval = text === 'eval' || text === 'Window.eval' ||
+      calleeValType === 'GlobalEval' ||
       (calleeName === 'eval' && (!typeName || typeName === 'Window' || typeName === 'GlobalEval')) ||
       (methodName === 'eval' && typeName === 'Window');
     const isFuncCtor = text === 'Function' || text === 'Window.Function' ||
+      calleeValType === 'GlobalFunctionCtor' ||
       (calleeName === 'Function' && (!typeName || typeName === 'Window' || typeName === 'GlobalFunctionCtor')) ||
       (methodName === 'Function' && typeName === 'Window');
     if (isEval || isFuncCtor) {
       needsUnsafeEval = true;
     } else if (text === 'setTimeout' || text === 'setInterval' ||
                text === 'Window.setTimeout' || text === 'Window.setInterval' ||
+               calleeValType === 'GlobalSetTimeout' || calleeValType === 'GlobalSetInterval' ||
                ((calleeName === 'setTimeout' || calleeName === 'setInterval' ||
                  methodName === 'setTimeout' || methodName === 'setInterval') &&
                 (!typeName || typeName === 'Window' || typeName === 'GlobalSetTimeout' || typeName === 'GlobalSetInterval'))) {

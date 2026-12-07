@@ -1198,7 +1198,7 @@ function variantKey(v) {
     case V.OPAQUE:
       // Include the assumption chain because two opaque results
       // from different sources should remain distinct.
-      return 'X:' + (v.typeName || '') + ':[' + (v.assumptionIds || []).join(',') + ']';
+      return 'X:' + (v.typeName || '') + (v.innerType ? '<' + v.innerType + '>' : '') + ':[' + (v.assumptionIds || []).join(',') + ']';
     case V.DISJUNCT: {
       const ks = [];
       for (const x of v.variants) ks.push(variantKey(x));
@@ -1258,13 +1258,14 @@ function valueFingerprint(v) {
       return 's:' + JSON.stringify(p.prefix || '') + ':' + JSON.stringify(p.suffix || '') + metaPart + formPart;
     }
     case V.OPAQUE: {
+      const innerPart = v.innerType ? ':I[' + v.innerType + ']' : '';
       const cellPart = v.domCell ? ':D[' + v.domCell + ']' : '';
       const idsPart = (v.assumptionIds && v.assumptionIds.length > 0)
         ? ':A[' + v.assumptionIds.join(',') + ']'
         : '';
       const resPart = v.resolutionValue ? ':PR[' + valueFingerprint(v.resolutionValue) + ']' : '';
       const rejPart = v.rejectionValue ? ':PJ[' + valueFingerprint(v.rejectionValue) + ']' : '';
-      return 'O:' + (v.typeName || '?') + cellPart + idsPart + resPart + rejPart + metaPart + formPart;
+      return 'O:' + (v.typeName || '?') + innerPart + cellPart + idsPart + resPart + rejPart + metaPart + formPart;
     }
     case V.OBJECT:   return 'R:' + v.objId + ':' + (v.typeName || '?') + metaPart;
     case V.CLOSURE: {
@@ -1429,6 +1430,7 @@ function widen(a, b) {
 
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE &&
       (!a.typeName || !b.typeName || a.typeName === b.typeName) &&
+      (!a.innerType || !b.innerType || a.innerType === b.innerType) &&
       (a.resolutionValue || b.resolutionValue || a.rejectionValue || b.rejectionValue)) {
     const base = join(a, b);
     const extra = {};
@@ -1506,11 +1508,18 @@ function join(a, b) {
     if (a.typeName && b.typeName && a.typeName !== b.typeName) {
       return disjunct([a, b], mergeProvenance(a, b));
     }
+    if (a.typeName && a.typeName === b.typeName &&
+        a.innerType && b.innerType && a.innerType !== b.innerType) {
+      return disjunct([a, b], mergeProvenance(a, b));
+    }
     const seen = new Set(aIds);
     const ids = aIds.slice();
     for (const i of bIds) if (!seen.has(i)) { seen.add(i); ids.push(i); }
     const tn = (a.typeName && b.typeName && a.typeName === b.typeName) ? a.typeName : null;
     let merged = opaque(ids, tn, mergeProvenance(a, b), mergedLabels);
+    if (a.innerType && b.innerType && a.innerType === b.innerType) {
+      merged = Object.freeze(Object.assign({}, merged, { innerType: a.innerType }));
+    }
     if (a.domCell && a.domCell === b.domCell) {
       merged = withDomCell(merged, a.domCell);
     }
@@ -1702,6 +1711,7 @@ function leq(a, b) {
     const bids = new Set(b.assumptionIds);
     if (!a.assumptionIds.every(i => bids.has(i))) return false;
     if (b.typeName && a.typeName !== b.typeName) return false;
+    if (b.innerType && a.innerType !== b.innerType) return false;
     if (b.domCell && a.domCell !== b.domCell) return false;
     if (a.resolutionValue && (!b.resolutionValue || !leq(a.resolutionValue, b.resolutionValue))) return false;
     if (a.rejectionValue && (!b.rejectionValue || !leq(a.rejectionValue, b.rejectionValue))) return false;

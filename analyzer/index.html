@@ -94,6 +94,28 @@ header .hint { color: #888; font-size: 0.78rem; }
   flex-direction: column;
   background: #1d2024;
 }
+.sidebar-search {
+  padding: 0.4rem 0.6rem;
+  border-bottom: 1px solid #2a2e33;
+  flex-shrink: 0;
+  background: #1a1d21;
+}
+.sidebar-search input {
+  width: 100%;
+  background: #25292e;
+  color: #eee;
+  border: 1px solid #353a41;
+  border-radius: 3px;
+  padding: 0.25rem 0.5rem;
+  font-size: 0.78rem;
+  outline: none;
+}
+.sidebar-search input:focus {
+  border-color: #317EFB;
+}
+.sidebar-search input::placeholder {
+  color: #6a6f75;
+}
 .sidebar .section-header {
   padding: 0.35rem 0.75rem;
   font-size: 0.7rem;
@@ -614,6 +636,7 @@ body.drag-over::after {
     <option value="urlsearchparams">Demo: URLSearchParams + Map</option>
     <option value="state-machine">Demo: Cross-Handler State Machine</option>
     <option value="network-csp">Demo: Fetch, CSP &amp; Inline Handlers</option>
+    <option value="es-modules">Demo: ES Modules + Proxy + sessionStorage</option>
   </select>
   <button id="resetDemo" class="secondary" title="Restore the selected interactive demo">Reset Demo</button>
   <span id="folderName" class="status"></span>
@@ -661,6 +684,9 @@ body.drag-over::after {
 
   <!-- Left: input files + output files -->
   <div class="sidebar">
+    <div class="sidebar-search">
+      <input id="fileFilter" type="search" placeholder="Filter files…" aria-label="Filter files" />
+    </div>
     <div class="section-header">
       <span>Input Files</span>
       <span id="fileCount" class="count"></span>

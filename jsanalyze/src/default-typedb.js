@@ -251,6 +251,7 @@ const DEFAULT_TYPE_DB = {
         body:        { readType: 'HTMLElement', domIdentity: 'singleton' },
         documentElement: { readType: 'HTMLElement', domIdentity: 'singleton' },
         head:        { readType: 'HTMLElement', domIdentity: 'singleton' },
+        implementation: { readType: 'DOMImplementation' },
       },
       methods: {
         createElement: {
@@ -270,6 +271,12 @@ const DEFAULT_TYPE_DB = {
         // context from innerHTML.
         write:   { args: [{ sink: 'html', exploit: 'html-document-write' }], restSink: { sink: 'html', exploit: 'html-document-write' } },
         writeln: { args: [{ sink: 'html', exploit: 'html-document-write' }], restSink: { sink: 'html', exploit: 'html-document-write' } },
+      },
+    },
+    DOMImplementation: {
+      methods: {
+        createHTMLDocument: { returnType: 'Document' },
+        createDocument:     { returnType: 'Document' },
       },
     },
     GlobalDocumentCtor: {
