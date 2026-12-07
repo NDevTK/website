@@ -1537,7 +1537,66 @@ function finalizeChildShape(childTag, childAttrs, textParts) {
   };
 }
 
+// extractCallArgTemplate — extract a concrete or single-child dynamic HTML
+// template from argument `argIndex` of a CallExpression located at `callPos`
+// (used by dom-convert for dynamic `el.insertAdjacentHTML(pos, "<b>" + x + "</b>")`).
+function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
+  const ast = parseAst(jsSource, filename, cache);
+  if (!ast) return null;
+  let targetCall = null;
+  const stack = [ast];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n || typeof n !== 'object') continue;
+    if (n.type === 'CallExpression' && n.start === callPos) {
+      targetCall = n;
+      break;
+    }
+    if (n.start != null && n.end != null && (callPos < n.start || callPos > n.end)) {
+      continue;
+    }
+    for (const key in n) {
+      if (key === 'loc' || key === 'range') continue;
+      const v = n[key];
+      if (!v || typeof v !== 'object') continue;
+      if (Array.isArray(v)) {
+        for (let i = v.length - 1; i >= 0; i--) {
+          if (v[i] && typeof v[i] === 'object') stack.push(v[i]);
+        }
+      } else if (v.type) {
+        stack.push(v);
+      }
+    }
+  }
+  if (!targetCall || !Array.isArray(targetCall.arguments)) return null;
+  const argNode = targetCall.arguments[argIndex];
+  if (!argNode) return null;
+  const pureLit = isPureStringLiteral(argNode);
+  if (pureLit !== null) {
+    return { kind: 'concrete', html: pureLit, nodes: html.parse(pureLit) };
+  }
+  const frags = flattenConcat(argNode);
+  if (frags) {
+    const parsed = parseLoopBodyFragments(frags);
+    if (parsed) {
+      return {
+        kind: 'child',
+        child: {
+          tag: parsed.childTag,
+          attrs: parsed.childAttrs,
+          textExpr: parsed.textExpr
+            ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
+            : null,
+          textParts: parsed.textParts || null,
+        },
+      };
+    }
+  }
+  return null;
+}
+
 module.exports = {
   extractTemplate,
+  extractCallArgTemplate,
   findAllAssignments,
 };

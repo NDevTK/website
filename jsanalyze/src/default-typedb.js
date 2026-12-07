@@ -761,20 +761,20 @@ const DEFAULT_TYPE_DB = {
         origin:   { source: 'url', readType: 'String' },
         port:     { source: 'url', readType: 'String' },
         protocol: { source: 'url', readType: 'String' },
-        searchParams: { readType: 'URLSearchParams' },
+        searchParams: { readType: 'URLSearchParams', delivery: 'location-search' },
       },
     },
     // URLSearchParams: iterating / reading query-string
     // values produces url-labelled strings.
     URLSearchParams: {
       methods: {
-        get:    { source: 'url', returnType: 'String' },
-        getAll: { source: 'url' },
-        keys:   {},
-        values: { source: 'url' },
-        entries:{ source: 'url' },
-        has:    {},
-        toString: { source: 'url', returnType: 'String' },
+        get:      { source: 'url', returnType: 'String', delivery: 'location-search' },
+        getAll:   { source: 'url', delivery: 'location-search' },
+        keys:     {},
+        values:   { source: 'url', delivery: 'location-search' },
+        entries:  { source: 'url', delivery: 'location-search' },
+        has:      {},
+        toString: { source: 'url', returnType: 'String', delivery: 'location-search' },
       },
     },
     // Blob / File: opaque file content.

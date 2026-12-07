@@ -59,6 +59,7 @@ const testFiles = [
   'html-consumers-hardening.test.js',
   'browser-bridge-e2e.test.js',
   'modern-web-collections.test.js',
+  'poc-convert-upgrades.test.js',
 ];
 
 async function main() {

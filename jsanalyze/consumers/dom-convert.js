@@ -1316,9 +1316,9 @@ function convertJsFile(jsSource, trace, filename) {
     }
   }
 
-  // --- 3. eval(dynamic) / window.eval(dynamic) → blocked ----------------
+  // --- 3. eval(dynamic) / window.eval / new Function(dynamic) → blocked -
   // --- 4. document.write(literal) → createTextNode ---------------------
-  // --- 4b. setAttribute("on...", ...) static/unwalked event handler block
+  // --- 4b. setAttribute("on..."/"href"/"src"/...) static & untyped guard
   for (const c of trace.calls || []) {
     if (!matchesFile(c.site)) continue;
     const text = c.callee.text;
@@ -1326,6 +1326,10 @@ function convertJsFile(jsSource, trace, filename) {
       text === 'Window.eval' ||
       (c.callee.methodName === 'eval' && c.callee.typeName === 'Window') ||
       (c.callee.calleeName === 'eval' && !c.callee.typeName);
+    const isFunctionCtor = text === 'Function' ||
+      text === 'Window.Function' ||
+      (c.callee.methodName === 'Function' && c.callee.typeName === 'Window') ||
+      (c.callee.calleeName === 'Function' && (!c.callee.typeName || c.callee.typeName === 'GlobalFunctionCtor'));
     const isDocWrite =
       text === 'Document.write' || text === 'document.write' ||
       text === 'Document.writeln' || text === 'document.writeln';
@@ -1338,6 +1342,16 @@ function convertJsFile(jsSource, trace, filename) {
         start: c.site.pos,
         end: c.site.endPos,
         replacement: '/* [blocked: eval with dynamic argument] */ void 0',
+      });
+      continue;
+    }
+    if (isFunctionCtor) {
+      const anyDynamic = (c.args || []).some(a => !a || a.kind !== 'concrete' || typeof a.value !== 'string');
+      if (!anyDynamic) continue;
+      replacements.push({
+        start: c.site.pos,
+        end: c.site.endPos,
+        replacement: '/* [blocked: Function constructor with dynamic argument] */ (function(){})',
       });
       continue;
     }
@@ -1368,15 +1382,43 @@ function convertJsFile(jsSource, trace, filename) {
           });
           continue;
         }
-        if (isUrlAttr(attrName) && valArg && valArg.kind === 'concrete' &&
-            typeof valArg.value === 'string' && isDangerousStaticUrl(valArg.value)) {
-          handledSinkSpans.add(spanKey);
-          replacements.push({
-            start: c.site.pos,
-            end: c.site.endPos,
-            replacement: '/* [blocked: unsafe URL setAttribute] */ void 0',
-          });
-          continue;
+        if (isUrlAttr(attrName)) {
+          if (valArg && valArg.kind === 'concrete' &&
+              typeof valArg.value === 'string') {
+            if (isDangerousStaticUrl(valArg.value)) {
+              handledSinkSpans.add(spanKey);
+              replacements.push({
+                start: c.site.pos,
+                end: c.site.endPos,
+                replacement: '/* [blocked: unsafe URL setAttribute] */ void 0',
+              });
+            }
+            continue;
+          }
+          // Tainted or dynamic URL value on an untyped receiver: wrap in __safeNav.
+          const hasTaint = !!(valArg && valArg.labels &&
+            ((valArg.labels instanceof Set && valArg.labels.size > 0) ||
+             (Array.isArray(valArg.labels) && valArg.labels.length > 0)));
+          if (hasTaint) {
+            const stmtText = sliceStatement(jsSource, c.site);
+            const setAttrMatch = stmtText && stmtText.match(/^([\s\S]+?)\.setAttribute\s*\(([\s\S]*)\)\s*;?$/);
+            if (setAttrMatch) {
+              const recv = setAttrMatch[1].trim();
+              const args = splitTopLevelCallArgs(setAttrMatch[2]);
+              if (args.length >= 2) {
+                const restArgs = args.length > 2 ? ', ' + args.slice(2).join(', ') : '';
+                handledSinkSpans.add(spanKey);
+                replacements.push({
+                  start: c.site.pos,
+                  end: c.site.endPos,
+                  replacement: '(function(){var __u=__safeNav(' + args[1] +
+                    ');if(__u!==undefined)' + recv + '.setAttribute(' + args[0] +
+                    ',__u' + restArgs + ')}())',
+                });
+                continue;
+              }
+            }
+          }
         }
       }
     }
@@ -1389,8 +1431,6 @@ function convertJsFile(jsSource, trace, filename) {
     const pos = c.args[0];
     const htmlArg = c.args[1];
     if (!pos || pos.kind !== 'concrete' || typeof pos.value !== 'string') continue;
-    if (!htmlArg || htmlArg.kind !== 'concrete' ||
-        typeof htmlArg.value !== 'string') continue;
     const position = pos.value;
     const known = ['beforebegin', 'afterbegin', 'beforeend', 'afterend'];
     if (known.indexOf(position) < 0) continue;
@@ -1399,8 +1439,23 @@ function convertJsFile(jsSource, trace, filename) {
     const m = stmtText.match(/^(.+?)\.insertAdjacentHTML\s*\(/);
     if (!m) continue;
     const recv = m[1];
-    const parsed = html.parse(htmlArg.value);
-    const body = emitDomCalls(parsed, '__f');
+
+    let body = null;
+    if (htmlArg && htmlArg.kind === 'concrete' && typeof htmlArg.value === 'string') {
+      const parsed = html.parse(htmlArg.value);
+      body = emitDomCalls(parsed, '__f');
+    } else if (typeof HtmlTemplates.extractCallArgTemplate === 'function') {
+      const tpl = HtmlTemplates.extractCallArgTemplate(
+        jsSource, c.site.pos, 1, filename || '<input>.js', astCache
+      );
+      if (tpl && tpl.kind === 'concrete' && tpl.nodes) {
+        body = emitDomCalls(tpl.nodes, '__f');
+      } else if (tpl && tpl.kind === 'child' && tpl.child) {
+        body = emitChildBlock(tpl.child, '__f', jsSource).join('\n');
+      }
+    }
+    if (body === null) continue;
+
     const lines = [];
     lines.push('var __f = document.createDocumentFragment();');
     if (body) lines.push(body);
@@ -1437,7 +1492,11 @@ function convertJsFile(jsSource, trace, filename) {
   let result = jsSource;
   for (let i = pruned.length - 1; i >= 0; i--) {
     const r = pruned[i];
-    result = result.slice(0, r.start) + r.replacement + result.slice(r.end);
+    let end = r.end;
+    if (r.replacement.endsWith(';') && result[end] === ';') {
+      end++;
+    }
+    result = result.slice(0, r.start) + r.replacement + result.slice(end);
   }
 
   // --- Prepend __safeNav helper if referenced -----------------------

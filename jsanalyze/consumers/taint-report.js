@@ -329,19 +329,22 @@ function buildDirectBindings(flow, payload) {
   const sources = (flow && flow.source) || [];
   if (sources.length === 0) {
     bindings['attacker-input'] = payload;
-    deliveries.push({ label: 'attacker-input', delivery: null, value: payload, symbol: null });
+    deliveries.push({ label: 'attacker-input', delivery: null, queryParam: null, value: payload, symbol: null });
     return { bindings, deliveries };
   }
   const seenDeliv = new Set();
   for (const s of sources) {
     const label = s.label || 'attacker-input';
     const delivery = s.delivery || null;
-    const key = label + '|' + (delivery || '');
+    const queryParam = s.queryParam || null;
+    const key = label + '|' + (delivery || '') + '|' + (queryParam || '');
     if (seenDeliv.has(key)) continue;
     seenDeliv.add(key);
-    const bindKey = (!(label in bindings)) ? label : (delivery || label);
+    const bindKey = queryParam
+      ? (label + ':' + queryParam)
+      : ((!(label in bindings)) ? label : (delivery || label));
     bindings[bindKey] = payload;
-    deliveries.push({ label, delivery, value: payload, symbol: null });
+    deliveries.push({ label, delivery, queryParam, value: payload, symbol: null });
   }
   return { bindings, deliveries };
 }
@@ -392,6 +395,18 @@ function groupWitnessByParent(witness, flow, schema, symbolTable) {
         if (symbolTable[mSym]) { meta = symbolTable[mSym]; break; }
       }
     }
+    let jsonEncoded = !!(meta && meta.jsonEncoded);
+    let queryParam = (meta && meta.queryParam) || null;
+    let storageKey = (meta && meta.storageKey) || null;
+    for (const mSym of g.members) {
+      const mMeta = symbolTable[mSym];
+      if (mMeta && mMeta.jsonEncoded) jsonEncoded = true;
+      if (!queryParam && mMeta && mMeta.queryParam) queryParam = mMeta.queryParam;
+      if (!storageKey && mMeta && mMeta.storageKey) storageKey = mMeta.storageKey;
+    }
+    g.jsonEncoded = jsonEncoded;
+    g.queryParam = queryParam;
+    g.storageKey = storageKey;
     if (meta && (meta.label || meta.delivery)) {
       g.label    = meta.label    || null;
       g.delivery = meta.delivery || null;
@@ -404,6 +419,7 @@ function groupWitnessByParent(witness, flow, schema, symbolTable) {
       }
       g.label    = found ? found.label    : (sources.length === 1 ? sources[0].label    : null);
       g.delivery = found ? found.delivery : (sources.length === 1 ? sources[0].delivery : null);
+      if (!g.queryParam && found && found.queryParam) g.queryParam = found.queryParam;
     }
     g.own = groupIsOwn(g, parent, flow, symbolTable);
     g.reachesValue = groupReachesValue(g, parent, flow);
@@ -434,7 +450,10 @@ function groupIsOwn(group, parent, flow, symbolTable) {
 }
 
 function groupValue(g) {
-  return g.object ? g.object : g.scalar;
+  if (g.object) {
+    return g.jsonEncoded ? JSON.stringify(g.object) : g.object;
+  }
+  return g.scalar;
 }
 
 // Split a witness into the flow's own source bindings/deliveries and
@@ -442,8 +461,8 @@ function groupValue(g) {
 //
 // `deliveries` preserves EVERY distinct own source with its exact `delivery`
 // code (e.g. both `postMessage:origin` and `postMessage:data`, or both
-// `location-search` and `location-fragment`) so same-label sources never
-// clobber each other or pick the wrong URL slot.
+// `location-search` and `location-fragment`, or multiple `URLSearchParams`
+// query parameters) so same-label sources never clobber each other.
 function witnessToBindings(witness, flow, schema, symbolTable) {
   const groups = groupWitnessByParent(witness, flow, schema, symbolTable);
   const bindings = {};
@@ -459,10 +478,12 @@ function witnessToBindings(witness, flow, schema, symbolTable) {
     }
     const meta = (symbolTable && symbolTable[parent]) || null;
     prerequisites.push({
-      label:    g.label || parent,
-      delivery: g.delivery || null,
-      value:    groupValue(g),
-      symbol:   parent,
+      label:      g.label || parent,
+      delivery:   g.delivery || null,
+      queryParam: g.queryParam || null,
+      storageKey: g.storageKey || null,
+      value:      groupValue(g),
+      symbol:     parent,
       handlerContext: meta ? meta.handlerContext || null : null,
     });
   }
@@ -478,13 +499,19 @@ function witnessToBindings(witness, flow, schema, symbolTable) {
     const val = groupValue(g);
     const label = g.label || parent;
     const delivery = g.delivery || null;
-    const bindKey = (!(label in bindings))
-      ? label
-      : (delivery && !(delivery in bindings) ? delivery : parent);
+    const queryParam = g.queryParam || null;
+    const storageKey = g.storageKey || null;
+    const bindKey = queryParam
+      ? (label + ':' + queryParam)
+      : ((!(label in bindings))
+          ? label
+          : (delivery && !(delivery in bindings) ? delivery : parent));
     bindings[bindKey] = val;
     deliveries.push({
       label,
       delivery,
+      queryParam,
+      storageKey,
       value: val,
       symbol: parent,
     });
@@ -557,15 +584,22 @@ function buildReproducer(flow, pocRecord, db, options) {
   const notes    = [];
   const lures    = [];
   let urlHash     = null;
-  let urlSearch   = null;
+  const urlSearchParts = [];
   let urlPath     = null;
   let urlFull     = null;
   let windowName  = null;
 
-  function deliver(label, value, deliveryCode) {
+  function deliver(label, value, deliveryCode, queryParam, storageKey) {
     if (!deliveryCode) {
       notes.push('// delivery unknown for source `' + label +
         '`: attacker must supply ' + jsRepr(value));
+      return;
+    }
+    if (deliveryCode === 'location-search' && queryParam) {
+      urlSearchParts.push(
+        encodeURIComponent(String(queryParam)) + '=' +
+        encodeURIComponent(typeof value === 'string' ? value : JSON.stringify(value))
+      );
       return;
     }
     const emit = emitters[deliveryCode];
@@ -574,14 +608,18 @@ function buildReproducer(flow, pocRecord, db, options) {
         '` (source `' + label + '`); value = ' + jsRepr(value));
       return;
     }
-    const result = emit(value, { contextUrl });
+    const result = emit(value, {
+      contextUrl,
+      queryParam: queryParam || null,
+      storageKey: storageKey || null,
+    });
     if (typeof result === 'string') {
       setup.push(result);
       return;
     }
     if (!result) return;
     if (result.urlHash    != null) urlHash    = result.urlHash;
-    if (result.urlSearch  != null) urlSearch  = result.urlSearch;
+    if (result.urlSearch  != null) urlSearchParts.push(String(result.urlSearch).replace(/^\?/, ''));
     if (result.urlPath    != null) urlPath    = result.urlPath;
     if (result.urlFull    != null) urlFull    = result.urlFull;
     if (result.windowName != null) windowName = result.windowName;
@@ -602,16 +640,16 @@ function buildReproducer(flow, pocRecord, db, options) {
     notes.push('// PREREQUISITE: source `' + p.label + '`' + where +
       ' must receive ' + jsRepr(p.value) +
       ' first — it sets the shared state this flow is guarded on.');
-    deliver(p.label, p.value, p.delivery);
+    deliver(p.label, p.value, p.delivery, p.queryParam, p.storageKey);
   }
 
   if (Array.isArray(pocRecord.deliveries) && pocRecord.deliveries.length > 0) {
     for (const d of pocRecord.deliveries) {
-      deliver(d.label, d.value, d.delivery || resolveDelivery(d.label, flow));
+      deliver(d.label, d.value, d.delivery || resolveDelivery(d.label, flow), d.queryParam, d.storageKey);
     }
   } else {
     for (const label in pocRecord.bindings) {
-      deliver(label, pocRecord.bindings[label], resolveDelivery(label, flow));
+      deliver(label, pocRecord.bindings[label], resolveDelivery(label, flow), null, null);
     }
   }
 
@@ -624,6 +662,7 @@ function buildReproducer(flow, pocRecord, db, options) {
   }
 
   // Build the victim URL safely without corrupting hostname or #hash.
+  const urlSearch = urlSearchParts.length > 0 ? urlSearchParts.join('&') : null;
   const url = urlFull != null
     ? urlFull
     : assembleVictimUrl(contextUrl, urlPath, urlSearch, urlHash);

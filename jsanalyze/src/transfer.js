@@ -635,17 +635,18 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
   const sinkKey = (sinkLoc ? sinkLoc.file + ':' + sinkLoc.pos : '?') +
     '|' + (sinkInfo.type || '') + '|' + (sinkInfo.prop || '') +
     '|' + (targetType || '') + '|' + labelsList.join(',');
-  // Extract per-label deliveries for this value. Prefer exact deliveries
-  // recorded on symbols in `value.formula` and on `value.assumptionIds`
-  // (NOT `ctx._stateAssumptionIds`, which belong to control-flow guards)
-  // so reading `location.hash` later in the file never clobbers an
-  // earlier `location.search` flow whose formula was lost to loop widening.
+  // Extract per-label deliveries (and optional queryParam) for this value.
+  // Prefer exact metadata recorded on symbols in `value.formula` and on
+  // `value.assumptionIds` (NOT `ctx._stateAssumptionIds`, which belong to
+  // control-flow guards) so reading `location.hash` later in the file never
+  // clobbers an earlier `location.search` flow whose formula was widened.
   const deliveriesByLabel = Object.create(null);
-  function addLabelDelivery(lbl, deliv) {
+  function addLabelDelivery(lbl, deliv, queryParam) {
     if (!lbl || !deliv) return;
     if (!deliveriesByLabel[lbl]) deliveriesByLabel[lbl] = [];
-    if (deliveriesByLabel[lbl].indexOf(deliv) < 0) {
-      deliveriesByLabel[lbl].push(deliv);
+    const qp = queryParam || null;
+    if (!deliveriesByLabel[lbl].some(e => e.delivery === deliv && e.queryParam === qp)) {
+      deliveriesByLabel[lbl].push({ delivery: deliv, queryParam: qp });
     }
   }
   if (value.formula && value.formula.sorts && ctx._symbolTable) {
@@ -653,7 +654,7 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
       if (symName === '__conflict') continue;
       const meta = ctx._symbolTable[symName];
       if (meta && meta.label && meta.delivery) {
-        addLabelDelivery(meta.label, meta.delivery);
+        addLabelDelivery(meta.label, meta.delivery, meta.queryParam || null);
       }
     }
   }
@@ -661,7 +662,7 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
     for (let i = 0; i < value.assumptionIds.length; i++) {
       const rec = ctx._deliveryByAssumptionId[value.assumptionIds[i]];
       if (rec && rec.label && rec.delivery) {
-        addLabelDelivery(rec.label, rec.delivery);
+        addLabelDelivery(rec.label, rec.delivery, rec.queryParam || null);
       }
     }
   }
@@ -681,7 +682,7 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
     if (existingFlow.source) {
       const seenSrc = new Set();
       for (const s of existingFlow.source) {
-        seenSrc.add(s.label + '|' + (s.delivery || ''));
+        seenSrc.add(s.label + '|' + (s.delivery || '') + '|' + (s.queryParam || ''));
       }
       const provNow = (value.provenance && value.provenance.length > 0)
         ? value.provenance
@@ -690,21 +691,24 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
         const delivs = deliveriesByLabel[label];
         if (!delivs || delivs.length === 0) continue;
         for (const d of delivs) {
-          const k = label + '|' + d;
+          const k = label + '|' + d.delivery + '|' + (d.queryParam || '');
           if (seenSrc.has(k)) continue;
           // Upgrade an existing null-delivery placeholder for this label first.
           const placeholder = existingFlow.source.find(s => s.label === label && !s.delivery);
           if (placeholder) {
-            placeholder.delivery = d;
+            placeholder.delivery = d.delivery;
+            if (d.queryParam) placeholder.queryParam = d.queryParam;
             seenSrc.add(k);
           } else {
             seenSrc.add(k);
-            existingFlow.source.push({
+            const srcEntry = {
               label,
               location: provNow[provNow.length - 1] || sinkLoc,
-              delivery: d,
+              delivery: d.delivery,
               handlerContext: ctx._currentHandlerContext || null,
-            });
+            };
+            if (d.queryParam) srcEntry.queryParam = d.queryParam;
+            existingFlow.source.push(srcEntry);
           }
         }
       }
@@ -720,12 +724,14 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
     const delivs = deliveriesByLabel[label];
     if (delivs && delivs.length > 0) {
       for (const d of delivs) {
-        sources.push({
+        const srcEntry = {
           label,
           location: prov[prov.length - 1] || sinkLoc,
-          delivery: d,
+          delivery: d.delivery,
           handlerContext: ctx._currentHandlerContext || null,
-        });
+        };
+        if (d.queryParam) srcEntry.queryParam = d.queryParam;
+        sources.push(srcEntry);
       }
     } else {
       sources.push({
@@ -772,17 +778,20 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
 }
 
 // recordSourceDelivery — called at every source read
-// (GetProp / GetGlobal / resolveCallReturnViaDB) with the
-// SPECIFIC descriptor's delivery code and optional assumption id.
-// Stashed on ctx both per-assumption (exact attribution even when
-// a value's formula is lost in widening) and per-label (fallback).
-function recordSourceDelivery(ctx, label, delivery, assumptionId) {
+// (GetProp / GetGlobal / resolveCallReturnViaDB / URLSearchParams.get)
+// with the SPECIFIC descriptor's delivery code, optional assumption id,
+// and optional query parameter name.
+function recordSourceDelivery(ctx, label, delivery, assumptionId, queryParam) {
   if (!ctx || !label || !delivery) return;
   if (!ctx._deliveryByLabel) ctx._deliveryByLabel = Object.create(null);
   ctx._deliveryByLabel[label] = delivery;
   if (assumptionId != null) {
     if (!ctx._deliveryByAssumptionId) ctx._deliveryByAssumptionId = Object.create(null);
-    ctx._deliveryByAssumptionId[assumptionId] = { label, delivery };
+    ctx._deliveryByAssumptionId[assumptionId] = {
+      label,
+      delivery,
+      queryParam: queryParam || null,
+    };
   }
 }
 
@@ -1959,7 +1968,8 @@ function propLookupForVariant(ctx, state, obj, instr, loc) {
       const parentName = obj.formula.symName;
       const scope = parentScopeFromSym(ctx, parentName);
       const childName = parentName + '.' + instr.propName;
-      const childSym = allocChildSym(ctx, childName, parentName, instr.propName, scope);
+      const childMeta = obj.jsonDecoded ? { jsonEncoded: true } : undefined;
+      const childSym = allocChildSym(ctx, childName, parentName, instr.propName, scope, childMeta);
       const v = D.opaque(chainIds, null, loc, obj.labels);
       return D.withFormula(v, childSym);
     }
@@ -5046,6 +5056,30 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     }
   }
 
+  // --- 4e. URLSearchParams.prototype.get(name) named query-param model ---
+  if (tv.typeName === 'URLSearchParams' && m === 'get') {
+    const keyArg = unwrapPromiseValue(effectiveArgs[0]);
+    if (keyArg && keyArg.kind === D.V.CONCRETE && typeof keyArg.value === 'string' && keyArg.value.length > 0) {
+      const paramName = keyArg.value;
+      const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+      const assumption = ctx.assumptions.raise(
+        REASONS.ATTACKER_INPUT,
+        'URLSearchParams.get(' + JSON.stringify(paramName) + ') reads attacker-controlled query parameter',
+        loc,
+        { affects: paramName, chain: chainIds.length > 0 ? chainIds : undefined }
+      );
+      chainIds.push(assumption.id);
+      const deliv = 'location-search';
+      recordSourceDelivery(ctx, 'url', deliv, assumption.id, paramName);
+      const sym = allocSourceSym(
+        ctx, 'url', loc, 'URLSearchParams.get:' + paramName, 'String', 'page',
+        { delivery: deliv, queryParam: paramName, typeName: 'URLSearchParams', prop: 'get' }
+      );
+      const out = D.withFormula(D.opaque(chainIds, 'String', loc, ['url']), sym);
+      return { state, value: out };
+    }
+  }
+
   // --- 5. JSON static methods ---
   if (tv.globalName === 'JSON') {
     if (m === 'stringify') {
@@ -5062,10 +5096,18 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
       return { state, value: D.opaque(reached.chainIds, 'String', loc, reached.labels) };
     }
     if (m === 'parse') {
-      const arg = effectiveArgs[0];
+      const arg = unwrapPromiseValue(effectiveArgs[0]);
       const reached = collectReachableHeapTaint(state, arg ? [arg] : []);
       // JSON.parse unpacks strings, so do NOT carry sanitizedFor.
-      return { state, value: D.opaque(reached.chainIds, 'Object', loc, reached.labels) };
+      // When parsing a bare symbolic attacker string (e.g. `JSON.parse(ev.data)`),
+      // attach its parent formula + `jsonDecoded: true` so downstream field
+      // accesses (`d.type === "run"`, `eval(d.code)`) allocate JSON-encoded
+      // child symbols and Z3 synthesizes a real JSON string payload!
+      let out = D.opaque(reached.chainIds, 'Object', loc, reached.labels);
+      if (arg && arg.formula && arg.formula.symName && arg.labels && arg.labels.size > 0) {
+        out = Object.freeze(Object.assign({}, D.withFormula(out, arg.formula), { jsonDecoded: true }));
+      }
+      return { state, value: out };
     }
   }
 
@@ -5802,6 +5844,7 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
     }
   }
 
+  let sourceSym = null;
   if (desc.source) {
     const reason = sourceLabelToReason(desc.source);
     const callName = resolved.prop || instr.methodName || instr.calleeName || '<call>';
@@ -5816,6 +5859,23 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
     if (desc.delivery) {
       recordSourceDelivery(ctx, desc.source, desc.delivery, assumption.id);
     }
+    const keyArg0 = argStrings && argStrings[0] ? ':' + argStrings[0] : '';
+    const disc = (resolved.targetType ? resolved.targetType + '.' : '') + callName + keyArg0;
+    const scope = desc.sourceScope != null
+      ? desc.sourceScope
+      : (EPHEMERAL_SOURCE_LABELS.has(desc.source) ? 'call' : 'page');
+    const symMeta = {
+      delivery: desc.delivery || null,
+      typeName: resolved.targetType || null,
+      prop: callName,
+    };
+    if (desc.delivery === 'localStorage' && argStrings && argStrings[0]) {
+      symMeta.storageKey = argStrings[0];
+    }
+    sourceSym = allocSourceSym(
+      ctx, desc.source, loc, disc,
+      readTypeToSort(returnType), scope, symMeta
+    );
     // Fresh untrusted source is never pre-sanitized.
     resultSanitizedFor = null;
   }
@@ -5823,6 +5883,9 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
   let result = D.opaque(chainIds, returnType, loc, resultLabels);
   if (resultSanitizedFor && resultLabels.size > 0) {
     result = D.withSanitizedFor(result, resultSanitizedFor);
+  }
+  if (sourceSym && !desc.smtOp) {
+    result = D.withFormula(result, sourceSym);
   }
 
   // Parametric containers: remember the declared `innerType`
