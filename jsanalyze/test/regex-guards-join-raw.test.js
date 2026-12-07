@@ -102,7 +102,7 @@ const tests = [
 
       const negClassCode = `
         const s = location.hash.slice(1);
-        if (/^[^<>]+$/.test(s)) document.body.innerHTML = s;
+        if (/^[^<>]+$/.test(s)) document.body.innerHTML = '<a title="' + s + '">x</a>';
       `;
       const rNegClass = await taintReport.analyze(negClassCode, { contextUrl: 'https://example.com/' });
       assertEqual(rNegClass.flows.length, 1);
@@ -114,7 +114,7 @@ const tests = [
       const negAltCode = `
         const s = location.hash.slice(1);
         if (/<|>/.test(s)) return;
-        document.body.innerHTML = s;
+        document.body.innerHTML = '<a title="' + s + '">x</a>';
       `;
       const rNegAlt = await taintReport.analyze(negAltCode, { contextUrl: 'https://example.com/' });
       assertEqual(rNegAlt.flows.length, 1);
@@ -122,6 +122,16 @@ const tests = [
       const naFrag = rNegAlt.flows[0].poc.bindings.url.slice(1);
       assert(!/<|>/.test(naFrag), 'negated /<|>/ PoC must contain no < or >: ' + naFrag);
       assert(naFrag.includes('"'), 'negated /<|>/ PoC should synthesize attribute breakout');
+
+      // Body context: a `<`/`>`-free value is plain text → no executing PoC.
+      const bodyCode = `
+        const s = location.hash.slice(1);
+        if (/^[^<>]+$/.test(s)) document.body.innerHTML = s;
+      `;
+      const rBody = await taintReport.analyze(bodyCode, { contextUrl: 'https://example.com/' });
+      assertEqual(rBody.flows.length, 1);
+      assert(rBody.flows[0].poc.verdict !== 'synthesised',
+        'body-context <>-free value must not claim a PoC: ' + JSON.stringify(rBody.flows[0].poc.bindings));
     },
   },
   {

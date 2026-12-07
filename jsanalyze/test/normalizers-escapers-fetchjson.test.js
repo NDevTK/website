@@ -66,13 +66,22 @@ const tests = [
       `;
       const rep = await taintReport.analyze(partialCode, { contextUrl: 'https://example.com/' });
       assertEqual(rep.flows.length, 1);
-      assertEqual(rep.flows[0].poc.verdict, 'synthesised');
+      // Body context: with `<` escaped no element can be created → no executing PoC.
+      assertEqual(rep.flows[0].poc.verdict, 'unsolvable');
+      assert(/HTML context/.test(rep.flows[0].poc.note || ''), 'note must cite HTML context oracle');
+
+      const attrCode = `
+        const s = location.hash.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        document.body.innerHTML = '<div title="' + s + '"></div>';
+      `;
+      const repAttr = await taintReport.analyze(attrCode, { contextUrl: 'https://example.com/' });
+      assertEqual(repAttr.flows[0].poc.verdict, 'synthesised');
       assert(
-        !String(rep.flows[0].poc.payload).includes('<'),
-        'tag payloads containing < must be proven UNSAT; payload must be attribute breakout: ' + rep.flows[0].poc.payload
+        !String(repAttr.flows[0].poc.payload).includes('<'),
+        'tag payloads containing < must be proven UNSAT; payload must be attribute breakout: ' + repAttr.flows[0].poc.payload
       );
       assert(
-        String(rep.flows[0].poc.payload).includes('"'),
+        String(repAttr.flows[0].poc.payload).includes('"'),
         'partial escaper should synthesize quote-based attribute breakout payload'
       );
     },

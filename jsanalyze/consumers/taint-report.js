@@ -39,6 +39,7 @@ const { analyze } = require('../src/index.js');
 const TDB = require('../src/default-typedb.js');
 const SMT = require('../src/smt.js');
 const Z3 = require('../src/z3.js');
+const PocOracle = require('./poc-oracle.js');
 
 // Trigger predicates: map TypeDB trigger-name → SMT helper.
 // The ONLY hardcoded knowledge in this consumer. These are
@@ -247,6 +248,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
   const basePath = flow.pathFormula || null;
   const notes = [];
   let hadUnknownOrIncompatible = false;
+  let hadContextRejection = false;
   for (const attempt of attempts) {
     const trig = TRIGGERS[attempt.trigger];
     if (!trig) {
@@ -257,7 +259,9 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     if (val && val.expr &&
         (attempt.trigger === 'contains' || attempt.trigger === 'equals' || attempt.trigger === 'prefixof') &&
         (replaceAllEliminatesSubstr(val.expr, attempt.payload) ||
-         pathForbidsPayloadSubstr(basePath, val.expr, attempt.payload))) {
+         pathForbidsPayloadSubstr(basePath, val.expr, attempt.payload) ||
+         PocOracle.segmentAlphabetForbidsPayload(
+           val.expr, attempt.payload, attempt.trigger, basePath ? basePath.expr : null))) {
       notes.push(attempt.name + ': UNSAT (eliminated by path/replace_all)');
       continue;
     }
@@ -339,6 +343,24 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
         }
       }
     }
+    if (!res && val && val.expr && attempt.trigger === 'contains' &&
+        (hasNegContainsGuard || solveFormula.expr.indexOf('(str.replace_all ') !== -1)) {
+      // Sound strengthening: `opaqueSegment = payload` implies
+      // `contains(value, payload)`. Replace_all inside the segment is reduced
+      // to its argument under the sound no-occurrence guards.
+      const segs = PocOracle.viableOpaqueSegments(val.expr, attempt.payload, basePath ? basePath.expr : null);
+      for (const segExpr of segs) {
+        const red = reduceReplaceAllNoOp({ expr: segExpr, sorts: val.sorts, stringResult: true, isBool: false });
+        let cand = TRIGGERS.equals(red.formula, attempt.payload);
+        if (!cand || cand.incompatible) continue;
+        for (const g of red.guards) cand = SMT.mkAnd(cand, { expr: g, sorts: val.sorts, isBool: true });
+        let segFormula = basePath ? SMT.mkAnd(basePath, cand) : cand;
+        if (splitGuards) segFormula = SMT.mkAnd(segFormula, splitGuards);
+        if (!segFormula || segFormula.incompatible) continue;
+        const segRes = await solveWithPreferredBrowserInv(segFormula);
+        if (segRes && segRes.status === 'sat' && segRes.model) { res = segRes; break; }
+      }
+    }
     if (!res) {
       res = await solveWithPreferredBrowserInv(solveFormula);
     }
@@ -385,6 +407,17 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
         }
       }
     }
+    if (witness !== null && PocOracle.HTML_ORACLE_EXPLOITS.has(exploitName) && val && val.expr) {
+      // Concrete post-solve verification: `contains` only proves the payload
+      // reaches the sink string, not that it executes in the parsed markup.
+      const concrete = PocOracle.evalSmtString(val.expr, witness);
+      if (concrete !== null && PocOracle.htmlPocExecutes(concrete, exploitName) === false) {
+        hadContextRejection = true;
+        notes.push(attempt.name + ': REJECTED by HTML context oracle (inert in rendered markup ' +
+          JSON.stringify(concrete.length > 120 ? concrete.slice(0, 120) + '…' : concrete) + ')');
+        continue;
+      }
+    }
     if (witness !== null) {
       const resolved = await resolveVirtualDecoderRoots(
         witness, solveFormula, symbolTable, solveWithPreferredBrowserInv
@@ -420,7 +453,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     };
   }
 
-  if (hadUnknownOrIncompatible) {
+  if (hadUnknownOrIncompatible || hadContextRejection) {
     return {
       verdict: 'unsolvable',
       payload: null,
@@ -429,7 +462,10 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       prerequisites: [],
       attempt: null,
       witness: null,
-      note: 'solver returned unknown/incompatible for one or more exploit attempts (not proven infeasible): ' + notes.join('; '),
+      note: (hadUnknownOrIncompatible
+        ? 'solver returned unknown/incompatible for one or more exploit attempts (not proven infeasible): '
+        : 'payloads reach the sink but none execute in the rendered HTML context (not proven infeasible): ') +
+        notes.join('; '),
     };
   }
 

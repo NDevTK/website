@@ -121,16 +121,27 @@ const tests = [
       assertEqual(r1.flows[0].poc.verdict, 'synthesised', 'replaceAll bad->good synthesizes PoC');
       assertEqual(r1.flows[0].poc.attempt, 'img-onerror', 'picks img-onerror');
 
-      // 2. Partial sanitizer replaceAll("<", "") -> skips tag payloads and discovers attr-breakout!
+      // 2. Partial sanitizer replaceAll("<", "") in BODY context: without `<`
+      //    no element can be created, so `" onerror="alert(1)` is inert text.
+      //    The HTML context oracle must refuse to claim a PoC.
       const r2 = await taintReport.analyze(
         'document.body.innerHTML = location.hash.slice(1).replaceAll("<", "");',
         { contextUrl: 'https://example.com/' }
       );
       assertEqual(r2.flows.length, 1, 'replaceAll < -> "" finds 1 flow');
-      assertEqual(r2.flows[0].poc.verdict, 'synthesised', 'replaceAll < -> "" synthesizes bypass PoC');
-      assertEqual(r2.flows[0].poc.attempt, 'attr-breakout',
-        'must skip <tag> payloads and pick attr-breakout, got ' + r2.flows[0].poc.attempt);
-      const w2 = r2.flows[0].poc.bindings.url || '';
+      assertEqual(r2.flows[0].poc.verdict, 'unsolvable', 'body-context `<`-stripped sink has no executing PoC');
+      assert(/HTML context/.test(r2.flows[0].poc.note || ''),
+        'note must explain HTML context oracle rejection: ' + r2.flows[0].poc.note);
+
+      // 2b. Same sanitizer inside a quoted attribute IS exploitable via attribute breakout.
+      const r2b = await taintReport.analyze(
+        'document.body.innerHTML = \'<img src="\' + location.hash.slice(1).replaceAll("<", "") + \'">\';',
+        { contextUrl: 'https://example.com/' }
+      );
+      assertEqual(r2b.flows[0].poc.verdict, 'synthesised', 'attribute-context bypass must synthesize');
+      assertEqual(r2b.flows[0].poc.attempt, 'attr-breakout',
+        'must skip <tag> payloads and pick attr-breakout, got ' + r2b.flows[0].poc.attempt);
+      const w2 = r2b.flows[0].poc.bindings.url || '';
       assert(!w2.includes('<'), 'synthesized witness must not contain stripped "<", got: ' + w2);
 
       // 3. Stripping both `<` and `"` blocks all 4 HTML attempts — must NOT falsely synthesize
