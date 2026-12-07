@@ -839,6 +839,28 @@ const DEFAULT_TYPE_DB = {
         sanitize: { returnType: 'String', sanitizer: true, sanitizes: ['html'] },
       },
     },
+    GlobalImageCtor: {
+      construct: { returnType: 'HTMLImageElement' },
+    },
+    Request: {
+      props: {
+        url: { readType: 'String' },
+        method: { readType: 'String' },
+        headers: { readType: 'Headers' },
+      },
+    },
+    GlobalRequestCtor: {
+      construct: { returnType: 'Request' },
+    },
+    SharedWorker: {
+      extends: 'EventTarget',
+    },
+    GlobalSharedWorkerCtor: {
+      construct: {
+        returnType: 'SharedWorker',
+        args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }, {}],
+      },
+    },
   },
 
   // Root name → type. Applied when the name is not shadowed by an
@@ -864,6 +886,8 @@ const DEFAULT_TYPE_DB = {
     setTimeout:  'GlobalSetTimeout',
     setInterval: 'GlobalSetInterval',
     fetch:          'GlobalFetch',
+    Request:        'GlobalRequestCtor',
+    Image:          'GlobalImageCtor',
     XMLHttpRequest: 'GlobalXMLHttpRequestCtor',
     FileReader:     'GlobalFileReaderCtor',
     WebSocket:      'GlobalWebSocketCtor',
@@ -875,6 +899,7 @@ const DEFAULT_TYPE_DB = {
     Headers:          'GlobalHeadersCtor',
     BroadcastChannel: 'GlobalBroadcastChannelCtor',
     Worker:            'GlobalWorkerCtor',
+    SharedWorker:      'GlobalSharedWorkerCtor',
     caches:         'CacheStorage',
     decodeURIComponent: 'GlobalDecodeURIComponent',
     decodeURI:          'GlobalDecodeURI',

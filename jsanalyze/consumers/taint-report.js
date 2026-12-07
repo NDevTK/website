@@ -106,11 +106,10 @@ const DEFAULT_DELIVERY_EMITTERS = {
     ],
   }),
   'window-name': (value) => ({
-    // `window.name` survives navigation; set on opener before
-    // calling window.open.
-    preopen: [
-      'w.name = ' + jsRepr(value) + ';',
-    ],
+    // `window.name` survives cross-origin navigation when supplied as the
+    // second argument to `window.open(url, name)` — assigning `w.name = ...`
+    // after opening throws `SecurityError` cross-origin.
+    windowName: typeof value === 'string' ? value : JSON.stringify(value),
   }),
   'referrer': () => ({
     note: '// NOTE: the flow reads `document.referrer`. Host the ' +
@@ -165,10 +164,12 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
 
   // Concrete-literal flow: no solving needed.
   if (val && val.value && typeof val.value.val === 'string') {
+    const direct = buildDirectBindings(flow, val.value.val);
     return {
       verdict: 'trivial',
       payload: val.value.val,
-      bindings: buildDirectBindings(flow, val.value.val),
+      bindings: direct.bindings,
+      deliveries: direct.deliveries,
       prerequisites: [],
       attempt: 'concrete',
       witness: { __const__: val.value.val },
@@ -186,6 +187,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       verdict: 'unsolvable',
       payload: null,
       bindings: {},
+      deliveries: [],
       prerequisites: [],
       attempt: null,
       witness: null,
@@ -195,15 +197,15 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     };
   }
 
-  // Direct attacker-controlled flow (no path / no symbolic
-  // value). The attacker supplies the source bytes directly,
-  // so the first attempt's payload IS the sink-arriving value.
+  // Direct attacker-controlled flow (no path / no symbolic value).
   if (!flow.pathFormula && !val) {
     const primary = attempts[0];
+    const direct = buildDirectBindings(flow, primary.payload);
     return {
       verdict: 'synthesised',
       payload: primary.payload,
-      bindings: buildDirectBindings(flow, primary.payload),
+      bindings: direct.bindings,
+      deliveries: direct.deliveries,
       prerequisites: [],
       attempt: primary.name,
       witness: null,
@@ -213,47 +215,61 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
   }
 
   // Constrained flow: try each attempt. Conjoin
-  // pathFormula ∧ trigger(valueFormula, payload). First SAT
-  // wins; the attempt's payload is the value arriving at the
-  // sink, Z3's witness is per-source-symbol attacker input.
+  // pathFormula ∧ trigger(valueFormula, payload). First SAT wins.
+  // Track solver `unknown` / `incompatible` outcomes separately from `unsat`
+  // so timeouts and sort conflicts NEVER get mislabeled green `infeasible`.
   const basePath = flow.pathFormula || null;
   const notes = [];
+  let hadUnknownOrIncompatible = false;
   for (const attempt of attempts) {
     const trig = TRIGGERS[attempt.trigger];
     if (!trig) {
       notes.push(attempt.name + ': unknown trigger `' + attempt.trigger + '`');
+      hadUnknownOrIncompatible = true;
       continue;
     }
     let formula = basePath;
-    let exploited = false;
     if (val) {
       const c = trig(val, attempt.payload);
       if (c) {
         formula = formula ? SMT.mkAnd(formula, c) : c;
-        exploited = true;
       }
     }
     if (!formula) {
+      const direct = buildDirectBindings(flow, attempt.payload);
       return {
         verdict: 'synthesised',
         payload: attempt.payload,
-        bindings: buildDirectBindings(flow, attempt.payload),
+        bindings: direct.bindings,
+        deliveries: direct.deliveries,
         prerequisites: [],
         attempt: attempt.name,
         witness: null,
         note: 'path and value are unconstrained; direct delivery',
       };
     }
-    const witness = await Z3.getModel(formula, timeoutMs);
+    const res = typeof Z3.getModelWithStatus === 'function'
+      ? await Z3.getModelWithStatus(formula, timeoutMs)
+      : (() => { return null; })();
+    const status = res ? res.status : null;
+    const witness = res
+      ? (res.status === 'sat' ? res.model : null)
+      : await Z3.getModel(formula, timeoutMs);
     if (witness === null) {
-      notes.push(attempt.name + ': UNSAT');
+      if (status === 'unknown' || status === 'incompatible') {
+        hadUnknownOrIncompatible = true;
+        notes.push(attempt.name + ': ' + status.toUpperCase());
+      } else {
+        notes.push(attempt.name + ': UNSAT');
+      }
       continue;
     }
     const split = witnessToBindings(witness, flow, sourceSchema, symbolTable);
     return {
       verdict: 'synthesised',
-      payload: attempt.payload,           // value at the sink
+      payload: attempt.payload,
       bindings: split.bindings,
+      deliveries: split.deliveries,
       prerequisites: split.prerequisites,
       attempt: attempt.name,
       witness,
@@ -261,10 +277,24 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     };
   }
 
+  if (hadUnknownOrIncompatible) {
+    return {
+      verdict: 'unsolvable',
+      payload: null,
+      bindings: {},
+      deliveries: [],
+      prerequisites: [],
+      attempt: null,
+      witness: null,
+      note: 'solver returned unknown/incompatible for one or more exploit attempts (not proven infeasible): ' + notes.join('; '),
+    };
+  }
+
   return {
     verdict: 'infeasible',
     payload: null,
     bindings: {},
+    deliveries: [],
     prerequisites: [],
     attempt: null,
     witness: null,
@@ -273,72 +303,78 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
 }
 
 function buildDirectBindings(flow, payload) {
-  const out = {};
-  const sources = flow.source || [];
+  const bindings = {};
+  const deliveries = [];
+  const sources = (flow && flow.source) || [];
   if (sources.length === 0) {
-    out['attacker-input'] = payload;
-    return out;
+    bindings['attacker-input'] = payload;
+    deliveries.push({ label: 'attacker-input', delivery: null, value: payload, symbol: null });
+    return { bindings, deliveries };
   }
+  const seenDeliv = new Set();
   for (const s of sources) {
-    const k = s.label || 'attacker-input';
-    out[k] = payload;
+    const label = s.label || 'attacker-input';
+    const delivery = s.delivery || null;
+    const key = label + '|' + (delivery || '');
+    if (seenDeliv.has(key)) continue;
+    seenDeliv.add(key);
+    const bindKey = (!(label in bindings)) ? label : (delivery || label);
+    bindings[bindKey] = payload;
+    deliveries.push({ label, delivery, value: payload, symbol: null });
   }
-  return out;
+  return { bindings, deliveries };
 }
 
-// Group a Z3 witness by its source-schema parents. Given a
-// witness like { 'ev.data_1.action_2': 'run',
-// 'ev.data_1.payload_3': 'alert(1)' } and a sourceSchema
-// mapping 'ev.data_1' → [{name: '*.action_2', prop: 'action'},
-// {name: '*.payload_3', prop: 'payload'}], produce an
-// assembled object { action: 'run', payload: 'alert(1)' } per
-// parent. Returns:
-//
-//   { [parentSymName]: { object: {...}, label: '...' } }
-//
-// Parents that have no children in the schema (ordinary flat
-// symbols like location.hash) map to { scalar: value }.
+// Group a Z3 witness by its source-schema parents. Handles BOTH parent-before-child
+// and child-before-parent key orders (e.g. `if (ev.data) eval(ev.data.cmd)` puts
+// both `ev.data_1` and `ev.data_1.cmd_2` in the same witness without crashing).
 function groupWitnessByParent(witness, flow, schema, symbolTable) {
   if (!witness) return {};
   schema = schema || {};
   symbolTable = symbolTable || {};
-  const groups = {};
-  // Reverse-index: childSymName → parentSymName.
+  const groups = Object.create(null);
   const childToParent = Object.create(null);
   for (const parent in schema) {
     for (const c of schema[parent]) {
       childToParent[c.name] = { parent, prop: c.prop };
     }
   }
-  // `members` tracks every witness symbol that fed a group so
-  // the own-vs-prerequisite classification below can consult
-  // the symbol table for each of them.
   for (const sym of Object.keys(witness)) {
     const pc = childToParent[sym];
     if (pc) {
-      if (!groups[pc.parent]) groups[pc.parent] = { object: {}, members: [] };
+      if (!groups[pc.parent]) {
+        groups[pc.parent] = { object: {}, members: [] };
+      } else if (!groups[pc.parent].object) {
+        // Parent appeared earlier as a scalar truthiness check (`if (ev.data)`):
+        // upgrade cleanly to the structured object so child fields populate it.
+        groups[pc.parent].object = {};
+        delete groups[pc.parent].scalar;
+      }
       groups[pc.parent].object[pc.prop] = witness[sym];
       groups[pc.parent].members.push(sym);
     } else {
-      // Top-level sym — flat scalar (e.g. location.hash_1).
-      groups[sym] = { scalar: witness[sym], members: [sym] };
+      if (!groups[sym]) {
+        groups[sym] = { scalar: witness[sym], members: [sym] };
+      } else {
+        // Already upgraded to an object by a child property — just record membership.
+        groups[sym].members.push(sym);
+      }
     }
   }
-  // Attach per-group source label + delivery. The symbol table
-  // is authoritative — it records what the engine actually read
-  // at the site that minted the symbol. `flow.source` is the
-  // fallback for traces produced before the table existed.
+
   const sources = (flow && flow.source) || [];
   for (const parent in groups) {
     const g = groups[parent];
-    const meta = symbolTable[parent] ||
-      symbolTable[g.members.length === 1 ? g.members[0] : parent] || null;
+    let meta = symbolTable[parent] || null;
+    if (!meta) {
+      for (const mSym of g.members) {
+        if (symbolTable[mSym]) { meta = symbolTable[mSym]; break; }
+      }
+    }
     if (meta && (meta.label || meta.delivery)) {
       g.label    = meta.label    || null;
       g.delivery = meta.delivery || null;
     } else {
-      // Strip trailing `_N` counter from the sym name to get the
-      // discriminator.
       const m = parent.match(/^(.*)_\d+$/);
       const stem = m ? m[1] : parent;
       let found = null;
@@ -349,35 +385,27 @@ function groupWitnessByParent(witness, flow, schema, symbolTable) {
       g.delivery = found ? found.delivery : (sources.length === 1 ? sources[0].delivery : null);
     }
     g.own = groupIsOwn(g, parent, flow, symbolTable);
+    g.reachesValue = groupReachesValue(g, parent, flow);
   }
   return groups;
 }
 
-// A witness group belongs to the flow itself when its value
-// reaches the sink, or when it was read inside the same
-// function the sink sits in. Anything else is a PREREQUISITE:
-// an input some other handler must receive before the guard on
-// the shared state it writes will let this flow fire.
-//
-// Both tests matter. The symbol may reach the sink without
-// appearing in the value (a same-handler path guard like
-// `if (ev.data.action === "run") eval(ev.data.payload)` puts
-// `action` in the path only), and it may be same-handler
-// without being in the value at all.
-function groupIsOwn(group, parent, flow, symbolTable) {
+function groupReachesValue(group, parent, flow) {
   const valueSorts = (flow && flow.valueFormula && flow.valueFormula.sorts) || null;
-  if (valueSorts) {
-    for (const sym of group.members) {
-      if (sym in valueSorts) return true;
-    }
-    if (parent in valueSorts) return true;
+  if (!valueSorts) return false;
+  if (parent in valueSorts) return true;
+  for (const sym of group.members) {
+    if (sym in valueSorts) return true;
   }
+  return false;
+}
+
+function groupIsOwn(group, parent, flow, symbolTable) {
+  if (groupReachesValue(group, parent, flow)) return true;
   const sinkFnId = flow && flow.sink && flow.sink.fnId;
-  if (sinkFnId == null) return true;   // no attribution — keep old behaviour
+  if (sinkFnId == null) return true;
   for (const sym of group.members) {
     const meta = symbolTable[sym];
-    // A symbol the table doesn't know about can't be attributed
-    // to another handler, so it stays with the flow.
     if (!meta || meta.fnId == null) return true;
     if (meta.fnId === sinkFnId) return true;
   }
@@ -388,24 +416,24 @@ function groupValue(g) {
   return g.object ? g.object : g.scalar;
 }
 
-// Split a witness into the flow's own source bindings and the
+// Split a witness into the flow's own source bindings/deliveries and
 // prerequisite deliveries other handlers need first.
 //
-//   bindings:      { [sourceLabel]: value }        (unchanged shape)
-//   prerequisites: [{ label, delivery, value, symbol, handlerContext }]
-//
-// Prerequisites are a list rather than a map because two of them
-// can share a label — two `message` handlers both read
-// `event.data`, and collapsing them onto one `postMessage` key
-// would silently drop one of the messages the exploit needs.
+// `deliveries` preserves EVERY distinct own source with its exact `delivery`
+// code (e.g. both `postMessage:origin` and `postMessage:data`, or both
+// `location-search` and `location-fragment`) so same-label sources never
+// clobber each other or pick the wrong URL slot.
 function witnessToBindings(witness, flow, schema, symbolTable) {
   const groups = groupWitnessByParent(witness, flow, schema, symbolTable);
   const bindings = {};
+  const deliveries = [];
   const prerequisites = [];
+  const ownGroups = [];
+
   for (const parent in groups) {
     const g = groups[parent];
     if (g.own) {
-      bindings[g.label || parent] = groupValue(g);
+      ownGroups.push({ parent, g });
       continue;
     }
     const meta = (symbolTable && symbolTable[parent]) || null;
@@ -417,7 +445,31 @@ function witnessToBindings(witness, flow, schema, symbolTable) {
       handlerContext: meta ? meta.handlerContext || null : null,
     });
   }
-  return { bindings, prerequisites };
+
+  // Order value-reaching own groups first so the primary label key in
+  // `bindings` (e.g. `bindings.postMessage`) always maps to the value-carrying
+  // source (`ev.data`) rather than a same-label guard (`ev.origin`), while
+  // same-label guards still appear under a distinct key (`postMessage:origin`)
+  // and in `deliveries`.
+  ownGroups.sort((a, b) => (b.g.reachesValue ? 1 : 0) - (a.g.reachesValue ? 1 : 0));
+
+  for (const { parent, g } of ownGroups) {
+    const val = groupValue(g);
+    const label = g.label || parent;
+    const delivery = g.delivery || null;
+    const bindKey = (!(label in bindings))
+      ? label
+      : (delivery && !(delivery in bindings) ? delivery : parent);
+    bindings[bindKey] = val;
+    deliveries.push({
+      label,
+      delivery,
+      value: val,
+      symbol: parent,
+    });
+  }
+
+  return { bindings, deliveries, prerequisites };
 }
 
 // --- Reproducer emission ---------------------------------------------------
@@ -428,6 +480,48 @@ function resolveDelivery(label, flow) {
     if (s.label === label && s.delivery) return s.delivery;
   }
   return null;
+}
+
+// Safely splice pathname, query, and fragment into `contextUrl` while
+// preserving `scheme://authority` (never wiping the hostname!) and properly
+// ordering `?search` BEFORE `#hash` even when `contextUrl` already has a `#hash`.
+function assembleVictimUrl(contextUrl, urlPath, urlSearch, urlHash) {
+  const m = String(contextUrl || 'https://example.com/')
+    .match(/^([a-z][a-z0-9+.-]*:\/\/[^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/i);
+  if (!m) {
+    let url = String(contextUrl || 'https://example.com/');
+    const hashIdx = url.indexOf('#');
+    let existingHash = '';
+    if (hashIdx >= 0) {
+      existingHash = url.slice(hashIdx);
+      url = url.slice(0, hashIdx);
+    }
+    if (urlSearch != null) {
+      url += (url.indexOf('?') >= 0 ? '&' : '?') + String(urlSearch).replace(/^\?/, '');
+    }
+    if (urlHash != null) {
+      url += '#' + String(urlHash).replace(/^#/, '');
+    } else if (existingHash) {
+      url += existingHash;
+    }
+    return url;
+  }
+  const origin = m[1];
+  let pathname = m[2] || '/';
+  let search = m[3] || '';
+  let hash = m[4] || '';
+
+  if (urlPath != null) {
+    pathname = '/' + String(urlPath).replace(/^\/+/, '');
+  }
+  if (urlSearch != null) {
+    const extra = String(urlSearch).replace(/^\?/, '');
+    search = search ? (search + '&' + extra) : ('?' + extra);
+  }
+  if (urlHash != null) {
+    hash = '#' + String(urlHash).replace(/^#/, '');
+  }
+  return origin + pathname + search + hash;
 }
 
 function buildReproducer(flow, pocRecord, db, options) {
@@ -445,9 +539,8 @@ function buildReproducer(flow, pocRecord, db, options) {
   let urlSearch   = null;
   let urlPath     = null;
   let urlFull     = null;
+  let windowName  = null;
 
-  // One delivery. Returns nothing; everything lands in the
-  // accumulators above.
   function deliver(label, value, deliveryCode) {
     if (!deliveryCode) {
       notes.push('// delivery unknown for source `' + label +
@@ -466,10 +559,11 @@ function buildReproducer(flow, pocRecord, db, options) {
       return;
     }
     if (!result) return;
-    if (result.urlHash   != null) urlHash   = result.urlHash;
-    if (result.urlSearch != null) urlSearch = result.urlSearch;
-    if (result.urlPath   != null) urlPath   = result.urlPath;
-    if (result.urlFull   != null) urlFull   = result.urlFull;
+    if (result.urlHash    != null) urlHash    = result.urlHash;
+    if (result.urlSearch  != null) urlSearch  = result.urlSearch;
+    if (result.urlPath    != null) urlPath    = result.urlPath;
+    if (result.urlFull    != null) urlFull    = result.urlFull;
+    if (result.windowName != null) windowName = result.windowName;
     if (result.setup)    for (const s of result.setup)    setup.push(s);
     if (result.preopen)  for (const s of result.preopen)  preopen.push(s);
     if (result.postload) for (const s of result.postload) postload.push(s);
@@ -477,10 +571,7 @@ function buildReproducer(flow, pocRecord, db, options) {
     if (result.selfXssLure) lures.push(Object.assign({ label }, result.selfXssLure));
   }
 
-  // Prerequisites FIRST. These are inputs another handler must
-  // receive before the guard on the state it writes lets this
-  // flow fire, so their snippets have to precede the payload in
-  // every stage they share (postMessage ordering in particular).
+  // Prerequisites FIRST.
   const prereqs = pocRecord.prerequisites || [];
   for (const p of prereqs) {
     const where = p.handlerContext && p.handlerContext.event
@@ -493,17 +584,16 @@ function buildReproducer(flow, pocRecord, db, options) {
     deliver(p.label, p.value, p.delivery);
   }
 
-  for (const label in pocRecord.bindings) {
-    deliver(label, pocRecord.bindings[label], resolveDelivery(label, flow));
+  if (Array.isArray(pocRecord.deliveries) && pocRecord.deliveries.length > 0) {
+    for (const d of pocRecord.deliveries) {
+      deliver(d.label, d.value, d.delivery || resolveDelivery(d.label, flow));
+    }
+  } else {
+    for (const label in pocRecord.bindings) {
+      deliver(label, pocRecord.bindings[label], resolveDelivery(label, flow));
+    }
   }
 
-  // Self-XSS lure block. When one or more sources require user
-  // cooperation (file drop, paste, form typing), emit a
-  // self-contained lure that opens the victim page, builds a
-  // floating instruction panel on the attacker window, and
-  // tells the victim exactly what to type/paste/drop. The PoC
-  // is still end-to-end runnable — the human cooperator IS the
-  // `ui-interaction` assumption.
   if (lures.length > 0) {
     setup.push('// === Self-XSS lure (requires user cooperation) ===');
     setup.push('var __lure = document.createElement("div");');
@@ -512,23 +602,14 @@ function buildReproducer(flow, pocRecord, db, options) {
     setup.push('document.body.appendChild(__lure);');
   }
 
-  // Build the victim URL.
-  let url;
-  if (urlFull != null) {
-    url = urlFull;
-  } else {
-    url = contextUrl;
-    if (urlPath) {
-      // Path override: replace the context URL's path.
-      url = url.replace(/\/[^?#]*(?=($|[?#]))/, '/' + urlPath.replace(/^\//, ''));
-    }
-    if (urlSearch) {
-      url += (url.indexOf('?') >= 0 ? '&' : '?') + urlSearch.replace(/^\?/, '');
-    }
-    if (urlHash) {
-      url += '#' + urlHash.replace(/^#/, '');
-    }
-  }
+  // Build the victim URL safely without corrupting hostname or #hash.
+  const url = urlFull != null
+    ? urlFull
+    : assembleVictimUrl(contextUrl, urlPath, urlSearch, urlHash);
+
+  const openCall = windowName != null
+    ? 'window.open(' + jsRepr(url) + ', ' + jsRepr(windowName) + ')'
+    : 'window.open(' + jsRepr(url) + ')';
 
   const body = [];
   body.push('(function () {');
@@ -544,30 +625,25 @@ function buildReproducer(flow, pocRecord, db, options) {
   }
   const needsOpener = preopen.length > 0 || postload.length > 0;
   if (needsOpener) {
-    body.push('  var w = window.open(' + jsRepr(url) + ');');
+    body.push('  var w = ' + openCall + ';');
     if (preopen.length) {
-      for (const s of preopen) body.push(s);
+      for (const s of preopen) body.push('  ' + s);
     }
     if (postload.length) {
       body.push('  // Wait for the victim page to load before');
-      body.push('  // delivering post-load inputs (postMessage etc.).');
-      body.push('  w.addEventListener("load", function () {');
-      for (const s of postload) body.push(s);
-      body.push('  });');
+      body.push('  // delivering cross-origin postMessage inputs.');
+      body.push('  setTimeout(function () {');
+      for (const s of postload) body.push('  ' + s);
+      body.push('  }, 1000);');
     }
   } else {
     body.push('  // Navigate the victim to the exploit URL:');
-    body.push('  window.open(' + jsRepr(url) + ');');
+    body.push('  ' + openCall + ';');
   }
   body.push('})();');
   return body.join('\n');
 }
 
-// Render the self-XSS instruction panel HTML as a static
-// string (escaped for safe innerHTML; this is our own UI, the
-// payload is in a <pre> so it renders as text). Each lure
-// carries `instruction` + `value` + `kind` (file-drop /
-// clipboard-paste / form-input).
 function renderLureHtml(lures) {
   function esc(s) {
     return String(s)
@@ -624,6 +700,7 @@ async function synthesisePocs(trace, options) {
         verdict: 'unsolvable',
         payload: null,
         bindings: {},
+        deliveries: [],
         prerequisites: [],
         attempt: null,
         witness: null,
@@ -638,7 +715,7 @@ async function synthesisePocs(trace, options) {
 
 async function analyzeReport(input, options) {
   options = options || {};
-  const trace = await analyze(input, {
+  const trace = options.trace || await analyze(input, {
     typeDB: options.typeDB || TDB,
     accept: options.accept,
     watchers: options.watchers,
@@ -656,8 +733,11 @@ async function analyzeReport(input, options) {
   const byFile = Object.create(null);
 
   for (const f of flows) {
+    const seenSrc = new Set();
     for (const srcEntry of f.source || []) {
       const k = srcEntry.label || '<unknown>';
+      if (seenSrc.has(k)) continue;
+      seenSrc.add(k);
       if (!bySource[k]) bySource[k] = [];
       bySource[k].push(f);
     }
@@ -673,11 +753,12 @@ async function analyzeReport(input, options) {
   }
 
   const counts = {
-    total:   flows.length,
-    high:    (bySeverity.high || []).length,
-    medium:  (bySeverity.medium || []).length,
-    low:     (bySeverity.low || []).length,
-    refuted: refuted.length,
+    total:    flows.length,
+    critical: (bySeverity.critical || []).length,
+    high:     (bySeverity.high || []).length,
+    medium:   (bySeverity.medium || []).length,
+    low:      (bySeverity.low || []).length,
+    refuted:  refuted.length,
   };
 
   return {
@@ -697,10 +778,11 @@ function render(report, opts) {
   const lines = [];
   const c = report.counts;
   lines.push('taint report: ' + c.total + ' flow(s) total' +
-    (c.high   ? '  ' + c.high   + ' high'   : '') +
-    (c.medium ? '  ' + c.medium + ' medium' : '') +
-    (c.low    ? '  ' + c.low    + ' low'    : '') +
-    (c.refuted ? '  (' + c.refuted + ' refuted by SMT)' : ''));
+    (c.critical ? '  ' + c.critical + ' critical' : '') +
+    (c.high     ? '  ' + c.high     + ' high'     : '') +
+    (c.medium   ? '  ' + c.medium   + ' medium'   : '') +
+    (c.low      ? '  ' + c.low      + ' low'      : '') +
+    (c.refuted  ? '  (' + c.refuted + ' refuted by SMT)' : ''));
   if (report.partial) lines.push('  partial trace — analysis incomplete');
   if (report.warnings && report.warnings.length) {
     for (const w of report.warnings) {
@@ -708,16 +790,22 @@ function render(report, opts) {
     }
   }
   const groupBy = opts.groupBy || 'source';
-  if (groupBy === 'source') {
-    for (const src of Object.keys(report.grouped.bySource).sort()) {
-      lines.push('');
-      lines.push('  source: ' + src + ' (' + report.grouped.bySource[src].length + ')');
-      for (const f of report.grouped.bySource[src]) {
-        const loc = f.sink && f.sink.location;
-        const poc = f.poc && f.poc.payload != null ? '  payload: ' + f.poc.payload : '';
-        lines.push('    ' + (loc ? loc.file + ':' + loc.line : '?') +
-          '  ->  ' + ((f.sink && f.sink.prop) || '?') + poc);
-      }
+  const groupMap = {
+    source:   { label: 'source',   buckets: report.grouped && report.grouped.bySource },
+    sink:     { label: 'sink',     buckets: report.grouped && report.grouped.bySink },
+    severity: { label: 'severity', buckets: report.grouped && report.grouped.bySeverity },
+    file:     { label: 'file',     buckets: report.grouped && report.grouped.byFile },
+  };
+  const chosen = groupMap[groupBy] || groupMap.source;
+  const buckets = chosen.buckets || {};
+  for (const key of Object.keys(buckets).sort()) {
+    lines.push('');
+    lines.push('  ' + chosen.label + ': ' + key + ' (' + buckets[key].length + ')');
+    for (const f of buckets[key]) {
+      const loc = f.sink && f.sink.location;
+      const poc = f.poc && f.poc.payload != null ? '  payload: ' + f.poc.payload : '';
+      lines.push('    ' + (loc ? loc.file + ':' + loc.line : '?') +
+        '  ->  ' + ((f.sink && f.sink.prop) || '?') + poc);
     }
   }
   return lines.join('\n');

@@ -282,22 +282,27 @@ async function checkPathSat(formula, timeoutMs) {
   });
 }
 
-// --- getModel -------------------------------------------------------------
+// --- getModelWithStatus / getModel ----------------------------------------
 //
-// Ask Z3 to produce a satisfying assignment for `formula`. On
-// SAT, returns { [symName]: string | number | boolean } keyed
-// by the original sym names. On UNSAT or UNKNOWN, returns null.
-async function getModel(formula, timeoutMs) {
-  if (!formula) return Object.create(null);   // top — no constraints, empty witness
+// Ask Z3 to produce a satisfying assignment for `formula`.
+// `getModelWithStatus` returns:
+//   { status: 'sat',          model: { [symName]: primitive } }
+//   { status: 'unsat',        model: null }
+//   { status: 'unknown',      model: null }
+//   { status: 'incompatible', model: null }
+// so consumers never misreport solver timeouts or sort-incompatible
+// formulas as provably infeasible (`unsat`).
+async function getModelWithStatus(formula, timeoutMs) {
+  if (!formula) return { status: 'sat', model: Object.create(null) };
   if (formula.incompatible || (formula.sorts && formula.sorts.__conflict)) {
-    return null;
+    return { status: 'incompatible', model: null };
   }
 
   const asserted = formula.isBool
     ? formula.expr
     : SMT._internals.toBool(formula);
-  if (asserted === 'true') return Object.create(null);
-  if (asserted === 'false') return null;
+  if (asserted === 'true') return { status: 'sat', model: Object.create(null) };
+  if (asserted === 'false') return { status: 'unsat', model: null };
 
   const assertText = '(assert ' + asserted + ')\n';
   const z3 = await _initZ3();
@@ -317,6 +322,7 @@ async function getModel(formula, timeoutMs) {
   return _withSolverLock(async () => {
     let pushed = false;
     let completed = false;
+    let status = 'unknown';
     let out = null;
     try {
       _prepareSharedSolver(z3, formula, timeoutMs);
@@ -325,6 +331,7 @@ async function getModel(formula, timeoutMs) {
       _sharedSolver.fromString(assertText);
       const verdict = await _sharedSolver.check();
       if (verdict === 'sat') {
+        status = 'sat';
         const model = _sharedSolver.model();
         out = Object.create(null);
         for (const decl of model) {
@@ -334,6 +341,10 @@ async function getModel(formula, timeoutMs) {
           const ast = model.eval(decl.call());
           out[origName] = astToJs(ast, formula.sorts[origName]);
         }
+      } else if (verdict === 'unsat') {
+        status = 'unsat';
+      } else {
+        status = 'unknown';
       }
       completed = true;
     } finally {
@@ -343,8 +354,13 @@ async function getModel(formula, timeoutMs) {
         _sharedSolver.pop();
       }
     }
-    return out;
+    return { status, model: out };
   });
+}
+
+async function getModel(formula, timeoutMs) {
+  const res = await getModelWithStatus(formula, timeoutMs);
+  return res.status === 'sat' ? res.model : null;
 }
 
 // Decode SMT-LIB v2.6 `\u{hex}` escapes emitted by Z3's String
@@ -436,6 +452,7 @@ module.exports = {
   _initZ3,
   checkPathSat,
   getModel,
+  getModelWithStatus,
   refuteTrace,
   resetCache,
   _internals: { astToJs, decodeZ3StringEscapes },

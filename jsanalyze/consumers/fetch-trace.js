@@ -66,37 +66,57 @@
 const { analyze } = require('../src/index.js');
 const TDB = require('../src/default-typedb.js');
 
-// Callees whose URL goes into the fetch-trace output. Key:
-// method/callee name; value: { api, urlArgIdx, initArgIdx? }.
-// `initArgIdx` is the index of the options object for APIs
-// that take one (fetch/Request), which is where the method,
-// headers, and body live.
-const FETCH_APIS = {
-  'fetch':                      { api: 'fetch',          urlArgIdx: 0, initArgIdx: 1 },
-  'Request':                    { api: 'Request',        urlArgIdx: 0, initArgIdx: 1 },
-  'XMLHttpRequest.open':        { api: 'XMLHttpRequest', urlArgIdx: 1, methodArgIdx: 0 },
-  'open':                       { api: 'XMLHttpRequest', urlArgIdx: 1, methodArgIdx: 0 },
-  'navigator.sendBeacon':       { api: 'Beacon',         urlArgIdx: 0, bodyArgIdx: 1 },
-  'sendBeacon':                 { api: 'Beacon',         urlArgIdx: 0, bodyArgIdx: 1 },
-  'WebSocket':                  { api: 'WebSocket',      urlArgIdx: 0 },
-  'EventSource':                { api: 'EventSource',    urlArgIdx: 0 },
-};
+// Match a CallInfo record to its network API descriptor while qualifying
+// ambiguous method names (`open`, `sendBeacon`) by receiver type so
+// `window.open`, `indexedDB.open`, `caches.open`, and arbitrary `obj.open`
+// are NEVER misclassified as XMLHttpRequest.
+function matchFetchApi(callee) {
+  if (!callee) return null;
+  const text = callee.text || '';
+  const typeName = callee.typeName || null;
+  const methodName = callee.methodName || null;
+  const calleeName = callee.calleeName || null;
+
+  if (text === 'fetch' || text === 'Window.fetch' ||
+      (calleeName === 'fetch' && (!typeName || typeName === 'Window' || typeName === 'GlobalFetch')) ||
+      (methodName === 'fetch' && typeName === 'Window')) {
+    return { api: 'fetch', urlArgIdx: 0, initArgIdx: 1 };
+  }
+  if (text === 'Request' || text === 'Window.Request' ||
+      (calleeName === 'Request' && (!typeName || typeName === 'Window' || typeName === 'GlobalRequestCtor'))) {
+    return { api: 'Request', urlArgIdx: 0, initArgIdx: 1 };
+  }
+  if (text === 'XMLHttpRequest.open' ||
+      (methodName === 'open' && typeName === 'XMLHttpRequest')) {
+    return { api: 'XMLHttpRequest', urlArgIdx: 1, methodArgIdx: 0 };
+  }
+  if (text === 'Navigator.sendBeacon' || text === 'navigator.sendBeacon' ||
+      (methodName === 'sendBeacon' && typeName === 'Navigator')) {
+    return { api: 'Beacon', urlArgIdx: 0, bodyArgIdx: 1 };
+  }
+  if (text === 'WebSocket' || text === 'Window.WebSocket' ||
+      (calleeName === 'WebSocket' && (!typeName || typeName === 'Window' || typeName === 'GlobalWebSocketCtor'))) {
+    return { api: 'WebSocket', urlArgIdx: 0 };
+  }
+  if (text === 'EventSource' || text === 'Window.EventSource' ||
+      (calleeName === 'EventSource' && (!typeName || typeName === 'Window' || typeName === 'GlobalEventSourceCtor'))) {
+    return { api: 'EventSource', urlArgIdx: 0 };
+  }
+  return null;
+}
 
 async function trace(input, options) {
   options = options || {};
-  const t = await analyze(input, {
+  const t = options.trace || await analyze(input, {
     typeDB: options.typeDB || TDB,
-    
     accept: options.accept,
     watchers: options.watchers,
+    smtTimeoutMs: options.smtTimeoutMs,
   });
 
   const out = [];
-  for (const c of t.calls) {
-    const text = c.callee.text || '';
-    const base = text.split('.').pop();
-    // Exact-match first, fall back to method-name match.
-    const desc = FETCH_APIS[text] || FETCH_APIS[base];
+  for (const c of t.calls || []) {
+    const desc = matchFetchApi(c.callee);
     if (!desc) continue;
 
     const urlValue = c.args[desc.urlArgIdx] || null;
@@ -104,11 +124,6 @@ async function trace(input, options) {
     const queryKeys = extractQueryKeys(url);
     const urlLabels = valueLabels(urlValue);
 
-    // Method resolution:
-    //   * XHR: arg 0 is the method.
-    //   * fetch / Request: init.method if the init object is
-    //     a concrete literal we can inspect, else default GET.
-    //   * WebSocket / EventSource / Beacon: no method.
     let method = 'GET';
     if (desc.methodArgIdx != null) {
       const m = concreteString(c.args[desc.methodArgIdx]);
@@ -118,18 +133,15 @@ async function trace(input, options) {
       const m = readInitField(init, 'method');
       if (m && typeof m === 'string') method = m.toUpperCase();
     }
-    if (desc.api === 'Beacon') method = 'POST';   // sendBeacon is always POST
+    if (desc.api === 'Beacon') method = 'POST';
 
-    // Headers resolution: init.headers for fetch / Request.
     let headers = null;
     if (desc.initArgIdx != null) {
       const init = c.args[desc.initArgIdx];
-      const h = readInitField(init, 'headers');
+      const h = readInitFieldRaw(init, 'headers');
       headers = canonicalizeHeaders(h);
     }
 
-    // Body resolution: init.body for fetch / Request;
-    // arg N for sendBeacon.
     let bodyValue = null;
     if (desc.initArgIdx != null) {
       const init = c.args[desc.initArgIdx];
@@ -157,9 +169,6 @@ async function trace(input, options) {
   return out;
 }
 
-// concreteString — return the concrete string value of a
-// Value if known, else null. Handles Concrete, single-element
-// OneOf, and StrPattern with both prefix AND suffix (rare).
 function concreteString(v) {
   if (!v) return null;
   if (v.kind === 'concrete' && typeof v.value === 'string') return v.value;
@@ -170,7 +179,6 @@ function concreteString(v) {
   return null;
 }
 
-// valueLabels — return the array form of a Value's labels.
 function valueLabels(v) {
   if (!v || !v.labels) return [];
   if (v.labels instanceof Set) return Array.from(v.labels).sort();
@@ -178,9 +186,14 @@ function valueLabels(v) {
   return [];
 }
 
-// extractQueryKeys(url) — parse the query string of a URL
-// and return the set of parameter keys, sorted. Null URLs
-// and URLs without a query string return [].
+function safeDecodeURIComponent(s) {
+  try {
+    return decodeURIComponent(s);
+  } catch (_) {
+    return s;
+  }
+}
+
 function extractQueryKeys(url) {
   if (!url || typeof url !== 'string') return [];
   const qIdx = url.indexOf('?');
@@ -190,44 +203,55 @@ function extractQueryKeys(url) {
   for (const pair of query.split('&')) {
     const eq = pair.indexOf('=');
     const key = eq >= 0 ? pair.slice(0, eq) : pair;
-    if (key) keys.add(decodeURIComponent(key));
+    if (key) keys.add(safeDecodeURIComponent(key));
   }
   return Array.from(keys).sort();
 }
 
-// readInitField — look up a field on an object-shaped Value.
-// Returns the concrete value if the field is a concrete
-// primitive, else null.
 function readInitField(initValue, fieldName) {
   const raw = readInitFieldRaw(initValue, fieldName);
   return concreteString(raw) || (raw && raw.kind === 'concrete' ? raw.value : null);
 }
 
-// readInitFieldRaw — raw Value access on an object-shaped
-// Value. `initValue` may be a Value with `fields` (rare) or
-// an 'object' kind with `props` (the public projection).
-// Returns the field's Value or null.
 function readInitFieldRaw(initValue, fieldName) {
   if (!initValue) return null;
+  if (initValue.kind === 'disjunct' && Array.isArray(initValue.variants)) {
+    for (const v of initValue.variants) {
+      const found = readInitFieldRaw(v, fieldName);
+      if (found) return found;
+    }
+    return null;
+  }
   if (initValue.kind !== 'object') return null;
   const props = initValue.props || initValue.fields || null;
   if (!props) return null;
   return props[fieldName] || null;
 }
 
-// canonicalizeHeaders — convert a headers Value into a plain
-// object, if the value is fully enumerable. Returns null for
-// non-enumerable values so consumers know to fall back to the
-// taint labels on the headers Value.
 function canonicalizeHeaders(headersValue) {
   if (!headersValue || headersValue.kind !== 'object') return null;
   const props = headersValue.props || headersValue.fields || null;
   if (!props) return null;
   const out = {};
-  for (const k in props) {
-    const v = props[k];
-    const concrete = concreteString(v);
-    if (concrete != null) out[k] = concrete;
+  if (headersValue.typeName === 'Array') {
+    // Array of `[name, value]` tuples.
+    for (const idx in props) {
+      if (!/^\d+$/.test(idx)) continue;
+      const entry = props[idx];
+      if (!entry || entry.kind !== 'object') continue;
+      const ep = entry.props || entry.fields || null;
+      if (!ep) continue;
+      const k = concreteString(ep['0']);
+      const v = concreteString(ep['1']);
+      if (k != null && v != null) out[k] = v;
+    }
+  } else {
+    for (const k in props) {
+      if (k === 'length') continue;
+      const v = props[k];
+      const concrete = concreteString(v);
+      if (concrete != null) out[k] = concrete;
+    }
   }
   return Object.keys(out).length > 0 ? out : null;
 }

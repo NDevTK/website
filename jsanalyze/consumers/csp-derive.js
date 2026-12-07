@@ -59,164 +59,399 @@
 
 const { analyze } = require('../src/index.js');
 const TDB = require('../src/default-typedb.js');
-const query = require('../src/query.js');
+const HTML = require('../src/html.js');
 
-// Network-capable callees whose URL argument goes into
-// `connect-src`. The key is either the global-function name
-// or the method name; the value is the index of the URL arg.
-// XHR.open is special: method is arg 0, URL is arg 1.
-const CONNECT_TARGETS = {
-  'fetch':                         0,
-  'Request':                       0,
-  'navigator.sendBeacon':          0,
-  'sendBeacon':                    0,
-  'WebSocket':                     0,
-  'EventSource':                   0,
-  'XMLHttpRequest.open':           1,
-  'open':                          1,   // method-only fallback
-};
+const JS_SCRIPT_TYPES = new Set([
+  '',
+  'module',
+  'text/javascript',
+  'application/javascript',
+  'application/ecmascript',
+  'text/ecmascript',
+  'application/x-javascript',
+  'application/x-ecmascript',
+]);
 
-// Worker callees → worker-src.
-const WORKER_TARGETS = {
-  'Worker':                        0,
-  'SharedWorker':                  0,
-  'ServiceWorkerContainer.register': 0,
-  'register':                      0,   // method-only fallback
-};
+function isJsScriptAttrs(attrs) {
+  const typeAttr = (attrs || []).find(a => a.name === 'type');
+  if (!typeAttr) return true;
+  const mime = String(typeAttr.value || '').split(';')[0].trim().toLowerCase();
+  return JS_SCRIPT_TYPES.has(mime);
+}
+
+// Match a CallInfo record to its connect-src / worker-src URL argument index,
+// qualifying `open` and `register` strictly by receiver type so `window.open`,
+// `indexedDB.open`, `caches.open`, and arbitrary `app.register` never inject
+// bogus `*` wildcards into CSP directives.
+function matchConnectUrlArgIdx(callee) {
+  if (!callee) return -1;
+  const text = callee.text || '';
+  const typeName = callee.typeName || null;
+  const methodName = callee.methodName || null;
+  const calleeName = callee.calleeName || null;
+  if (text === 'fetch' || text === 'Window.fetch' ||
+      (calleeName === 'fetch' && (!typeName || typeName === 'Window' || typeName === 'GlobalFetch')) ||
+      (methodName === 'fetch' && typeName === 'Window')) return 0;
+  if (text === 'Request' || text === 'Window.Request' ||
+      (calleeName === 'Request' && (!typeName || typeName === 'Window' || typeName === 'GlobalRequestCtor'))) return 0;
+  if (text === 'Navigator.sendBeacon' || text === 'navigator.sendBeacon' ||
+      (methodName === 'sendBeacon' && typeName === 'Navigator')) return 0;
+  if (text === 'WebSocket' || text === 'Window.WebSocket' ||
+      (calleeName === 'WebSocket' && (!typeName || typeName === 'Window' || typeName === 'GlobalWebSocketCtor'))) return 0;
+  if (text === 'EventSource' || text === 'Window.EventSource' ||
+      (calleeName === 'EventSource' && (!typeName || typeName === 'Window' || typeName === 'GlobalEventSourceCtor'))) return 0;
+  if (text === 'XMLHttpRequest.open' ||
+      (methodName === 'open' && typeName === 'XMLHttpRequest')) return 1;
+  return -1;
+}
+
+function matchWorkerUrlArgIdx(callee) {
+  if (!callee) return -1;
+  const text = callee.text || '';
+  const typeName = callee.typeName || null;
+  const methodName = callee.methodName || null;
+  const calleeName = callee.calleeName || null;
+  if (text === 'Worker' || text === 'Window.Worker' ||
+      (calleeName === 'Worker' && (!typeName || typeName === 'Window' || typeName === 'GlobalWorkerCtor'))) return 0;
+  if (text === 'SharedWorker' || text === 'Window.SharedWorker' ||
+      (calleeName === 'SharedWorker' && (!typeName || typeName === 'Window' || typeName === 'GlobalSharedWorkerCtor'))) return 0;
+  if (text === 'ServiceWorkerContainer.register' ||
+      (methodName === 'register' && typeName === 'ServiceWorkerContainer')) return 0;
+  return -1;
+}
+
+function isDynamicImportCall(callee) {
+  if (!callee) return false;
+  return callee.text === 'import' || (callee.calleeName === 'import' && !callee.typeName);
+}
+
+function isDefinitelyCallableValue(v) {
+  if (!v) return false;
+  if (v.kind === 'closure') return true;
+  if (v.boundCall || v.boundMethod) return true;
+  if (v.typeName === 'Function') return true;
+  if (v.kind === 'disjunct' && Array.isArray(v.variants) && v.variants.length > 0) {
+    return v.variants.every(isDefinitelyCallableValue);
+  }
+  return false;
+}
+
+function collectHtmlInputFiles(input) {
+  const out = [];
+  if (typeof input === 'string') {
+    if (/^\s*<(!doctype|html|head|body|script|style|iframe|img|link|div|form|base|object|embed|audio|video)/i.test(input)) {
+      out.push({ file: '<input>.html', content: input });
+    }
+    return out;
+  }
+  if (input && typeof input === 'object') {
+    for (const name of Object.keys(input)) {
+      if (/\.html?$/i.test(name) && typeof input[name] === 'string') {
+        out.push({ file: name, content: input[name] });
+      }
+    }
+  }
+  return out;
+}
+
+function extractCssUrls(cssText) {
+  const urls = [];
+  const re = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)/gi;
+  let m;
+  while ((m = re.exec(cssText)) !== null) {
+    const u = m[1] || m[2] || m[3];
+    if (u) urls.push(u.trim());
+  }
+  return urls;
+}
 
 async function derive(input, options) {
   options = options || {};
-  const trace = await analyze(input, {
+  const trace = options.trace || await analyze(input, {
     typeDB: options.typeDB || TDB,
-    
     accept: options.accept,
     watchers: options.watchers,
+    smtTimeoutMs: options.smtTimeoutMs,
   });
 
+  const defaultSrc = new Set(["'self'"]);
   const scriptSrc  = new Set();
   const connectSrc = new Set();
   const frameSrc   = new Set();
   const workerSrc  = new Set();
   const imgSrc     = new Set();
   const styleSrc   = new Set();
+  const mediaSrc   = new Set();
+  const fontSrc    = new Set();
+  const objectSrc  = new Set();
+  const baseUri    = new Set(["'self'"]);
+  const formAction = new Set(["'self'"]);
+
   const sources = {
+    'default-src': [],
     'script-src':  [],
     'connect-src': [],
     'frame-src':   [],
     'worker-src':  [],
     'img-src':     [],
     'style-src':   [],
+    'media-src':   [],
+    'font-src':    [],
+    'object-src':  [],
+    'base-uri':    [],
+    'form-action': [],
   };
 
-  // --- 1. Call sites: network / worker / eval / import ------------------
-  for (const c of trace.calls) {
-    const text = c.callee.text || '';
-    const baseName = text.split('.').pop();
+  let needsUnsafeInline = (trace.innerHtmlAssignments || []).length > 0;
+  let needsUnsafeEval = false;
 
-    // connect-src: any network-capable API
-    const connectIdx = CONNECT_TARGETS[text] != null
-      ? CONNECT_TARGETS[text]
-      : CONNECT_TARGETS[baseName];
-    if (connectIdx != null) {
-      const urlArg = c.args[connectIdx];
-      addOrigins(urlArg, connectSrc, sources['connect-src'], c.site);
+  function addStaticOrigin(rawUrl, set, list, site) {
+    const origin = originOf(rawUrl);
+    if (origin) {
+      set.add(origin);
+      list.push({ origin, site, source: 'html' });
+    }
+  }
+
+  function routeElementUrl(targetType, attrName, val, site) {
+    const t = targetType || '';
+    const attr = String(attrName || '').toLowerCase();
+    if (attr === 'src') {
+      if (/Script/i.test(t)) addOrigins(val, scriptSrc, sources['script-src'], site);
+      else if (/Iframe|Frame/i.test(t)) addOrigins(val, frameSrc, sources['frame-src'], site);
+      else if (/Img|Image/i.test(t)) addOrigins(val, imgSrc, sources['img-src'], site);
+      else if (/Video|Audio|Media|Source|Track/i.test(t)) addOrigins(val, mediaSrc, sources['media-src'], site);
+      else if (/Embed/i.test(t)) addOrigins(val, objectSrc, sources['object-src'], site);
+      return;
+    }
+    if (attr === 'href') {
+      if (/Link/i.test(t)) addOrigins(val, styleSrc, sources['style-src'], site);
+      else if (/Base/i.test(t)) addOrigins(val, baseUri, sources['base-uri'], site);
+      return;
+    }
+    if (attr === 'data' && /Object/i.test(t)) {
+      addOrigins(val, objectSrc, sources['object-src'], site);
+      return;
+    }
+    if ((attr === 'action' || attr === 'formaction') && /Form|Input|Button/i.test(t)) {
+      addOrigins(val, formAction, sources['form-action'], site);
+      return;
+    }
+    if (attr === 'poster' && /Video/i.test(t)) {
+      addOrigins(val, imgSrc, sources['img-src'], site);
+      return;
+    }
+    if (attr === 'srcdoc' && /Iframe|Frame/i.test(t)) {
+      needsUnsafeInline = true;
+    }
+  }
+
+  // --- 1. Call sites: network / worker / eval / import / doc.write / insertAdjacentHTML
+  for (const c of trace.calls || []) {
+    const callee = c.callee || {};
+    const text = callee.text || '';
+    const methodName = callee.methodName || null;
+    const calleeName = callee.calleeName || null;
+    const typeName = callee.typeName || null;
+
+    const connectIdx = matchConnectUrlArgIdx(callee);
+    if (connectIdx >= 0) {
+      addOrigins(c.args[connectIdx], connectSrc, sources['connect-src'], c.site);
       continue;
     }
 
-    // worker-src: new Worker / SharedWorker / SW register
-    const workerIdx = WORKER_TARGETS[text] != null
-      ? WORKER_TARGETS[text]
-      : WORKER_TARGETS[baseName];
-    if (workerIdx != null) {
-      const urlArg = c.args[workerIdx];
-      addOrigins(urlArg, workerSrc, sources['worker-src'], c.site);
+    const workerIdx = matchWorkerUrlArgIdx(callee);
+    if (workerIdx >= 0) {
+      addOrigins(c.args[workerIdx], workerSrc, sources['worker-src'], c.site);
       continue;
     }
 
-    // dynamic import(url) → script-src
-    if (text === 'import' || baseName === 'import') {
+    if (isDynamicImportCall(callee)) {
       addOrigins(c.args[0], scriptSrc, sources['script-src'], c.site);
       continue;
     }
-  }
 
-  // --- 2. DOM property writes via trace.domMutations -------------------
-  //
-  // Every write to a *.src / *.href on a DOM-chain receiver
-  // shows up in trace.domMutations. We classify by the
-  // receiver's typeName + the property name so script.src /
-  // img.src / iframe.src / link.href each feed the right
-  // directive.
-  for (const m of trace.domMutations) {
-    if (m.category !== 'property-set') continue;
-    const t = m.targetType || '';
-    const prop = m.kind;
-    const val = m.args[0];
-    if (prop === 'src') {
-      if (/Script/i.test(t)) {
-        addOrigins(val, scriptSrc, sources['script-src'], m.site);
-      } else if (/Iframe|Frame/i.test(t)) {
-        addOrigins(val, frameSrc, sources['frame-src'], m.site);
-      } else if (/Img|Image/i.test(t)) {
-        addOrigins(val, imgSrc, sources['img-src'], m.site);
-      }
-      continue;
+    if (text === 'Document.write' || text === 'Document.writeln' ||
+        text === 'document.write' || text === 'document.writeln' ||
+        methodName === 'insertAdjacentHTML') {
+      needsUnsafeInline = true;
     }
-    if (prop === 'href') {
-      if (/Link/i.test(t)) {
-        // <link rel="stylesheet" href="..."> → style-src
-        addOrigins(val, styleSrc, sources['style-src'], m.site);
-      }
-      // a.href is navigation, not a CSP source.
-      continue;
-    }
-    if (prop === 'srcdoc' && /Iframe|Frame/i.test(t)) {
-      // srcdoc creates an inline document — risk flag, not an origin.
-      continue;
-    }
-  }
 
-  // --- 3. Inline risk detection --------------------------------------
-  //
-  // innerHtmlAssignments — if ANY assignment is made (tainted or
-  // concrete), the bundle uses innerHTML as a DOM mutation, which
-  // requires `'unsafe-inline'` if the page enforces CSP on style
-  // attributes. Concrete assignments that only produce safe DOM
-  // subtrees are not a risk, but without a separate structural
-  // analysis we conservatively flag if ANY exist.
-  const needsUnsafeInline = trace.innerHtmlAssignments.length > 0;
-
-  // unsafe-eval detection: `eval`, `Function` constructor,
-  // `setTimeout` / `setInterval` with a string first arg.
-  let needsUnsafeEval = false;
-  for (const c of trace.calls) {
-    const text = c.callee.text || '';
-    const base = text.split('.').pop();
-    if (base === 'eval') { needsUnsafeEval = true; break; }
-    if (base === 'Function') { needsUnsafeEval = true; break; }
-    if (base === 'setTimeout' || base === 'setInterval') {
+    // unsafe-eval detection: eval, window.eval, Function, and setTimeout/setInterval
+    // when arg0 is a string OR a non-callable opaque/dynamic value.
+    const isEval = text === 'eval' || text === 'Window.eval' ||
+      (calleeName === 'eval' && (!typeName || typeName === 'Window' || typeName === 'GlobalEval')) ||
+      (methodName === 'eval' && typeName === 'Window');
+    const isFuncCtor = text === 'Function' || text === 'Window.Function' ||
+      (calleeName === 'Function' && (!typeName || typeName === 'Window' || typeName === 'GlobalFunctionCtor')) ||
+      (methodName === 'Function' && typeName === 'Window');
+    if (isEval || isFuncCtor) {
+      needsUnsafeEval = true;
+    } else if (text === 'setTimeout' || text === 'setInterval' ||
+               text === 'Window.setTimeout' || text === 'Window.setInterval' ||
+               ((calleeName === 'setTimeout' || calleeName === 'setInterval' ||
+                 methodName === 'setTimeout' || methodName === 'setInterval') &&
+                (!typeName || typeName === 'Window' || typeName === 'GlobalSetTimeout' || typeName === 'GlobalSetInterval'))) {
       const arg0 = c.args[0];
-      if (arg0 && arg0.kind === 'concrete' && typeof arg0.value === 'string') {
-        needsUnsafeEval = true;
-        break;
+      if (arg0 && !isDefinitelyCallableValue(arg0)) {
+        if ((arg0.kind === 'concrete' && typeof arg0.value === 'string') ||
+            arg0.kind === 'strPattern' ||
+            arg0.kind === 'oneOf' ||
+            arg0.kind === 'opaque' ||
+            arg0.kind === 'top') {
+          needsUnsafeEval = true;
+        }
       }
     }
   }
 
-  // --- 4. Default 'self' ---------------------------------------------
+  // --- 2. DOM property writes & setAttribute calls via trace.domMutations
+  for (const m of trace.domMutations || []) {
+    const t = m.targetType || '';
+    if (m.category === 'property-set') {
+      const prop = m.kind;
+      const val = m.args && m.args[0];
+      if (prop === 'src' || prop === 'href' || prop === 'data' ||
+          prop === 'action' || prop === 'formaction' || prop === 'poster' || prop === 'srcdoc') {
+        routeElementUrl(t, prop, val, m.site);
+      } else if ((prop === 'textContent' || prop === 'text' || prop === 'innerText') &&
+                 (/Script|Style/i.test(t))) {
+        needsUnsafeInline = true;
+      } else if (prop === 'cssText' || /CSSStyleDeclaration/i.test(t)) {
+        needsUnsafeInline = true;
+      }
+      continue;
+    }
+    if (m.category === 'method' && m.kind === 'setAttribute') {
+      const attrArg = m.args && m.args[0];
+      const valArg = m.args && m.args[1];
+      if (attrArg && attrArg.kind === 'concrete' && typeof attrArg.value === 'string') {
+        const attrName = attrArg.value.toLowerCase();
+        if (attrName.length > 2 && attrName.slice(0, 2) === 'on') {
+          needsUnsafeInline = true;
+        } else if (attrName === 'style') {
+          needsUnsafeInline = true;
+        } else {
+          routeElementUrl(t, attrName, valArg, m.site);
+        }
+      }
+    }
+  }
+
+  // --- 3. Static HTML markup inspection (scripts, iframes, imgs, links, forms, handlers)
+  for (const hf of collectHtmlInputFiles(input)) {
+    const tokens = HTML.tokenize(hf.content);
+    for (let ti = 0; ti < tokens.length; ti++) {
+      const tok = tokens[ti];
+      if (tok.type !== 'start' && tok.type !== 'self') continue;
+      const site = { file: hf.file, pos: tok.start, endPos: tok.end, line: 0, col: 0 };
+      const attrs = Object.create(null);
+      for (const a of tok.attrs || []) {
+        if (!(a.name in attrs)) attrs[a.name] = a.value;
+        if (a.name.length > 2 && a.name.slice(0, 2) === 'on') {
+          needsUnsafeInline = true;
+        } else if (a.name === 'style') {
+          needsUnsafeInline = true;
+          for (const u of extractCssUrls(a.value)) {
+            addStaticOrigin(u, imgSrc, sources['img-src'], site);
+          }
+        } else if ((a.name === 'href' || a.name === 'action' || a.name === 'formaction') &&
+                   /^\s*javascript:/i.test(String(a.value || '').replace(/[\t\n\r]+/g, ''))) {
+          needsUnsafeInline = true;
+        }
+      }
+
+      if (tok.tagName === 'script') {
+        if (attrs.src) {
+          addStaticOrigin(attrs.src, scriptSrc, sources['script-src'], site);
+        } else if (tok.type === 'start' && isJsScriptAttrs(tok.attrs)) {
+          // Check if non-empty inline script body exists.
+          let body = '';
+          for (let k = ti + 1; k < tokens.length; k++) {
+            if (tokens[k].type === 'end' && tokens[k].tagName === 'script') break;
+            if (tokens[k].type === 'text') body += tokens[k].value;
+          }
+          if (body.trim().length > 0) needsUnsafeInline = true;
+        }
+      } else if (tok.tagName === 'style') {
+        let body = '';
+        for (let k = ti + 1; k < tokens.length; k++) {
+          if (tokens[k].type === 'end' && tokens[k].tagName === 'style') break;
+          if (tokens[k].type === 'text') body += tokens[k].value;
+        }
+        if (body.trim().length > 0) {
+          needsUnsafeInline = true;
+          for (const u of extractCssUrls(body)) {
+            if (/\.(woff2?|ttf|otf|eot)(?:[?#]|$)/i.test(u)) {
+              addStaticOrigin(u, fontSrc, sources['font-src'], site);
+            } else {
+              addStaticOrigin(u, imgSrc, sources['img-src'], site);
+            }
+          }
+        }
+      } else if (tok.tagName === 'link' && attrs.href) {
+        const rel = String(attrs.rel || '').toLowerCase();
+        const asAttr = String(attrs.as || '').toLowerCase();
+        if (asAttr === 'font') {
+          addStaticOrigin(attrs.href, fontSrc, sources['font-src'], site);
+        } else if (rel.indexOf('stylesheet') >= 0 || asAttr === 'style') {
+          addStaticOrigin(attrs.href, styleSrc, sources['style-src'], site);
+        } else if (rel.indexOf('icon') >= 0 || asAttr === 'image') {
+          addStaticOrigin(attrs.href, imgSrc, sources['img-src'], site);
+        } else if (asAttr === 'script') {
+          addStaticOrigin(attrs.href, scriptSrc, sources['script-src'], site);
+        }
+      } else if (tok.tagName === 'img') {
+        if (attrs.src) addStaticOrigin(attrs.src, imgSrc, sources['img-src'], site);
+        if (attrs.srcset) {
+          for (const cand of attrs.srcset.split(',')) {
+            const urlPart = cand.trim().split(/\s+/)[0];
+            if (urlPart) addStaticOrigin(urlPart, imgSrc, sources['img-src'], site);
+          }
+        }
+      } else if (tok.tagName === 'iframe' || tok.tagName === 'frame') {
+        if (attrs.src) addStaticOrigin(attrs.src, frameSrc, sources['frame-src'], site);
+        if ('srcdoc' in attrs) needsUnsafeInline = true;
+      } else if (tok.tagName === 'object' && attrs.data) {
+        addStaticOrigin(attrs.data, objectSrc, sources['object-src'], site);
+      } else if (tok.tagName === 'embed' && attrs.src) {
+        addStaticOrigin(attrs.src, objectSrc, sources['object-src'], site);
+      } else if (tok.tagName === 'form' && attrs.action) {
+        addStaticOrigin(attrs.action, formAction, sources['form-action'], site);
+      } else if ((tok.tagName === 'button' || tok.tagName === 'input') && attrs.formaction) {
+        addStaticOrigin(attrs.formaction, formAction, sources['form-action'], site);
+      } else if (tok.tagName === 'base' && attrs.href) {
+        addStaticOrigin(attrs.href, baseUri, sources['base-uri'], site);
+      } else if (tok.tagName === 'audio' || tok.tagName === 'video' || tok.tagName === 'source' || tok.tagName === 'track') {
+        if (attrs.src) addStaticOrigin(attrs.src, mediaSrc, sources['media-src'], site);
+        if (attrs.poster) addStaticOrigin(attrs.poster, imgSrc, sources['img-src'], site);
+      }
+    }
+  }
+
+  // --- 4. Defaults ---------------------------------------------------
   scriptSrc.add("'self'");
   connectSrc.add("'self'");
   imgSrc.add("'self'");
   styleSrc.add("'self'");
+  mediaSrc.add("'self'");
+  fontSrc.add("'self'");
+  if (objectSrc.size === 0) objectSrc.add("'none'");
 
   return {
     schemaVersion: '1',
+    'default-src': Array.from(defaultSrc).sort(),
     'script-src':  Array.from(scriptSrc).sort(),
     'connect-src': Array.from(connectSrc).sort(),
     'frame-src':   Array.from(frameSrc).sort(),
     'worker-src':  Array.from(workerSrc).sort(),
     'img-src':     Array.from(imgSrc).sort(),
     'style-src':   Array.from(styleSrc).sort(),
+    'media-src':   Array.from(mediaSrc).sort(),
+    'font-src':    Array.from(fontSrc).sort(),
+    'object-src':  Array.from(objectSrc).sort(),
+    'base-uri':    Array.from(baseUri).sort(),
+    'form-action': Array.from(formAction).sort(),
     'report-unsafe-inline': needsUnsafeInline,
     'report-unsafe-eval':   needsUnsafeEval,
     meta: { sources },
@@ -225,12 +460,8 @@ async function derive(input, options) {
   };
 }
 
-// addOrigins — extract every URL origin from a Value and add
-// it to `set`, with provenance on `sources`. Handles concrete
-// strings, OneOf unions, and opaque-with-taint values.
 function addOrigins(value, set, sources, site) {
   if (!value) return;
-  // Concrete string: parse the origin.
   if (value.kind === 'concrete' && typeof value.value === 'string') {
     const origin = originOf(value.value);
     if (origin) {
@@ -239,7 +470,6 @@ function addOrigins(value, set, sources, site) {
     }
     return;
   }
-  // OneOf: enumerate every literal.
   if (value.kind === 'oneOf' && Array.isArray(value.values)) {
     for (const v of value.values) {
       if (typeof v === 'string') {
@@ -252,7 +482,6 @@ function addOrigins(value, set, sources, site) {
     }
     return;
   }
-  // StrPattern with a concrete prefix — use the prefix's origin.
   if (value.kind === 'strPattern' && value.prefix) {
     const origin = originOf(value.prefix);
     if (origin) {
@@ -261,51 +490,70 @@ function addOrigins(value, set, sources, site) {
     }
     return;
   }
-  // Opaque: we don't know the URL. Record a wildcard marker so
-  // the consumer's CSP policy reflects the imprecision.
   if (value.kind === 'opaque') {
-    set.add('*');   // wildcard
+    set.add('*');
     sources.push({ origin: '*', site, source: 'opaque', labels: Array.from(value.labels || []) });
     return;
   }
-  // Disjunct: fan out.
   if (value.kind === 'disjunct' && Array.isArray(value.variants)) {
     for (const v of value.variants) addOrigins(v, set, sources, site);
     return;
   }
 }
 
-// originOf(url) → 'https://example.com' or null. Falls back
-// to null on malformed URLs or relative URLs (which implicitly
-// mean same-origin, covered by 'self').
+// originOf(url) → 'https://example.com' | 'data:' | 'blob:' | ... | null.
+// Rejects non-network/dangerous schemes (`javascript:`, `vbscript:`, `about:`,
+// `mailto:`, `tel:`), handles case-insensitive special schemes (`DATA:`,
+// `BLOB:`), and resolves protocol-relative URLs (`//cdn.example.com/...`).
 function originOf(url) {
   if (typeof url !== 'string') return null;
-  // Special schemes.
-  if (url.startsWith('data:')) return 'data:';
-  if (url.startsWith('blob:')) return 'blob:';
-  if (url.startsWith('filesystem:')) return 'filesystem:';
-  // Absolute URLs have a scheme followed by `:`. Relative
-  // URLs are 'self'.
-  const schemeIdx = url.indexOf(':');
+  const trimmed = url.replace(/[\t\n\r]+/g, '').trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+
+  // Explicitly reject non-origin/dangerous schemes BEFORE any URL or regex parse.
+  if (lower.startsWith('javascript:') ||
+      lower.startsWith('vbscript:') ||
+      lower.startsWith('about:') ||
+      lower.startsWith('mailto:') ||
+      lower.startsWith('tel:')) {
+    return null;
+  }
+
+  // Case-insensitive CSP scheme-sources.
+  if (lower.startsWith('data:')) return 'data:';
+  if (lower.startsWith('blob:')) return 'blob:';
+  if (lower.startsWith('filesystem:')) return 'filesystem:';
+  if (lower.startsWith('mediastream:')) return 'mediastream:';
+
+  // Protocol-relative URL (`//cdn.example.com/lib.js`).
+  let candidate = trimmed;
+  if (trimmed.startsWith('//')) {
+    if (trimmed.length <= 2 || trimmed[2] === '/') return null;
+    candidate = 'https:' + trimmed;
+  }
+
+  const schemeIdx = candidate.indexOf(':');
   if (schemeIdx < 0) return null;   // relative path → 'self'
-  // URL global exists in Node 16+ and every modern browser.
+
+  // Only allow network schemes (`http:`, `https:`, `ws:`, `wss:`, `ftp:`).
+  const scheme = candidate.slice(0, schemeIdx).toLowerCase();
+  if (scheme !== 'http' && scheme !== 'https' && scheme !== 'ws' &&
+      scheme !== 'wss' && scheme !== 'ftp') {
+    return null;
+  }
+
   if (typeof URL === 'function') {
     // eslint-disable-next-line no-undef
-    const u = tryParseUrl(url);
-    if (u && u.protocol !== 'javascript:' && u.origin && u.origin !== 'null') {
+    const u = tryParseUrl(candidate);
+    if (u && u.origin && u.origin !== 'null') {
       return u.origin;
     }
   }
-  // Fallback: strip the path.
-  const m = url.match(/^([a-z][a-z0-9+\-.]*:\/\/[^/?#]+)/i);
+  const m = candidate.match(/^((?:https?|wss?|ftp):\/\/[^/?#]+)/i);
   return m ? m[1] : null;
 }
 
-// tryParseUrl — null on failure. Deliberately NOT using
-// try/catch per the project's no-catch policy outside the
-// index.js boundaries; consumer layer DOES allow catches
-// (the engine invariant is on jsanalyze/src/ only), so this
-// is fine.
 function tryParseUrl(url) {
   try { return new URL(url); } catch (_) { return null; }
 }

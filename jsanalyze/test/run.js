@@ -56,6 +56,7 @@ const testFiles = [
   'termination-soundness.test.js',
   'transfer-typedb-refine.test.js',
   'parse-ir-hardening.test.js',
+  'html-consumers-hardening.test.js',
 ];
 
 async function main() {

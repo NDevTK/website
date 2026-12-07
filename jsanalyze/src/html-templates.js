@@ -181,7 +181,20 @@ function findAllAssignments(jsSource, filename, astCache) {
   const ast = getAst(jsSource, filename, astCache);
   if (!ast) return [];
   const sites = [];
-  walkAll(ast, (node) => {
+  walkAll(ast, (node, parent, grandparent) => {
+    const context = (parent && parent.type === 'ExpressionStatement')
+      ? {
+          parentType: 'ExpressionStatement',
+          enclosingStmtType: grandparent ? grandparent.type : null,
+          stmtStart: parent.start,
+          stmtEnd: parent.end,
+        }
+      : {
+          parentType: parent ? parent.type : null,
+          enclosingStmtType: null,
+          stmtStart: node.start,
+          stmtEnd: node.end,
+        };
     // Member-expression assignment: `el.innerHTML = …` /
     // `el.outerHTML = …` / `el.innerHTML += …`.
     //
@@ -198,7 +211,7 @@ function findAllAssignments(jsSource, filename, astCache) {
           !lhs.computed && lhs.property && lhs.property.type === 'Identifier') {
         const name = lhs.property.name;
         if (name === 'innerHTML' || name === 'outerHTML') {
-          sites.push(locOf(node, name, filename));
+          sites.push(Object.assign(locOf(node, name, filename), context));
           return;
         }
       }
@@ -213,11 +226,11 @@ function findAllAssignments(jsSource, filename, astCache) {
           callee.property.type === 'Identifier') {
         const m = callee.property.name;
         if (m === 'insertAdjacentHTML') {
-          sites.push(locOf(node, 'insertAdjacentHTML', filename));
+          sites.push(Object.assign(locOf(node, 'insertAdjacentHTML', filename), context));
           return;
         }
         if (m === 'write' || m === 'writeln') {
-          sites.push(locOf(node, m, filename));
+          sites.push(Object.assign(locOf(node, m, filename), context));
           return;
         }
       }
@@ -226,26 +239,104 @@ function findAllAssignments(jsSource, filename, astCache) {
   return sites;
 }
 
-// walkAll(node, visitor) — minimal recursive AST walker
-// that covers every child node kind the template extractor
-// cares about: function bodies, block statements, if/else
-// branches, switch cases, loop bodies, try/catch/finally,
-// class methods, and expression children. Visitor is
-// called pre-order on every node.
-function walkAll(node, visitor) {
-  if (!node || typeof node.type !== 'string') return;
-  visitor(node);
-  for (const key in node) {
-    if (key === 'type' || key === 'start' || key === 'end' ||
-        key === 'loc' || key === 'range' || key === 'parent') continue;
-    const child = node[key];
-    if (!child) continue;
-    if (Array.isArray(child)) {
-      for (const c of child) walkAll(c, visitor);
-    } else if (typeof child === 'object' && typeof child.type === 'string') {
-      walkAll(child, visitor);
+// walkAll(node, visitor) — iterative O(1)-stack pre-order AST walker
+// covering every child node kind the template extractor cares about.
+function walkAll(root, visitor) {
+  if (!root || typeof root.type !== 'string') return;
+  const stack = [{ node: root, parent: null, grandparent: null }];
+  while (stack.length > 0) {
+    const { node, parent, grandparent } = stack.pop();
+    if (!node || typeof node.type !== 'string') continue;
+    visitor(node, parent, grandparent);
+    const keys = Object.keys(node);
+    for (let ki = keys.length - 1; ki >= 0; ki--) {
+      const key = keys[ki];
+      if (key === 'type' || key === 'start' || key === 'end' ||
+          key === 'loc' || key === 'range' || key === 'parent') continue;
+      const child = node[key];
+      if (!child) continue;
+      if (Array.isArray(child)) {
+        for (let ci = child.length - 1; ci >= 0; ci--) {
+          const c = child[ci];
+          if (c && typeof c === 'object' && typeof c.type === 'string') {
+            stack.push({ node: c, parent: node, grandparent: parent });
+          }
+        }
+      } else if (typeof child === 'object' && typeof child.type === 'string') {
+        stack.push({ node: child, parent: node, grandparent: parent });
+      }
     }
   }
+}
+
+// Iterative check whether `root` (node or array of nodes) contains any
+// free identifier reference to `name` (ignoring non-computed property keys,
+// object literal non-computed keys, and labels). Conservative when uncertain.
+function referencesIdentifier(root, name) {
+  if (!root || !name) return false;
+  const stack = Array.isArray(root) ? root.slice() : [root];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node.type !== 'string') continue;
+    if (node.type === 'Identifier') {
+      if (node.name === name) return true;
+      continue;
+    }
+    if (node.type === 'MemberExpression') {
+      if (node.object) stack.push(node.object);
+      if (node.computed && node.property) stack.push(node.property);
+      continue;
+    }
+    if (node.type === 'Property') {
+      if (node.computed && node.key) stack.push(node.key);
+      if (node.value) stack.push(node.value);
+      continue;
+    }
+    if (node.type === 'MethodDefinition' || node.type === 'PropertyDefinition') {
+      if (node.computed && node.key) stack.push(node.key);
+      if (node.value) stack.push(node.value);
+      continue;
+    }
+    if (node.type === 'LabeledStatement') {
+      if (node.body) stack.push(node.body);
+      continue;
+    }
+    if (node.type === 'BreakStatement' || node.type === 'ContinueStatement') {
+      continue;
+    }
+    for (const key in node) {
+      if (key === 'type' || key === 'start' || key === 'end' ||
+          key === 'loc' || key === 'range' || key === 'parent') continue;
+      const child = node[key];
+      if (!child) continue;
+      if (Array.isArray(child)) {
+        for (let i = 0; i < child.length; i++) {
+          const c = child[i];
+          if (c && typeof c === 'object' && typeof c.type === 'string') stack.push(c);
+        }
+      } else if (typeof child === 'object' && typeof child.type === 'string') {
+        stack.push(child);
+      }
+    }
+  }
+  return false;
+}
+
+function isSideEffectFreeInit(init) {
+  if (!init) return true;
+  if (init.type === 'Literal') return true;
+  if (init.type === 'Identifier' && init.name === 'undefined') return true;
+  if (init.type === 'TemplateLiteral' && init.expressions.length === 0) return true;
+  return false;
+}
+
+function isPureStringLiteral(node) {
+  if (!node) return null;
+  if (node.type === 'Literal' && typeof node.value === 'string') return node.value;
+  if (node.type === 'TemplateLiteral' && node.expressions.length === 0) {
+    return node.quasis.map(q => q.value.cooked).join('');
+  }
+  return null;
 }
 
 function locOf(node, kind, filename) {
@@ -299,42 +390,37 @@ function extractTemplate(jsSource, assignStmtPos, filename, astCache) {
   const rhs = expr.right;
   if (!lhs || lhs.type !== 'MemberExpression') return null;
   if (lhs.computed || !lhs.property || lhs.property.type !== 'Identifier') return null;
-  if (lhs.property.name !== 'innerHTML' && lhs.property.name !== 'outerHTML') return null;
+  const targetProp = lhs.property.name;
+  if (targetProp !== 'innerHTML' && targetProp !== 'outerHTML') return null;
 
-  // `el.innerHTML += <rhs>` — append-shaped assignment. The
-  // semantic difference from `=` is that there is no
-  // replaceChildren(); the new nodes are appended to the
-  // receiver. The template extractor produces an `append`
-  // template describing the new nodes, and the consumer
-  // emits appendChild calls directly on the receiver.
+  // `el.outerHTML += ...` replaces `el` with its own serialized HTML plus
+  // the appended string — not an in-place appendChild. Treat as opaque.
   if (expr.operator === '+=') {
+    if (targetProp === 'outerHTML') {
+      return { kind: 'opaque', targetProp, reason: 'outerHTML += not supported' };
+    }
     return extractAppend(jsSource, stmts, assignStmt, assignIdx,
-      lhs.object, rhs, '+=');
+      lhs.object, rhs, '+=', targetProp);
   }
 
   // The RHS must be a plain Identifier referencing an
   // accumulator variable or a string concatenation / literal.
   if (rhs && rhs.type === 'Identifier') {
-    return extractFromAccumulator(jsSource, stmts, assignIdx, rhs.name, lhs.object);
+    const res = extractFromAccumulator(jsSource, stmts, assignIdx, rhs.name, lhs.object, targetProp);
+    if (res) res.targetProp = targetProp;
+    return res;
   }
 
   // Right-hand side is a literal string. Parse it as HTML.
   // Template literals with no expressions fold to their
   // cooked string and take the same path.
-  if (rhs && rhs.type === 'Literal' && typeof rhs.value === 'string') {
+  const pureLit = isPureStringLiteral(rhs);
+  if (pureLit !== null) {
     return {
       kind: 'concrete',
-      html: rhs.value,
-      nodes: html.parse(rhs.value),
-    };
-  }
-  if (rhs && rhs.type === 'TemplateLiteral' &&
-      rhs.expressions.length === 0) {
-    const cooked = rhs.quasis.map(q => q.value.cooked).join('');
-    return {
-      kind: 'concrete',
-      html: cooked,
-      nodes: html.parse(cooked),
+      targetProp,
+      html: pureLit,
+      nodes: html.parse(pureLit),
     };
   }
 
@@ -343,69 +429,35 @@ function extractTemplate(jsSource, assignStmtPos, filename, astCache) {
   // flatten to the same fragment list via flattenConcat and
   // are recognised by parseLoopBodyFragments. The resulting
   // template is an `append`-shape with operator '=' so the
-  // consumer prepends a replaceChildren() call before the
-  // new nodes.
+  // consumer prepends a replaceChildren() call (or builds a
+  // fragment for replaceWith on outerHTML) before the new nodes.
   if (rhs && (
       (rhs.type === 'BinaryExpression' && rhs.operator === '+') ||
       rhs.type === 'TemplateLiteral')) {
     const t = extractAppend(jsSource, stmts, assignStmt, assignIdx,
-      lhs.object, rhs, '=');
+      lhs.object, rhs, '=', targetProp);
     if (t && t.kind !== 'opaque') return t;
   }
 
-  return { kind: 'opaque', reason: 'unrecognised rhs shape' };
+  return { kind: 'opaque', targetProp, reason: 'unrecognised rhs shape' };
 }
 
 // extractAppend — build an `append` template for an
-// innerHTML assignment whose RHS is a string-shaped
+// innerHTML/outerHTML assignment whose RHS is a string-shaped
 // expression. The `operator` argument distinguishes `=`
 // (prepend replaceChildren) from `+=` (pure append); the
-// consumer reads `tmpl.operator` and emits accordingly.
-//
-// Accepted RHS shapes (after flattenConcat normalises them):
-//
-//   1. Literal string / single-quasi TemplateLiteral —
-//      parse via html.parse; the template carries the
-//      parsed node list.
-//
-//   2. Concat chain (BinaryExpression of `+`) OR
-//      TemplateLiteral with ${…} expressions — flatten via
-//      flattenConcat and match the single-child shape from
-//      parseLoopBodyFragments. The template carries the
-//      parsed child descriptor so the consumer emits one
-//      appendChild + one textNode slot per iteration.
-//
-// Anything else falls to opaque so the consumer leaves the
-// site alone.
-//
-// HtmlTemplate shape for append:
-//   { kind: 'append';
-//     operator: '=' | '+=';
-//     receiver: { start, end };
-//     nodes: HtmlNode[] | null;         -- literal rhs
-//     child: ChildShape | null;          -- concat/tmpl rhs
-//     rangeStart, rangeEnd }
+// consumer reads `tmpl.operator` and `tmpl.targetProp` and emits accordingly.
 function extractAppend(jsSource, stmts, assignStmt, assignIdx,
-                       receiverNode, rhs, operator) {
-  if (rhs && rhs.type === 'Literal' && typeof rhs.value === 'string') {
+                       receiverNode, rhs, operator, targetProp) {
+  const prop = targetProp || 'innerHTML';
+  const pureLit = isPureStringLiteral(rhs);
+  if (pureLit !== null) {
     return {
       kind: 'append',
+      targetProp: prop,
       operator,
       receiver: { start: receiverNode.start, end: receiverNode.end },
-      nodes: html.parse(rhs.value),
-      child: null,
-      rangeStart: assignStmt.start,
-      rangeEnd: assignStmt.end,
-    };
-  }
-  if (rhs && rhs.type === 'TemplateLiteral' &&
-      rhs.expressions.length === 0) {
-    const cooked = rhs.quasis.map(q => q.value.cooked).join('');
-    return {
-      kind: 'append',
-      operator,
-      receiver: { start: receiverNode.start, end: receiverNode.end },
-      nodes: html.parse(cooked),
+      nodes: html.parse(pureLit),
       child: null,
       rangeStart: assignStmt.start,
       rangeEnd: assignStmt.end,
@@ -417,6 +469,7 @@ function extractAppend(jsSource, stmts, assignStmt, assignIdx,
     if (parsed) {
       return {
         kind: 'append',
+        targetProp: prop,
         operator,
         receiver: { start: receiverNode.start, end: receiverNode.end },
         nodes: null,
@@ -426,67 +479,69 @@ function extractAppend(jsSource, stmts, assignStmt, assignIdx,
           textExpr: parsed.textExpr
             ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
             : null,
+          textParts: parsed.textParts || null,
         },
         rangeStart: assignStmt.start,
         rangeEnd: assignStmt.end,
       };
     }
   }
-  return { kind: 'opaque', reason: 'append rhs not recognised' };
+  return { kind: 'opaque', targetProp: prop, reason: 'append rhs not recognised' };
 }
 
-// Walk the AST looking for the innermost statement list
-// that contains `pos`. Returns `{ stmts, index }` where
-// `stmts[index]` is the ExpressionStatement containing the
-// site, or null if no such statement exists. Used by
-// extractTemplate to scope accumulator detection to the
-// block the site actually lives in, so sites inside nested
-// if/else, loop, function, or switch bodies work the same
-// as top-level sites.
-function findEnclosingStmtList(node, pos) {
-  if (!node) return null;
-  // Each candidate node carries a `body` that's an array of
-  // statements; we search the innermost array containing pos.
+// Iterative O(1)-stack walk looking for the innermost statement list
+// that contains `pos`. Returns `{ stmts, index }` where `stmts[index]`
+// is the ExpressionStatement containing the site, or null.
+function findEnclosingStmtList(root, pos) {
+  if (!root || typeof root.type !== 'string') return null;
   let bestMatch = null;
-  function visit(n, currentStmts) {
-    if (!n || typeof n.type !== 'string') return;
-    if (n.start > pos || n.end <= pos) return;
-    // If n itself is a block-shaped node, its own `body`
-    // becomes the current statement list for deeper search.
+  const stack = [{ n: root, currentStmts: Array.isArray(root.body) ? root.body : null }];
+  while (stack.length > 0) {
+    const { n, currentStmts } = stack.pop();
+    if (!n || typeof n.type !== 'string') continue;
+    if (n.start > pos || n.end <= pos) continue;
+
     let listHere = currentStmts;
     if ((n.type === 'Program' || n.type === 'BlockStatement' ||
          n.type === 'StaticBlock') && Array.isArray(n.body)) {
       listHere = n.body;
-    }
-    // FunctionDeclaration / FunctionExpression / ArrowFunction
-    // have `.body` which is a BlockStatement — recurse into it.
-    if ((n.type === 'FunctionDeclaration' ||
-         n.type === 'FunctionExpression' ||
-         n.type === 'ArrowFunctionExpression') &&
-        n.body && n.body.type === 'BlockStatement' && Array.isArray(n.body.body)) {
+    } else if (n.type === 'SwitchCase' && Array.isArray(n.consequent)) {
+      listHere = n.consequent;
+    } else if ((n.type === 'FunctionDeclaration' ||
+                n.type === 'FunctionExpression' ||
+                n.type === 'ArrowFunctionExpression') &&
+               n.body && n.body.type === 'BlockStatement' && Array.isArray(n.body.body)) {
       listHere = n.body.body;
     }
-    // If this is an ExpressionStatement and its expression
-    // covers pos, record it against the current list.
+
     if (n.type === 'ExpressionStatement' && currentStmts) {
       if (n.start <= pos && n.end > pos) {
         const idx = currentStmts.indexOf(n);
         if (idx >= 0) bestMatch = { stmts: currentStmts, index: idx };
       }
     }
-    for (const key in n) {
+
+    const keys = Object.keys(n);
+    for (let ki = keys.length - 1; ki >= 0; ki--) {
+      const key = keys[ki];
       if (key === 'type' || key === 'start' || key === 'end' ||
           key === 'loc' || key === 'range' || key === 'parent') continue;
       const child = n[key];
       if (!child) continue;
       if (Array.isArray(child)) {
-        for (const c of child) visit(c, listHere);
-      } else if (typeof child === 'object' && typeof child.type === 'string') {
-        visit(child, listHere);
+        for (let ci = child.length - 1; ci >= 0; ci--) {
+          const c = child[ci];
+          if (c && typeof c === 'object' && typeof c.type === 'string' &&
+              c.start <= pos && c.end > pos) {
+            stack.push({ n: c, currentStmts: listHere });
+          }
+        }
+      } else if (typeof child === 'object' && typeof child.type === 'string' &&
+                 child.start <= pos && child.end > pos) {
+        stack.push({ n: child, currentStmts: listHere });
       }
     }
   }
-  visit(node, Array.isArray(node.body) ? node.body : null);
   return bestMatch;
 }
 
@@ -501,70 +556,54 @@ function getAst(jsSource, filename, astCache) {
 // conditional-expression shapes that write `varName`. Returns
 // a `branch` template or null.
 //
-// Supported:
-//
-//   1. `if (cond) { X = <lit>; } else { X = <lit>; }` where
-//      both branches have exactly one assignment to X and
-//      each literal is parseable HTML.
-//
-//   2. `if (cond) X = <lit>; else X = <lit>;` (no braces).
-//
-//   3. `var X = cond ? <lit> : <lit>;` (ternary in a var
-//      declaration).
-//
-//   4. Nested: each consequent / alternate template may
-//      itself be a `branch` or `concrete` template, built
-//      recursively.
-function detectBranchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode) {
-  // Case 3: ternary in a var decl. Walk backward for the
-  // innermost `var X = cond ? a : b` declaration. Nested
-  // ternaries are handled via `branchTemplateFromExpr`
-  // which recurses through ConditionalExpression nodes.
-  for (let i = assignIdx - 1; i >= 0; i--) {
-    const s = stmts[i];
-    if (s.type !== 'VariableDeclaration') continue;
-    for (const d of s.declarations) {
-      if (!d.id || d.id.type !== 'Identifier' || d.id.name !== varName) continue;
-      if (!d.init || d.init.type !== 'ConditionalExpression') break;
-      const tpl = branchTemplateFromExpr(d.init, receiverNode);
-      if (!tpl) break;
-      tpl.rangeStart = s.start;
-      tpl.rangeEnd = stmts[assignIdx].end;
-      return tpl;
-    }
-    // Stop at the first var decl of X we find (the engine
-    // treats the closest one as the controlling init).
-    break;
-  }
-
-  // Cases 1+2: an IfStatement immediately before the
-  // assignment whose branches write to X. Nested `else if`
-  // chains are handled by branchTemplateFromStmt which
-  // recurses when either branch is itself an IfStatement.
+// Safety invariants:
+//   * Never skip intervening statements (prevents deleting sideEffect()!).
+//   * Never delete a multi-declarator VariableDeclaration (`var a = 1, H = ...`).
+//   * Never delete a VariableDeclaration whose initializer may have side effects.
+//   * Never rewrite when `varName` is referenced after the sink or in `receiverNode`.
+function detectBranchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode, targetProp) {
   if (assignIdx - 1 < 0) return null;
-  const ifStmt = stmts[assignIdx - 1];
-  if (!ifStmt || ifStmt.type !== 'IfStatement') return null;
-  const tpl = branchTemplateFromStmt(ifStmt, varName, receiverNode);
-  if (!tpl) return null;
+  if (referencesIdentifier(receiverNode, varName)) return null;
+  if (referencesIdentifier(stmts.slice(assignIdx + 1), varName)) return null;
 
-  // Look one statement further back for an optional
-  // `var X` or `var X = ...` declaration. If present, the
-  // replacement range starts at that declaration; otherwise
-  // at the IfStatement.
-  let rangeStart = ifStmt.start;
-  for (let i = assignIdx - 2; i >= 0; i--) {
-    const s = stmts[i];
-    if (s.type !== 'VariableDeclaration') break;
-    let matches = false;
-    for (const d of s.declarations) {
-      if (d.id && d.id.type === 'Identifier' && d.id.name === varName) {
-        matches = true;
-        break;
+  const prev = stmts[assignIdx - 1];
+
+  // Case 3: single-declarator ternary `var X = cond ? a : b;` immediately
+  // preceding `el.innerHTML = X;`.
+  if (prev && prev.type === 'VariableDeclaration' && prev.declarations.length === 1) {
+    const d = prev.declarations[0];
+    if (d && d.id && d.id.type === 'Identifier' && d.id.name === varName &&
+        d.init && d.init.type === 'ConditionalExpression' &&
+        !referencesIdentifier(d.init, varName)) {
+      const tpl = branchTemplateFromExpr(d.init, receiverNode, targetProp);
+      if (tpl) {
+        tpl.rangeStart = prev.start;
+        tpl.rangeEnd = stmts[assignIdx].end;
+        return tpl;
       }
     }
-    if (!matches) break;
-    rangeStart = s.start;
-    break;
+  }
+
+  // Cases 1+2: an IfStatement immediately before the assignment whose
+  // branches write to X.
+  if (!prev || prev.type !== 'IfStatement') return null;
+  if (referencesIdentifier(prev.test, varName)) return null;
+  const tpl = branchTemplateFromStmt(prev, varName, receiverNode, targetProp);
+  if (!tpl) return null;
+
+  // Look one statement further back for an optional single-declarator
+  // side-effect-free `var X;` or `var X = '';` declaration.
+  let rangeStart = prev.start;
+  if (assignIdx - 2 >= 0) {
+    const declStmt = stmts[assignIdx - 2];
+    if (declStmt && declStmt.type === 'VariableDeclaration' &&
+        declStmt.declarations.length === 1) {
+      const d = declStmt.declarations[0];
+      if (d && d.id && d.id.type === 'Identifier' && d.id.name === varName &&
+          isSideEffectFreeInit(d.init)) {
+        rangeStart = declStmt.start;
+      }
+    }
   }
 
   tpl.rangeStart = rangeStart;
@@ -572,99 +611,94 @@ function detectBranchAccumulator(jsSource, stmts, assignIdx, varName, receiverNo
   return tpl;
 }
 
-// branchTemplateFromStmt — recursively build a `branch`
-// template from an IfStatement that writes `varName`. Each
-// sub-branch is either a literal assignment (→ concrete
-// child) or another IfStatement (→ recursive branch child).
-// Returns null when the shape isn't recognisable.
-function branchTemplateFromStmt(ifStmt, varName, receiverNode) {
-  if (!ifStmt || ifStmt.type !== 'IfStatement') return null;
-  if (!ifStmt.test) return null;
-  // Both branches must be present. A naked `if (c) X = '…'`
-  // without else isn't a balanced fragment pattern.
-  if (!ifStmt.alternate) return null;
-  const conseq = branchChildFromStmt(ifStmt.consequent, varName, receiverNode);
-  const alt    = branchChildFromStmt(ifStmt.alternate,  varName, receiverNode);
-  if (!conseq || !alt) return null;
-  return {
-    kind: 'branch',
-    receiver: { start: receiverNode.start, end: receiverNode.end },
-    testExpr: { start: ifStmt.test.start, end: ifStmt.test.end },
-    consequent: conseq,
-    alternate: alt,
-    rangeStart: ifStmt.start,   // caller may widen to cover a preceding var decl
-    rangeEnd: ifStmt.end,
-  };
+// Iterative O(1)-stack builder for nested `if (...) ... else if (...) ... else ...`
+// templates writing `varName`.
+function branchTemplateFromStmt(rootIfStmt, varName, receiverNode, targetProp) {
+  if (!rootIfStmt || rootIfStmt.type !== 'IfStatement') return null;
+  const prop = targetProp || 'innerHTML';
+  const rootHolder = { slot: null };
+  const stack = [{ node: rootIfStmt, target: rootHolder, key: 'slot' }];
+
+  while (stack.length > 0) {
+    const { node, target, key } = stack.pop();
+    if (!node) return null;
+    if (node.type === 'IfStatement') {
+      if (!node.test || !node.alternate) return null;
+      if (referencesIdentifier(node.test, varName)) return null;
+      const tpl = {
+        kind: 'branch',
+        targetProp: prop,
+        receiver: { start: receiverNode.start, end: receiverNode.end },
+        testExpr: { start: node.test.start, end: node.test.end },
+        consequent: null,
+        alternate: null,
+        rangeStart: node.start,
+        rangeEnd: node.end,
+      };
+      target[key] = tpl;
+      stack.push({ node: node.alternate, target: tpl, key: 'alternate' });
+      stack.push({ node: node.consequent, target: tpl, key: 'consequent' });
+      continue;
+    }
+    const lit = getSingleStringWrite(node, varName);
+    if (lit != null) {
+      target[key] = concreteTemplate(lit, prop);
+      continue;
+    }
+    if (node.type === 'BlockStatement' && node.body.length >= 2) {
+      const blkLoop = extractBlockLoop(node.body, varName, receiverNode);
+      if (blkLoop) {
+        target[key] = blkLoop;
+        continue;
+      }
+    }
+    return null;
+  }
+  return rootHolder.slot;
 }
 
-// branchChildFromStmt — resolve one branch of an if/else
-// chain into a nested HtmlTemplate. Accepts a direct literal
-// write, a BlockStatement wrapping a single literal write,
-// a nested IfStatement (else-if), or a multi-statement
-// block whose contents match the loop-accumulator pattern
-// (loop-in-branch).
-function branchChildFromStmt(branchNode, varName, receiverNode) {
-  if (!branchNode) return null;
-  if (branchNode.type === 'IfStatement') {
-    return branchTemplateFromStmt(branchNode, varName, receiverNode);
-  }
-  const lit = getSingleStringWrite(branchNode, varName);
-  if (lit != null) return concreteTemplate(lit);
-  // Multi-statement block — try the loop-accumulator pattern
-  // on the block's statements. If a loop template comes out,
-  // we wrap it as a `block-loop` sub-template the branch
-  // emitter knows how to inline (no replaceChildren on the
-  // receiver, appendChild into the outer branch arm).
-  if (branchNode.type === 'BlockStatement' && branchNode.body.length >= 2) {
-    return extractBlockLoop(branchNode.body, varName, receiverNode);
-  }
-  return null;
-}
-
-// extractBlockLoop — loop-in-branch detector. Similar to
-// extractFromAccumulator but:
-//   * no innerHTML assignment at the end (the branch's last
-//     statement is the close-accum if present, or just the
-//     loop)
-//   * the open-accum is an assignment `X = '<lit>'` (not a
-//     var decl — the var lives outside the branch)
-//   * produces a `block-loop` template with rangeStart set
-//     to the first open statement's position so the outer
-//     branch emitter can slice it cleanly.
+// extractBlockLoop — loop-in-branch detector. Preserves non-accumulator
+// statements before `openIdx`, between `openIdx` and `loopIdx` (such as
+// `var j = 0;`), and after `closeIdx`/`loopIdx` as explicit source ranges so
+// the consumer re-emits them verbatim instead of dropping them.
 function extractBlockLoop(stmts, varName, receiverNode) {
-  // Find the open-accum statement: a top-of-block
-  // `X = '<lit>';` assignment. Non-accum statements before it
-  // are allowed (they'll be re-emitted verbatim later) but we
-  // don't walk past a non-matching assignment.
   let openIdx = -1;
   let loopIdx = -1;
   let closeIdx = -1;
   for (let i = 0; i < stmts.length; i++) {
     const s = stmts[i];
-    if (s.type !== 'ExpressionStatement') continue;
-    const e = s.expression;
-    if (!e || e.type !== 'AssignmentExpression' || e.operator !== '=') continue;
-    if (!e.left || e.left.type !== 'Identifier' || e.left.name !== varName) continue;
-    if (!e.right || e.right.type !== 'Literal' || typeof e.right.value !== 'string') continue;
-    openIdx = i;
-    break;
+    if (s.type === 'ExpressionStatement') {
+      const e = s.expression;
+      if (e && e.type === 'AssignmentExpression' && e.operator === '=' &&
+          e.left && e.left.type === 'Identifier' && e.left.name === varName) {
+        const litVal = isPureStringLiteral(e.right);
+        if (litVal !== null) {
+          openIdx = i;
+          break;
+        }
+        return null;
+      }
+    }
+    if (referencesIdentifier(s, varName)) return null;
   }
   if (openIdx < 0) return null;
 
-  // Find the loop after the open statement.
+  // Find the loop after the open statement; only allow non-varName
+  // VariableDeclarations between open and loop (e.g. `var j = 0;`).
   for (let i = openIdx + 1; i < stmts.length; i++) {
     const s = stmts[i];
     if (isLoopStatement(s) && s.body && s.body.type === 'BlockStatement') {
       loopIdx = i;
       break;
     }
-    // Skip bookkeeping var decls (e.g. `var j = 0;`).
-    if (s.type === 'VariableDeclaration') continue;
+    if (s.type === 'VariableDeclaration' && !referencesIdentifier(s, varName)) {
+      continue;
+    }
     return null;
   }
   if (loopIdx < 0) return null;
 
-  // Optional close-accum `X += '</lit>';` after the loop.
+  // Optional close-accum `X += '</lit>';` immediately after the loop.
   if (loopIdx + 1 < stmts.length) {
     const post = stmts[loopIdx + 1];
     if (isAccumAssign(post, varName)) {
@@ -675,10 +709,15 @@ function extractBlockLoop(stmts, varName, receiverNode) {
     }
   }
 
+  const lastAccumIdx = closeIdx >= 0 ? closeIdx : loopIdx;
+  for (let i = lastAccumIdx + 1; i < stmts.length; i++) {
+    if (referencesIdentifier(stmts[i], varName)) return null;
+  }
+
   const openStmt = stmts[openIdx];
   const loopStmt = stmts[loopIdx];
   const closeStmt = closeIdx >= 0 ? stmts[closeIdx] : null;
-  const openLit = openStmt.expression.right.value;
+  const openLit = isPureStringLiteral(openStmt.expression.right);
   const closeLit = closeStmt ? literalOfAccumAssign(closeStmt) : null;
 
   let outer = null;
@@ -690,7 +729,7 @@ function extractBlockLoop(stmts, varName, receiverNode) {
     }
     if (outerElem == null) return null;
     if (closeLit == null) return null;
-    const closeMatch = closeLit.match(/<\/([a-z][a-z0-9]*)/i);
+    const closeMatch = closeLit.match(/<\/([a-z][a-z0-9-]*)\s*>/i);
     if (!closeMatch || closeMatch[1].toLowerCase() !== outerElem.tag) return null;
     outer = {
       tag: outerElem.tag,
@@ -701,15 +740,28 @@ function extractBlockLoop(stmts, varName, receiverNode) {
   }
 
   const accumSites = [];
-  collectAccumAppends(loopStmt.body, varName, accumSites);
+  if (!collectAccumAppends(loopStmt.body, varName, accumSites)) return null;
   if (accumSites.length === 0) return null;
   for (const site of accumSites) {
     if (!site.child) return null;
   }
 
+  const beforeRange = openIdx > 0
+    ? { start: stmts[0].start, end: stmts[openIdx - 1].end }
+    : null;
+  const betweenRange = loopIdx > openIdx + 1
+    ? { start: stmts[openIdx + 1].start, end: stmts[loopIdx - 1].end }
+    : null;
+  const afterRange = lastAccumIdx + 1 < stmts.length
+    ? { start: stmts[lastAccumIdx + 1].start, end: stmts[stmts.length - 1].end }
+    : null;
+
   return {
     kind: 'block-loop',
     outer,
+    beforeRange,
+    betweenRange,
+    afterRange,
     loopShape: {
       loopType: loopStmt.type,
       headerEnd: loopStmt.body.start + 1,
@@ -721,40 +773,46 @@ function extractBlockLoop(stmts, varName, receiverNode) {
   };
 }
 
-// branchTemplateFromExpr — recursive counterpart for
-// `var X = c1 ? '<a>' : c2 ? '<b>' : '<c>';`-style
-// ConditionalExpression chains. Each consequent / alternate
-// is either a string literal or another ConditionalExpression.
-function branchTemplateFromExpr(condExpr, receiverNode) {
-  if (!condExpr || condExpr.type !== 'ConditionalExpression') return null;
-  const c = branchChildFromExpr(condExpr.consequent, receiverNode);
-  const a = branchChildFromExpr(condExpr.alternate,  receiverNode);
-  if (!c || !a) return null;
-  return {
-    kind: 'branch',
-    receiver: { start: receiverNode.start, end: receiverNode.end },
-    testExpr: { start: condExpr.test.start, end: condExpr.test.end },
-    consequent: c,
-    alternate: a,
-    rangeStart: condExpr.start,
-    rangeEnd: condExpr.end,
-  };
-}
+// Iterative O(1)-stack builder for nested `c1 ? '<a>' : c2 ? '<b>' : '<c>'`
+// ConditionalExpression chains.
+function branchTemplateFromExpr(rootCondExpr, receiverNode, targetProp) {
+  if (!rootCondExpr || rootCondExpr.type !== 'ConditionalExpression') return null;
+  const prop = targetProp || 'innerHTML';
+  const rootHolder = { slot: null };
+  const stack = [{ node: rootCondExpr, target: rootHolder, key: 'slot' }];
 
-function branchChildFromExpr(node, receiverNode) {
-  if (!node) return null;
-  if (node.type === 'ConditionalExpression') {
-    return branchTemplateFromExpr(node, receiverNode);
+  while (stack.length > 0) {
+    const { node, target, key } = stack.pop();
+    if (!node) return null;
+    if (node.type === 'ConditionalExpression') {
+      const tpl = {
+        kind: 'branch',
+        targetProp: prop,
+        receiver: { start: receiverNode.start, end: receiverNode.end },
+        testExpr: { start: node.test.start, end: node.test.end },
+        consequent: null,
+        alternate: null,
+        rangeStart: node.start,
+        rangeEnd: node.end,
+      };
+      target[key] = tpl;
+      stack.push({ node: node.alternate, target: tpl, key: 'alternate' });
+      stack.push({ node: node.consequent, target: tpl, key: 'consequent' });
+      continue;
+    }
+    const lit = isPureStringLiteral(node);
+    if (lit !== null) {
+      target[key] = concreteTemplate(lit, prop);
+      continue;
+    }
+    return null;
   }
-  if (node.type === 'Literal' && typeof node.value === 'string') {
-    return concreteTemplate(node.value);
-  }
-  return null;
+  return rootHolder.slot;
 }
 
 // detectSwitchAccumulator — recognise the shape
 //
-//   var H;
+//   var H; // or `var H = '<default>';`
 //   switch (disc) {
 //     case lit1: H = '<a>'; break;
 //     case lit2: H = '<b>'; break;
@@ -762,57 +820,100 @@ function branchChildFromExpr(node, receiverNode) {
 //   }
 //   elem.innerHTML = H;
 //
-// Each case's consequent statements must be exactly
-// `H = <string literal>;` optionally followed by `break;`.
-// Multi-statement cases, fall-through, and non-literal
-// writes fall through to null.
-function detectSwitchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode) {
+// Safety invariants:
+//   * Non-last non-empty cases MUST end with `break;` (never silently
+//     truncate fall-through assignments).
+//   * Empty fall-through labels (`case 'a': case 'b': H = '...'; break;`)
+//     are preserved explicitly with `fallthrough: true, template: null`.
+//   * A `default:` case must exist, OR a preceding single-declarator
+//     `var H = '<lit>';` provides the synthesized `default:` template.
+//   * Never delete multi-declarator vars, side-effecting inits, or vars
+//     referenced after the sink.
+function detectSwitchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode, targetProp) {
   if (assignIdx - 1 < 0) return null;
+  if (referencesIdentifier(receiverNode, varName)) return null;
+  if (referencesIdentifier(stmts.slice(assignIdx + 1), varName)) return null;
+
   const swStmt = stmts[assignIdx - 1];
   if (!swStmt || swStmt.type !== 'SwitchStatement') return null;
   if (!Array.isArray(swStmt.cases) || swStmt.cases.length === 0) return null;
+  if (referencesIdentifier(swStmt.discriminant, varName)) return null;
 
+  const prop = targetProp || 'innerHTML';
   const cases = [];
-  for (const c of swStmt.cases) {
-    // Each case has `test` (null for default) and `consequent`
-    // (an array of statements). We accept:
-    //   [ExpressionStatement(H = '<lit>')]
-    //   [ExpressionStatement(H = '<lit>'), BreakStatement]
+  let hasDefault = false;
+  for (let ci = 0; ci < swStmt.cases.length; ci++) {
+    const c = swStmt.cases[ci];
+    const isLast = ci === swStmt.cases.length - 1;
+    if (c.test == null) hasDefault = true;
     const stmtsInCase = c.consequent || [];
-    if (stmtsInCase.length < 1 || stmtsInCase.length > 2) return null;
+    if (stmtsInCase.length === 0) {
+      // Empty fall-through label (`case 'a': case 'b': ...`): valid only if
+      // not the last case (so it falls through to a following case body).
+      if (isLast) return null;
+      cases.push({
+        testExpr: c.test ? { start: c.test.start, end: c.test.end } : null,
+        template: null,
+        fallthrough: true,
+      });
+      continue;
+    }
+    if (stmtsInCase.length > 2) return null;
     const write = getSingleStringWrite(
       { type: 'BlockStatement', body: [stmtsInCase[0]] },
       varName);
     if (write == null) return null;
-    if (stmtsInCase.length === 2 && stmtsInCase[1].type !== 'BreakStatement') return null;
+    if (stmtsInCase.length === 2) {
+      if (stmtsInCase[1].type !== 'BreakStatement' || stmtsInCase[1].label) return null;
+    } else if (!isLast) {
+      // Non-last case without `break` falls through in JS and overwrites H
+      // in subsequent cases — reject rather than inserting a bogus `break`.
+      return null;
+    }
     cases.push({
       testExpr: c.test
         ? { start: c.test.start, end: c.test.end }
         : null,
-      template: concreteTemplate(write),
+      template: concreteTemplate(write, prop),
+      fallthrough: false,
     });
   }
 
-  // Extend the replacement range backward through the
-  // optional `var H;` declaration that precedes the switch.
+  // Check optional single-declarator `var H;` / `var H = '<lit>';` immediately
+  // preceding the switch.
   let rangeStart = swStmt.start;
-  for (let i = assignIdx - 2; i >= 0; i--) {
-    const s = stmts[i];
-    if (s.type !== 'VariableDeclaration') break;
-    let matches = false;
-    for (const d of s.declarations) {
-      if (d.id && d.id.type === 'Identifier' && d.id.name === varName) {
-        matches = true;
-        break;
+  let defaultInitLit = null;
+  if (assignIdx - 2 >= 0) {
+    const declStmt = stmts[assignIdx - 2];
+    if (declStmt && declStmt.type === 'VariableDeclaration' &&
+        declStmt.declarations.length === 1) {
+      const d = declStmt.declarations[0];
+      if (d && d.id && d.id.type === 'Identifier' && d.id.name === varName &&
+          isSideEffectFreeInit(d.init)) {
+        rangeStart = declStmt.start;
+        defaultInitLit = isPureStringLiteral(d.init);
       }
     }
-    if (!matches) break;
-    rangeStart = s.start;
-    break;
+  }
+
+  if (!hasDefault) {
+    if (defaultInitLit !== null) {
+      cases.push({
+        testExpr: null,
+        template: concreteTemplate(defaultInitLit, prop),
+        fallthrough: false,
+      });
+    } else {
+      // Without a default case (or literal fallback), unmatched values leave
+      // `varName` unchanged / `undefined`, which clearing `replaceChildren()`
+      // would corrupt.
+      return null;
+    }
   }
 
   return {
     kind: 'switch',
+    targetProp: prop,
     receiver: { start: receiverNode.start, end: receiverNode.end },
     discriminant: { start: swStmt.discriminant.start, end: swStmt.discriminant.end },
     cases,
@@ -836,71 +937,43 @@ function getSingleStringWrite(branchNode, varName) {
   const e = stmt.expression;
   if (!e || e.type !== 'AssignmentExpression' || e.operator !== '=') return null;
   if (!e.left || e.left.type !== 'Identifier' || e.left.name !== varName) return null;
-  if (!e.right || e.right.type !== 'Literal' || typeof e.right.value !== 'string') return null;
-  return e.right.value;
+  return isPureStringLiteral(e.right);
 }
 
 // concreteTemplate — build a `{kind: 'concrete'}` template
 // for a literal HTML string. The consumer's emitFromTemplate
 // walks the parsed tree to emit DOM calls.
-function concreteTemplate(htmlString) {
+function concreteTemplate(htmlString, targetProp) {
   return {
     kind: 'concrete',
+    targetProp: targetProp || 'innerHTML',
     html: htmlString,
     nodes: html.parse(htmlString),
   };
 }
 
 // extractFromAccumulator — match one of several
-// accumulator shapes preceding an innerHTML assignment.
-// Ordered by specificity:
-//
-//   Branch A: if/else accumulator
-//
-//     var X;          // or `var X = <something>` — overwritten
-//     if (cond) X = '<a>'; else X = '<b>';
-//     elem.innerHTML = X;
-//
-//     or the single-statement form:
-//
-//     var X = cond ? '<a>' : '<b>';
-//     elem.innerHTML = X;
-//
-//     Produces a `{kind: 'branch'}` template.
-//
-//   Shape A (loop wrapping):
-//
-//     var X = '<tag>';
-//     for (...) { X += <concat>; }
-//     X += '</tag>';
-//     elem.innerHTML = X;
-//
-//   Shape B (loop no wrap):
-//
-//     var X = '';
-//     for (...) { X += <concat>; }
-//     elem.innerHTML = X;
-//
-// Returns the first matching template, or `opaque` when
-// nothing matches.
-function extractFromAccumulator(jsSource, stmts, assignIdx, varName, receiverNode) {
-  // Try the branch shape first: immediately before the
-  // assignment, we have either an IfStatement whose both
-  // branches write to `varName`, or a VariableDeclaration
-  // with a ConditionalExpression init.
-  const branch = detectBranchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode);
+// accumulator shapes preceding an innerHTML/outerHTML assignment.
+function extractFromAccumulator(jsSource, stmts, assignIdx, varName, receiverNode, targetProp) {
+  const prop = targetProp || 'innerHTML';
+  if (referencesIdentifier(receiverNode, varName) ||
+      referencesIdentifier(stmts.slice(assignIdx + 1), varName)) {
+    return { kind: 'opaque', targetProp: prop, reason: 'accumulator variable used outside sink' };
+  }
+
+  // Try the branch shape first.
+  const branch = detectBranchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode, prop);
   if (branch) return branch;
 
   // Switch shape: `switch (x) { case ...: H = '...'; break; ... }`.
-  const sw = detectSwitchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode);
+  const sw = detectSwitchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode, prop);
   if (sw) return sw;
 
   let closeStmtIdx = -1;
   let loopStmtIdx = -1;
   let openStmtIdx = -1;
 
-  // Optional close-accum statement immediately before the
-  // assignment (shape A wrapping).
+  // Optional close-accum statement immediately before the assignment.
   if (assignIdx - 1 >= 0) {
     const prev = stmts[assignIdx - 1];
     if (isAccumAssign(prev, varName)) {
@@ -911,63 +984,47 @@ function extractFromAccumulator(jsSource, stmts, assignIdx, varName, receiverNod
     }
   }
 
-  // Find the nearest loop statement walking backward from
-  // `afterLoopIdx`, skipping over non-loop / non-accum
-  // statements. `var i = 0;` style bookkeeping counts as
-  // "skippable" — its presence between the var H declaration
-  // and the loop is normal for while loops.
+  // The loop MUST immediately precede `afterLoopIdx` (no skipping over
+  // intervening statements after the loop).
   const afterLoopIdx = closeStmtIdx >= 0 ? closeStmtIdx : assignIdx;
-  for (let i = afterLoopIdx - 1; i >= 0; i--) {
-    const s = stmts[i];
-    if (isLoopStatement(s) && s.body && s.body.type === 'BlockStatement') {
-      loopStmtIdx = i;
-      break;
+  if (afterLoopIdx - 1 >= 0) {
+    const cand = stmts[afterLoopIdx - 1];
+    if (isLoopStatement(cand) && cand.body && cand.body.type === 'BlockStatement') {
+      loopStmtIdx = afterLoopIdx - 1;
     }
-    // Skippable: plain var decl that doesn't touch the accumulator.
-    if (s.type === 'VariableDeclaration') {
-      let touchesAccum = false;
-      for (const d of s.declarations) {
-        if (d.id && d.id.type === 'Identifier' && d.id.name === varName) {
-          touchesAccum = true;
-          break;
-        }
-      }
-      if (!touchesAccum) continue;   // bookkeeping var, keep looking
-    }
-    break;
   }
   if (loopStmtIdx < 0) {
-    return { kind: 'opaque', reason: 'no loop before innerHTML assignment' };
+    return { kind: 'opaque', targetProp: prop, reason: 'no loop before innerHTML assignment' };
   }
 
-  // Open-accum statement (the var X = '<…>' declaration).
+  // Open-accum statement: single-declarator `var X = '<…>'` preceding the
+  // loop (allowing non-`varName` bookkeeping `VariableDeclaration`s like
+  // `var i = 0;` between open and loop, which are preserved via `betweenRange`).
   for (let i = loopStmtIdx - 1; i >= 0; i--) {
     const s = stmts[i];
     if (s.type === 'VariableDeclaration') {
-      let matched = false;
-      for (const d of s.declarations) {
+      if (s.declarations.length === 1) {
+        const d = s.declarations[0];
         if (d.id && d.id.type === 'Identifier' && d.id.name === varName &&
-            d.init && d.init.type === 'Literal' && typeof d.init.value === 'string') {
+            isPureStringLiteral(d.init) !== null) {
           openStmtIdx = i;
-          matched = true;
           break;
         }
       }
-      if (matched) break;
-      // Non-matching var decl (e.g. `var i = 0;`) — skip.
+      if (referencesIdentifier(s, varName)) break;
+      // Non-matching bookkeeping var decl (e.g. `var i = 0;`) — preserve it.
       continue;
     }
     break;
   }
   if (openStmtIdx < 0) {
-    return { kind: 'opaque', reason: 'no var declaration of accumulator' };
+    return { kind: 'opaque', targetProp: prop, reason: 'no var declaration of accumulator' };
   }
 
   const openStmt = stmts[openStmtIdx];
   const loopStmt = stmts[loopStmtIdx];
   const closeStmt = closeStmtIdx >= 0 ? stmts[closeStmtIdx] : null;
-  const openInit = openStmt.declarations.find(d => d.id.name === varName).init;
-  const openLit = openInit.value;
+  const openLit = isPureStringLiteral(openStmt.declarations[0].init);
   const closeLit = closeStmt ? literalOfAccumAssign(closeStmt) : null;
 
   // Resolve outer wrapper: shape A has `<tag>` + `</tag>`,
@@ -980,14 +1037,14 @@ function extractFromAccumulator(jsSource, stmts, assignIdx, varName, receiverNod
       if (c.type === 'element') { outerElem = c; break; }
     }
     if (outerElem == null) {
-      return { kind: 'opaque', reason: 'open literal has no element' };
+      return { kind: 'opaque', targetProp: prop, reason: 'open literal has no element' };
     }
     if (closeLit == null) {
-      return { kind: 'opaque', reason: 'wrapper open without close' };
+      return { kind: 'opaque', targetProp: prop, reason: 'wrapper open without close' };
     }
-    const closeMatch = closeLit.match(/<\/([a-z][a-z0-9]*)/i);
+    const closeMatch = closeLit.match(/<\/([a-z][a-z0-9-]*)\s*>/i);
     if (!closeMatch || closeMatch[1].toLowerCase() !== outerElem.tag) {
-      return { kind: 'opaque', reason: 'wrapper tag mismatch' };
+      return { kind: 'opaque', targetProp: prop, reason: 'wrapper tag mismatch' };
     }
     outer = {
       tag: outerElem.tag,
@@ -995,38 +1052,33 @@ function extractFromAccumulator(jsSource, stmts, assignIdx, varName, receiverNod
     };
   } else {
     if (closeLit != null && closeLit.length > 0) {
-      return { kind: 'opaque', reason: 'empty open with non-empty close' };
+      return { kind: 'opaque', targetProp: prop, reason: 'empty open with non-empty close' };
     }
   }
 
-  // Walk the loop body (including any nested blocks /
-  // if / else) and collect every accumulator-append
-  // statement. Each append's parsed child shape becomes a
-  // splice site the consumer replaces with DOM calls. This
-  // handles branches-inside-loops uniformly: every
-  // `html += '<li>' + ...` statement anywhere inside the
-  // loop body contributes one site, regardless of whether
-  // it sits in the top of the body or nested inside an
-  // IfStatement.
   const accumSites = [];
-  collectAccumAppends(loopStmt.body, varName, accumSites);
-  if (accumSites.length === 0) {
-    return { kind: 'opaque', reason: 'no accum assign in loop body' };
+  if (!collectAccumAppends(loopStmt.body, varName, accumSites)) {
+    return { kind: 'opaque', targetProp: prop, reason: 'unsupported accumulator usage in loop body' };
   }
-  // Every site must parse into a recognisable child shape.
-  // Sites that don't parse fall the whole template over to
-  // opaque (partial rewrites would silently drop some
-  // iterations).
+  if (accumSites.length === 0) {
+    return { kind: 'opaque', targetProp: prop, reason: 'no accum assign in loop body' };
+  }
   for (const site of accumSites) {
     if (!site.child) {
-      return { kind: 'opaque', reason: 'loop body append shape unrecognised' };
+      return { kind: 'opaque', targetProp: prop, reason: 'loop body append shape unrecognised' };
     }
   }
+
+  const betweenRange = loopStmtIdx > openStmtIdx + 1
+    ? { start: stmts[openStmtIdx + 1].start, end: stmts[loopStmtIdx - 1].end }
+    : null;
 
   return {
     kind: 'loop',
+    targetProp: prop,
     receiver: { start: receiverNode.start, end: receiverNode.end },
     outer,
+    betweenRange,
     loopShape: {
       loopType: loopStmt.type,
       headerEnd: loopStmt.body.start + 1,   // position past the `{`
@@ -1040,66 +1092,64 @@ function extractFromAccumulator(jsSource, stmts, assignIdx, varName, receiverNod
   };
 }
 
-// collectAccumAppends(bodyNode, varName, out)
-//
-// Recursive walk that finds every `varName += <concat>`
-// statement inside a body node, descending into
-// BlockStatement and IfStatement alternatives. Each append
-// is pushed onto `out` with its source range and its
-// parsed child shape (null if the concat didn't match a
-// recognisable pattern). The caller checks the null case
-// and falls the whole template over to opaque if any site
-// didn't parse.
-function collectAccumAppends(node, varName, out) {
-  if (!node) return;
-  if (node.type === 'BlockStatement') {
-    for (const s of node.body) collectAccumAppends(s, varName, out);
-    return;
+// Iterative O(1)-stack walk collecting every `varName += <concat>` statement
+// inside `rootNode`. Returns `false` if `varName` is used in an unsupported
+// way (e.g. reassigned with `=`, read in a condition, or inside try/switch).
+function collectAccumAppends(rootNode, varName, out) {
+  if (!rootNode) return true;
+  const stack = [rootNode];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node) continue;
+    if (node.type === 'BlockStatement') {
+      const body = node.body || [];
+      for (let i = body.length - 1; i >= 0; i--) stack.push(body[i]);
+      continue;
+    }
+    if (node.type === 'IfStatement') {
+      if (referencesIdentifier(node.test, varName)) return false;
+      if (node.alternate) stack.push(node.alternate);
+      if (node.consequent) stack.push(node.consequent);
+      continue;
+    }
+    if (isLoopStatement(node)) {
+      if (referencesIdentifier(node.init, varName) ||
+          referencesIdentifier(node.test, varName) ||
+          referencesIdentifier(node.update, varName) ||
+          referencesIdentifier(node.left, varName) ||
+          referencesIdentifier(node.right, varName)) {
+        return false;
+      }
+      if (node.body) stack.push(node.body);
+      continue;
+    }
+    if (node.type === 'ExpressionStatement' && isAccumAssign(node, varName)) {
+      if (referencesIdentifier(node.expression.right, varName)) return false;
+      const frags = flattenConcat(node.expression.right);
+      const parsed = frags ? parseLoopBodyFragments(frags) : null;
+      out.push({
+        start: node.start,
+        end: node.end,
+        child: parsed ? {
+          tag: parsed.childTag,
+          attrs: parsed.childAttrs,
+          textExpr: parsed.textExpr
+            ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
+            : null,
+          textParts: parsed.textParts || null,
+        } : null,
+      });
+      continue;
+    }
+    // Any other statement touching `varName` (e.g. `H = ""`, `console.log(H)`,
+    // or appends inside switch/try) aborts accumulator rewriting safely.
+    if (referencesIdentifier(node, varName)) return false;
   }
-  if (node.type === 'IfStatement') {
-    collectAccumAppends(node.consequent, varName, out);
-    if (node.alternate) collectAccumAppends(node.alternate, varName, out);
-    return;
-  }
-  // Nested loops: recurse into the loop body so inner
-  // `H += …` appends inside a nested for / while / do-while /
-  // for-in / for-of surface as accumSites. The outer loop
-  // emitter slices the source verbatim between sites, so the
-  // nested loop header and closing brace are preserved in
-  // the rewrite unchanged.
-  if (isLoopStatement(node)) {
-    collectAccumAppends(node.body, varName, out);
-    return;
-  }
-  if (node.type === 'ExpressionStatement' && isAccumAssign(node, varName)) {
-    const frags = flattenConcat(node.expression.right);
-    const parsed = frags ? parseLoopBodyFragments(frags) : null;
-    out.push({
-      start: node.start,
-      end: node.end,
-      child: parsed ? {
-        tag: parsed.childTag,
-        attrs: parsed.childAttrs,
-        textExpr: parsed.textExpr
-          ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
-          : null,
-      } : null,
-    });
-    return;
-  }
-  // Other control-flow nodes (switch, try) aren't recursed
-  // into — a deeper pattern falls through to opaque via
-  // the empty-site check in extractFromAccumulator.
+  return true;
 }
 
 // --- Helpers -----------------------------------------------------------
 
-// isLoopStatement — true for any JS loop node type that
-// carries a body block. Used by the accumulator detector to
-// handle for / while / do-while / for-in / for-of
-// uniformly; each type's loop header is sliced verbatim
-// from the source so the emitter doesn't need per-type
-// handling.
 function isLoopStatement(s) {
   return s && (
     s.type === 'ForStatement' ||
@@ -1121,44 +1171,56 @@ function isAccumAssign(stmt, varName) {
 
 function literalOfAccumAssign(stmt) {
   if (!isAccumAssign(stmt, stmt.expression.left.name)) return null;
-  const r = stmt.expression.right;
-  if (r && r.type === 'Literal' && typeof r.value === 'string') return r.value;
-  return null;
+  return isPureStringLiteral(stmt.expression.right);
 }
 
-// Flatten a left-associative chain of `+` expressions OR a
-// TemplateLiteral into a uniform list of
-// `{ kind: 'lit' | 'expr', value?, start?, end? }` fragments.
-//
-// Template literals are handled structurally: quasis become
-// `lit` fragments (value = the cooked string) and expressions
-// become `expr` fragments with the expression's source
-// range. This means a RHS like
-//   `<li class="${cls}">${text}</li>`
-// flattens to the same shape as
-//   '<li class="' + cls + '">' + text + '</li>'
-// and parseLoopBodyFragments matches both without knowing
-// which source form produced them.
-//
-// Nested template literals inside `${...}` expressions are
-// treated as opaque expr fragments (their inner structure
-// isn't flattened into the parent chain), which keeps the
-// depth-1 shape the rest of the extractor assumes.
-function flattenConcat(node) {
-  const out = [];
-  function walk(n) {
+// Iterative check whether an expression is guaranteed to evaluate to a JS
+// string (string Literal, TemplateLiteral, or `+` where at least one side is
+// guaranteed string). Prevents splitting arithmetic `(1 + 2)` or `(a + b)`
+// inside `'<p>' + (1 + 2) + '</p>'` into string concatenation `"12"`.
+function isGuaranteedStringExpr(root) {
+  if (!root) return false;
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.type === 'Literal' && typeof n.value === 'string') return true;
+    if (n.type === 'TemplateLiteral') return true;
     if (n.type === 'BinaryExpression' && n.operator === '+') {
-      walk(n.left);
-      walk(n.right);
-      return;
+      stack.push(n.right);
+      stack.push(n.left);
+    }
+  }
+  return false;
+}
+
+// Iterative O(1)-stack flatten of a string `+` chain OR TemplateLiteral into
+// `{ kind: 'lit' | 'expr', value?, start?, end? }` fragments.
+// Only splits a `BinaryExpression('+')` when that node itself is guaranteed
+// to perform string concatenation (not numeric addition like `(1 + 2)`).
+function flattenConcat(root) {
+  if (!root || !isGuaranteedStringExpr(root)) return null;
+  const out = [];
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.type === 'BinaryExpression' && n.operator === '+') {
+      if (isGuaranteedStringExpr(n)) {
+        // Right is pushed first so left is popped and emitted first.
+        stack.push(n.right);
+        stack.push(n.left);
+        continue;
+      }
+      // Pure non-string `+` (e.g. `1 + 2` or `a + b`): keep atomic!
+      out.push({ kind: 'expr', start: n.start, end: n.end });
+      continue;
     }
     if (n.type === 'Literal' && typeof n.value === 'string') {
       out.push({ kind: 'lit', value: n.value });
-      return;
+      continue;
     }
     if (n.type === 'TemplateLiteral') {
-      // `quasis` and `expressions` interleave: quasi[0],
-      // expr[0], quasi[1], expr[1], ..., quasi[N].
       const quasis = n.quasis || [];
       const exprs = n.expressions || [];
       for (let i = 0; i < quasis.length; i++) {
@@ -1170,21 +1232,103 @@ function flattenConcat(node) {
           out.push({ kind: 'expr', start: e.start, end: e.end });
         }
       }
-      return;
+      continue;
     }
     out.push({ kind: 'expr', start: n.start, end: n.end });
   }
-  walk(node);
   return out;
 }
 
-// parseLoopBodyFragments — recognise the
-// `<child attr="prefix` + E + `">` + T + `</child>` shape
-// from a flattened concat chain. Returns
-// `{ childTag, childAttrs, textExpr }` or null.
+// Parse all complete static attributes from `s`, plus an optional dangling
+// dynamic attribute at the end (`name="prefix` or `name='prefix` or `name=`).
+// Supports double-quoted, single-quoted, unquoted, and boolean attributes.
+// Returns `{ attrs, dangling }` or `null` if any syntax cannot be parsed
+// cleanly (never silently drops an attribute).
+function parseAttrsPrefix(s, allowDangling) {
+  const attrs = [];
+  let dangling = null;
+  const n = s.length;
+  let i = 0;
+  while (i < n) {
+    while (i < n && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r' || s[i] === '\f')) i++;
+    if (i >= n) break;
+    // Self-close slash at end of tag (only allowed if nothing follows and not dangling).
+    if (s[i] === '/' && !allowDangling) {
+      let j = i + 1;
+      while (j < n && (s[j] === ' ' || s[j] === '\t' || s[j] === '\n' || s[j] === '\r' || s[j] === '\f')) j++;
+      if (j === n) break;
+      return null;
+    }
+    // Attribute name: starts with letter/underscore/colon, continues with name chars.
+    const nameStart = i;
+    while (i < n && !/[\s=/>"'`<]/.test(s[i])) i++;
+    if (i === nameStart) return null;
+    const name = s.slice(nameStart, i).toLowerCase();
+    while (i < n && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r' || s[i] === '\f')) i++;
+    if (i >= n || s[i] !== '=') {
+      // Boolean attribute (e.g. `disabled`, `selected`).
+      attrs.push({
+        name,
+        parts: [{ kind: 'literal', value: '' }],
+        boolean: true,
+      });
+      continue;
+    }
+    // Consume `=`.
+    i++;
+    while (i < n && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r' || s[i] === '\f')) i++;
+    if (i >= n) {
+      // `attr=` right before an expression (`<a href=` + url + `>`): unquoted dynamic attr.
+      if (!allowDangling) return null;
+      dangling = { name, quote: null, prefix: '' };
+      break;
+    }
+    const ch = s[i];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i++;
+      const valStart = i;
+      const closeIdx = s.indexOf(quote, valStart);
+      if (closeIdx < 0) {
+        if (!allowDangling) return null;
+        dangling = { name, quote, prefix: html.decodeEntities(s.slice(valStart), true) };
+        break;
+      }
+      attrs.push({
+        name,
+        parts: [{ kind: 'literal', value: html.decodeEntities(s.slice(valStart, closeIdx), true) }],
+      });
+      i = closeIdx + 1;
+      continue;
+    }
+    // Unquoted attribute value.
+    const valStart = i;
+    while (i < n && !/[\s>"'`<]/.test(s[i])) i++;
+    if (i === valStart) return null;
+    if (i === n && allowDangling) {
+      dangling = { name, quote: null, prefix: html.decodeEntities(s.slice(valStart, i), true) };
+      break;
+    }
+    attrs.push({
+      name,
+      parts: [{ kind: 'literal', value: html.decodeEntities(s.slice(valStart, i), true) }],
+    });
+  }
+  return { attrs, dangling };
+}
+
+// parseLoopBodyFragments — recognise the single-element shape
+// `<child attrs...>text/exprs...</child>` (or void element `<img attrs...>`)
+// from a flattened concat chain.
+//
+// Guarantees:
+//   * Never drops static or dynamic attributes (supports `"..."`, `'...'`,
+//     unquoted, boolean, and multiple dynamic attributes on one element).
+//   * Never drops leading/trailing text or sibling tags (returns `textParts`
+//     when static text surrounds or mixes with expressions; returns `null` if
+//     nested tags or trailing siblings appear after `</child>`).
 function parseLoopBodyFragments(rawFrags) {
-  // Coalesce adjacent literal fragments so splits like
-  // `"\""` + `">"` become a single `">"` literal.
+  // Coalesce adjacent literal fragments so splits like `"\""` + `">"` merge.
   const frags = [];
   for (const f of rawFrags) {
     if (f.kind === 'lit' && frags.length > 0 && frags[frags.length - 1].kind === 'lit') {
@@ -1198,83 +1342,172 @@ function parseLoopBodyFragments(rawFrags) {
   }
   if (frags.length < 2) return null;
   if (frags[0].kind !== 'lit') return null;
+
   const openingLit = frags[0].value;
-  const childMatch = openingLit.match(/^<([a-z][a-z0-9]*)([^>]*?)(>)?$/i);
-  if (!childMatch) return null;
-  const childTag = childMatch[1].toLowerCase();
-  const attrsStr = childMatch[2];
+  const openTagMatch = openingLit.match(/^<([a-z][a-z0-9-]*)([\s\S]*)$/i);
+  if (!openTagMatch) return null;
+  const childTag = openTagMatch[1].toLowerCase();
+  const afterTagName = openTagMatch[2];
+  // Tag name must be followed by whitespace, `>`, `/`, or end-of-fragment.
+  if (afterTagName.length > 0 && !/^[\s>/]/.test(afterTagName)) return null;
+
   const childAttrs = [];
-  let textExpr = null;
+  const textParts = [];
   let state = 'attrs';
+  let pendingAttr = null;
   let i = 1;
 
-  if (childMatch[3] === '>') {
-    // Opening literal is complete — `attrsStr` holds all
-    // static attributes (possibly empty). Parse them in
-    // full, then drop straight into the children state.
-    const staticAttrs = parseStaticAttrsFragment(attrsStr);
-    for (const a of staticAttrs) childAttrs.push(a);
-    state = 'children';
-  } else {
-    // Parse static attrs from the opening literal's attr portion.
-    const staticAttrs = parseStaticAttrsFragment(attrsStr);
-    for (const a of staticAttrs) childAttrs.push(a);
-    const dangling = attrsStr.match(/\s([a-z][a-z0-9-]*)\s*=\s*"([^"]*)$/i);
-    if (dangling) {
-      childAttrs.push({
-        name: dangling[1].toLowerCase(),
-        parts: [{ kind: 'literal', value: dangling[2] }],
-        _pending: true,
-      });
+  // Check if the opening tag closes (`>`) inside the first literal fragment.
+  // Respect quotes while scanning for `>`.
+  function findTagClose(str) {
+    let q = null;
+    for (let k = 0; k < str.length; k++) {
+      const c = str[k];
+      if (q) {
+        if (c === q) q = null;
+      } else if (c === '"' || c === "'") {
+        q = c;
+      } else if (c === '>') {
+        return k;
+      }
     }
+    return -1;
   }
+
+  const firstGt = findTagClose(afterTagName);
+  if (firstGt >= 0) {
+    const attrsStr = afterTagName.slice(0, firstGt);
+    const parsedAttrs = parseAttrsPrefix(attrsStr, false);
+    if (!parsedAttrs) return null;
+    for (const a of parsedAttrs.attrs) childAttrs.push(a);
+    state = 'children';
+    const afterGt = afterTagName.slice(firstGt + 1);
+    if (afterGt.length > 0) {
+      if (afterGt.indexOf('<') >= 0) return null;
+      textParts.push({ kind: 'literal', value: html.decodeEntities(afterGt, false) });
+    }
+  } else {
+    const parsedAttrs = parseAttrsPrefix(afterTagName, true);
+    if (!parsedAttrs || !parsedAttrs.dangling) return null;
+    for (const a of parsedAttrs.attrs) childAttrs.push(a);
+    pendingAttr = {
+      name: parsedAttrs.dangling.name,
+      quote: parsedAttrs.dangling.quote,
+      parts: parsedAttrs.dangling.prefix.length > 0
+        ? [{ kind: 'literal', value: parsedAttrs.dangling.prefix }]
+        : [],
+    };
+    childAttrs.push(pendingAttr);
+  }
+
+  const closeTagRe = new RegExp('^([^<]*)</' + childTag.replace(/-/g, '\\-') + '\\s*>$', 'i');
+
   while (i < frags.length) {
     const f = frags[i];
     if (state === 'attrs') {
-      const pendingAttr = childAttrs[childAttrs.length - 1];
-      if (f.kind === 'expr' && pendingAttr && pendingAttr._pending) {
+      if (!pendingAttr) return null;
+      if (f.kind === 'expr') {
         pendingAttr.parts.push({ kind: 'expr', start: f.start, end: f.end });
         i++;
         continue;
       }
-      if (f.kind === 'lit' && pendingAttr && pendingAttr._pending) {
-        const closeIdx = f.value.indexOf('"');
-        if (closeIdx < 0) return null;
-        if (closeIdx > 0) {
-          pendingAttr.parts.push({ kind: 'literal', value: f.value.slice(0, closeIdx) });
+      if (f.kind === 'lit') {
+        let afterAttr = null;
+        if (pendingAttr.quote) {
+          const closeIdx = f.value.indexOf(pendingAttr.quote);
+          if (closeIdx < 0) {
+            // Still inside the same quoted attribute value (e.g. `a` + x + `b` + y + `"`).
+            if (f.value.length > 0) {
+              pendingAttr.parts.push({ kind: 'literal', value: html.decodeEntities(f.value, true) });
+            }
+            i++;
+            continue;
+          }
+          if (closeIdx > 0) {
+            pendingAttr.parts.push({
+              kind: 'literal',
+              value: html.decodeEntities(f.value.slice(0, closeIdx), true),
+            });
+          }
+          afterAttr = f.value.slice(closeIdx + 1);
+        } else {
+          // Unquoted dynamic attribute terminates at first whitespace or `>`.
+          let endIdx = 0;
+          while (endIdx < f.value.length && !/[\s>]/.test(f.value[endIdx])) endIdx++;
+          if (endIdx > 0) {
+            pendingAttr.parts.push({
+              kind: 'literal',
+              value: html.decodeEntities(f.value.slice(0, endIdx), true),
+            });
+          }
+          afterAttr = f.value.slice(endIdx);
+          if (afterAttr.length === 0) {
+            i++;
+            continue;
+          }
         }
-        delete pendingAttr._pending;
-        const after = f.value.slice(closeIdx + 1);
-        const gtIdx = after.indexOf('>');
-        if (gtIdx < 0) return null;
-        const moreAttrs = after.slice(0, gtIdx);
-        const rest = after.slice(gtIdx + 1);
-        const staticAttrs = parseStaticAttrsFragment(moreAttrs);
-        for (const a of staticAttrs) childAttrs.push(a);
+        delete pendingAttr.quote;
+        pendingAttr = null;
+
+        const gtIdx = findTagClose(afterAttr);
+        if (gtIdx < 0) {
+          // More attributes (including another dynamic attribute) before `>`.
+          const more = parseAttrsPrefix(afterAttr, true);
+          if (!more || !more.dangling) return null;
+          for (const a of more.attrs) childAttrs.push(a);
+          pendingAttr = {
+            name: more.dangling.name,
+            quote: more.dangling.quote,
+            parts: more.dangling.prefix.length > 0
+              ? [{ kind: 'literal', value: more.dangling.prefix }]
+              : [],
+          };
+          childAttrs.push(pendingAttr);
+          i++;
+          continue;
+        }
+        const moreAttrs = afterAttr.slice(0, gtIdx);
+        const rest = afterAttr.slice(gtIdx + 1);
+        const parsedMore = parseAttrsPrefix(moreAttrs, false);
+        if (!parsedMore) return null;
+        for (const a of parsedMore.attrs) childAttrs.push(a);
         state = 'children';
         if (rest.length > 0) {
           frags[i] = { kind: 'lit', value: rest };
           continue;
+        }
+        // Void element closing at end of fragment list (e.g. `<img src="` + u + `">`).
+        if (i === frags.length - 1 && html.VOID_ELEMENTS.has(childTag)) {
+          return finalizeChildShape(childTag, childAttrs, textParts);
         }
         i++;
         continue;
       }
       return null;
     }
+
     if (state === 'children') {
-      if (f.kind === 'expr' && textExpr == null) {
-        textExpr = f;
+      if (f.kind === 'expr') {
+        textParts.push({ kind: 'expr', start: f.start, end: f.end });
         i++;
         continue;
       }
       if (f.kind === 'lit') {
-        const closingRe = new RegExp('</' + childTag + '\\s*>', 'i');
-        if (closingRe.test(f.value)) {
+        const m = f.value.match(closeTagRe);
+        if (m) {
+          if (i !== frags.length - 1) return null;
+          if (m[1].length > 0) {
+            textParts.push({ kind: 'literal', value: html.decodeEntities(m[1], false) });
+          }
+          return finalizeChildShape(childTag, childAttrs, textParts);
+        }
+        // Pure static text chunk before another expression (must not contain `<`).
+        if (f.value.indexOf('<') < 0 && i < frags.length - 1) {
+          if (f.value.length > 0) {
+            textParts.push({ kind: 'literal', value: html.decodeEntities(f.value, false) });
+          }
           i++;
-          if (i < frags.length) return null;
-          // Strip the _pending flag before returning.
-          for (const a of childAttrs) delete a._pending;
-          return { childTag, childAttrs, textExpr };
+          continue;
         }
         return null;
       }
@@ -1285,17 +1518,23 @@ function parseLoopBodyFragments(rawFrags) {
   return null;
 }
 
-function parseStaticAttrsFragment(s) {
-  const out = [];
-  const re = /\s*([a-z][a-z0-9-]*)\s*=\s*"([^"]*)"/gi;
-  let m;
-  while ((m = re.exec(s)) !== null) {
-    out.push({
-      name: m[1].toLowerCase(),
-      parts: [{ kind: 'literal', value: m[2] }],
-    });
+function finalizeChildShape(childTag, childAttrs, textParts) {
+  for (const a of childAttrs) {
+    if ('quote' in a) delete a.quote;
   }
-  return out;
+  // Preserve `textExpr` when there is a single pure expression child for
+  // full backwards compatibility with callers inspecting `child.textExpr`,
+  // and attach `textParts` whenever text content is present.
+  let textExpr = null;
+  if (textParts.length === 1 && textParts[0].kind === 'expr') {
+    textExpr = { start: textParts[0].start, end: textParts[0].end };
+  }
+  return {
+    childTag,
+    childAttrs,
+    textExpr,
+    textParts: textParts.length > 0 ? textParts : null,
+  };
 }
 
 module.exports = {

@@ -118,9 +118,15 @@ function shouldAutoClose(openTag, newTag) {
 // table. Numeric references (&#NN; / &#xNN;) are handled
 // directly. Unknown named refs pass through unchanged so
 // round-tripped HTML preserves the exact byte sequence.
-const NAMED_ENTITIES = {
+const NAMED_ENTITIES = Object.assign(Object.create(null), {
   // Core HTML entities.
   amp: '&', lt: '<', gt: '>', quot: '"', apos: "'",
+  // Common HTML5 punctuation/syntax entities relevant to URL/XSS decoding.
+  colon: ':', tab: '\t', newline: '\n', sol: '/', bsol: '\\',
+  lpar: '(', rpar: ')', semi: ';', equals: '=', comma: ',', period: '.',
+  excl: '!', num: '#', percnt: '%', ast: '*', plus: '+', quest: '?',
+  commat: '@', lsqb: '[', rsqb: ']', Hat: '^', lowbar: '_', grave: '`',
+  lcub: '{', verbar: '|', rcub: '}', tilde: '~',
   // Spacing.
   nbsp: '\u00A0', ensp: '\u2002', emsp: '\u2003', thinsp: '\u2009',
   // Punctuation.
@@ -141,47 +147,144 @@ const NAMED_ENTITIES = {
   frac12: '\u00BD', frac14: '\u00BC', frac34: '\u00BE',
   sup1: '\u00B9', sup2: '\u00B2', sup3: '\u00B3',
   acute: '\u00B4', cedil: '\u00B8',
-};
+});
+
+// Legacy HTML4 named entities that browsers decode even without a trailing `;`
+// (unless followed by an ASCII alphanumeric or `=` in attributes).
+const LEGACY_NO_SEMI_ENTITIES = Object.assign(Object.create(null), {
+  amp: '&', AMP: '&',
+  lt: '<', LT: '<',
+  gt: '>', GT: '>',
+  quot: '"', QUOT: '"',
+  nbsp: '\u00A0', copy: '\u00A9', COPY: '\u00A9', reg: '\u00AE', REG: '\u00AE',
+});
+
+// Foreign content container tags (HTML5 §13.2.6.5) where `/>` self-closes
+// arbitrary elements (e.g. `<svg><path d="..."/><script/></svg>`).
+const FOREIGN_CONTAINERS = new Set(['svg', 'math']);
 
 // --- Entity decoding ----------------------------------------------------
 
-function decodeEntities(s) {
+function isAsciiDigit(code) { return code >= 48 && code <= 57; }
+function isAsciiHexDigit(code) {
+  return (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 70) ||
+    (code >= 97 && code <= 102);
+}
+function isAsciiAlnum(code) {
+  return (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122);
+}
+
+function decodeNumericCodePoint(cp) {
+  // HTML5 §13.2.5.80: NUL, surrogates, and out-of-range values map to U+FFFD.
+  if (cp === 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+    return '\uFFFD';
+  }
+  return String.fromCodePoint(cp);
+}
+
+function decodeEntities(s, inAttribute) {
   if (s.indexOf('&') < 0) return s;
   let out = '';
   let i = 0;
-  while (i < s.length) {
+  const n = s.length;
+  while (i < n) {
     const ch = s.charCodeAt(i);
     if (ch !== 38 /* & */) { out += s[i]; i++; continue; }
-    // Find the semicolon.
-    const end = s.indexOf(';', i + 1);
-    if (end < 0 || end - i > 10) {
+
+    // 1. Numeric character reference: `&#[0-9]+;?` or `&#[xX][0-9a-fA-F]+;?`
+    //    Handles arbitrary leading zeros (no 10-char truncation) and optional
+    //    missing semicolon per HTML5, while rejecting non-digit trailing chars
+    //    before `;` (e.g. `&#x41xyz;`).
+    if (i + 1 < n && s.charCodeAt(i + 1) === 35 /* # */) {
+      let j = i + 2;
+      let isHex = false;
+      if (j < n && (s.charCodeAt(j) === 120 /* x */ || s.charCodeAt(j) === 88 /* X */)) {
+        isHex = true;
+        j++;
+      }
+      const digitsStart = j;
+      let cp = 0;
+      const MAX_CP = 0x110000;
+      while (j < n) {
+        const dc = s.charCodeAt(j);
+        if (isHex) {
+          if (!isAsciiHexDigit(dc)) break;
+          const val = dc <= 57 ? dc - 48 : (dc <= 70 ? dc - 55 : dc - 87);
+          if (cp < MAX_CP) cp = cp * 16 + val;
+        } else {
+          if (!isAsciiDigit(dc)) break;
+          if (cp < MAX_CP) cp = cp * 10 + (dc - 48);
+        }
+        j++;
+      }
+      if (j > digitsStart) {
+        if (j < n && s.charCodeAt(j) === 59 /* ; */) {
+          out += decodeNumericCodePoint(cp);
+          i = j + 1;
+          continue;
+        }
+        // Per HTML5, numeric refs decode even without a trailing semicolon,
+        // unless immediately followed by alphanumeric characters before a `;`
+        // that would indicate malformed syntax like `&#x41xyz;`.
+        let looksMalformedSemicolon = false;
+        if (j < n && isAsciiAlnum(s.charCodeAt(j))) {
+          let k = j;
+          while (k < n && isAsciiAlnum(s.charCodeAt(k))) k++;
+          if (k < n && s.charCodeAt(k) === 59 /* ; */) {
+            looksMalformedSemicolon = true;
+          }
+        }
+        if (!looksMalformedSemicolon) {
+          out += decodeNumericCodePoint(cp);
+          i = j;
+          continue;
+        }
+      }
       out += s[i];
       i++;
       continue;
     }
-    const inner = s.slice(i + 1, end);
-    let decoded = null;
-    if (inner[0] === '#') {
-      // Numeric reference.
-      let cp;
-      if (inner[1] === 'x' || inner[1] === 'X') {
-        cp = parseInt(inner.slice(2), 16);
+
+    // 2. Named character reference: `&[A-Za-z0-9]+;` (exact own-property lookup)
+    //    or legacy HTML4 semicolon-less ref (`&amp`, `&lt`, `&gt`, `&quot`, ...).
+    let j = i + 1;
+    while (j < n && isAsciiAlnum(s.charCodeAt(j))) j++;
+    if (j > i + 1) {
+      const name = s.slice(i + 1, j);
+      if (j < n && s.charCodeAt(j) === 59 /* ; */) {
+        const decoded = NAMED_ENTITIES[name];
+        if (decoded !== undefined) {
+          out += decoded;
+          i = j + 1;
+          continue;
+        }
+        // Case-insensitive match for core uppercase HTML4 refs like `&AMP;`.
+        const upperDecoded = LEGACY_NO_SEMI_ENTITIES[name];
+        if (upperDecoded !== undefined) {
+          out += upperDecoded;
+          i = j + 1;
+          continue;
+        }
       } else {
-        cp = parseInt(inner.slice(1), 10);
+        // Semicolon-less legacy named ref: in attributes, must NOT be followed
+        // by `=` (or alnum, already excluded by scanning all alnum).
+        const nextCode = j < n ? s.charCodeAt(j) : -1;
+        if (!inAttribute || nextCode !== 61 /* = */) {
+          const decoded = LEGACY_NO_SEMI_ENTITIES[name];
+          if (decoded !== undefined) {
+            out += decoded;
+            i = j;
+            continue;
+          }
+        }
       }
-      if (Number.isFinite(cp) && cp >= 0 && cp <= 0x10FFFF) {
-        decoded = String.fromCodePoint(cp);
-      }
-    } else if (NAMED_ENTITIES[inner] !== undefined) {
-      decoded = NAMED_ENTITIES[inner];
     }
-    if (decoded != null) {
-      out += decoded;
-      i = end + 1;
-    } else {
-      out += s[i];
-      i++;
-    }
+
+    out += s[i];
+    i++;
   }
   return out;
 }
@@ -199,29 +302,51 @@ const TOK_CDATA = 'cdata';
 // tokenize(src) → Token[]. Each token is
 //   { type, start, end, ...payload }
 // Start/self tokens have `tagName` (lowercase) and
-// `attrs: Array<{name, value}>`. End tokens have `tagName`.
+// `attrs: Array<{name, nameRaw, value, quoted, boolean}>`. End tokens have `tagName`.
 // Text / comment / doctype / cdata tokens carry `value`.
 function tokenize(src) {
   const tokens = [];
   const n = src.length;
   let i = 0;
+  let foreignDepth = 0;
   while (i < n) {
     const ch = src.charCodeAt(i);
     if (ch === 60 /* < */) {
       // Possible tag-like construct. Peek ahead.
-      if (src.substr(i, 4) === '<!--') {
-        // Comment. Scan for -->.
-        const end = src.indexOf('-->', i + 4);
+      if (src.startsWith('<!--', i)) {
+        // HTML5 §13.2.5.42 abrupt-closing empty comments: `<!-->` and `<!--->`.
+        if (i + 4 < n && src.charCodeAt(i + 4) === 62 /* > */) {
+          tokens.push({ type: TOK_COMMENT, start: i, end: i + 5, value: '' });
+          i += 5;
+          continue;
+        }
+        if (i + 5 < n && src.charCodeAt(i + 4) === 45 /* - */ && src.charCodeAt(i + 5) === 62 /* > */) {
+          tokens.push({ type: TOK_COMMENT, start: i, end: i + 6, value: '' });
+          i += 6;
+          continue;
+        }
+        // Comments terminate at either `-->` or `--!>` (HTML5 §13.2.5.49).
+        const end1 = src.indexOf('-->', i + 4);
+        const end2 = src.indexOf('--!>', i + 4);
+        let end = -1;
+        let closeLen = 3;
+        if (end1 >= 0 && (end2 < 0 || end1 <= end2)) {
+          end = end1;
+          closeLen = 3;
+        } else if (end2 >= 0) {
+          end = end2;
+          closeLen = 4;
+        }
         if (end < 0) {
           tokens.push({ type: TOK_COMMENT, start: i, end: n, value: src.slice(i + 4) });
           i = n;
         } else {
-          tokens.push({ type: TOK_COMMENT, start: i, end: end + 3, value: src.slice(i + 4, end) });
-          i = end + 3;
+          tokens.push({ type: TOK_COMMENT, start: i, end: end + closeLen, value: src.slice(i + 4, end) });
+          i = end + closeLen;
         }
         continue;
       }
-      if (src.substr(i, 9) === '<![CDATA[') {
+      if (src.startsWith('<![CDATA[', i)) {
         const end = src.indexOf(']]>', i + 9);
         if (end < 0) {
           tokens.push({ type: TOK_CDATA, start: i, end: n, value: src.slice(i + 9) });
@@ -232,7 +357,7 @@ function tokenize(src) {
         }
         continue;
       }
-      if (src.substr(i, 2) === '<!') {
+      if (src.startsWith('<!', i)) {
         // Doctype or unknown markup declaration. Scan to next >.
         const end = src.indexOf('>', i + 2);
         if (end < 0) {
@@ -254,14 +379,24 @@ function tokenize(src) {
         while (j < n && src.charCodeAt(j) !== 62 /* > */) j++;
         const end = j < n ? j + 1 : n;
         tokens.push({ type: TOK_END, start: i, end, tagName, tagRaw });
+        if (FOREIGN_CONTAINERS.has(tagName) && foreignDepth > 0) foreignDepth--;
         i = end;
         continue;
       }
       // Start / self-close tag.
       const startTok = parseStartTag(src, i);
       if (startTok) {
+        // Outside foreign SVG/MathML content, HTML5 ignores `/` on raw-text
+        // elements (`<script/>alert(1)</script>` still opens raw-text mode).
+        if (foreignDepth === 0 && startTok.type === TOK_SELF &&
+            RAW_TEXT_ELEMENTS.has(startTok.tagName)) {
+          startTok.type = TOK_START;
+        }
         tokens.push(startTok);
         i = startTok.end;
+        if (startTok.type === TOK_START && FOREIGN_CONTAINERS.has(startTok.tagName)) {
+          foreignDepth++;
+        }
         // Raw-text elements (script, style, textarea, title,
         // iframe, noscript): everything from here up to the
         // matching close tag is a single TEXT token. The
@@ -272,11 +407,16 @@ function tokenize(src) {
         // inline <script> blocks via their single raw-text
         // child and re-parses the JS independently.
         //
-        // We scan forward looking for `</tagName` followed
-        // by whitespace or `>`, matching the legacy engine's
-        // htmldom tokenizer. Unterminated raw-text elements
-        // consume to the end of the input.
-        if (startTok.type === TOK_START && RAW_TEXT_ELEMENTS.has(startTok.tagName)) {
+        // Inside foreign content (<svg>/<math>), only <script>
+        // and <style> stay raw text; <title> is an HTML integration
+        // point. Outside foreign content, all RAW_TEXT_ELEMENTS
+        // enter raw-text mode.
+        const isRaw = startTok.type === TOK_START && (
+          foreignDepth === 0
+            ? RAW_TEXT_ELEMENTS.has(startTok.tagName)
+            : (startTok.tagName === 'script' || startTok.tagName === 'style')
+        );
+        if (isRaw) {
           const closePrefix = '</' + startTok.tagName;
           const rawStart = i;
           let k = i;
@@ -287,8 +427,7 @@ function tokenize(src) {
               // real end tag (followed by `>`, `/`, or
               // whitespace — not a longer tag name).
               let m = k + closePrefix.length;
-              while (m < n && isWs(src.charCodeAt(m))) m++;
-              if (m < n && (src.charCodeAt(m) === 62 /* > */ || src.charCodeAt(m) === 47 /* / */)) {
+              if (m < n && isTagNameTerminator(src.charCodeAt(m))) {
                 break;
               }
             }
@@ -300,6 +439,7 @@ function tokenize(src) {
               start: rawStart,
               end: k,
               value: src.slice(rawStart, k),  // NOT entity-decoded
+              raw: true,
             });
           }
           i = k;
@@ -314,14 +454,14 @@ function tokenize(src) {
     // Text run. Scan to next `<`.
     let j = i + 1;
     while (j < n && src.charCodeAt(j) !== 60) j++;
-    tokens.push({ type: TOK_TEXT, start: i, end: j, value: decodeEntities(src.slice(i, j)) });
+    tokens.push({ type: TOK_TEXT, start: i, end: j, value: decodeEntities(src.slice(i, j), false) });
     i = j;
   }
   return tokens;
 }
 
 function isTagNameTerminator(code) {
-  return code === 32 || code === 9 || code === 10 || code === 13 ||
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 ||
     code === 47 /* / */ || code === 62 /* > */;
 }
 
@@ -373,6 +513,7 @@ function parseStartTag(src, start) {
     const name = nameRaw.toLowerCase();
     let value = '';
     let quoted = null;   // null | '"' | "'"  — preserved for round-trip serialisation
+    let isBoolean = false;
     // Skip whitespace.
     while (i < n && isWs(src.charCodeAt(i))) i++;
     if (i < n && src.charCodeAt(i) === 61 /* = */) {
@@ -385,20 +526,20 @@ function parseStartTag(src, start) {
           i++;
           const valStart = i;
           while (i < n && src[i] !== quoted) i++;
-          value = decodeEntities(src.slice(valStart, i));
+          value = decodeEntities(src.slice(valStart, i), true);
           if (i < n) i++;   // consume closing quote
         } else {
           const valStart = i;
           while (i < n && !isWs(src.charCodeAt(i)) && src.charCodeAt(i) !== 62) i++;
-          value = decodeEntities(src.slice(valStart, i));
+          value = decodeEntities(src.slice(valStart, i), true);
         }
       }
     } else {
-      // Boolean attribute — value equals the attribute name per
-      // HTML5 when the attribute is present with no value.
+      // Boolean attribute — present with no `=` value.
       value = '';
+      isBoolean = true;
     }
-    attrs.push({ name, nameRaw, value, quoted });
+    attrs.push({ name, nameRaw, value, quoted, boolean: isBoolean });
   }
   // Ran out of input before closing `>`. Return an incomplete tag.
   return { type: TOK_START, start, end: n, tagName, tagRaw, attrs };
@@ -419,6 +560,7 @@ function parse(src) {
   const tokens = tokenize(src);
   const root = { type: 'fragment', children: [], loc: { start: 0, end: src.length } };
   const stack = [root];
+  let foreignDepth = 0;
   let i = 0;
   while (i < tokens.length) {
     const tok = tokens[i];
@@ -446,42 +588,50 @@ function parse(src) {
       }
       case TOK_SELF: {
         const elem = makeElement(tok);
+        if (foreignDepth > 0 || FOREIGN_CONTAINERS.has(tok.tagName)) {
+          elem.namespace = 'foreign';
+        }
         top.children.push(elem);
         i++;
         break;
       }
       case TOK_START: {
         const elem = makeElement(tok);
+        const enteringForeign = FOREIGN_CONTAINERS.has(tok.tagName);
+        if (foreignDepth > 0 || enteringForeign) {
+          elem.namespace = 'foreign';
+        }
         // Implicit close: if the current top of stack is an
         // element whose content is auto-terminated by the
         // incoming tag, pop it before pushing the new one. Run
         // in a loop so chained closes work
         // (e.g. `<td>a<td>b` pops the first `<td>`, and
         // `<tr><td>a<tr>` pops both td and tr).
-        while (stack.length > 1) {
-          const topEl = stack[stack.length - 1];
-          if (topEl.type === 'element' && shouldAutoClose(topEl.tag, tok.tagName)) {
-            topEl.loc.end = tok.start;
-            stack.pop();
-            continue;
+        if (foreignDepth === 0) {
+          while (stack.length > 1) {
+            const topEl = stack[stack.length - 1];
+            if (topEl.type === 'element' && shouldAutoClose(topEl.tag, tok.tagName)) {
+              topEl.loc.end = tok.start;
+              if (FOREIGN_CONTAINERS.has(topEl.tag) && foreignDepth > 0) foreignDepth--;
+              stack.pop();
+              continue;
+            }
+            break;
           }
-          break;
         }
         // `top` may have changed — re-read it.
         const parent = stack[stack.length - 1];
-        if (VOID_ELEMENTS.has(tok.tagName)) {
+        if (foreignDepth === 0 && VOID_ELEMENTS.has(tok.tagName)) {
           parent.children.push(elem);
           i++;
           break;
         }
-        if (RAW_TEXT_ELEMENTS.has(tok.tagName)) {
+        const isRaw = foreignDepth === 0
+          ? RAW_TEXT_ELEMENTS.has(tok.tagName)
+          : (tok.tagName === 'script' || tok.tagName === 'style');
+        if (isRaw) {
           // Consume tokens up to the matching close tag as a
-          // single raw-text node. The tokenizer already produced
-          // TEXT tokens for everything inside, but it ALSO
-          // recognised tag-like constructs inside — for raw
-          // elements we must concatenate the source range
-          // between the start tag's end and the matching close
-          // tag's start (skipping the intermediate tokens).
+          // single raw-text node.
           let j = i + 1;
           let rawEnd = tok.end;
           while (j < tokens.length) {
@@ -521,6 +671,7 @@ function parse(src) {
         // Normal element: push onto the stack.
         parent.children.push(elem);
         stack.push(elem);
+        if (enteringForeign) foreignDepth++;
         i++;
         break;
       }
@@ -538,6 +689,9 @@ function parse(src) {
           // then `found` itself.
           for (let k = stack.length - 1; k >= found; k--) {
             stack[k].loc.end = tok.end;
+            if (FOREIGN_CONTAINERS.has(stack[k].tag) && foreignDepth > 0) {
+              foreignDepth--;
+            }
           }
           stack.length = found;
         }
@@ -556,15 +710,18 @@ function parse(src) {
 }
 
 function makeElement(startTok) {
-  // Attribute map: case-insensitive key → value. Consumers
-  // that need the original casing read `attrList` below.
+  // Attribute map: case-insensitive key → value. Per HTML5 §13.2.5.33,
+  // duplicate attributes follow FIRST-wins semantics so later copies cannot
+  // mask an earlier `href="javascript:..."` or `onerror="..."` attribute.
   const attrs = Object.create(null);
-  for (const a of startTok.attrs) attrs[a.name] = a.value;
+  for (const a of startTok.attrs) {
+    if (!(a.name in attrs)) attrs[a.name] = a.value;
+  }
   return {
     type: 'element',
     tag: startTok.tagName,
     tagRaw: startTok.tagRaw,       // preserved original casing
-    attrs,                          // lowercase-keyed map
+    attrs,                          // lowercase-keyed map (first-wins)
     attrList: startTok.attrs.slice(),  // ordered list with nameRaw + quoted
     children: [],
     loc: { start: startTok.start, end: startTok.end },
@@ -573,41 +730,62 @@ function makeElement(startTok) {
 
 // --- Serialisation ------------------------------------------------------
 
-// serialize(node) → string. Round-trip for testing and for
-// the dom-convert consumer that wants to stringify a rewritten
-// subtree. Uses minimal escaping (no entity normalisation
-// beyond what's required for well-formed output).
-function serialize(node) {
-  if (node.type === 'text') return escapeText(node.value);
-  if (node.type === 'comment') return '<!--' + node.value + '-->';
-  if (node.type === 'doctype') return '<!' + node.value + '>';
-  if (node.type === 'fragment') {
-    let out = '';
-    for (const c of node.children) out += serialize(c);
-    return out;
-  }
-  if (node.type === 'element') {
-    let out = '<' + node.tag;
-    for (const name in node.attrs) {
-      out += ' ' + name + '="' + escapeAttr(node.attrs[name]) + '"';
+// serialize(node) → string. Iterative (O(1) JS stack) round-trip serializer
+// for testing and for the dom-convert consumer that wants to stringify a
+// rewritten subtree. Uses minimal escaping (no entity normalisation beyond
+// what's required for well-formed output).
+function serialize(rootNode) {
+  if (!rootNode) return '';
+  const parts = [];
+  const stack = [{ node: rootNode, rawText: false, closing: null }];
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (frame.closing != null) {
+      parts.push(frame.closing);
+      continue;
     }
-    if (VOID_ELEMENTS.has(node.tag)) {
-      out += '>';
-      return out;
+    const node = frame.node;
+    if (!node) continue;
+    if (node.type === 'text') {
+      parts.push(frame.rawText ? node.value : escapeText(node.value));
+      continue;
     }
-    out += '>';
-    if (RAW_TEXT_ELEMENTS.has(node.tag)) {
-      // Raw-text elements: don't escape inner content.
-      for (const c of node.children) {
-        out += c.type === 'text' ? c.value : serialize(c);
+    if (node.type === 'comment') {
+      parts.push('<!--' + node.value + '-->');
+      continue;
+    }
+    if (node.type === 'doctype') {
+      parts.push('<!' + node.value + '>');
+      continue;
+    }
+    if (node.type === 'fragment') {
+      const ch = node.children || [];
+      for (let i = ch.length - 1; i >= 0; i--) {
+        stack.push({ node: ch[i], rawText: frame.rawText, closing: null });
       }
-    } else {
-      for (const c of node.children) out += serialize(c);
+      continue;
     }
-    out += '</' + node.tag + '>';
-    return out;
+    if (node.type === 'element') {
+      let open = '<' + node.tag;
+      if (node.attrs) {
+        for (const name in node.attrs) {
+          open += ' ' + name + '="' + escapeAttr(node.attrs[name]) + '"';
+        }
+      }
+      if (VOID_ELEMENTS.has(node.tag) && node.namespace !== 'foreign') {
+        parts.push(open + '>');
+        continue;
+      }
+      parts.push(open + '>');
+      stack.push({ node: null, rawText: false, closing: '</' + node.tag + '>' });
+      const childRaw = RAW_TEXT_ELEMENTS.has(node.tag);
+      const ch = node.children || [];
+      for (let i = ch.length - 1; i >= 0; i--) {
+        stack.push({ node: ch[i], rawText: childRaw, closing: null });
+      }
+    }
   }
-  return '';
+  return parts.join('');
 }
 
 function escapeText(s) {
@@ -663,10 +841,12 @@ function escapeAttr(s) {
 // form that's stable regardless of input whitespace.
 function serializeTokens(tokens) {
   let out = '';
+  let inRawTag = null;
   for (const tok of tokens) {
     if (!tok) continue;
     if (tok.type === TOK_TEXT) {
       if (tok.replaceText != null) out += tok.replaceText;
+      else if (tok.raw || inRawTag !== null) out += tok.value;
       else out += escapeText(tok.value);
       continue;
     }
@@ -698,9 +878,15 @@ function serializeTokens(tokens) {
       }
       if (tok.type === TOK_SELF) out += ' />';
       else out += '>';
+      if (tok.type === TOK_START && RAW_TEXT_ELEMENTS.has(tok.tagName)) {
+        inRawTag = tok.tagName;
+      }
       continue;
     }
     if (tok.type === TOK_END) {
+      if (inRawTag !== null && tok.tagName === inRawTag) {
+        inRawTag = null;
+      }
       out += '</' + (tok.tagRaw || tok.tagName) + '>';
       continue;
     }

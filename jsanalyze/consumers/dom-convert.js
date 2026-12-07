@@ -83,9 +83,148 @@ const HtmlTemplates = require('../src/html-templates.js');
 // prepended. It's idempotent: if the input already defines
 // `function __safeNav` we don't add a second copy.
 const NAV_SAFE_FILTER =
-  'function __safeNav(url){try{var u=new URL(url,location.href);' +
-  'if(u.protocol==="https:"||u.protocol==="http:")return url}' +
+  'function __safeNav(url){try{var s=String(url);var u=new URL(s,location.href);' +
+  'if(u.protocol==="https:"||u.protocol==="http:")return s}' +
   'catch(e){}return undefined}';
+
+// --- Safety & escaping helpers ------------------------------------------
+
+const URL_ATTRS = new Set(['href', 'src', 'action', 'formaction', 'data', 'xlink:href']);
+
+const JS_SCRIPT_TYPES = new Set([
+  '',
+  'module',
+  'text/javascript',
+  'application/javascript',
+  'application/ecmascript',
+  'text/ecmascript',
+  'application/x-javascript',
+  'application/x-ecmascript',
+  'text/javascript1.0',
+  'text/javascript1.1',
+  'text/javascript1.2',
+  'text/javascript1.3',
+  'text/javascript1.4',
+  'text/javascript1.5',
+  'text/jscript',
+  'text/livescript',
+  'text/x-javascript',
+  'text/x-ecmascript',
+]);
+
+const SINGLE_STMT_PARENTS = new Set([
+  'IfStatement',
+  'ForStatement',
+  'WhileStatement',
+  'DoWhileStatement',
+  'ForInStatement',
+  'ForOfStatement',
+  'WithStatement',
+  'LabeledStatement',
+]);
+
+function isUrlAttr(name) {
+  return URL_ATTRS.has(String(name || '').toLowerCase());
+}
+
+function isEventAttr(name) {
+  const n = String(name || '').toLowerCase();
+  return n.length > 2 && n.slice(0, 2) === 'on';
+}
+
+function isJsScriptTag(attrs) {
+  if (!Array.isArray(attrs)) return true;
+  const typeAttr = attrs.find(a => a.name === 'type');
+  if (!typeAttr) return true;
+  const mime = String(typeAttr.value || '').split(';')[0].trim().toLowerCase();
+  return JS_SCRIPT_TYPES.has(mime);
+}
+
+// Escape a JS single-quoted string literal cleanly so untrusted HTML ids,
+// attribute names, and CSS properties/values can NEVER break out of quotes.
+function jsSingleQuote(s) {
+  const str = String(s == null ? '' : s);
+  let out = "'";
+  for (let i = 0; i < str.length; i++) {
+    const c = str[i];
+    if (c === '\\') out += '\\\\';
+    else if (c === "'") out += "\\'";
+    else if (c === '\n') out += '\\n';
+    else if (c === '\r') out += '\\r';
+    else if (c === '\u2028') out += '\\u2028';
+    else if (c === '\u2029') out += '\\u2029';
+    else out += c;
+  }
+  return out + "'";
+}
+
+// Normalize a URL attribute value per WHATWG URL parsing rules:
+// strip ASCII tabs/newlines/CRs anywhere and trim leading/trailing C0 controls
+// and spaces before checking the scheme.
+function normalizeUrlSchemeCandidate(val) {
+  return String(val == null ? '' : val)
+    .replace(/[\t\n\r]+/g, '')
+    .replace(/^[\x00-\x20]+/, '');
+}
+
+function extractJsSchemeBody(val) {
+  const norm = normalizeUrlSchemeCandidate(val);
+  if (norm.slice(0, 11).toLowerCase() === 'javascript:') {
+    return norm.slice(11);
+  }
+  return null;
+}
+
+function isDangerousStaticUrl(val) {
+  const norm = normalizeUrlSchemeCandidate(val);
+  return /^(?:javascript|vbscript):/i.test(norm) ||
+    /^data:\s*text\/html/i.test(norm);
+}
+
+// Strict check that a JS expression string is a single string literal with no
+// concatenation (rejects `"javascript:" + location.hash + ""`).
+function isPureStringLiteralExpr(s) {
+  return /^(?:"(?:[^"\\\r\n]|\\[\s\S])*"|'(?:[^'\\\r\n]|\\[\s\S])*')$/.test(s);
+}
+
+function splitTopLevelCallArgs(argText) {
+  const args = [];
+  let depth = 0;
+  let quote = null;
+  let start = 0;
+  for (let i = 0; i < argText.length; i++) {
+    const ch = argText[i];
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '/' && argText[i + 1] === '/') {
+      const nl = argText.indexOf('\n', i + 2);
+      i = nl < 0 ? argText.length : nl;
+      continue;
+    }
+    if (ch === '/' && argText[i + 1] === '*') {
+      const end = argText.indexOf('*/', i + 2);
+      i = end < 0 ? argText.length : end + 1;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth > 0) depth--;
+    } else if (ch === ',' && depth === 0) {
+      args.push(argText.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = argText.slice(start).trim();
+  if (tail.length > 0 || args.length > 0) args.push(tail);
+  return args;
+}
 
 // --- CSS declaration parser ---------------------------------------------
 //
@@ -142,10 +281,16 @@ function parseStyleDecls(styleVal) {
   return result;
 }
 
-// --- Filename derivation -------------------------------------------------
+// --- Filename & relative-path derivation --------------------------------
+
+function dirOf(filePath) {
+  const normalized = String(filePath || '').replace(/\\/g, '/');
+  const slashIdx = normalized.lastIndexOf('/');
+  return slashIdx >= 0 ? normalized.slice(0, slashIdx + 1) : '';
+}
 
 function baseNameOf(pagePath) {
-  let b = pagePath;
+  let b = String(pagePath || '').replace(/\\/g, '/');
   const slashIdx = b.lastIndexOf('/');
   if (slashIdx >= 0) b = b.slice(slashIdx + 1);
   const dotIdx = b.lastIndexOf('.');
@@ -153,32 +298,45 @@ function baseNameOf(pagePath) {
   return b;
 }
 
+function resolveRelativePath(baseDir, ref) {
+  if (!ref) return null;
+  const cleaned = String(ref).trim().split('#')[0].split('?')[0];
+  if (!cleaned) return null;
+  // External / non-project URLs stay untouched.
+  if (/^[a-z][a-z0-9+.-]*:/i.test(cleaned) || cleaned.startsWith('//')) return null;
+  const combined = cleaned.startsWith('/')
+    ? cleaned.slice(1)
+    : (baseDir + cleaned);
+  const segs = combined.split('/');
+  const out = [];
+  for (const seg of segs) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (out.length > 0) out.pop();
+    } else {
+      out.push(seg);
+    }
+  }
+  return out.join('/');
+}
+
 // --- HTML-side conversion -----------------------------------------------
 //
 // convertHtmlMarkup(htmlContent, pagePath, reservedIdents?) →
 //   { html, handlers, extractedScripts, extractedStyles }
 //
-// Walks the HTML token stream and applies every HTML-side
-// rewrite listed in the file header. Returns:
-//
-//   html              — the rewritten HTML source
-//   handlers          — { name, content } for the generated
-//                       handlers file, or null if there are
-//                       no inline events/styles/javascript: hrefs
-//   extractedScripts  — Array<{ name, content }> for each
-//                       inline <script> that was lifted out
-//   extractedStyles   — Array<{ name, content }> for each
-//                       inline <style> that was lifted out
-//
-// `pagePath` is used to derive output filenames (`page.js`,
-// `page.handlers.js`, `page.css`). `reservedIdents` is an
-// optional Set<string> of identifier names to avoid when
-// generating handler variable names (unused in the current
-// implementation but preserved for compatibility with the
-// legacy signature).
+// Walks the HTML token stream and applies every HTML-side rewrite:
+//   * inline JS <script> (preserving non-JS data/importmap script types)
+//   * inline <style>
+//   * inline on* handlers, style attrs, and javascript: href/action/src/data
+// Escapes all interpolated identifiers/properties so generated handler JS
+// is immune to string-breakout code injection, and scopes generated output
+// filenames to `pagePath`'s directory to avoid subdirectory collisions.
 function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-disable-line no-unused-vars
+  const pageDir = dirOf(pagePath || 'page.html');
   const baseName = baseNameOf(pagePath || 'page.html');
-  const handlersFile = baseName + '.handlers.js';
+  const handlersRel = baseName + '.handlers.js';
+  const handlersFull = pageDir + handlersRel;
 
   const tokens = html.tokenize(htmlContent);
   let elemCounter = 0;
@@ -188,10 +346,6 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
   let scriptIdx = 0;
   let styleIdx = 0;
 
-  // Helper: find the closing tag for a raw-text element
-  // starting at token index `startIdx` (inclusive, pointing
-  // at the TOK_START). Returns the index of the matching
-  // TOK_END, or -1 if none found.
   function findRawClose(startIdx, tagName) {
     for (let j = startIdx + 1; j < tokens.length; j++) {
       if (tokens[j].type === 'end' && tokens[j].tagName === tagName) return j;
@@ -199,9 +353,9 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
     return -1;
   }
 
-  // First walk: extract inline <script> and <style> blocks
-  // into external files. We replace the token stream in place
-  // so the second walk sees the rewritten elements.
+  // First walk: extract executable inline <script> and <style> blocks
+  // into external files. Non-JS script types (application/json, importmap,
+  // application/ld+json, text/template, etc.) are preserved untouched.
   for (let ti = 0; ti < tokens.length; ti++) {
     const tok = tokens[ti];
     if (tok.type !== 'start') continue;
@@ -209,22 +363,20 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
     if (tok.tagName === 'script') {
       const hasSrc = tok.attrs.some(a => a.name === 'src');
       if (hasSrc) continue;
+      if (!isJsScriptTag(tok.attrs)) continue;
       const closeIdx = findRawClose(ti, 'script');
       if (closeIdx < 0) continue;
-      // Collect inner TEXT token values — the tokenizer
-      // reuses the TOK_START.end/TOK_END.start range for raw
-      // text, so grab anything between.
       let body = '';
       for (let k = ti + 1; k < closeIdx; k++) {
         if (tokens[k].type === 'text') body += tokens[k].value;
       }
       body = body.trim();
       if (!body) continue;
-      const name = scriptIdx === 0 ? baseName + '.js' : baseName + '.' + scriptIdx + '.js';
+      const relName = scriptIdx === 0 ? baseName + '.js' : baseName + '.' + scriptIdx + '.js';
+      const fullName = pageDir + relName;
       scriptIdx++;
-      extractedScripts.push({ name, content: body });
-      // Rewrite: add src attribute, blank the inner text, drop the close.
-      tok.attrs.push({ name: 'src', nameRaw: 'src', value: name, quoted: '"' });
+      extractedScripts.push({ name: fullName, relName, content: body });
+      tok.attrs.push({ name: 'src', nameRaw: 'src', value: relName, quoted: '"', boolean: false });
       for (let k = ti + 1; k < closeIdx; k++) {
         tokens[k] = { type: 'text', value: '', start: 0, end: 0 };
       }
@@ -241,20 +393,19 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
       }
       body = body.trim();
       if (!body) continue;
-      const name = styleIdx === 0 ? baseName + '.css' : baseName + '.' + styleIdx + '.css';
+      const relName = styleIdx === 0 ? baseName + '.css' : baseName + '.' + styleIdx + '.css';
+      const fullName = pageDir + relName;
       styleIdx++;
-      extractedStyles.push({ name, content: body });
-      // Rewrite the <style> token into a <link> self-close.
+      extractedStyles.push({ name: fullName, relName, content: body });
       tokens[ti] = {
         type: 'self',
         tagName: 'link',
         tagRaw: 'link',
         attrs: [
-          { name: 'rel', nameRaw: 'rel', value: 'stylesheet', quoted: '"' },
-          { name: 'href', nameRaw: 'href', value: name, quoted: '"' },
+          { name: 'rel', nameRaw: 'rel', value: 'stylesheet', quoted: '"', boolean: false },
+          { name: 'href', nameRaw: 'href', value: relName, quoted: '"', boolean: false },
         ],
       };
-      // Blank everything through the closing </style>.
       for (let k = ti + 1; k <= closeIdx; k++) {
         tokens[k] = { type: 'text', value: '', start: 0, end: 0 };
       }
@@ -263,8 +414,8 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
     }
   }
 
-  // Second walk: for each start/self tag, extract inline
-  // event handlers + style attributes + javascript: hrefs.
+  // Second walk: for each start/self tag, extract inline event handlers +
+  // style attributes + javascript: URLs (href, action, formaction, src, data).
   for (let ti = 0; ti < tokens.length; ti++) {
     const tok = tokens[ti];
     if (tok.type !== 'start' && tok.type !== 'self') continue;
@@ -272,17 +423,37 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
     const events = [];
     let styleVal = null;
     let jsHref = null;
+    let jsAction = null;
     let existingId = null;
     const keepAttrs = [];
+    const seenAttrNames = new Set();
 
     for (const attr of tok.attrs) {
-      if (attr.name.length > 2 && attr.name.slice(0, 2) === 'on') {
+      // HTML5 first-wins duplicate attribute semantics: ignore duplicates.
+      if (seenAttrNames.has(attr.name)) continue;
+      seenAttrNames.add(attr.name);
+
+      if (isEventAttr(attr.name)) {
         events.push({ event: attr.name.slice(2), handler: attr.value });
         continue;
       }
-      if (attr.name === 'href' &&
-          attr.value.slice(0, 11).toLowerCase() === 'javascript:') {
-        jsHref = attr.value.slice(11);
+      if (attr.name === 'href') {
+        const jsBody = extractJsSchemeBody(attr.value);
+        if (jsBody !== null) {
+          jsHref = jsBody;
+          continue;
+        }
+      }
+      if (attr.name === 'action' || attr.name === 'formaction') {
+        const jsBody = extractJsSchemeBody(attr.value);
+        if (jsBody !== null) {
+          jsAction = { attr: attr.name, body: jsBody };
+          continue;
+        }
+      }
+      if ((attr.name === 'src' || attr.name === 'data') &&
+          extractJsSchemeBody(attr.value) !== null) {
+        // Strip javascript: from iframe/embed/object/script src/data.
         continue;
       }
       if (attr.name === 'style') {
@@ -293,12 +464,15 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
       keepAttrs.push(attr);
     }
 
-    if (events.length === 0 && !jsHref && !styleVal) continue;
+    if (events.length === 0 && jsHref === null && jsAction === null && !styleVal) {
+      tok.attrs = keepAttrs;
+      continue;
+    }
 
-    // Build the selector expression.
+    // Build the selector expression with safe JS string escaping.
     let sel;
     if (existingId) {
-      sel = 'document.getElementById(\'' + existingId + '\')';
+      sel = 'document.getElementById(' + jsSingleQuote(existingId) + ')';
     } else {
       const handlerId = String(elemCounter++);
       sel = 'document.querySelector(\'[data-handler="' + handlerId + '"]\')';
@@ -307,12 +481,11 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
         nameRaw: 'data-handler',
         value: handlerId,
         quoted: '"',
+        boolean: false,
       });
     }
 
-    // Group operations into an IIFE when there's more than
-    // one, so we don't repeat the selector.
-    let opCount = events.length + (jsHref ? 1 : 0);
+    let opCount = events.length + (jsHref !== null ? 1 : 0) + (jsAction !== null ? 1 : 0);
     if (styleVal) opCount += parseStyleDecls(styleVal).length;
     const useVar = opCount > 1;
     const ref = useVar ? 'el' : sel;
@@ -324,34 +497,39 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
 
     for (const ev of events) {
       const body = ev.handler.trim();
-      // If the handler body contains `return`, wrap it in an
-      // IIFE and check the return value for preventDefault
-      // (classic onfoo="return false" pattern).
+      const evLit = jsSingleQuote(ev.event);
       const returnsSomething = /\breturn\b/.test(body);
       if (returnsSomething) {
-        jsLines.push(ref + '.addEventListener(\'' + ev.event + '\', function(event) {');
+        jsLines.push(ref + '.addEventListener(' + evLit + ', function(event) {');
         jsLines.push('  var __r = (function() { ' + body + ' }).call(this);');
         jsLines.push('  if (__r === false) event.preventDefault();');
         jsLines.push('});');
       } else {
-        jsLines.push(ref + '.addEventListener(\'' + ev.event +
-          '\', function(event) { ' + body + ' });');
+        jsLines.push(ref + '.addEventListener(' + evLit +
+          ', function(event) { ' + body + ' });');
       }
     }
 
-    if (jsHref) {
+    if (jsHref !== null) {
       jsLines.push(ref + '.addEventListener(\'click\', function(event) {');
       jsLines.push('  event.preventDefault();');
       jsLines.push('  ' + jsHref);
       jsLines.push('});');
     }
 
+    if (jsAction !== null) {
+      const evName = jsAction.attr === 'action' ? 'submit' : 'click';
+      jsLines.push(ref + '.addEventListener(' + jsSingleQuote(evName) + ', function(event) {');
+      jsLines.push('  event.preventDefault();');
+      jsLines.push('  ' + jsAction.body);
+      jsLines.push('});');
+    }
+
     if (styleVal) {
       const decls = parseStyleDecls(styleVal);
       for (const d of decls) {
-        const escaped = d.value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-        jsLines.push(ref + '.style.setProperty(\'' + d.prop + '\', \'' + escaped + '\'' +
-          (d.important ? ', \'important\'' : '') + ');');
+        jsLines.push(ref + '.style.setProperty(' + jsSingleQuote(d.prop) + ', ' +
+          jsSingleQuote(d.value) + (d.important ? ', \'important\'' : '') + ');');
       }
     }
 
@@ -362,16 +540,14 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
     tok.attrs = keepAttrs;
   }
 
-  // Insert the handlers script reference right before
-  // </body>, or before the first existing <script> if there's
-  // no body close tag (so the handlers file runs before any
-  // user scripts that might replace body content).
+  // Insert the handlers script reference right before </body>, or before the
+  // first existing <script>, or at the end of the document.
   if (jsLines.length) {
     const handlerStart = {
       type: 'start',
       tagName: 'script',
       tagRaw: 'script',
-      attrs: [{ name: 'src', nameRaw: 'src', value: handlersFile, quoted: '"' }],
+      attrs: [{ name: 'src', nameRaw: 'src', value: handlersRel, quoted: '"', boolean: false }],
     };
     const handlerEnd = { type: 'end', tagName: 'script', tagRaw: 'script' };
     const newline = { type: 'text', value: '\n' };
@@ -401,77 +577,95 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
 
   return {
     html: html.serializeTokens(tokens),
-    handlers: jsLines.length ? { name: handlersFile, content: jsLines.join('\n') } : null,
+    handlers: jsLines.length ? { name: handlersFull, relName: handlersRel, content: jsLines.join('\n') } : null,
     extractedScripts,
     extractedStyles,
   };
 }
 
 // --- JS-side conversion -------------------------------------------------
+
+// emitStaticAttrLines(varName, attr) — emit a safe setAttribute call for a
+// static HTML attribute, stripping inline on* handlers, srcdoc, and dangerous
+// javascript:/vbscript:/data:text/html URLs.
+function emitStaticAttrLines(varName, attr, lines) {
+  const name = String(attr.name || '').toLowerCase();
+  if (isEventAttr(name) || name === 'srcdoc') {
+    lines.push('/* [blocked: unsafe attribute ' + JSON.stringify(name) + '] */');
+    return;
+  }
+  if (isUrlAttr(name) && isDangerousStaticUrl(attr.value)) {
+    lines.push('/* [blocked: unsafe URL attribute ' + JSON.stringify(name) + '] */');
+    return;
+  }
+  lines.push(varName + '.setAttribute(' + JSON.stringify(name) +
+    ', ' + JSON.stringify(attr.value) + ');');
+}
+
+// emitDomCalls(node, receiverExpr, depth?, varCounter?)
 //
-// emitDomCalls(node, receiverExpr, depth?, varPool?)
-//
-// Recursive DOM-call emitter. Given an HtmlNode (fragment or
-// element) and a JavaScript expression referring to the
-// receiver element (e.g. `document.body`), returns a
-// multi-line string of imperative DOM calls that produce the
-// same subtree. Void elements emit a single createElement +
-// setAttribute chain; container elements push the created
-// child and recursively emit their own children against it.
-//
-// Variable allocation: each non-text child becomes a
-// locally-scoped `__n` variable so setAttribute / appendChild
-// references resolve unambiguously. `depth` threads the
-// nesting level so inner variables don't collide.
-function emitDomCalls(node, receiverExpr, depth, varCounter) {
-  if (depth == null) depth = 0;
+// Iterative O(1)-stack DOM-call emitter. Given an HtmlNode (fragment or
+// element) and a JS receiver expression, returns imperative DOM calls that
+// construct the subtree safely:
+//   * NEVER turns `<script>` inside innerHTML/outerHTML/insertAdjacentHTML
+//     into live executing `document.createElement("script")` (HTML5 treats
+//     `<script>` inserted via innerHTML as inert; converting to createElement
+//     would escalate it into live script execution!).
+//   * Strips inline `on*` event attributes, `srcdoc`, and dangerous URLs.
+function emitDomCalls(rootNode, receiverExpr, depth, varCounter) {
+  if (!rootNode) return '';
   if (!varCounter) varCounter = { n: 0 };
   const lines = [];
-  for (const child of node.children) {
+  const stack = [];
+  const initChildren = rootNode.children || [];
+  for (let i = initChildren.length - 1; i >= 0; i--) {
+    stack.push({ child: initChildren[i], parent: receiverExpr });
+  }
+  while (stack.length > 0) {
+    const { child, parent } = stack.pop();
+    if (!child) continue;
     if (child.type === 'text') {
-      // Only emit non-empty text nodes. Whitespace-only text
-      // between siblings is preserved as a text node so the
-      // rendered layout matches the original.
       if (child.value === '') continue;
-      lines.push(receiverExpr + '.appendChild(document.createTextNode(' +
+      lines.push(parent + '.appendChild(document.createTextNode(' +
         JSON.stringify(child.value) + '));');
       continue;
     }
     if (child.type === 'comment') {
-      lines.push(receiverExpr + '.appendChild(document.createComment(' +
+      lines.push(parent + '.appendChild(document.createComment(' +
         JSON.stringify(child.value) + '));');
       continue;
     }
     if (child.type !== 'element') continue;
+    // Security invariant: `<script>` inserted via innerHTML/outerHTML/
+    // insertAdjacentHTML is inert per HTML5. Emitting createElement("script")
+    // would execute it! Replace with an inert comment node instead.
+    if (child.tag === 'script') {
+      lines.push(parent + '.appendChild(document.createComment("[inert script removed]"));');
+      continue;
+    }
     const varName = '__n' + (varCounter.n++);
     lines.push('var ' + varName + ' = document.createElement(' +
       JSON.stringify(child.tag) + ');');
-    // setAttribute for every attr in source order so the
-    // emitted code preserves the original ordering.
+    const seenAttrs = new Set();
     for (const attr of child.attrList || []) {
-      lines.push(varName + '.setAttribute(' + JSON.stringify(attr.name) +
-        ', ' + JSON.stringify(attr.value) + ');');
+      if (seenAttrs.has(attr.name)) continue;
+      seenAttrs.add(attr.name);
+      emitStaticAttrLines(varName, attr, lines);
     }
-    lines.push(receiverExpr + '.appendChild(' + varName + ');');
-    if (child.children && child.children.length > 0) {
-      const inner = emitDomCalls(child, varName, depth + 1, varCounter);
-      if (inner) lines.push(inner);
+    lines.push(parent + '.appendChild(' + varName + ');');
+    const grand = child.children || [];
+    for (let i = grand.length - 1; i >= 0; i--) {
+      stack.push({ child: grand[i], parent: varName });
     }
   }
   return lines.join('\n');
 }
 
-// sliceStatement(source, loc) → string. Extracts the source
-// text for a Location record using pos / endPos.
 function sliceStatement(source, loc) {
   if (!loc || loc.pos == null || loc.endPos == null) return '';
   return source.slice(loc.pos, loc.endPos);
 }
 
-// detectLineIndent(source, pos) — return the whitespace
-// prefix of the line containing `pos`. Used by the loop
-// emitter to align the emitted child-block with the
-// accumulator-append statement's original indentation.
 function detectLineIndent(source, pos) {
   let lineStart = pos;
   while (lineStart > 0 && source[lineStart - 1] !== '\n') lineStart--;
@@ -484,21 +678,14 @@ function detectLineIndent(source, pos) {
   return source.slice(lineStart, end);
 }
 
-// findOpenStmtEnd(source, openStart, loopStart) — walk
-// forward from the open-accum var declaration's start
-// position and return the position just past the `;`
-// terminator. The open-accum is always the FIRST statement
-// in the replacement range, and it ends before any
-// bookkeeping statements (which we want to re-emit
-// between `pre` and the rewritten loop).
+// Fallback scanner for hand-crafted templates lacking AST `betweenRange`.
+// Respects strings, line/block comments, and ASI newlines.
 function findOpenStmtEnd(source, openStart, loopStart) {
-  // Scan for the first `;` after openStart that isn't
-  // inside a string literal. We use a tiny state machine
-  // because the open literal itself contains HTML with `;`
-  // characters that shouldn't count.
   let i = openStart;
   let state = 'code';
   let quote = null;
+  let sawEq = false;
+  let sawLiteral = false;
   while (i < loopStart) {
     const ch = source[i];
     if (state === 'code') {
@@ -508,13 +695,47 @@ function findOpenStmtEnd(source, openStart, loopStart) {
         i++;
         continue;
       }
+      if (ch === '/' && source[i + 1] === '/') {
+        state = 'line-comment';
+        i += 2;
+        continue;
+      }
+      if (ch === '/' && source[i + 1] === '*') {
+        state = 'block-comment';
+        i += 2;
+        continue;
+      }
+      if (ch === '=') sawEq = true;
       if (ch === ';') return i + 1;
+      if ((ch === '\n' || ch === '\r') && sawEq && sawLiteral) return i + 1;
       i++;
       continue;
     }
     if (state === 'string') {
       if (ch === '\\') { i += 2; continue; }
-      if (ch === quote) { state = 'code'; i++; continue; }
+      if (ch === quote) {
+        state = 'code';
+        if (sawEq) sawLiteral = true;
+        i++;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (state === 'line-comment') {
+      if (ch === '\n' || ch === '\r') {
+        state = 'code';
+        if (sawEq && sawLiteral) return i + 1;
+      }
+      i++;
+      continue;
+    }
+    if (state === 'block-comment') {
+      if (ch === '*' && source[i + 1] === '/') {
+        state = 'code';
+        i += 2;
+        continue;
+      }
       i++;
       continue;
     }
@@ -522,56 +743,72 @@ function findOpenStmtEnd(source, openStart, loopStart) {
   return loopStart;
 }
 
-// emitChildBlock(child, parentRef, jsSource) — return the
-// list of source lines that re-create one accumulator-append
-// site's child element (a `var __c = …; parent.appendChild
-// (__c); __c.appendChild(textNode);` sequence). The caller
-// joins the lines with its chosen indent and splices the
-// result into the surrounding loop-body source.
-//
-// Factored out so the loop emitter can call it once per
-// accumSite — multiple sites arise when the loop body
-// contains branching `H += …` appends (one per branch).
+// emitChildBlock(child, parentRef, jsSource) — return lines creating one
+// dynamic child element safely:
+//   * Blocks `<script>` tags (inert comment instead of live script).
+//   * Strips `on*` and `srcdoc` attributes.
+//   * Guards dynamic URL attributes (`href`/`src`/`action`/`formaction`/`data`)
+//     with `__safeNav(...)` and blocks dangerous static URLs.
+//   * Emits all `textParts` (prefix/suffix text + expressions) without loss.
 function emitChildBlock(child, parentRef, jsSource) {
+  if (child.tag === 'script') {
+    return [parentRef + '.appendChild(document.createComment("[inert script removed]"));'];
+  }
   const lines = [];
   lines.push('var __c = document.createElement(' + JSON.stringify(child.tag) + ');');
-  for (const attr of child.attrs) {
+  const seenAttrs = new Set();
+  for (const attr of child.attrs || []) {
+    const name = String(attr.name || '').toLowerCase();
+    if (seenAttrs.has(name)) continue;
+    seenAttrs.add(name);
+    if (isEventAttr(name) || name === 'srcdoc') {
+      lines.push('/* [blocked: unsafe attribute ' + JSON.stringify(name) + '] */');
+      continue;
+    }
     if (attr.parts.length === 1 && attr.parts[0].kind === 'literal') {
-      lines.push('__c.setAttribute(' + JSON.stringify(attr.name) + ', ' +
-        JSON.stringify(attr.parts[0].value) + ');');
+      emitStaticAttrLines('__c', { name, value: attr.parts[0].value }, lines);
       continue;
     }
     const pieces = attr.parts.map(p => {
       if (p.kind === 'literal') return JSON.stringify(p.value);
       return '(' + jsSource.slice(p.start, p.end) + ')';
     });
-    lines.push('__c.setAttribute(' + JSON.stringify(attr.name) + ', ' +
-      pieces.join(' + ') + ');');
+    const valExpr = pieces.join(' + ');
+    if (isUrlAttr(name)) {
+      lines.push('var __u = __safeNav(' + valExpr + ');');
+      lines.push('if (__u !== undefined) __c.setAttribute(' +
+        JSON.stringify(name) + ', __u);');
+    } else {
+      lines.push('__c.setAttribute(' + JSON.stringify(name) + ', ' + valExpr + ');');
+    }
   }
   lines.push(parentRef + '.appendChild(__c);');
-  if (child.textExpr) {
+  if (Array.isArray(child.textParts) && child.textParts.length > 0) {
+    for (const p of child.textParts) {
+      if (p.kind === 'literal') {
+        if (p.value !== '') {
+          lines.push('__c.appendChild(document.createTextNode(' +
+            JSON.stringify(p.value) + '));');
+        }
+      } else if (p.kind === 'expr') {
+        const textSrc = jsSource.slice(p.start, p.end);
+        lines.push('__c.appendChild(document.createTextNode(' + textSrc + '));');
+      }
+    }
+  } else if (child.textExpr) {
     const textSrc = jsSource.slice(child.textExpr.start, child.textExpr.end);
     lines.push('__c.appendChild(document.createTextNode(' + textSrc + '));');
   }
   return lines;
 }
 
-// emitBranchBody — emit DOM calls for a nested template
-// inside a caller-provided receiver expression. Used by the
-// `branch` emitter to recursively lower each if/else
-// branch. Returns null when the nested template can't be
-// emitted (opaque / unknown kind).
+// emitBranchBody — emit DOM calls for a nested template inside a caller-provided
+// receiver expression (or fragment `__f` for outerHTML).
 function emitBranchBody(tmpl, receiver, jsSource) {
   if (!tmpl) return null;
   if (tmpl.kind === 'concrete' && tmpl.nodes) {
     return emitDomCalls(tmpl.nodes, receiver);
   }
-  // Nested branch (else-if chain, nested ternary). Emit an
-  // inner if/else whose each arm recursively emits its own
-  // template. The nested emission does NOT prepend
-  // replaceChildren — only the outermost branch clears the
-  // receiver; inner arms just emit their own createElement
-  // calls inside the inherited control flow.
   if (tmpl.kind === 'branch') {
     const testSrc = jsSource.slice(tmpl.testExpr.start, tmpl.testExpr.end);
     const lines = [];
@@ -588,29 +825,39 @@ function emitBranchBody(tmpl, receiver, jsSource) {
     lines.push('}');
     return lines.join('\n');
   }
-  // Loop inside a branch arm. The `block-loop` template
-  // carries the extracted loop shape (outer wrapper, loop
-  // header, accumSites) without the top-level replaceChildren
-  // concerns that apply to the primary loop emitter. We
-  // emit into the outer branch's receiver: a
-  // document.createElement for the wrapper, append it, then
-  // the original loop source with each accumSite replaced
-  // by its child block keyed to the wrapper parent.
   if (tmpl.kind === 'block-loop') {
     const sh = tmpl.loopShape;
     const lines = [];
+    if (tmpl.beforeRange) {
+      const beforeSrc = jsSource.slice(tmpl.beforeRange.start, tmpl.beforeRange.end).trim();
+      if (beforeSrc) lines.push(beforeSrc);
+    }
     let parentRef;
     if (tmpl.outer) {
+      if (tmpl.outer.tag === 'script') {
+        lines.push(receiver + '.appendChild(document.createComment("[inert script removed]"));');
+        if (tmpl.afterRange) {
+          const afterSrc = jsSource.slice(tmpl.afterRange.start, tmpl.afterRange.end).trim();
+          if (afterSrc) lines.push(afterSrc);
+        }
+        return lines.join('\n');
+      }
       lines.push('var __p = document.createElement(' +
         JSON.stringify(tmpl.outer.tag) + ');');
-      for (const a of tmpl.outer.attrList) {
-        lines.push('__p.setAttribute(' + JSON.stringify(a.name) + ', ' +
-          JSON.stringify(a.value) + ');');
+      const seenAttrs = new Set();
+      for (const a of tmpl.outer.attrList || []) {
+        if (seenAttrs.has(a.name)) continue;
+        seenAttrs.add(a.name);
+        emitStaticAttrLines('__p', a, lines);
       }
       lines.push(receiver + '.appendChild(__p);');
       parentRef = '__p';
     } else {
       parentRef = receiver;
+    }
+    if (tmpl.betweenRange) {
+      const betweenSrc = jsSource.slice(tmpl.betweenRange.start, tmpl.betweenRange.end).trim();
+      if (betweenSrc) lines.push(betweenSrc);
     }
     const sites = (tmpl.accumSites || []).slice().sort((a, b) => a.start - b.start);
     let loopSrc = jsSource.slice(sh.loopStart, sh.headerEnd);
@@ -625,34 +872,20 @@ function emitBranchBody(tmpl, receiver, jsSource) {
     loopSrc += jsSource.slice(cursor, sh.bodyEnd);
     loopSrc += jsSource.slice(sh.bodyEnd, sh.loopEnd);
     lines.push(loopSrc);
+    if (tmpl.afterRange) {
+      const afterSrc = jsSource.slice(tmpl.afterRange.start, tmpl.afterRange.end).trim();
+      if (afterSrc) lines.push(afterSrc);
+    }
     return lines.join('\n');
   }
   return null;
 }
 
 // --- Emit code from a structured HtmlTemplate ---------------------------
-//
-// The engine's src/html-templates.js attaches a template to
-// every innerHtmlAssignment on the trace. This function
-// consumes the template and returns a source-range
-// replacement record `{start, end, replacement}` that the
-// convertJsFile replacement applier splices into the file.
-//
-// Supported template kinds:
-//
-//   * 'concrete' — fully static HTML. Emit createElement /
-//                  setAttribute / appendChild calls via
-//                  emitDomCalls on the parsed tree.
-//   * 'loop'     — accumulator loop. Emit replaceChildren()
-//                  + optional outer wrapper element + a for
-//                  loop that creates the per-iteration child
-//                  from the template's shape.
-//   * 'opaque'   — template extractor couldn't match the
-//                  site; return null and let convertJsFile
-//                  leave the source alone.
 function emitFromTemplate(jsSource, ih) {
   const tmpl = ih.template;
   if (!tmpl) return null;
+  const isOuter = ih.kind === 'outerHTML' || tmpl.targetProp === 'outerHTML';
 
   if (tmpl.kind === 'concrete' && ih.parsedHtml) {
     const stmtText = sliceStatement(jsSource, ih.location);
@@ -660,13 +893,7 @@ function emitFromTemplate(jsSource, ih) {
     if (!m) return null;
     const receiver = m[1];
 
-    // outerHTML replaces the element itself, not its
-    // contents. We build a DocumentFragment holding the new
-    // nodes and call `receiver.parentNode.replaceChild
-    // (__f, receiver)` so the fragment's children take
-    // receiver's position in the tree and receiver is
-    // removed.
-    if (ih.kind === 'outerHTML') {
+    if (isOuter) {
       const body = emitDomCalls(ih.parsedHtml, '__f');
       const lines = [];
       lines.push('var __f = document.createDocumentFragment();');
@@ -676,6 +903,8 @@ function emitFromTemplate(jsSource, ih) {
         start: ih.location.pos,
         end: ih.location.endPos,
         replacement: lines.join('\n'),
+        isMultiStmt: true,
+        singleSite: true,
       };
     }
 
@@ -683,52 +912,73 @@ function emitFromTemplate(jsSource, ih) {
     return {
       start: ih.location.pos,
       end: ih.location.endPos,
-      replacement: receiver + '.replaceChildren();\n' + body,
+      replacement: body ? (receiver + '.replaceChildren();\n' + body) : (receiver + '.replaceChildren();'),
+      isMultiStmt: !!body,
+      singleSite: true,
     };
   }
 
   if (tmpl.kind === 'append') {
-    // innerHTML `=` or `+=` assignment whose RHS is a
-    // string-shaped expression (literal, concat chain, or
-    // TemplateLiteral). The template carries either a
-    // parsed node list (for static content) or a single-
-    // child descriptor (for one-element RHS). The emitter
-    // prepends `receiver.replaceChildren();` when the
-    // operator is '=' so existing children are cleared
-    // before the new nodes go in; for '+=' the existing
-    // children stay in place and only the new nodes are
-    // appended.
     const receiver = jsSource.slice(tmpl.receiver.start, tmpl.receiver.end);
+    const targetRef = isOuter ? '__f' : receiver;
     let body;
     if (tmpl.nodes) {
-      body = emitDomCalls(tmpl.nodes, receiver);
+      body = emitDomCalls(tmpl.nodes, targetRef);
     } else if (tmpl.child) {
-      body = emitChildBlock(tmpl.child, receiver, jsSource).join('\n');
+      body = emitChildBlock(tmpl.child, targetRef, jsSource).join('\n');
     } else {
       return null;
+    }
+    if (isOuter) {
+      const lines = ['var __f = document.createDocumentFragment();'];
+      if (body) lines.push(body);
+      lines.push(receiver + '.parentNode.replaceChild(__f, ' + receiver + ');');
+      return {
+        start: tmpl.rangeStart,
+        end: tmpl.rangeEnd,
+        replacement: lines.join('\n'),
+        isMultiStmt: true,
+        singleSite: true,
+      };
     }
     const pre = tmpl.operator === '=' ? receiver + '.replaceChildren();\n' : '';
     return {
       start: tmpl.rangeStart,
       end: tmpl.rangeEnd,
       replacement: pre + body,
+      isMultiStmt: true,
+      singleSite: true,
     };
   }
 
   if (tmpl.kind === 'switch') {
     const receiver = jsSource.slice(tmpl.receiver.start, tmpl.receiver.end);
+    const targetRef = isOuter ? '__f' : receiver;
     const discSrc = jsSource.slice(tmpl.discriminant.start, tmpl.discriminant.end);
     const lines = [];
-    lines.push(receiver + '.replaceChildren();');
+    if (isOuter) {
+      lines.push('var __f = document.createDocumentFragment();');
+    } else {
+      lines.push(receiver + '.replaceChildren();');
+    }
     lines.push('switch (' + discSrc + ') {');
     for (const c of tmpl.cases) {
+      if (c.fallthrough) {
+        if (c.testExpr) {
+          const testSrc = jsSource.slice(c.testExpr.start, c.testExpr.end);
+          lines.push('  case ' + testSrc + ':');
+        } else {
+          lines.push('  default:');
+        }
+        continue;
+      }
       if (c.testExpr) {
         const testSrc = jsSource.slice(c.testExpr.start, c.testExpr.end);
         lines.push('  case ' + testSrc + ': {');
       } else {
         lines.push('  default: {');
       }
-      const body = emitBranchBody(c.template, receiver, jsSource);
+      const body = emitBranchBody(c.template, targetRef, jsSource);
       if (body) {
         for (const l of body.split('\n')) lines.push('    ' + l);
       }
@@ -736,64 +986,86 @@ function emitFromTemplate(jsSource, ih) {
       lines.push('  }');
     }
     lines.push('}');
+    if (isOuter) {
+      lines.push(receiver + '.parentNode.replaceChild(__f, ' + receiver + ');');
+    }
     return {
       start: tmpl.rangeStart,
       end: tmpl.rangeEnd,
       replacement: lines.join('\n'),
+      isMultiStmt: true,
+      singleSite: false,
     };
   }
 
   if (tmpl.kind === 'branch') {
     const receiver = jsSource.slice(tmpl.receiver.start, tmpl.receiver.end);
+    const targetRef = isOuter ? '__f' : receiver;
     const testSrc = jsSource.slice(tmpl.testExpr.start, tmpl.testExpr.end);
     const lines = [];
-    lines.push(receiver + '.replaceChildren();');
+    if (isOuter) {
+      lines.push('var __f = document.createDocumentFragment();');
+    } else {
+      lines.push(receiver + '.replaceChildren();');
+    }
     lines.push('if (' + testSrc + ') {');
-    const conseqBody = emitBranchBody(tmpl.consequent, receiver, jsSource);
+    const conseqBody = emitBranchBody(tmpl.consequent, targetRef, jsSource);
     if (conseqBody) {
       for (const l of conseqBody.split('\n')) lines.push('  ' + l);
     }
     lines.push('} else {');
-    const altBody = emitBranchBody(tmpl.alternate, receiver, jsSource);
+    const altBody = emitBranchBody(tmpl.alternate, targetRef, jsSource);
     if (altBody) {
       for (const l of altBody.split('\n')) lines.push('  ' + l);
     }
     lines.push('}');
+    if (isOuter) {
+      lines.push(receiver + '.parentNode.replaceChild(__f, ' + receiver + ');');
+    }
     return {
       start: tmpl.rangeStart,
       end: tmpl.rangeEnd,
       replacement: lines.join('\n'),
+      isMultiStmt: true,
+      singleSite: false,
     };
   }
 
   if (tmpl.kind === 'loop') {
     const receiver = jsSource.slice(tmpl.receiver.start, tmpl.receiver.end);
+    const targetRef = isOuter ? '__f' : receiver;
     const pre = [];
-    pre.push(receiver + '.replaceChildren();');
+    if (isOuter) {
+      pre.push('var __f = document.createDocumentFragment();');
+    } else {
+      pre.push(receiver + '.replaceChildren();');
+    }
     let parentRef;
     if (tmpl.outer) {
-      pre.push('var __p = document.createElement(' + JSON.stringify(tmpl.outer.tag) + ');');
-      for (const a of tmpl.outer.attrList) {
-        pre.push('__p.setAttribute(' + JSON.stringify(a.name) + ', ' +
-          JSON.stringify(a.value) + ');');
+      if (tmpl.outer.tag === 'script') {
+        pre.push(targetRef + '.appendChild(document.createComment("[inert script removed]"));');
+        if (isOuter) pre.push(receiver + '.parentNode.replaceChild(__f, ' + receiver + ');');
+        return {
+          start: tmpl.rangeStart,
+          end: tmpl.rangeEnd,
+          replacement: pre.join('\n'),
+          isMultiStmt: true,
+          singleSite: false,
+        };
       }
-      pre.push(receiver + '.appendChild(__p);');
+      pre.push('var __p = document.createElement(' + JSON.stringify(tmpl.outer.tag) + ');');
+      const seenAttrs = new Set();
+      for (const a of tmpl.outer.attrList || []) {
+        if (seenAttrs.has(a.name)) continue;
+        seenAttrs.add(a.name);
+        emitStaticAttrLines('__p', a, pre);
+      }
+      pre.push(targetRef + '.appendChild(__p);');
       parentRef = '__p';
     } else {
-      parentRef = receiver;
+      parentRef = targetRef;
     }
 
-    // Emit the per-iteration child element creation. The
-    // library's template gives us one `accumSite` per
-    // accumulator-append statement found anywhere in the
-    // loop body (including inside nested IfStatement
-    // branches). We walk the original loop-body source from
-    // `headerEnd` to `bodyEnd`, splicing each site's child
-    // block in place of its statement and re-emitting
-    // everything else verbatim. The surrounding loop header
-    // and closing brace are sliced verbatim from the source
-    // so while / do-while / for-in / for-of all work without
-    // per-type handling.
     const sh = tmpl.loopShape;
     const sites = (tmpl.accumSites || []).slice().sort((a, b) => a.start - b.start);
 
@@ -801,12 +1073,6 @@ function emitFromTemplate(jsSource, ih) {
     let cursor = sh.headerEnd;
     for (const site of sites) {
       loopSrc += jsSource.slice(cursor, site.start);
-      // Match the indentation of the accumulator-append
-      // statement at this site so the spliced-in child-
-      // block aligns with its neighbours. The first line's
-      // indent is already supplied by the verbatim slice
-      // ending at `site.start`; subsequent lines need the
-      // indent prefix.
       const indent = detectLineIndent(jsSource, site.start);
       const childLines = emitChildBlock(site.child, parentRef, jsSource);
       loopSrc += childLines.join('\n' + indent);
@@ -815,61 +1081,60 @@ function emitFromTemplate(jsSource, ih) {
     loopSrc += jsSource.slice(cursor, sh.bodyEnd);
     loopSrc += jsSource.slice(sh.bodyEnd, sh.loopEnd);
 
-    // Preserve bookkeeping statements that live BETWEEN
-    // the openStmt and the loopStmt (e.g. `var i = 0;`
-    // before a while-loop). They sit inside the replacement
-    // range so we re-emit them verbatim between pre and
-    // the rewritten loop.
-    //
-    // We slice from the end of openStmt to the start of
-    // the loop, stripping the open-accum's own text, to
-    // recover the original bookkeeping region.
-    const openStmtEnd = findOpenStmtEnd(jsSource, tmpl.rangeStart, sh.loopStart);
-    const bookkeeping = jsSource.slice(openStmtEnd, sh.loopStart);
+    let bookkeeping = '';
+    if (tmpl.betweenRange) {
+      bookkeeping = jsSource.slice(tmpl.betweenRange.start, tmpl.betweenRange.end).trim();
+      if (bookkeeping) bookkeeping += '\n';
+    } else {
+      const openStmtEnd = findOpenStmtEnd(jsSource, tmpl.rangeStart, sh.loopStart);
+      bookkeeping = jsSource.slice(openStmtEnd, sh.loopStart).trimStart();
+    }
+
+    const post = isOuter
+      ? '\n' + receiver + '.parentNode.replaceChild(__f, ' + receiver + ');'
+      : '';
 
     return {
       start: tmpl.rangeStart,
       end: tmpl.rangeEnd,
-      replacement: pre.join('\n') + '\n' + bookkeeping.trimStart() + loopSrc,
+      replacement: pre.join('\n') + '\n' + bookkeeping + loopSrc + post,
+      isMultiStmt: true,
+      singleSite: false,
     };
   }
 
   return null;
 }
 
+// Wrap a single-site multi-statement replacement when it sits inside a
+// braceless control-flow slot (`if (c) el.innerHTML = ...;`) or an expression
+// context (`() => el.innerHTML = ...`).
+function wrapReplacementForContext(rewrite, site) {
+  if (!rewrite || !site || !rewrite.singleSite || !rewrite.isMultiStmt) return rewrite;
+  if (site.parentType && site.parentType !== 'ExpressionStatement') {
+    const indented = rewrite.replacement.split('\n').map(l => '  ' + l).join('\n');
+    return {
+      start: rewrite.start,
+      end: rewrite.end,
+      replacement: '(function() {\n' + indented + '\n})()',
+    };
+  }
+  if (site.parentType === 'ExpressionStatement' &&
+      site.enclosingStmtType && SINGLE_STMT_PARENTS.has(site.enclosingStmtType)) {
+    const indented = rewrite.replacement.split('\n').map(l => '  ' + l).join('\n');
+    return {
+      start: site.stmtStart != null ? site.stmtStart : rewrite.start,
+      end: site.stmtEnd != null ? site.stmtEnd : rewrite.end,
+      replacement: '{\n' + indented + '\n}',
+    };
+  }
+  return rewrite;
+}
 
 // convertJsFile(jsSource, trace, filename?) → string
-//
-// Applies every JS-side rewrite to `jsSource` based on what
-// the trace observed for `filename` (or the first file in the
-// trace if only one was analysed):
-//
-//   * innerHTML / outerHTML assignments whose value is a
-//     concrete string become a sequence of createElement /
-//     setAttribute / appendChild calls.
-//   * Tainted navigation — assignments to `location.href`,
-//     `location` itself, and `<iframe|frame>.src` whose RHS
-//     is tainted — get wrapped in a `__safeNav(rhs)` protocol
-//     filter, matching the legacy engine's wrapper form.
-//   * `eval(dynamic)` calls become `/* [blocked: eval with
-//     dynamic argument] */ void 0`. Constant-string eval is
-//     left alone.
-//   * `document.write(literal)` becomes
-//     `document.body.appendChild(document.createTextNode(literal))`.
-//     Non-literal document.write is currently left alone (the
-//     legacy engine has a sanitizer pass for it, out of scope
-//     for this commit).
-//
-// Rewrites are applied in REVERSE source order so earlier
-// positions are still valid while we edit later ones. A final
-// pass prepends the `__safeNav` helper if any rewrite
-// introduced a reference to it.
 function convertJsFile(jsSource, trace, filename) {
   const replacements = [];
 
-  // Build a per-file filter. The trace may span multiple
-  // files; a rewrite is only applicable to `jsSource` if its
-  // location.file matches.
   const matchesFile = loc => {
     if (!loc) return false;
     if (filename == null) return true;
@@ -878,133 +1143,196 @@ function convertJsFile(jsSource, trace, filename) {
 
   // --- 1. innerHTML / outerHTML → DOM calls -----------------------------
   //
-  // Completeness principle (DESIGN-DECISIONS.md §D19):
-  // DOM conversion must rewrite EVERY syntactic sink,
-  // regardless of whether the engine's reachability analysis
-  // walked the block that contains it. The rewrite preserves
-  // runtime semantics, and leaving an unreachable-per-analysis
-  // sink un-rewritten would become a security hole the
-  // moment the runtime takes a path the analysis ruled out
-  // (refutation is sound w.r.t. the model, not the world).
-  //
-  // We therefore get the site list from the AST via
-  // html-templates.findAllAssignments — not from
-  // trace.innerHtmlAssignments, which is filtered to walked
-  // blocks. The trace entries are still consulted
-  // opportunistically: when a trace entry matches a site,
-  // its pre-built template is used; otherwise we re-run the
-  // template extractor on the AST, which works identically
-  // on dead code because it's pure source-level.
+  // Aggregate ALL walked innerHtmlAssignments at the same source position so
+  // multi-caller functions (`render("<b>a</b>"); render(userInput);`) NEVER
+  // hardcode the site to the first caller's concrete string!
   const traceByPos = Object.create(null);
+  const concreteConflict = new Set();
   for (const ih of trace.innerHtmlAssignments || []) {
     if (!matchesFile(ih.location)) continue;
     const k = ih.location.pos + ':' + ih.location.endPos;
-    if (!traceByPos[k]) traceByPos[k] = ih;
+    const existing = traceByPos[k];
+    if (!existing) {
+      traceByPos[k] = Object.assign({}, ih);
+    } else {
+      if (existing.concrete !== ih.concrete || ih.concrete == null) {
+        concreteConflict.add(k);
+      }
+    }
   }
-  // Positions the walker executed but whose receiver was
-  // NOT a DOM element (plain-object `.innerHTML = …` field
-  // writes). These are in `trace.walkedHtmlSites` but NOT
-  // in `trace.innerHtmlAssignments`, so the set difference
-  // is our "walked non-DOM" signal. Rewriting such sites
-  // would break programs that intentionally use `innerHTML`
-  // as a field name on their own data objects.
+  for (const k of concreteConflict) {
+    const rec = traceByPos[k];
+    rec.concrete = null;
+    rec.parsedHtml = null;
+    if (rec.template && rec.template.kind === 'concrete') {
+      rec.template = null;
+    }
+  }
+
   const walkedNonDom = new Set();
   for (const w of trace.walkedHtmlSites || []) {
     if (!matchesFile(w)) continue;
     const k = w.pos + ':' + w.endPos;
     if (!traceByPos[k]) walkedNonDom.add(k);
   }
-  // Enumerate every syntactic innerHTML / outerHTML site.
-  const siteList = HtmlTemplates.findAllAssignments(
-    jsSource, filename || '<input>.js');
-  const stmtOffsets = new Set();
+
   const astCache = Object.create(null);
+  const siteList = HtmlTemplates.findAllAssignments(
+    jsSource, filename || '<input>.js', astCache);
+  const siteContextByPos = Object.create(null);
+  for (const site of siteList) {
+    siteContextByPos[site.pos + ':' + site.endPos] = site;
+  }
+
+  const stmtOffsets = new Set();
   for (const site of siteList) {
     if (site.kind !== 'innerHTML' && site.kind !== 'outerHTML') continue;
     const key = site.pos + ':' + site.endPos;
     if (stmtOffsets.has(key)) continue;
     stmtOffsets.add(key);
-    // Case A: walked, plain-object receiver — skip. The
-    // rewrite would turn a harmless field write into a
-    // broken createElement call on a non-DOM object.
     if (walkedNonDom.has(key)) continue;
-    // Case B: walked, DOM receiver — use the trace record.
-    // It carries the full lattice-derived value plus the
-    // (usually richer) template built during analyse().
-    // Case C: not walked — dead branch or uncalled
-    // function. Per the completeness principle, we still
-    // rewrite based on whatever the AST template extractor
-    // can see structurally. This is safe because
-    // html-templates operates purely on source and never
-    // consults the lattice.
+
     let ih = traceByPos[key];
-    if (!ih) {
+    if (!ih || !ih.template) {
       const tmpl = HtmlTemplates.extractTemplate(
         jsSource, site.pos, filename || '<input>.js', astCache);
-      ih = {
-        kind: site.kind,
-        location: {
-          file: site.file, line: site.line, col: site.col,
-          pos: site.pos, endPos: site.endPos,
-        },
-        value: null,
-        labels: [],
-        concrete: tmpl && tmpl.kind === 'concrete' ? tmpl.html : null,
-        parsedHtml: tmpl && tmpl.kind === 'concrete' ? tmpl.nodes : null,
-        template: tmpl,
-      };
+      if (!ih) {
+        ih = {
+          kind: site.kind,
+          location: {
+            file: site.file, line: site.line, col: site.col,
+            pos: site.pos, endPos: site.endPos,
+          },
+          value: null,
+          labels: [],
+          concrete: tmpl && tmpl.kind === 'concrete' ? tmpl.html : null,
+          parsedHtml: tmpl && tmpl.kind === 'concrete' ? tmpl.nodes : null,
+          template: tmpl,
+        };
+      } else {
+        ih.template = tmpl;
+        if (tmpl && tmpl.kind === 'concrete') {
+          ih.concrete = tmpl.html;
+          ih.parsedHtml = tmpl.nodes;
+        }
+      }
     }
-    const rewrite = emitFromTemplate(jsSource, ih);
+    const rawRewrite = emitFromTemplate(jsSource, ih);
+    const rewrite = wrapReplacementForContext(rawRewrite, site);
     if (rewrite) replacements.push(rewrite);
   }
 
-  // --- 2. Tainted navigation → __safeNav wrap ---------------------------
+  // --- 2. Tainted navigation / URL / setAttribute sinks → __safeNav / block -
+  const handledSinkSpans = new Set();
   for (const flow of trace.taintFlows || []) {
     if (!matchesFile(flow.sink && flow.sink.location)) continue;
     if (!flow.sink) continue;
+    const spanKey = flow.sink.location.pos + ':' + flow.sink.location.endPos;
+    if (handledSinkSpans.has(spanKey)) continue;
+
     const sinkKind = flow.sink.kind;
-    const sinkProp = flow.sink.prop;
-    // Navigation sinks per the default TypeDB: 'navigation'
-    // kind on Location.href / Location.assign / etc., plus
-    // `url` kind on HTMLIFrameElement.src / .srcdoc.
+    const sinkProp = flow.sink.prop || '';
+    const isSetAttrSink = sinkProp === 'setAttribute' || sinkProp.startsWith('setAttribute(');
     const isNav = sinkKind === 'navigation' ||
-      (sinkKind === 'url' && (sinkProp === 'src' || sinkProp === 'href'));
-    if (!isNav) continue;
+      (sinkKind === 'url' && (
+        sinkProp === 'src' || sinkProp === 'href' ||
+        sinkProp === 'action' || sinkProp === 'formaction' ||
+        sinkProp === 'data' || isSetAttrSink
+      ));
+    const isEventSetAttr = sinkKind === 'code' && isSetAttrSink;
+    if (!isNav && !isEventSetAttr) continue;
+
     const stmtText = sliceStatement(jsSource, flow.sink.location);
     if (!stmtText) continue;
-    // Match `target = rhs;` or `target = rhs`.
-    const assign = stmtText.match(/^([^=]+?)\s*=\s*([\s\S]+?);?$/);
-    if (!assign) continue;
-    const target = assign[1].trim();
-    const rhs = assign[2].trim();
-    // Skip if the RHS is a string literal — string literals
-    // are safe at compile time.
-    if (/^(["']).*\1$/.test(rhs)) continue;
-    const wrapped = '(function(){var __u=__safeNav(' + rhs +
-      ');if(__u!==undefined)' + target + '=__u}())';
-    replacements.push({
-      start: flow.sink.location.pos,
-      end: flow.sink.location.endPos,
-      replacement: wrapped,
-    });
+
+    // Case 2a: `el.setAttribute(attr, val)`
+    const setAttrMatch = stmtText.match(/^([\s\S]+?)\.setAttribute\s*\(([\s\S]*)\)\s*;?$/);
+    if (setAttrMatch) {
+      const recv = setAttrMatch[1].trim();
+      const args = splitTopLevelCallArgs(setAttrMatch[2]);
+      if (args.length >= 2) {
+        if (isEventSetAttr) {
+          handledSinkSpans.add(spanKey);
+          replacements.push({
+            start: flow.sink.location.pos,
+            end: flow.sink.location.endPos,
+            replacement: '/* [blocked: unsafe setAttribute event handler] */ void 0',
+          });
+          continue;
+        }
+        const attrExpr = args[0];
+        const valExpr = args[1];
+        const restArgs = args.length > 2 ? ', ' + args.slice(2).join(', ') : '';
+        handledSinkSpans.add(spanKey);
+        replacements.push({
+          start: flow.sink.location.pos,
+          end: flow.sink.location.endPos,
+          replacement: '(function(){var __u=__safeNav(' + valExpr +
+            ');if(__u!==undefined)' + recv + '.setAttribute(' + attrExpr +
+            ',__u' + restArgs + ')}())',
+        });
+        continue;
+      }
+    }
+
+    // Case 2b: call-based navigation (`location.assign(x)`, `location.replace(x)`,
+    // `navigation.navigate(x)`, `window.open(x, ...)`, `open(x, ...)`).
+    const navCallMatch = stmtText.match(/^([\s\S]+?)\(([\s\S]*)\)\s*;?$/);
+    const assignMatch = stmtText.match(/^([^=()]+?)\s*=\s*([\s\S]+?);?$/);
+    if (isNav && !assignMatch && navCallMatch) {
+      const calleeText = navCallMatch[1].trim();
+      const args = splitTopLevelCallArgs(navCallMatch[2]);
+      if (args.length >= 1) {
+        const urlArg = args[0];
+        const tailArgs = args.length > 1 ? ', ' + args.slice(1).join(', ') : '';
+        handledSinkSpans.add(spanKey);
+        replacements.push({
+          start: flow.sink.location.pos,
+          end: flow.sink.location.endPos,
+          replacement: '(function(){var __u=__safeNav(' + urlArg +
+            ');if(__u!==undefined)' + calleeText + '(__u' + tailArgs + ')}())',
+        });
+        continue;
+      }
+    }
+
+    // Case 2c: assignment (`location.href = rhs`, `el.src = rhs`, `window.location = rhs`, etc.).
+    if (isNav && assignMatch) {
+      const target = assignMatch[1].trim();
+      const rhs = assignMatch[2].trim();
+      // Only skip if RHS is a pure single safe string literal (NEVER fooled
+      // by `"javascript:" + location.hash + ""`).
+      if (isPureStringLiteralExpr(rhs) && !isDangerousStaticUrl(rhs.slice(1, -1))) {
+        continue;
+      }
+      handledSinkSpans.add(spanKey);
+      const wrapped = '(function(){var __u=__safeNav(' + rhs +
+        ');if(__u!==undefined)' + target + '=__u}())';
+      replacements.push({
+        start: flow.sink.location.pos,
+        end: flow.sink.location.endPos,
+        replacement: wrapped,
+      });
+    }
   }
 
-  // --- 3. eval(dynamic) → blocked ---------------------------------------
+  // --- 3. eval(dynamic) / window.eval(dynamic) → blocked ----------------
   // --- 4. document.write(literal) → createTextNode ---------------------
+  // --- 4b. setAttribute("on...", ...) static/unwalked event handler block
   for (const c of trace.calls || []) {
     if (!matchesFile(c.site)) continue;
     const text = c.callee.text;
     const isEval = text === 'eval' ||
+      text === 'Window.eval' ||
+      (c.callee.methodName === 'eval' && c.callee.typeName === 'Window') ||
       (c.callee.calleeName === 'eval' && !c.callee.typeName);
     const isDocWrite =
       text === 'Document.write' || text === 'document.write' ||
       text === 'Document.writeln' || text === 'document.writeln';
-    if (!isEval && !isDocWrite) continue;
-    const arg0 = c.args[0];
+    const isSetAttr = c.callee.methodName === 'setAttribute';
+
     if (isEval) {
-      // Only block dynamic eval. If the arg is a concrete
-      // string, leave it alone (or ideally inline-walk it —
-      // out of scope for this commit).
+      const arg0 = c.args[0];
       if (arg0 && arg0.kind === 'concrete' && typeof arg0.value === 'string') continue;
       replacements.push({
         start: c.site.pos,
@@ -1014,9 +1342,7 @@ function convertJsFile(jsSource, trace, filename) {
       continue;
     }
     if (isDocWrite) {
-      // Only rewrite concrete-literal document.write — dynamic
-      // document.write is a bigger sanitization problem that
-      // needs a runtime guard, out of scope for this commit.
+      const arg0 = c.args[0];
       if (!arg0 || arg0.kind !== 'concrete' || typeof arg0.value !== 'string') continue;
       replacements.push({
         start: c.site.pos,
@@ -1026,26 +1352,37 @@ function convertJsFile(jsSource, trace, filename) {
       });
       continue;
     }
+    if (isSetAttr) {
+      const attrArg = c.args[0];
+      const valArg = c.args[1];
+      const spanKey = c.site.pos + ':' + c.site.endPos;
+      if (handledSinkSpans.has(spanKey)) continue;
+      if (attrArg && attrArg.kind === 'concrete' && typeof attrArg.value === 'string') {
+        const attrName = attrArg.value.toLowerCase();
+        if (isEventAttr(attrName)) {
+          handledSinkSpans.add(spanKey);
+          replacements.push({
+            start: c.site.pos,
+            end: c.site.endPos,
+            replacement: '/* [blocked: unsafe setAttribute event handler] */ void 0',
+          });
+          continue;
+        }
+        if (isUrlAttr(attrName) && valArg && valArg.kind === 'concrete' &&
+            typeof valArg.value === 'string' && isDangerousStaticUrl(valArg.value)) {
+          handledSinkSpans.add(spanKey);
+          replacements.push({
+            start: c.site.pos,
+            end: c.site.endPos,
+            replacement: '/* [blocked: unsafe URL setAttribute] */ void 0',
+          });
+          continue;
+        }
+      }
+    }
   }
 
   // --- 5. insertAdjacentHTML → createElement + insertBefore/appendChild -
-  //
-  // `el.insertAdjacentHTML(position, html)` is a DOM-sink
-  // method call — the engine records it in trace.calls with
-  // methodName === 'insertAdjacentHTML'. For concrete-literal
-  // html values we parse the HTML via the library's
-  // html.parse and emit DOM construction targeted at the
-  // position-correct parent.
-  //
-  //   * 'beforebegin' → parent.insertBefore(new, el)
-  //   * 'afterbegin'  → el.insertBefore(new, el.firstChild)
-  //   * 'beforeend'   → el.appendChild(new)
-  //   * 'afterend'    → parent.insertBefore(new, el.nextSibling)
-  //
-  // We build into a DocumentFragment so the same emitDomCalls
-  // path works for every position and a single DOM operation
-  // at the end places all new nodes. Non-concrete positions /
-  // non-concrete html / unknown positions fall through.
   for (const c of trace.calls || []) {
     if (!matchesFile(c.site)) continue;
     if (!c.callee || c.callee.methodName !== 'insertAdjacentHTML') continue;
@@ -1058,11 +1395,6 @@ function convertJsFile(jsSource, trace, filename) {
     const known = ['beforebegin', 'afterbegin', 'beforeend', 'afterend'];
     if (known.indexOf(position) < 0) continue;
 
-    // Recover the receiver text from the call site's source
-    // slice: `recv.insertAdjacentHTML(…)`. The IR hasn't
-    // preserved the receiver's source range, but the call
-    // site's pos / endPos covers the whole expression and
-    // the call shape is unambiguous.
     const stmtText = jsSource.slice(c.site.pos, c.site.endPos);
     const m = stmtText.match(/^(.+?)\.insertAdjacentHTML\s*\(/);
     if (!m) continue;
@@ -1081,26 +1413,30 @@ function convertJsFile(jsSource, trace, filename) {
     } else if (position === 'afterend') {
       lines.push(recv + '.parentNode.insertBefore(__f, ' + recv + '.nextSibling);');
     }
-    replacements.push({
+    const rawRewrite = {
       start: c.site.pos,
       end: c.site.endPos,
       replacement: lines.join('\n'),
-    });
+      isMultiStmt: true,
+      singleSite: true,
+    };
+    const siteCtx = siteContextByPos[c.site.pos + ':' + c.site.endPos] || null;
+    replacements.push(wrapReplacementForContext(rawRewrite, siteCtx));
   }
 
-  // --- Apply replacements in reverse order ------------------------------
-  replacements.sort((a, b) => b.start - a.start);
-  // Drop overlapping replacements (keep the earlier / outer one).
+  // --- Prune overlaps keeping OUTER / earlier spans, then apply reverse -
+  replacements.sort((a, b) => (a.start - b.start) || (b.end - a.end));
   const pruned = [];
-  let lastStart = Infinity;
+  let lastEnd = -1;
   for (const r of replacements) {
-    if (r.end > lastStart) continue;
+    if (r.start < lastEnd) continue;
     pruned.push(r);
-    lastStart = r.start;
+    lastEnd = r.end;
   }
 
   let result = jsSource;
-  for (const r of pruned) {
+  for (let i = pruned.length - 1; i >= 0; i--) {
+    const r = pruned[i];
     result = result.slice(0, r.start) + r.replacement + result.slice(r.end);
   }
 
@@ -1116,18 +1452,6 @@ function convertJsFile(jsSource, trace, filename) {
 // --- Project-level entry point ------------------------------------------
 //
 // convertProject(files, options?) → { filename: content }
-//
-// For each HTML file in `files`, runs convertHtmlMarkup and
-// merges the extracted JS/CSS into the output map. The
-// consumer's caller gets back only files that CHANGED — if an
-// HTML file had no inline events/styles/scripts, it's not in
-// the output.
-//
-// For each JS file (including inline scripts extracted from
-// HTML), we run the engine via `analyze()` to get a Trace and
-// then call `convertJsFile` to apply the source-range
-// rewrites. Only files that actually changed appear in the
-// output.
 async function convertProject(files, options) {
   options = options || {};
   const output = {};
@@ -1135,37 +1459,36 @@ async function convertProject(files, options) {
   const htmlPaths = keys.filter(p => /\.html?$/i.test(p)).sort();
 
   // --- Stage 1: HTML-side conversion ------------------------------------
-  //
-  // For each HTML page we extract inline <script>, inline
-  // <style>, and per-element inline events + styles into
-  // separate files. The extracted scripts are remembered in
-  // per-page script-src order so Stage 2 knows which files
-  // are siblings (analyzed together with shared scope).
-  const pageScripts = Object.create(null);  // page → [jsPath, ...] in source order
-  const pendingJs = Object.create(null);    // filename → source
+  const pageScripts = Object.create(null);  // page → [resolvedJsPath, ...] in source order
+  const pendingJs = Object.create(null);    // resolvedPath → source
+  const generatedJs = new Set();            // files newly generated by Stage 1
   for (const page of htmlPaths) {
+    const pageDir = dirOf(page);
     const result = convertHtmlMarkup(files[page], page);
     let anyChange = false;
     if (result.handlers) {
       output[result.handlers.name] = result.handlers.content;
+      pendingJs[result.handlers.name] = result.handlers.content;
+      generatedJs.add(result.handlers.name);
       anyChange = true;
     }
-    // Walk the rewritten HTML's tokens and record every
-    // <script src="..."> in source order so Stage 2 can
-    // analyze the page's scripts as siblings.
+
     const pageScriptList = [];
     const orderedTokens = html.tokenize(result.html);
     for (const tok of orderedTokens) {
       if (tok.type !== 'start' || tok.tagName !== 'script') continue;
+      if (!isJsScriptTag(tok.attrs)) continue;
       const srcAttr = (tok.attrs || []).find(a => a.name === 'src');
       if (!srcAttr) continue;
-      pageScriptList.push(srcAttr.value);
+      const resolved = resolveRelativePath(pageDir, srcAttr.value);
+      if (resolved) pageScriptList.push(resolved);
     }
     pageScripts[page] = pageScriptList;
 
     for (const s of result.extractedScripts) {
       output[s.name] = s.content;
       pendingJs[s.name] = s.content;
+      generatedJs.add(s.name);
       anyChange = true;
     }
     for (const s of result.extractedStyles) {
@@ -1178,74 +1501,68 @@ async function convertProject(files, options) {
   }
 
   // --- Stage 2: JS-side conversion with project-level scope ------------
-  //
-  // Each HTML page's scripts are siblings — declarations in
-  // one are visible in later ones because the runtime evaluates
-  // them in order into the same global scope. The new engine
-  // supports this via `analyze(files, {project: [...ordered
-  // filenames...]})`: the files in `project` are parsed
-  // individually but joined into ONE top-function whose
-  // body is the concatenation of their top-level
-  // statements, preserving per-instruction file+pos
-  // locations for trace projection.
-  //
-  // Files not referenced by any HTML page are analyzed
-  // standalone, one per analyze() call.
-  const jsPaths = keys.filter(p => /\.m?js$/.test(p));
+  const jsPaths = keys.filter(p => /\.m?js$/i.test(p));
   for (const p of jsPaths) pendingJs[p] = files[p];
 
   const { analyze } = require('../src/index.js');
   const TDB = options.typeDB || require('../src/default-typedb.js');
 
-  // Which JS file is loaded by which HTML page (if any).
-  // A JS file that's not loaded by any HTML page analyses
-  // as a standalone single-file project.
-  const pageOfJs = Object.create(null);
-  for (const page of htmlPaths) {
-    for (const sp of (pageScripts[page] || [])) {
-      if (pageOfJs[sp] == null) pageOfJs[sp] = page;
-    }
-  }
-
-  // Group JS files by their owning HTML page (or null for
-  // standalone). The project order for each group is the
-  // page's script-src order; standalone files each form a
-  // single-element group.
-  const projects = [];    // Array<{ order: string[], files: {name: src} }>
-  const seen = new Set();
+  const projects = [];
+  const seenInProject = new Set();
   for (const page of htmlPaths) {
     const order = pageScripts[page] || [];
     if (order.length === 0) continue;
     const projFiles = Object.create(null);
+    const projOrder = [];
     for (const p of order) {
-      if (pendingJs[p] != null) {
+      if (pendingJs[p] != null && projFiles[p] == null) {
         projFiles[p] = pendingJs[p];
-        seen.add(p);
+        projOrder.push(p);
+        seenInProject.add(p);
       }
     }
-    if (Object.keys(projFiles).length > 0) {
-      projects.push({ order, files: projFiles });
+    if (projOrder.length > 0) {
+      projects.push({ order: projOrder, files: projFiles });
     }
   }
   for (const p of Object.keys(pendingJs)) {
-    if (seen.has(p)) continue;
+    if (seenInProject.has(p)) continue;
     projects.push({ order: [p], files: { [p]: pendingJs[p] } });
   }
-  // Analyse each project and rewrite every file in it. The
-  // new engine's `project: [...]` option tells it to treat
-  // the files as ordered siblings sharing the top-level
-  // scope, so `app.js` sees `var items` declared in
-  // `store.js` without needing a precedingCode hack.
+
+  // Track latest rewritten content per JS path so a shared script loaded by
+  // multiple HTML pages accumulates rewrites cleanly without overwriting an
+  // earlier page's rewrite with unmodified original source.
+  const currentJs = Object.assign(Object.create(null), pendingJs);
+
+  const canReusePrecomputedTrace =
+    options.trace != null &&
+    generatedJs.size === 0 &&
+    projects.length === 1 &&
+    htmlPaths.length === 0;
+
   for (const project of projects) {
-    const trace = await analyze(project.files, {
+    const liveFiles = Object.create(null);
+    for (const p of project.order) liveFiles[p] = currentJs[p];
+
+    const analyzeOpts = {
       typeDB: TDB,
       project: project.order,
-    });
+    };
+    if (options.accept !== undefined) analyzeOpts.accept = options.accept;
+    if (options.smtTimeoutMs !== undefined) analyzeOpts.smtTimeoutMs = options.smtTimeoutMs;
+    if (options.z3 !== undefined) analyzeOpts.z3 = options.z3;
+
+    const trace = canReusePrecomputedTrace
+      ? options.trace
+      : await analyze(liveFiles, analyzeOpts);
+
     for (const jsPath of project.order) {
-      const src = project.files[jsPath];
+      const src = currentJs[jsPath];
       if (src == null) continue;
       const rewritten = convertJsFile(src, trace, jsPath);
       if (rewritten !== src) {
+        currentJs[jsPath] = rewritten;
         output[jsPath] = rewritten;
       }
     }

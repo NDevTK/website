@@ -2421,7 +2421,38 @@ function maybeEmitSinkFlowForWrite(ctx, obj, propName, val, loc) {
 // the IR's calleeName / methodName hints. `callee.typeName`
 // is set when the receiver has a TypeDB type, so consumers
 // can filter by receiver type without re-classifying.
-function recordCallSite(ctx, instr, callee, thisValue, argValues, loc) {
+// snapshotCallArg — resolve heap fields on ObjectRef call arguments (with
+// cycle protection via `seenObjIds`) so trace consumers like fetch-trace can
+// inspect `init.method`, `init.headers`, and `init.body` off `trace.calls`.
+function snapshotCallArg(state, val, seenObjIds) {
+  if (!state || !state.heap || !val) return val;
+  if (val.kind === D.V.OBJECT && val.objId != null) {
+    if (seenObjIds.has(val.objId)) return val;
+    const cell = D.overlayGet(state.heap, val.objId);
+    if (!cell || !cell.fields) return val;
+    seenObjIds.add(val.objId);
+    const props = Object.create(null);
+    for (const k in cell.fields) {
+      if (k.startsWith('__proto_') || k === '__parent__') continue;
+      props[k] = snapshotCallArg(state, cell.fields[k], seenObjIds);
+    }
+    seenObjIds.delete(val.objId);
+    return Object.freeze(Object.assign({}, val, { props: Object.freeze(props) }));
+  }
+  if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
+    let changed = false;
+    const next = val.variants.map(v => {
+      const s = snapshotCallArg(state, v, seenObjIds);
+      if (s !== v) changed = true;
+      return s;
+    });
+    if (!changed) return val;
+    return Object.freeze(Object.assign({}, val, { variants: Object.freeze(next) }));
+  }
+  return val;
+}
+
+function recordCallSite(ctx, instr, callee, thisValue, argValues, loc, state) {
   if (!ctx.calls) return;
   const effMethod = instr.methodName || (callee && callee.boundMethod && callee.boundMethod.methodName) || null;
   const effType = (thisValue && thisValue.typeName) ||
@@ -2429,6 +2460,9 @@ function recordCallSite(ctx, instr, callee, thisValue, argValues, loc) {
   const text = effMethod
     ? (effType ? effType + '.' + effMethod : effMethod)
     : (instr.calleeName || '<anonymous>');
+  const snappedArgs = state && state.heap
+    ? argValues.map(a => snapshotCallArg(state, a, new Set()))
+    : argValues.slice();
   ctx.calls.push({
     callee: {
       text,
@@ -2439,7 +2473,7 @@ function recordCallSite(ctx, instr, callee, thisValue, argValues, loc) {
       // labels/assumptionIds without a second lookup.
       value: callee || null,
     },
-    args: argValues.slice(),
+    args: snappedArgs,
     thisArg: thisValue || null,
     site: loc,
     reachability: 'reachable',    // if we're in transfer, the instr is reachable

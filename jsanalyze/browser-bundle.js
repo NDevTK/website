@@ -1311,6 +1311,28 @@ const DEFAULT_TYPE_DB = {
         sanitize: { returnType: 'String', sanitizer: true, sanitizes: ['html'] },
       },
     },
+    GlobalImageCtor: {
+      construct: { returnType: 'HTMLImageElement' },
+    },
+    Request: {
+      props: {
+        url: { readType: 'String' },
+        method: { readType: 'String' },
+        headers: { readType: 'Headers' },
+      },
+    },
+    GlobalRequestCtor: {
+      construct: { returnType: 'Request' },
+    },
+    SharedWorker: {
+      extends: 'EventTarget',
+    },
+    GlobalSharedWorkerCtor: {
+      construct: {
+        returnType: 'SharedWorker',
+        args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }, {}],
+      },
+    },
   },
 
   // Root name → type. Applied when the name is not shadowed by an
@@ -1336,6 +1358,8 @@ const DEFAULT_TYPE_DB = {
     setTimeout:  'GlobalSetTimeout',
     setInterval: 'GlobalSetInterval',
     fetch:          'GlobalFetch',
+    Request:        'GlobalRequestCtor',
+    Image:          'GlobalImageCtor',
     XMLHttpRequest: 'GlobalXMLHttpRequestCtor',
     FileReader:     'GlobalFileReaderCtor',
     WebSocket:      'GlobalWebSocketCtor',
@@ -1347,6 +1371,7 @@ const DEFAULT_TYPE_DB = {
     Headers:          'GlobalHeadersCtor',
     BroadcastChannel: 'GlobalBroadcastChannelCtor',
     Worker:            'GlobalWorkerCtor',
+    SharedWorker:      'GlobalSharedWorkerCtor',
     caches:         'CacheStorage',
     decodeURIComponent: 'GlobalDecodeURIComponent',
     decodeURI:          'GlobalDecodeURI',
@@ -4224,7 +4249,20 @@ function findAllAssignments(jsSource, filename, astCache) {
   const ast = getAst(jsSource, filename, astCache);
   if (!ast) return [];
   const sites = [];
-  walkAll(ast, (node) => {
+  walkAll(ast, (node, parent, grandparent) => {
+    const context = (parent && parent.type === 'ExpressionStatement')
+      ? {
+          parentType: 'ExpressionStatement',
+          enclosingStmtType: grandparent ? grandparent.type : null,
+          stmtStart: parent.start,
+          stmtEnd: parent.end,
+        }
+      : {
+          parentType: parent ? parent.type : null,
+          enclosingStmtType: null,
+          stmtStart: node.start,
+          stmtEnd: node.end,
+        };
     // Member-expression assignment: `el.innerHTML = …` /
     // `el.outerHTML = …` / `el.innerHTML += …`.
     //
@@ -4241,7 +4279,7 @@ function findAllAssignments(jsSource, filename, astCache) {
           !lhs.computed && lhs.property && lhs.property.type === 'Identifier') {
         const name = lhs.property.name;
         if (name === 'innerHTML' || name === 'outerHTML') {
-          sites.push(locOf(node, name, filename));
+          sites.push(Object.assign(locOf(node, name, filename), context));
           return;
         }
       }
@@ -4256,11 +4294,11 @@ function findAllAssignments(jsSource, filename, astCache) {
           callee.property.type === 'Identifier') {
         const m = callee.property.name;
         if (m === 'insertAdjacentHTML') {
-          sites.push(locOf(node, 'insertAdjacentHTML', filename));
+          sites.push(Object.assign(locOf(node, 'insertAdjacentHTML', filename), context));
           return;
         }
         if (m === 'write' || m === 'writeln') {
-          sites.push(locOf(node, m, filename));
+          sites.push(Object.assign(locOf(node, m, filename), context));
           return;
         }
       }
@@ -4269,26 +4307,104 @@ function findAllAssignments(jsSource, filename, astCache) {
   return sites;
 }
 
-// walkAll(node, visitor) — minimal recursive AST walker
-// that covers every child node kind the template extractor
-// cares about: function bodies, block statements, if/else
-// branches, switch cases, loop bodies, try/catch/finally,
-// class methods, and expression children. Visitor is
-// called pre-order on every node.
-function walkAll(node, visitor) {
-  if (!node || typeof node.type !== 'string') return;
-  visitor(node);
-  for (const key in node) {
-    if (key === 'type' || key === 'start' || key === 'end' ||
-        key === 'loc' || key === 'range' || key === 'parent') continue;
-    const child = node[key];
-    if (!child) continue;
-    if (Array.isArray(child)) {
-      for (const c of child) walkAll(c, visitor);
-    } else if (typeof child === 'object' && typeof child.type === 'string') {
-      walkAll(child, visitor);
+// walkAll(node, visitor) — iterative O(1)-stack pre-order AST walker
+// covering every child node kind the template extractor cares about.
+function walkAll(root, visitor) {
+  if (!root || typeof root.type !== 'string') return;
+  const stack = [{ node: root, parent: null, grandparent: null }];
+  while (stack.length > 0) {
+    const { node, parent, grandparent } = stack.pop();
+    if (!node || typeof node.type !== 'string') continue;
+    visitor(node, parent, grandparent);
+    const keys = Object.keys(node);
+    for (let ki = keys.length - 1; ki >= 0; ki--) {
+      const key = keys[ki];
+      if (key === 'type' || key === 'start' || key === 'end' ||
+          key === 'loc' || key === 'range' || key === 'parent') continue;
+      const child = node[key];
+      if (!child) continue;
+      if (Array.isArray(child)) {
+        for (let ci = child.length - 1; ci >= 0; ci--) {
+          const c = child[ci];
+          if (c && typeof c === 'object' && typeof c.type === 'string') {
+            stack.push({ node: c, parent: node, grandparent: parent });
+          }
+        }
+      } else if (typeof child === 'object' && typeof child.type === 'string') {
+        stack.push({ node: child, parent: node, grandparent: parent });
+      }
     }
   }
+}
+
+// Iterative check whether `root` (node or array of nodes) contains any
+// free identifier reference to `name` (ignoring non-computed property keys,
+// object literal non-computed keys, and labels). Conservative when uncertain.
+function referencesIdentifier(root, name) {
+  if (!root || !name) return false;
+  const stack = Array.isArray(root) ? root.slice() : [root];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node.type !== 'string') continue;
+    if (node.type === 'Identifier') {
+      if (node.name === name) return true;
+      continue;
+    }
+    if (node.type === 'MemberExpression') {
+      if (node.object) stack.push(node.object);
+      if (node.computed && node.property) stack.push(node.property);
+      continue;
+    }
+    if (node.type === 'Property') {
+      if (node.computed && node.key) stack.push(node.key);
+      if (node.value) stack.push(node.value);
+      continue;
+    }
+    if (node.type === 'MethodDefinition' || node.type === 'PropertyDefinition') {
+      if (node.computed && node.key) stack.push(node.key);
+      if (node.value) stack.push(node.value);
+      continue;
+    }
+    if (node.type === 'LabeledStatement') {
+      if (node.body) stack.push(node.body);
+      continue;
+    }
+    if (node.type === 'BreakStatement' || node.type === 'ContinueStatement') {
+      continue;
+    }
+    for (const key in node) {
+      if (key === 'type' || key === 'start' || key === 'end' ||
+          key === 'loc' || key === 'range' || key === 'parent') continue;
+      const child = node[key];
+      if (!child) continue;
+      if (Array.isArray(child)) {
+        for (let i = 0; i < child.length; i++) {
+          const c = child[i];
+          if (c && typeof c === 'object' && typeof c.type === 'string') stack.push(c);
+        }
+      } else if (typeof child === 'object' && typeof child.type === 'string') {
+        stack.push(child);
+      }
+    }
+  }
+  return false;
+}
+
+function isSideEffectFreeInit(init) {
+  if (!init) return true;
+  if (init.type === 'Literal') return true;
+  if (init.type === 'Identifier' && init.name === 'undefined') return true;
+  if (init.type === 'TemplateLiteral' && init.expressions.length === 0) return true;
+  return false;
+}
+
+function isPureStringLiteral(node) {
+  if (!node) return null;
+  if (node.type === 'Literal' && typeof node.value === 'string') return node.value;
+  if (node.type === 'TemplateLiteral' && node.expressions.length === 0) {
+    return node.quasis.map(q => q.value.cooked).join('');
+  }
+  return null;
 }
 
 function locOf(node, kind, filename) {
@@ -4342,42 +4458,37 @@ function extractTemplate(jsSource, assignStmtPos, filename, astCache) {
   const rhs = expr.right;
   if (!lhs || lhs.type !== 'MemberExpression') return null;
   if (lhs.computed || !lhs.property || lhs.property.type !== 'Identifier') return null;
-  if (lhs.property.name !== 'innerHTML' && lhs.property.name !== 'outerHTML') return null;
+  const targetProp = lhs.property.name;
+  if (targetProp !== 'innerHTML' && targetProp !== 'outerHTML') return null;
 
-  // `el.innerHTML += <rhs>` — append-shaped assignment. The
-  // semantic difference from `=` is that there is no
-  // replaceChildren(); the new nodes are appended to the
-  // receiver. The template extractor produces an `append`
-  // template describing the new nodes, and the consumer
-  // emits appendChild calls directly on the receiver.
+  // `el.outerHTML += ...` replaces `el` with its own serialized HTML plus
+  // the appended string — not an in-place appendChild. Treat as opaque.
   if (expr.operator === '+=') {
+    if (targetProp === 'outerHTML') {
+      return { kind: 'opaque', targetProp, reason: 'outerHTML += not supported' };
+    }
     return extractAppend(jsSource, stmts, assignStmt, assignIdx,
-      lhs.object, rhs, '+=');
+      lhs.object, rhs, '+=', targetProp);
   }
 
   // The RHS must be a plain Identifier referencing an
   // accumulator variable or a string concatenation / literal.
   if (rhs && rhs.type === 'Identifier') {
-    return extractFromAccumulator(jsSource, stmts, assignIdx, rhs.name, lhs.object);
+    const res = extractFromAccumulator(jsSource, stmts, assignIdx, rhs.name, lhs.object, targetProp);
+    if (res) res.targetProp = targetProp;
+    return res;
   }
 
   // Right-hand side is a literal string. Parse it as HTML.
   // Template literals with no expressions fold to their
   // cooked string and take the same path.
-  if (rhs && rhs.type === 'Literal' && typeof rhs.value === 'string') {
+  const pureLit = isPureStringLiteral(rhs);
+  if (pureLit !== null) {
     return {
       kind: 'concrete',
-      html: rhs.value,
-      nodes: html.parse(rhs.value),
-    };
-  }
-  if (rhs && rhs.type === 'TemplateLiteral' &&
-      rhs.expressions.length === 0) {
-    const cooked = rhs.quasis.map(q => q.value.cooked).join('');
-    return {
-      kind: 'concrete',
-      html: cooked,
-      nodes: html.parse(cooked),
+      targetProp,
+      html: pureLit,
+      nodes: html.parse(pureLit),
     };
   }
 
@@ -4386,69 +4497,35 @@ function extractTemplate(jsSource, assignStmtPos, filename, astCache) {
   // flatten to the same fragment list via flattenConcat and
   // are recognised by parseLoopBodyFragments. The resulting
   // template is an `append`-shape with operator '=' so the
-  // consumer prepends a replaceChildren() call before the
-  // new nodes.
+  // consumer prepends a replaceChildren() call (or builds a
+  // fragment for replaceWith on outerHTML) before the new nodes.
   if (rhs && (
       (rhs.type === 'BinaryExpression' && rhs.operator === '+') ||
       rhs.type === 'TemplateLiteral')) {
     const t = extractAppend(jsSource, stmts, assignStmt, assignIdx,
-      lhs.object, rhs, '=');
+      lhs.object, rhs, '=', targetProp);
     if (t && t.kind !== 'opaque') return t;
   }
 
-  return { kind: 'opaque', reason: 'unrecognised rhs shape' };
+  return { kind: 'opaque', targetProp, reason: 'unrecognised rhs shape' };
 }
 
 // extractAppend — build an `append` template for an
-// innerHTML assignment whose RHS is a string-shaped
+// innerHTML/outerHTML assignment whose RHS is a string-shaped
 // expression. The `operator` argument distinguishes `=`
 // (prepend replaceChildren) from `+=` (pure append); the
-// consumer reads `tmpl.operator` and emits accordingly.
-//
-// Accepted RHS shapes (after flattenConcat normalises them):
-//
-//   1. Literal string / single-quasi TemplateLiteral —
-//      parse via html.parse; the template carries the
-//      parsed node list.
-//
-//   2. Concat chain (BinaryExpression of `+`) OR
-//      TemplateLiteral with ${…} expressions — flatten via
-//      flattenConcat and match the single-child shape from
-//      parseLoopBodyFragments. The template carries the
-//      parsed child descriptor so the consumer emits one
-//      appendChild + one textNode slot per iteration.
-//
-// Anything else falls to opaque so the consumer leaves the
-// site alone.
-//
-// HtmlTemplate shape for append:
-//   { kind: 'append';
-//     operator: '=' | '+=';
-//     receiver: { start, end };
-//     nodes: HtmlNode[] | null;         -- literal rhs
-//     child: ChildShape | null;          -- concat/tmpl rhs
-//     rangeStart, rangeEnd }
+// consumer reads `tmpl.operator` and `tmpl.targetProp` and emits accordingly.
 function extractAppend(jsSource, stmts, assignStmt, assignIdx,
-                       receiverNode, rhs, operator) {
-  if (rhs && rhs.type === 'Literal' && typeof rhs.value === 'string') {
+                       receiverNode, rhs, operator, targetProp) {
+  const prop = targetProp || 'innerHTML';
+  const pureLit = isPureStringLiteral(rhs);
+  if (pureLit !== null) {
     return {
       kind: 'append',
+      targetProp: prop,
       operator,
       receiver: { start: receiverNode.start, end: receiverNode.end },
-      nodes: html.parse(rhs.value),
-      child: null,
-      rangeStart: assignStmt.start,
-      rangeEnd: assignStmt.end,
-    };
-  }
-  if (rhs && rhs.type === 'TemplateLiteral' &&
-      rhs.expressions.length === 0) {
-    const cooked = rhs.quasis.map(q => q.value.cooked).join('');
-    return {
-      kind: 'append',
-      operator,
-      receiver: { start: receiverNode.start, end: receiverNode.end },
-      nodes: html.parse(cooked),
+      nodes: html.parse(pureLit),
       child: null,
       rangeStart: assignStmt.start,
       rangeEnd: assignStmt.end,
@@ -4460,6 +4537,7 @@ function extractAppend(jsSource, stmts, assignStmt, assignIdx,
     if (parsed) {
       return {
         kind: 'append',
+        targetProp: prop,
         operator,
         receiver: { start: receiverNode.start, end: receiverNode.end },
         nodes: null,
@@ -4469,67 +4547,69 @@ function extractAppend(jsSource, stmts, assignStmt, assignIdx,
           textExpr: parsed.textExpr
             ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
             : null,
+          textParts: parsed.textParts || null,
         },
         rangeStart: assignStmt.start,
         rangeEnd: assignStmt.end,
       };
     }
   }
-  return { kind: 'opaque', reason: 'append rhs not recognised' };
+  return { kind: 'opaque', targetProp: prop, reason: 'append rhs not recognised' };
 }
 
-// Walk the AST looking for the innermost statement list
-// that contains `pos`. Returns `{ stmts, index }` where
-// `stmts[index]` is the ExpressionStatement containing the
-// site, or null if no such statement exists. Used by
-// extractTemplate to scope accumulator detection to the
-// block the site actually lives in, so sites inside nested
-// if/else, loop, function, or switch bodies work the same
-// as top-level sites.
-function findEnclosingStmtList(node, pos) {
-  if (!node) return null;
-  // Each candidate node carries a `body` that's an array of
-  // statements; we search the innermost array containing pos.
+// Iterative O(1)-stack walk looking for the innermost statement list
+// that contains `pos`. Returns `{ stmts, index }` where `stmts[index]`
+// is the ExpressionStatement containing the site, or null.
+function findEnclosingStmtList(root, pos) {
+  if (!root || typeof root.type !== 'string') return null;
   let bestMatch = null;
-  function visit(n, currentStmts) {
-    if (!n || typeof n.type !== 'string') return;
-    if (n.start > pos || n.end <= pos) return;
-    // If n itself is a block-shaped node, its own `body`
-    // becomes the current statement list for deeper search.
+  const stack = [{ n: root, currentStmts: Array.isArray(root.body) ? root.body : null }];
+  while (stack.length > 0) {
+    const { n, currentStmts } = stack.pop();
+    if (!n || typeof n.type !== 'string') continue;
+    if (n.start > pos || n.end <= pos) continue;
+
     let listHere = currentStmts;
     if ((n.type === 'Program' || n.type === 'BlockStatement' ||
          n.type === 'StaticBlock') && Array.isArray(n.body)) {
       listHere = n.body;
-    }
-    // FunctionDeclaration / FunctionExpression / ArrowFunction
-    // have `.body` which is a BlockStatement — recurse into it.
-    if ((n.type === 'FunctionDeclaration' ||
-         n.type === 'FunctionExpression' ||
-         n.type === 'ArrowFunctionExpression') &&
-        n.body && n.body.type === 'BlockStatement' && Array.isArray(n.body.body)) {
+    } else if (n.type === 'SwitchCase' && Array.isArray(n.consequent)) {
+      listHere = n.consequent;
+    } else if ((n.type === 'FunctionDeclaration' ||
+                n.type === 'FunctionExpression' ||
+                n.type === 'ArrowFunctionExpression') &&
+               n.body && n.body.type === 'BlockStatement' && Array.isArray(n.body.body)) {
       listHere = n.body.body;
     }
-    // If this is an ExpressionStatement and its expression
-    // covers pos, record it against the current list.
+
     if (n.type === 'ExpressionStatement' && currentStmts) {
       if (n.start <= pos && n.end > pos) {
         const idx = currentStmts.indexOf(n);
         if (idx >= 0) bestMatch = { stmts: currentStmts, index: idx };
       }
     }
-    for (const key in n) {
+
+    const keys = Object.keys(n);
+    for (let ki = keys.length - 1; ki >= 0; ki--) {
+      const key = keys[ki];
       if (key === 'type' || key === 'start' || key === 'end' ||
           key === 'loc' || key === 'range' || key === 'parent') continue;
       const child = n[key];
       if (!child) continue;
       if (Array.isArray(child)) {
-        for (const c of child) visit(c, listHere);
-      } else if (typeof child === 'object' && typeof child.type === 'string') {
-        visit(child, listHere);
+        for (let ci = child.length - 1; ci >= 0; ci--) {
+          const c = child[ci];
+          if (c && typeof c === 'object' && typeof c.type === 'string' &&
+              c.start <= pos && c.end > pos) {
+            stack.push({ n: c, currentStmts: listHere });
+          }
+        }
+      } else if (typeof child === 'object' && typeof child.type === 'string' &&
+                 child.start <= pos && child.end > pos) {
+        stack.push({ n: child, currentStmts: listHere });
       }
     }
   }
-  visit(node, Array.isArray(node.body) ? node.body : null);
   return bestMatch;
 }
 
@@ -4544,70 +4624,54 @@ function getAst(jsSource, filename, astCache) {
 // conditional-expression shapes that write `varName`. Returns
 // a `branch` template or null.
 //
-// Supported:
-//
-//   1. `if (cond) { X = <lit>; } else { X = <lit>; }` where
-//      both branches have exactly one assignment to X and
-//      each literal is parseable HTML.
-//
-//   2. `if (cond) X = <lit>; else X = <lit>;` (no braces).
-//
-//   3. `var X = cond ? <lit> : <lit>;` (ternary in a var
-//      declaration).
-//
-//   4. Nested: each consequent / alternate template may
-//      itself be a `branch` or `concrete` template, built
-//      recursively.
-function detectBranchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode) {
-  // Case 3: ternary in a var decl. Walk backward for the
-  // innermost `var X = cond ? a : b` declaration. Nested
-  // ternaries are handled via `branchTemplateFromExpr`
-  // which recurses through ConditionalExpression nodes.
-  for (let i = assignIdx - 1; i >= 0; i--) {
-    const s = stmts[i];
-    if (s.type !== 'VariableDeclaration') continue;
-    for (const d of s.declarations) {
-      if (!d.id || d.id.type !== 'Identifier' || d.id.name !== varName) continue;
-      if (!d.init || d.init.type !== 'ConditionalExpression') break;
-      const tpl = branchTemplateFromExpr(d.init, receiverNode);
-      if (!tpl) break;
-      tpl.rangeStart = s.start;
-      tpl.rangeEnd = stmts[assignIdx].end;
-      return tpl;
-    }
-    // Stop at the first var decl of X we find (the engine
-    // treats the closest one as the controlling init).
-    break;
-  }
-
-  // Cases 1+2: an IfStatement immediately before the
-  // assignment whose branches write to X. Nested `else if`
-  // chains are handled by branchTemplateFromStmt which
-  // recurses when either branch is itself an IfStatement.
+// Safety invariants:
+//   * Never skip intervening statements (prevents deleting sideEffect()!).
+//   * Never delete a multi-declarator VariableDeclaration (`var a = 1, H = ...`).
+//   * Never delete a VariableDeclaration whose initializer may have side effects.
+//   * Never rewrite when `varName` is referenced after the sink or in `receiverNode`.
+function detectBranchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode, targetProp) {
   if (assignIdx - 1 < 0) return null;
-  const ifStmt = stmts[assignIdx - 1];
-  if (!ifStmt || ifStmt.type !== 'IfStatement') return null;
-  const tpl = branchTemplateFromStmt(ifStmt, varName, receiverNode);
-  if (!tpl) return null;
+  if (referencesIdentifier(receiverNode, varName)) return null;
+  if (referencesIdentifier(stmts.slice(assignIdx + 1), varName)) return null;
 
-  // Look one statement further back for an optional
-  // `var X` or `var X = ...` declaration. If present, the
-  // replacement range starts at that declaration; otherwise
-  // at the IfStatement.
-  let rangeStart = ifStmt.start;
-  for (let i = assignIdx - 2; i >= 0; i--) {
-    const s = stmts[i];
-    if (s.type !== 'VariableDeclaration') break;
-    let matches = false;
-    for (const d of s.declarations) {
-      if (d.id && d.id.type === 'Identifier' && d.id.name === varName) {
-        matches = true;
-        break;
+  const prev = stmts[assignIdx - 1];
+
+  // Case 3: single-declarator ternary `var X = cond ? a : b;` immediately
+  // preceding `el.innerHTML = X;`.
+  if (prev && prev.type === 'VariableDeclaration' && prev.declarations.length === 1) {
+    const d = prev.declarations[0];
+    if (d && d.id && d.id.type === 'Identifier' && d.id.name === varName &&
+        d.init && d.init.type === 'ConditionalExpression' &&
+        !referencesIdentifier(d.init, varName)) {
+      const tpl = branchTemplateFromExpr(d.init, receiverNode, targetProp);
+      if (tpl) {
+        tpl.rangeStart = prev.start;
+        tpl.rangeEnd = stmts[assignIdx].end;
+        return tpl;
       }
     }
-    if (!matches) break;
-    rangeStart = s.start;
-    break;
+  }
+
+  // Cases 1+2: an IfStatement immediately before the assignment whose
+  // branches write to X.
+  if (!prev || prev.type !== 'IfStatement') return null;
+  if (referencesIdentifier(prev.test, varName)) return null;
+  const tpl = branchTemplateFromStmt(prev, varName, receiverNode, targetProp);
+  if (!tpl) return null;
+
+  // Look one statement further back for an optional single-declarator
+  // side-effect-free `var X;` or `var X = '';` declaration.
+  let rangeStart = prev.start;
+  if (assignIdx - 2 >= 0) {
+    const declStmt = stmts[assignIdx - 2];
+    if (declStmt && declStmt.type === 'VariableDeclaration' &&
+        declStmt.declarations.length === 1) {
+      const d = declStmt.declarations[0];
+      if (d && d.id && d.id.type === 'Identifier' && d.id.name === varName &&
+          isSideEffectFreeInit(d.init)) {
+        rangeStart = declStmt.start;
+      }
+    }
   }
 
   tpl.rangeStart = rangeStart;
@@ -4615,99 +4679,94 @@ function detectBranchAccumulator(jsSource, stmts, assignIdx, varName, receiverNo
   return tpl;
 }
 
-// branchTemplateFromStmt — recursively build a `branch`
-// template from an IfStatement that writes `varName`. Each
-// sub-branch is either a literal assignment (→ concrete
-// child) or another IfStatement (→ recursive branch child).
-// Returns null when the shape isn't recognisable.
-function branchTemplateFromStmt(ifStmt, varName, receiverNode) {
-  if (!ifStmt || ifStmt.type !== 'IfStatement') return null;
-  if (!ifStmt.test) return null;
-  // Both branches must be present. A naked `if (c) X = '…'`
-  // without else isn't a balanced fragment pattern.
-  if (!ifStmt.alternate) return null;
-  const conseq = branchChildFromStmt(ifStmt.consequent, varName, receiverNode);
-  const alt    = branchChildFromStmt(ifStmt.alternate,  varName, receiverNode);
-  if (!conseq || !alt) return null;
-  return {
-    kind: 'branch',
-    receiver: { start: receiverNode.start, end: receiverNode.end },
-    testExpr: { start: ifStmt.test.start, end: ifStmt.test.end },
-    consequent: conseq,
-    alternate: alt,
-    rangeStart: ifStmt.start,   // caller may widen to cover a preceding var decl
-    rangeEnd: ifStmt.end,
-  };
+// Iterative O(1)-stack builder for nested `if (...) ... else if (...) ... else ...`
+// templates writing `varName`.
+function branchTemplateFromStmt(rootIfStmt, varName, receiverNode, targetProp) {
+  if (!rootIfStmt || rootIfStmt.type !== 'IfStatement') return null;
+  const prop = targetProp || 'innerHTML';
+  const rootHolder = { slot: null };
+  const stack = [{ node: rootIfStmt, target: rootHolder, key: 'slot' }];
+
+  while (stack.length > 0) {
+    const { node, target, key } = stack.pop();
+    if (!node) return null;
+    if (node.type === 'IfStatement') {
+      if (!node.test || !node.alternate) return null;
+      if (referencesIdentifier(node.test, varName)) return null;
+      const tpl = {
+        kind: 'branch',
+        targetProp: prop,
+        receiver: { start: receiverNode.start, end: receiverNode.end },
+        testExpr: { start: node.test.start, end: node.test.end },
+        consequent: null,
+        alternate: null,
+        rangeStart: node.start,
+        rangeEnd: node.end,
+      };
+      target[key] = tpl;
+      stack.push({ node: node.alternate, target: tpl, key: 'alternate' });
+      stack.push({ node: node.consequent, target: tpl, key: 'consequent' });
+      continue;
+    }
+    const lit = getSingleStringWrite(node, varName);
+    if (lit != null) {
+      target[key] = concreteTemplate(lit, prop);
+      continue;
+    }
+    if (node.type === 'BlockStatement' && node.body.length >= 2) {
+      const blkLoop = extractBlockLoop(node.body, varName, receiverNode);
+      if (blkLoop) {
+        target[key] = blkLoop;
+        continue;
+      }
+    }
+    return null;
+  }
+  return rootHolder.slot;
 }
 
-// branchChildFromStmt — resolve one branch of an if/else
-// chain into a nested HtmlTemplate. Accepts a direct literal
-// write, a BlockStatement wrapping a single literal write,
-// a nested IfStatement (else-if), or a multi-statement
-// block whose contents match the loop-accumulator pattern
-// (loop-in-branch).
-function branchChildFromStmt(branchNode, varName, receiverNode) {
-  if (!branchNode) return null;
-  if (branchNode.type === 'IfStatement') {
-    return branchTemplateFromStmt(branchNode, varName, receiverNode);
-  }
-  const lit = getSingleStringWrite(branchNode, varName);
-  if (lit != null) return concreteTemplate(lit);
-  // Multi-statement block — try the loop-accumulator pattern
-  // on the block's statements. If a loop template comes out,
-  // we wrap it as a `block-loop` sub-template the branch
-  // emitter knows how to inline (no replaceChildren on the
-  // receiver, appendChild into the outer branch arm).
-  if (branchNode.type === 'BlockStatement' && branchNode.body.length >= 2) {
-    return extractBlockLoop(branchNode.body, varName, receiverNode);
-  }
-  return null;
-}
-
-// extractBlockLoop — loop-in-branch detector. Similar to
-// extractFromAccumulator but:
-//   * no innerHTML assignment at the end (the branch's last
-//     statement is the close-accum if present, or just the
-//     loop)
-//   * the open-accum is an assignment `X = '<lit>'` (not a
-//     var decl — the var lives outside the branch)
-//   * produces a `block-loop` template with rangeStart set
-//     to the first open statement's position so the outer
-//     branch emitter can slice it cleanly.
+// extractBlockLoop — loop-in-branch detector. Preserves non-accumulator
+// statements before `openIdx`, between `openIdx` and `loopIdx` (such as
+// `var j = 0;`), and after `closeIdx`/`loopIdx` as explicit source ranges so
+// the consumer re-emits them verbatim instead of dropping them.
 function extractBlockLoop(stmts, varName, receiverNode) {
-  // Find the open-accum statement: a top-of-block
-  // `X = '<lit>';` assignment. Non-accum statements before it
-  // are allowed (they'll be re-emitted verbatim later) but we
-  // don't walk past a non-matching assignment.
   let openIdx = -1;
   let loopIdx = -1;
   let closeIdx = -1;
   for (let i = 0; i < stmts.length; i++) {
     const s = stmts[i];
-    if (s.type !== 'ExpressionStatement') continue;
-    const e = s.expression;
-    if (!e || e.type !== 'AssignmentExpression' || e.operator !== '=') continue;
-    if (!e.left || e.left.type !== 'Identifier' || e.left.name !== varName) continue;
-    if (!e.right || e.right.type !== 'Literal' || typeof e.right.value !== 'string') continue;
-    openIdx = i;
-    break;
+    if (s.type === 'ExpressionStatement') {
+      const e = s.expression;
+      if (e && e.type === 'AssignmentExpression' && e.operator === '=' &&
+          e.left && e.left.type === 'Identifier' && e.left.name === varName) {
+        const litVal = isPureStringLiteral(e.right);
+        if (litVal !== null) {
+          openIdx = i;
+          break;
+        }
+        return null;
+      }
+    }
+    if (referencesIdentifier(s, varName)) return null;
   }
   if (openIdx < 0) return null;
 
-  // Find the loop after the open statement.
+  // Find the loop after the open statement; only allow non-varName
+  // VariableDeclarations between open and loop (e.g. `var j = 0;`).
   for (let i = openIdx + 1; i < stmts.length; i++) {
     const s = stmts[i];
     if (isLoopStatement(s) && s.body && s.body.type === 'BlockStatement') {
       loopIdx = i;
       break;
     }
-    // Skip bookkeeping var decls (e.g. `var j = 0;`).
-    if (s.type === 'VariableDeclaration') continue;
+    if (s.type === 'VariableDeclaration' && !referencesIdentifier(s, varName)) {
+      continue;
+    }
     return null;
   }
   if (loopIdx < 0) return null;
 
-  // Optional close-accum `X += '</lit>';` after the loop.
+  // Optional close-accum `X += '</lit>';` immediately after the loop.
   if (loopIdx + 1 < stmts.length) {
     const post = stmts[loopIdx + 1];
     if (isAccumAssign(post, varName)) {
@@ -4718,10 +4777,15 @@ function extractBlockLoop(stmts, varName, receiverNode) {
     }
   }
 
+  const lastAccumIdx = closeIdx >= 0 ? closeIdx : loopIdx;
+  for (let i = lastAccumIdx + 1; i < stmts.length; i++) {
+    if (referencesIdentifier(stmts[i], varName)) return null;
+  }
+
   const openStmt = stmts[openIdx];
   const loopStmt = stmts[loopIdx];
   const closeStmt = closeIdx >= 0 ? stmts[closeIdx] : null;
-  const openLit = openStmt.expression.right.value;
+  const openLit = isPureStringLiteral(openStmt.expression.right);
   const closeLit = closeStmt ? literalOfAccumAssign(closeStmt) : null;
 
   let outer = null;
@@ -4733,7 +4797,7 @@ function extractBlockLoop(stmts, varName, receiverNode) {
     }
     if (outerElem == null) return null;
     if (closeLit == null) return null;
-    const closeMatch = closeLit.match(/<\/([a-z][a-z0-9]*)/i);
+    const closeMatch = closeLit.match(/<\/([a-z][a-z0-9-]*)\s*>/i);
     if (!closeMatch || closeMatch[1].toLowerCase() !== outerElem.tag) return null;
     outer = {
       tag: outerElem.tag,
@@ -4744,15 +4808,28 @@ function extractBlockLoop(stmts, varName, receiverNode) {
   }
 
   const accumSites = [];
-  collectAccumAppends(loopStmt.body, varName, accumSites);
+  if (!collectAccumAppends(loopStmt.body, varName, accumSites)) return null;
   if (accumSites.length === 0) return null;
   for (const site of accumSites) {
     if (!site.child) return null;
   }
 
+  const beforeRange = openIdx > 0
+    ? { start: stmts[0].start, end: stmts[openIdx - 1].end }
+    : null;
+  const betweenRange = loopIdx > openIdx + 1
+    ? { start: stmts[openIdx + 1].start, end: stmts[loopIdx - 1].end }
+    : null;
+  const afterRange = lastAccumIdx + 1 < stmts.length
+    ? { start: stmts[lastAccumIdx + 1].start, end: stmts[stmts.length - 1].end }
+    : null;
+
   return {
     kind: 'block-loop',
     outer,
+    beforeRange,
+    betweenRange,
+    afterRange,
     loopShape: {
       loopType: loopStmt.type,
       headerEnd: loopStmt.body.start + 1,
@@ -4764,40 +4841,46 @@ function extractBlockLoop(stmts, varName, receiverNode) {
   };
 }
 
-// branchTemplateFromExpr — recursive counterpart for
-// `var X = c1 ? '<a>' : c2 ? '<b>' : '<c>';`-style
-// ConditionalExpression chains. Each consequent / alternate
-// is either a string literal or another ConditionalExpression.
-function branchTemplateFromExpr(condExpr, receiverNode) {
-  if (!condExpr || condExpr.type !== 'ConditionalExpression') return null;
-  const c = branchChildFromExpr(condExpr.consequent, receiverNode);
-  const a = branchChildFromExpr(condExpr.alternate,  receiverNode);
-  if (!c || !a) return null;
-  return {
-    kind: 'branch',
-    receiver: { start: receiverNode.start, end: receiverNode.end },
-    testExpr: { start: condExpr.test.start, end: condExpr.test.end },
-    consequent: c,
-    alternate: a,
-    rangeStart: condExpr.start,
-    rangeEnd: condExpr.end,
-  };
-}
+// Iterative O(1)-stack builder for nested `c1 ? '<a>' : c2 ? '<b>' : '<c>'`
+// ConditionalExpression chains.
+function branchTemplateFromExpr(rootCondExpr, receiverNode, targetProp) {
+  if (!rootCondExpr || rootCondExpr.type !== 'ConditionalExpression') return null;
+  const prop = targetProp || 'innerHTML';
+  const rootHolder = { slot: null };
+  const stack = [{ node: rootCondExpr, target: rootHolder, key: 'slot' }];
 
-function branchChildFromExpr(node, receiverNode) {
-  if (!node) return null;
-  if (node.type === 'ConditionalExpression') {
-    return branchTemplateFromExpr(node, receiverNode);
+  while (stack.length > 0) {
+    const { node, target, key } = stack.pop();
+    if (!node) return null;
+    if (node.type === 'ConditionalExpression') {
+      const tpl = {
+        kind: 'branch',
+        targetProp: prop,
+        receiver: { start: receiverNode.start, end: receiverNode.end },
+        testExpr: { start: node.test.start, end: node.test.end },
+        consequent: null,
+        alternate: null,
+        rangeStart: node.start,
+        rangeEnd: node.end,
+      };
+      target[key] = tpl;
+      stack.push({ node: node.alternate, target: tpl, key: 'alternate' });
+      stack.push({ node: node.consequent, target: tpl, key: 'consequent' });
+      continue;
+    }
+    const lit = isPureStringLiteral(node);
+    if (lit !== null) {
+      target[key] = concreteTemplate(lit, prop);
+      continue;
+    }
+    return null;
   }
-  if (node.type === 'Literal' && typeof node.value === 'string') {
-    return concreteTemplate(node.value);
-  }
-  return null;
+  return rootHolder.slot;
 }
 
 // detectSwitchAccumulator — recognise the shape
 //
-//   var H;
+//   var H; // or `var H = '<default>';`
 //   switch (disc) {
 //     case lit1: H = '<a>'; break;
 //     case lit2: H = '<b>'; break;
@@ -4805,57 +4888,100 @@ function branchChildFromExpr(node, receiverNode) {
 //   }
 //   elem.innerHTML = H;
 //
-// Each case's consequent statements must be exactly
-// `H = <string literal>;` optionally followed by `break;`.
-// Multi-statement cases, fall-through, and non-literal
-// writes fall through to null.
-function detectSwitchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode) {
+// Safety invariants:
+//   * Non-last non-empty cases MUST end with `break;` (never silently
+//     truncate fall-through assignments).
+//   * Empty fall-through labels (`case 'a': case 'b': H = '...'; break;`)
+//     are preserved explicitly with `fallthrough: true, template: null`.
+//   * A `default:` case must exist, OR a preceding single-declarator
+//     `var H = '<lit>';` provides the synthesized `default:` template.
+//   * Never delete multi-declarator vars, side-effecting inits, or vars
+//     referenced after the sink.
+function detectSwitchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode, targetProp) {
   if (assignIdx - 1 < 0) return null;
+  if (referencesIdentifier(receiverNode, varName)) return null;
+  if (referencesIdentifier(stmts.slice(assignIdx + 1), varName)) return null;
+
   const swStmt = stmts[assignIdx - 1];
   if (!swStmt || swStmt.type !== 'SwitchStatement') return null;
   if (!Array.isArray(swStmt.cases) || swStmt.cases.length === 0) return null;
+  if (referencesIdentifier(swStmt.discriminant, varName)) return null;
 
+  const prop = targetProp || 'innerHTML';
   const cases = [];
-  for (const c of swStmt.cases) {
-    // Each case has `test` (null for default) and `consequent`
-    // (an array of statements). We accept:
-    //   [ExpressionStatement(H = '<lit>')]
-    //   [ExpressionStatement(H = '<lit>'), BreakStatement]
+  let hasDefault = false;
+  for (let ci = 0; ci < swStmt.cases.length; ci++) {
+    const c = swStmt.cases[ci];
+    const isLast = ci === swStmt.cases.length - 1;
+    if (c.test == null) hasDefault = true;
     const stmtsInCase = c.consequent || [];
-    if (stmtsInCase.length < 1 || stmtsInCase.length > 2) return null;
+    if (stmtsInCase.length === 0) {
+      // Empty fall-through label (`case 'a': case 'b': ...`): valid only if
+      // not the last case (so it falls through to a following case body).
+      if (isLast) return null;
+      cases.push({
+        testExpr: c.test ? { start: c.test.start, end: c.test.end } : null,
+        template: null,
+        fallthrough: true,
+      });
+      continue;
+    }
+    if (stmtsInCase.length > 2) return null;
     const write = getSingleStringWrite(
       { type: 'BlockStatement', body: [stmtsInCase[0]] },
       varName);
     if (write == null) return null;
-    if (stmtsInCase.length === 2 && stmtsInCase[1].type !== 'BreakStatement') return null;
+    if (stmtsInCase.length === 2) {
+      if (stmtsInCase[1].type !== 'BreakStatement' || stmtsInCase[1].label) return null;
+    } else if (!isLast) {
+      // Non-last case without `break` falls through in JS and overwrites H
+      // in subsequent cases — reject rather than inserting a bogus `break`.
+      return null;
+    }
     cases.push({
       testExpr: c.test
         ? { start: c.test.start, end: c.test.end }
         : null,
-      template: concreteTemplate(write),
+      template: concreteTemplate(write, prop),
+      fallthrough: false,
     });
   }
 
-  // Extend the replacement range backward through the
-  // optional `var H;` declaration that precedes the switch.
+  // Check optional single-declarator `var H;` / `var H = '<lit>';` immediately
+  // preceding the switch.
   let rangeStart = swStmt.start;
-  for (let i = assignIdx - 2; i >= 0; i--) {
-    const s = stmts[i];
-    if (s.type !== 'VariableDeclaration') break;
-    let matches = false;
-    for (const d of s.declarations) {
-      if (d.id && d.id.type === 'Identifier' && d.id.name === varName) {
-        matches = true;
-        break;
+  let defaultInitLit = null;
+  if (assignIdx - 2 >= 0) {
+    const declStmt = stmts[assignIdx - 2];
+    if (declStmt && declStmt.type === 'VariableDeclaration' &&
+        declStmt.declarations.length === 1) {
+      const d = declStmt.declarations[0];
+      if (d && d.id && d.id.type === 'Identifier' && d.id.name === varName &&
+          isSideEffectFreeInit(d.init)) {
+        rangeStart = declStmt.start;
+        defaultInitLit = isPureStringLiteral(d.init);
       }
     }
-    if (!matches) break;
-    rangeStart = s.start;
-    break;
+  }
+
+  if (!hasDefault) {
+    if (defaultInitLit !== null) {
+      cases.push({
+        testExpr: null,
+        template: concreteTemplate(defaultInitLit, prop),
+        fallthrough: false,
+      });
+    } else {
+      // Without a default case (or literal fallback), unmatched values leave
+      // `varName` unchanged / `undefined`, which clearing `replaceChildren()`
+      // would corrupt.
+      return null;
+    }
   }
 
   return {
     kind: 'switch',
+    targetProp: prop,
     receiver: { start: receiverNode.start, end: receiverNode.end },
     discriminant: { start: swStmt.discriminant.start, end: swStmt.discriminant.end },
     cases,
@@ -4879,71 +5005,43 @@ function getSingleStringWrite(branchNode, varName) {
   const e = stmt.expression;
   if (!e || e.type !== 'AssignmentExpression' || e.operator !== '=') return null;
   if (!e.left || e.left.type !== 'Identifier' || e.left.name !== varName) return null;
-  if (!e.right || e.right.type !== 'Literal' || typeof e.right.value !== 'string') return null;
-  return e.right.value;
+  return isPureStringLiteral(e.right);
 }
 
 // concreteTemplate — build a `{kind: 'concrete'}` template
 // for a literal HTML string. The consumer's emitFromTemplate
 // walks the parsed tree to emit DOM calls.
-function concreteTemplate(htmlString) {
+function concreteTemplate(htmlString, targetProp) {
   return {
     kind: 'concrete',
+    targetProp: targetProp || 'innerHTML',
     html: htmlString,
     nodes: html.parse(htmlString),
   };
 }
 
 // extractFromAccumulator — match one of several
-// accumulator shapes preceding an innerHTML assignment.
-// Ordered by specificity:
-//
-//   Branch A: if/else accumulator
-//
-//     var X;          // or `var X = <something>` — overwritten
-//     if (cond) X = '<a>'; else X = '<b>';
-//     elem.innerHTML = X;
-//
-//     or the single-statement form:
-//
-//     var X = cond ? '<a>' : '<b>';
-//     elem.innerHTML = X;
-//
-//     Produces a `{kind: 'branch'}` template.
-//
-//   Shape A (loop wrapping):
-//
-//     var X = '<tag>';
-//     for (...) { X += <concat>; }
-//     X += '</tag>';
-//     elem.innerHTML = X;
-//
-//   Shape B (loop no wrap):
-//
-//     var X = '';
-//     for (...) { X += <concat>; }
-//     elem.innerHTML = X;
-//
-// Returns the first matching template, or `opaque` when
-// nothing matches.
-function extractFromAccumulator(jsSource, stmts, assignIdx, varName, receiverNode) {
-  // Try the branch shape first: immediately before the
-  // assignment, we have either an IfStatement whose both
-  // branches write to `varName`, or a VariableDeclaration
-  // with a ConditionalExpression init.
-  const branch = detectBranchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode);
+// accumulator shapes preceding an innerHTML/outerHTML assignment.
+function extractFromAccumulator(jsSource, stmts, assignIdx, varName, receiverNode, targetProp) {
+  const prop = targetProp || 'innerHTML';
+  if (referencesIdentifier(receiverNode, varName) ||
+      referencesIdentifier(stmts.slice(assignIdx + 1), varName)) {
+    return { kind: 'opaque', targetProp: prop, reason: 'accumulator variable used outside sink' };
+  }
+
+  // Try the branch shape first.
+  const branch = detectBranchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode, prop);
   if (branch) return branch;
 
   // Switch shape: `switch (x) { case ...: H = '...'; break; ... }`.
-  const sw = detectSwitchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode);
+  const sw = detectSwitchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode, prop);
   if (sw) return sw;
 
   let closeStmtIdx = -1;
   let loopStmtIdx = -1;
   let openStmtIdx = -1;
 
-  // Optional close-accum statement immediately before the
-  // assignment (shape A wrapping).
+  // Optional close-accum statement immediately before the assignment.
   if (assignIdx - 1 >= 0) {
     const prev = stmts[assignIdx - 1];
     if (isAccumAssign(prev, varName)) {
@@ -4954,63 +5052,47 @@ function extractFromAccumulator(jsSource, stmts, assignIdx, varName, receiverNod
     }
   }
 
-  // Find the nearest loop statement walking backward from
-  // `afterLoopIdx`, skipping over non-loop / non-accum
-  // statements. `var i = 0;` style bookkeeping counts as
-  // "skippable" — its presence between the var H declaration
-  // and the loop is normal for while loops.
+  // The loop MUST immediately precede `afterLoopIdx` (no skipping over
+  // intervening statements after the loop).
   const afterLoopIdx = closeStmtIdx >= 0 ? closeStmtIdx : assignIdx;
-  for (let i = afterLoopIdx - 1; i >= 0; i--) {
-    const s = stmts[i];
-    if (isLoopStatement(s) && s.body && s.body.type === 'BlockStatement') {
-      loopStmtIdx = i;
-      break;
+  if (afterLoopIdx - 1 >= 0) {
+    const cand = stmts[afterLoopIdx - 1];
+    if (isLoopStatement(cand) && cand.body && cand.body.type === 'BlockStatement') {
+      loopStmtIdx = afterLoopIdx - 1;
     }
-    // Skippable: plain var decl that doesn't touch the accumulator.
-    if (s.type === 'VariableDeclaration') {
-      let touchesAccum = false;
-      for (const d of s.declarations) {
-        if (d.id && d.id.type === 'Identifier' && d.id.name === varName) {
-          touchesAccum = true;
-          break;
-        }
-      }
-      if (!touchesAccum) continue;   // bookkeeping var, keep looking
-    }
-    break;
   }
   if (loopStmtIdx < 0) {
-    return { kind: 'opaque', reason: 'no loop before innerHTML assignment' };
+    return { kind: 'opaque', targetProp: prop, reason: 'no loop before innerHTML assignment' };
   }
 
-  // Open-accum statement (the var X = '<…>' declaration).
+  // Open-accum statement: single-declarator `var X = '<…>'` preceding the
+  // loop (allowing non-`varName` bookkeeping `VariableDeclaration`s like
+  // `var i = 0;` between open and loop, which are preserved via `betweenRange`).
   for (let i = loopStmtIdx - 1; i >= 0; i--) {
     const s = stmts[i];
     if (s.type === 'VariableDeclaration') {
-      let matched = false;
-      for (const d of s.declarations) {
+      if (s.declarations.length === 1) {
+        const d = s.declarations[0];
         if (d.id && d.id.type === 'Identifier' && d.id.name === varName &&
-            d.init && d.init.type === 'Literal' && typeof d.init.value === 'string') {
+            isPureStringLiteral(d.init) !== null) {
           openStmtIdx = i;
-          matched = true;
           break;
         }
       }
-      if (matched) break;
-      // Non-matching var decl (e.g. `var i = 0;`) — skip.
+      if (referencesIdentifier(s, varName)) break;
+      // Non-matching bookkeeping var decl (e.g. `var i = 0;`) — preserve it.
       continue;
     }
     break;
   }
   if (openStmtIdx < 0) {
-    return { kind: 'opaque', reason: 'no var declaration of accumulator' };
+    return { kind: 'opaque', targetProp: prop, reason: 'no var declaration of accumulator' };
   }
 
   const openStmt = stmts[openStmtIdx];
   const loopStmt = stmts[loopStmtIdx];
   const closeStmt = closeStmtIdx >= 0 ? stmts[closeStmtIdx] : null;
-  const openInit = openStmt.declarations.find(d => d.id.name === varName).init;
-  const openLit = openInit.value;
+  const openLit = isPureStringLiteral(openStmt.declarations[0].init);
   const closeLit = closeStmt ? literalOfAccumAssign(closeStmt) : null;
 
   // Resolve outer wrapper: shape A has `<tag>` + `</tag>`,
@@ -5023,14 +5105,14 @@ function extractFromAccumulator(jsSource, stmts, assignIdx, varName, receiverNod
       if (c.type === 'element') { outerElem = c; break; }
     }
     if (outerElem == null) {
-      return { kind: 'opaque', reason: 'open literal has no element' };
+      return { kind: 'opaque', targetProp: prop, reason: 'open literal has no element' };
     }
     if (closeLit == null) {
-      return { kind: 'opaque', reason: 'wrapper open without close' };
+      return { kind: 'opaque', targetProp: prop, reason: 'wrapper open without close' };
     }
-    const closeMatch = closeLit.match(/<\/([a-z][a-z0-9]*)/i);
+    const closeMatch = closeLit.match(/<\/([a-z][a-z0-9-]*)\s*>/i);
     if (!closeMatch || closeMatch[1].toLowerCase() !== outerElem.tag) {
-      return { kind: 'opaque', reason: 'wrapper tag mismatch' };
+      return { kind: 'opaque', targetProp: prop, reason: 'wrapper tag mismatch' };
     }
     outer = {
       tag: outerElem.tag,
@@ -5038,38 +5120,33 @@ function extractFromAccumulator(jsSource, stmts, assignIdx, varName, receiverNod
     };
   } else {
     if (closeLit != null && closeLit.length > 0) {
-      return { kind: 'opaque', reason: 'empty open with non-empty close' };
+      return { kind: 'opaque', targetProp: prop, reason: 'empty open with non-empty close' };
     }
   }
 
-  // Walk the loop body (including any nested blocks /
-  // if / else) and collect every accumulator-append
-  // statement. Each append's parsed child shape becomes a
-  // splice site the consumer replaces with DOM calls. This
-  // handles branches-inside-loops uniformly: every
-  // `html += '<li>' + ...` statement anywhere inside the
-  // loop body contributes one site, regardless of whether
-  // it sits in the top of the body or nested inside an
-  // IfStatement.
   const accumSites = [];
-  collectAccumAppends(loopStmt.body, varName, accumSites);
-  if (accumSites.length === 0) {
-    return { kind: 'opaque', reason: 'no accum assign in loop body' };
+  if (!collectAccumAppends(loopStmt.body, varName, accumSites)) {
+    return { kind: 'opaque', targetProp: prop, reason: 'unsupported accumulator usage in loop body' };
   }
-  // Every site must parse into a recognisable child shape.
-  // Sites that don't parse fall the whole template over to
-  // opaque (partial rewrites would silently drop some
-  // iterations).
+  if (accumSites.length === 0) {
+    return { kind: 'opaque', targetProp: prop, reason: 'no accum assign in loop body' };
+  }
   for (const site of accumSites) {
     if (!site.child) {
-      return { kind: 'opaque', reason: 'loop body append shape unrecognised' };
+      return { kind: 'opaque', targetProp: prop, reason: 'loop body append shape unrecognised' };
     }
   }
+
+  const betweenRange = loopStmtIdx > openStmtIdx + 1
+    ? { start: stmts[openStmtIdx + 1].start, end: stmts[loopStmtIdx - 1].end }
+    : null;
 
   return {
     kind: 'loop',
+    targetProp: prop,
     receiver: { start: receiverNode.start, end: receiverNode.end },
     outer,
+    betweenRange,
     loopShape: {
       loopType: loopStmt.type,
       headerEnd: loopStmt.body.start + 1,   // position past the `{`
@@ -5083,66 +5160,64 @@ function extractFromAccumulator(jsSource, stmts, assignIdx, varName, receiverNod
   };
 }
 
-// collectAccumAppends(bodyNode, varName, out)
-//
-// Recursive walk that finds every `varName += <concat>`
-// statement inside a body node, descending into
-// BlockStatement and IfStatement alternatives. Each append
-// is pushed onto `out` with its source range and its
-// parsed child shape (null if the concat didn't match a
-// recognisable pattern). The caller checks the null case
-// and falls the whole template over to opaque if any site
-// didn't parse.
-function collectAccumAppends(node, varName, out) {
-  if (!node) return;
-  if (node.type === 'BlockStatement') {
-    for (const s of node.body) collectAccumAppends(s, varName, out);
-    return;
+// Iterative O(1)-stack walk collecting every `varName += <concat>` statement
+// inside `rootNode`. Returns `false` if `varName` is used in an unsupported
+// way (e.g. reassigned with `=`, read in a condition, or inside try/switch).
+function collectAccumAppends(rootNode, varName, out) {
+  if (!rootNode) return true;
+  const stack = [rootNode];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node) continue;
+    if (node.type === 'BlockStatement') {
+      const body = node.body || [];
+      for (let i = body.length - 1; i >= 0; i--) stack.push(body[i]);
+      continue;
+    }
+    if (node.type === 'IfStatement') {
+      if (referencesIdentifier(node.test, varName)) return false;
+      if (node.alternate) stack.push(node.alternate);
+      if (node.consequent) stack.push(node.consequent);
+      continue;
+    }
+    if (isLoopStatement(node)) {
+      if (referencesIdentifier(node.init, varName) ||
+          referencesIdentifier(node.test, varName) ||
+          referencesIdentifier(node.update, varName) ||
+          referencesIdentifier(node.left, varName) ||
+          referencesIdentifier(node.right, varName)) {
+        return false;
+      }
+      if (node.body) stack.push(node.body);
+      continue;
+    }
+    if (node.type === 'ExpressionStatement' && isAccumAssign(node, varName)) {
+      if (referencesIdentifier(node.expression.right, varName)) return false;
+      const frags = flattenConcat(node.expression.right);
+      const parsed = frags ? parseLoopBodyFragments(frags) : null;
+      out.push({
+        start: node.start,
+        end: node.end,
+        child: parsed ? {
+          tag: parsed.childTag,
+          attrs: parsed.childAttrs,
+          textExpr: parsed.textExpr
+            ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
+            : null,
+          textParts: parsed.textParts || null,
+        } : null,
+      });
+      continue;
+    }
+    // Any other statement touching `varName` (e.g. `H = ""`, `console.log(H)`,
+    // or appends inside switch/try) aborts accumulator rewriting safely.
+    if (referencesIdentifier(node, varName)) return false;
   }
-  if (node.type === 'IfStatement') {
-    collectAccumAppends(node.consequent, varName, out);
-    if (node.alternate) collectAccumAppends(node.alternate, varName, out);
-    return;
-  }
-  // Nested loops: recurse into the loop body so inner
-  // `H += …` appends inside a nested for / while / do-while /
-  // for-in / for-of surface as accumSites. The outer loop
-  // emitter slices the source verbatim between sites, so the
-  // nested loop header and closing brace are preserved in
-  // the rewrite unchanged.
-  if (isLoopStatement(node)) {
-    collectAccumAppends(node.body, varName, out);
-    return;
-  }
-  if (node.type === 'ExpressionStatement' && isAccumAssign(node, varName)) {
-    const frags = flattenConcat(node.expression.right);
-    const parsed = frags ? parseLoopBodyFragments(frags) : null;
-    out.push({
-      start: node.start,
-      end: node.end,
-      child: parsed ? {
-        tag: parsed.childTag,
-        attrs: parsed.childAttrs,
-        textExpr: parsed.textExpr
-          ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
-          : null,
-      } : null,
-    });
-    return;
-  }
-  // Other control-flow nodes (switch, try) aren't recursed
-  // into — a deeper pattern falls through to opaque via
-  // the empty-site check in extractFromAccumulator.
+  return true;
 }
 
 // --- Helpers -----------------------------------------------------------
 
-// isLoopStatement — true for any JS loop node type that
-// carries a body block. Used by the accumulator detector to
-// handle for / while / do-while / for-in / for-of
-// uniformly; each type's loop header is sliced verbatim
-// from the source so the emitter doesn't need per-type
-// handling.
 function isLoopStatement(s) {
   return s && (
     s.type === 'ForStatement' ||
@@ -5164,44 +5239,56 @@ function isAccumAssign(stmt, varName) {
 
 function literalOfAccumAssign(stmt) {
   if (!isAccumAssign(stmt, stmt.expression.left.name)) return null;
-  const r = stmt.expression.right;
-  if (r && r.type === 'Literal' && typeof r.value === 'string') return r.value;
-  return null;
+  return isPureStringLiteral(stmt.expression.right);
 }
 
-// Flatten a left-associative chain of `+` expressions OR a
-// TemplateLiteral into a uniform list of
-// `{ kind: 'lit' | 'expr', value?, start?, end? }` fragments.
-//
-// Template literals are handled structurally: quasis become
-// `lit` fragments (value = the cooked string) and expressions
-// become `expr` fragments with the expression's source
-// range. This means a RHS like
-//   `<li class="${cls}">${text}</li>`
-// flattens to the same shape as
-//   '<li class="' + cls + '">' + text + '</li>'
-// and parseLoopBodyFragments matches both without knowing
-// which source form produced them.
-//
-// Nested template literals inside `${...}` expressions are
-// treated as opaque expr fragments (their inner structure
-// isn't flattened into the parent chain), which keeps the
-// depth-1 shape the rest of the extractor assumes.
-function flattenConcat(node) {
-  const out = [];
-  function walk(n) {
+// Iterative check whether an expression is guaranteed to evaluate to a JS
+// string (string Literal, TemplateLiteral, or `+` where at least one side is
+// guaranteed string). Prevents splitting arithmetic `(1 + 2)` or `(a + b)`
+// inside `'<p>' + (1 + 2) + '</p>'` into string concatenation `"12"`.
+function isGuaranteedStringExpr(root) {
+  if (!root) return false;
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.type === 'Literal' && typeof n.value === 'string') return true;
+    if (n.type === 'TemplateLiteral') return true;
     if (n.type === 'BinaryExpression' && n.operator === '+') {
-      walk(n.left);
-      walk(n.right);
-      return;
+      stack.push(n.right);
+      stack.push(n.left);
+    }
+  }
+  return false;
+}
+
+// Iterative O(1)-stack flatten of a string `+` chain OR TemplateLiteral into
+// `{ kind: 'lit' | 'expr', value?, start?, end? }` fragments.
+// Only splits a `BinaryExpression('+')` when that node itself is guaranteed
+// to perform string concatenation (not numeric addition like `(1 + 2)`).
+function flattenConcat(root) {
+  if (!root || !isGuaranteedStringExpr(root)) return null;
+  const out = [];
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.type === 'BinaryExpression' && n.operator === '+') {
+      if (isGuaranteedStringExpr(n)) {
+        // Right is pushed first so left is popped and emitted first.
+        stack.push(n.right);
+        stack.push(n.left);
+        continue;
+      }
+      // Pure non-string `+` (e.g. `1 + 2` or `a + b`): keep atomic!
+      out.push({ kind: 'expr', start: n.start, end: n.end });
+      continue;
     }
     if (n.type === 'Literal' && typeof n.value === 'string') {
       out.push({ kind: 'lit', value: n.value });
-      return;
+      continue;
     }
     if (n.type === 'TemplateLiteral') {
-      // `quasis` and `expressions` interleave: quasi[0],
-      // expr[0], quasi[1], expr[1], ..., quasi[N].
       const quasis = n.quasis || [];
       const exprs = n.expressions || [];
       for (let i = 0; i < quasis.length; i++) {
@@ -5213,21 +5300,103 @@ function flattenConcat(node) {
           out.push({ kind: 'expr', start: e.start, end: e.end });
         }
       }
-      return;
+      continue;
     }
     out.push({ kind: 'expr', start: n.start, end: n.end });
   }
-  walk(node);
   return out;
 }
 
-// parseLoopBodyFragments — recognise the
-// `<child attr="prefix` + E + `">` + T + `</child>` shape
-// from a flattened concat chain. Returns
-// `{ childTag, childAttrs, textExpr }` or null.
+// Parse all complete static attributes from `s`, plus an optional dangling
+// dynamic attribute at the end (`name="prefix` or `name='prefix` or `name=`).
+// Supports double-quoted, single-quoted, unquoted, and boolean attributes.
+// Returns `{ attrs, dangling }` or `null` if any syntax cannot be parsed
+// cleanly (never silently drops an attribute).
+function parseAttrsPrefix(s, allowDangling) {
+  const attrs = [];
+  let dangling = null;
+  const n = s.length;
+  let i = 0;
+  while (i < n) {
+    while (i < n && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r' || s[i] === '\f')) i++;
+    if (i >= n) break;
+    // Self-close slash at end of tag (only allowed if nothing follows and not dangling).
+    if (s[i] === '/' && !allowDangling) {
+      let j = i + 1;
+      while (j < n && (s[j] === ' ' || s[j] === '\t' || s[j] === '\n' || s[j] === '\r' || s[j] === '\f')) j++;
+      if (j === n) break;
+      return null;
+    }
+    // Attribute name: starts with letter/underscore/colon, continues with name chars.
+    const nameStart = i;
+    while (i < n && !/[\s=/>"'`<]/.test(s[i])) i++;
+    if (i === nameStart) return null;
+    const name = s.slice(nameStart, i).toLowerCase();
+    while (i < n && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r' || s[i] === '\f')) i++;
+    if (i >= n || s[i] !== '=') {
+      // Boolean attribute (e.g. `disabled`, `selected`).
+      attrs.push({
+        name,
+        parts: [{ kind: 'literal', value: '' }],
+        boolean: true,
+      });
+      continue;
+    }
+    // Consume `=`.
+    i++;
+    while (i < n && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r' || s[i] === '\f')) i++;
+    if (i >= n) {
+      // `attr=` right before an expression (`<a href=` + url + `>`): unquoted dynamic attr.
+      if (!allowDangling) return null;
+      dangling = { name, quote: null, prefix: '' };
+      break;
+    }
+    const ch = s[i];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i++;
+      const valStart = i;
+      const closeIdx = s.indexOf(quote, valStart);
+      if (closeIdx < 0) {
+        if (!allowDangling) return null;
+        dangling = { name, quote, prefix: html.decodeEntities(s.slice(valStart), true) };
+        break;
+      }
+      attrs.push({
+        name,
+        parts: [{ kind: 'literal', value: html.decodeEntities(s.slice(valStart, closeIdx), true) }],
+      });
+      i = closeIdx + 1;
+      continue;
+    }
+    // Unquoted attribute value.
+    const valStart = i;
+    while (i < n && !/[\s>"'`<]/.test(s[i])) i++;
+    if (i === valStart) return null;
+    if (i === n && allowDangling) {
+      dangling = { name, quote: null, prefix: html.decodeEntities(s.slice(valStart, i), true) };
+      break;
+    }
+    attrs.push({
+      name,
+      parts: [{ kind: 'literal', value: html.decodeEntities(s.slice(valStart, i), true) }],
+    });
+  }
+  return { attrs, dangling };
+}
+
+// parseLoopBodyFragments — recognise the single-element shape
+// `<child attrs...>text/exprs...</child>` (or void element `<img attrs...>`)
+// from a flattened concat chain.
+//
+// Guarantees:
+//   * Never drops static or dynamic attributes (supports `"..."`, `'...'`,
+//     unquoted, boolean, and multiple dynamic attributes on one element).
+//   * Never drops leading/trailing text or sibling tags (returns `textParts`
+//     when static text surrounds or mixes with expressions; returns `null` if
+//     nested tags or trailing siblings appear after `</child>`).
 function parseLoopBodyFragments(rawFrags) {
-  // Coalesce adjacent literal fragments so splits like
-  // `"\""` + `">"` become a single `">"` literal.
+  // Coalesce adjacent literal fragments so splits like `"\""` + `">"` merge.
   const frags = [];
   for (const f of rawFrags) {
     if (f.kind === 'lit' && frags.length > 0 && frags[frags.length - 1].kind === 'lit') {
@@ -5241,83 +5410,172 @@ function parseLoopBodyFragments(rawFrags) {
   }
   if (frags.length < 2) return null;
   if (frags[0].kind !== 'lit') return null;
+
   const openingLit = frags[0].value;
-  const childMatch = openingLit.match(/^<([a-z][a-z0-9]*)([^>]*?)(>)?$/i);
-  if (!childMatch) return null;
-  const childTag = childMatch[1].toLowerCase();
-  const attrsStr = childMatch[2];
+  const openTagMatch = openingLit.match(/^<([a-z][a-z0-9-]*)([\s\S]*)$/i);
+  if (!openTagMatch) return null;
+  const childTag = openTagMatch[1].toLowerCase();
+  const afterTagName = openTagMatch[2];
+  // Tag name must be followed by whitespace, `>`, `/`, or end-of-fragment.
+  if (afterTagName.length > 0 && !/^[\s>/]/.test(afterTagName)) return null;
+
   const childAttrs = [];
-  let textExpr = null;
+  const textParts = [];
   let state = 'attrs';
+  let pendingAttr = null;
   let i = 1;
 
-  if (childMatch[3] === '>') {
-    // Opening literal is complete — `attrsStr` holds all
-    // static attributes (possibly empty). Parse them in
-    // full, then drop straight into the children state.
-    const staticAttrs = parseStaticAttrsFragment(attrsStr);
-    for (const a of staticAttrs) childAttrs.push(a);
-    state = 'children';
-  } else {
-    // Parse static attrs from the opening literal's attr portion.
-    const staticAttrs = parseStaticAttrsFragment(attrsStr);
-    for (const a of staticAttrs) childAttrs.push(a);
-    const dangling = attrsStr.match(/\s([a-z][a-z0-9-]*)\s*=\s*"([^"]*)$/i);
-    if (dangling) {
-      childAttrs.push({
-        name: dangling[1].toLowerCase(),
-        parts: [{ kind: 'literal', value: dangling[2] }],
-        _pending: true,
-      });
+  // Check if the opening tag closes (`>`) inside the first literal fragment.
+  // Respect quotes while scanning for `>`.
+  function findTagClose(str) {
+    let q = null;
+    for (let k = 0; k < str.length; k++) {
+      const c = str[k];
+      if (q) {
+        if (c === q) q = null;
+      } else if (c === '"' || c === "'") {
+        q = c;
+      } else if (c === '>') {
+        return k;
+      }
     }
+    return -1;
   }
+
+  const firstGt = findTagClose(afterTagName);
+  if (firstGt >= 0) {
+    const attrsStr = afterTagName.slice(0, firstGt);
+    const parsedAttrs = parseAttrsPrefix(attrsStr, false);
+    if (!parsedAttrs) return null;
+    for (const a of parsedAttrs.attrs) childAttrs.push(a);
+    state = 'children';
+    const afterGt = afterTagName.slice(firstGt + 1);
+    if (afterGt.length > 0) {
+      if (afterGt.indexOf('<') >= 0) return null;
+      textParts.push({ kind: 'literal', value: html.decodeEntities(afterGt, false) });
+    }
+  } else {
+    const parsedAttrs = parseAttrsPrefix(afterTagName, true);
+    if (!parsedAttrs || !parsedAttrs.dangling) return null;
+    for (const a of parsedAttrs.attrs) childAttrs.push(a);
+    pendingAttr = {
+      name: parsedAttrs.dangling.name,
+      quote: parsedAttrs.dangling.quote,
+      parts: parsedAttrs.dangling.prefix.length > 0
+        ? [{ kind: 'literal', value: parsedAttrs.dangling.prefix }]
+        : [],
+    };
+    childAttrs.push(pendingAttr);
+  }
+
+  const closeTagRe = new RegExp('^([^<]*)</' + childTag.replace(/-/g, '\\-') + '\\s*>$', 'i');
+
   while (i < frags.length) {
     const f = frags[i];
     if (state === 'attrs') {
-      const pendingAttr = childAttrs[childAttrs.length - 1];
-      if (f.kind === 'expr' && pendingAttr && pendingAttr._pending) {
+      if (!pendingAttr) return null;
+      if (f.kind === 'expr') {
         pendingAttr.parts.push({ kind: 'expr', start: f.start, end: f.end });
         i++;
         continue;
       }
-      if (f.kind === 'lit' && pendingAttr && pendingAttr._pending) {
-        const closeIdx = f.value.indexOf('"');
-        if (closeIdx < 0) return null;
-        if (closeIdx > 0) {
-          pendingAttr.parts.push({ kind: 'literal', value: f.value.slice(0, closeIdx) });
+      if (f.kind === 'lit') {
+        let afterAttr = null;
+        if (pendingAttr.quote) {
+          const closeIdx = f.value.indexOf(pendingAttr.quote);
+          if (closeIdx < 0) {
+            // Still inside the same quoted attribute value (e.g. `a` + x + `b` + y + `"`).
+            if (f.value.length > 0) {
+              pendingAttr.parts.push({ kind: 'literal', value: html.decodeEntities(f.value, true) });
+            }
+            i++;
+            continue;
+          }
+          if (closeIdx > 0) {
+            pendingAttr.parts.push({
+              kind: 'literal',
+              value: html.decodeEntities(f.value.slice(0, closeIdx), true),
+            });
+          }
+          afterAttr = f.value.slice(closeIdx + 1);
+        } else {
+          // Unquoted dynamic attribute terminates at first whitespace or `>`.
+          let endIdx = 0;
+          while (endIdx < f.value.length && !/[\s>]/.test(f.value[endIdx])) endIdx++;
+          if (endIdx > 0) {
+            pendingAttr.parts.push({
+              kind: 'literal',
+              value: html.decodeEntities(f.value.slice(0, endIdx), true),
+            });
+          }
+          afterAttr = f.value.slice(endIdx);
+          if (afterAttr.length === 0) {
+            i++;
+            continue;
+          }
         }
-        delete pendingAttr._pending;
-        const after = f.value.slice(closeIdx + 1);
-        const gtIdx = after.indexOf('>');
-        if (gtIdx < 0) return null;
-        const moreAttrs = after.slice(0, gtIdx);
-        const rest = after.slice(gtIdx + 1);
-        const staticAttrs = parseStaticAttrsFragment(moreAttrs);
-        for (const a of staticAttrs) childAttrs.push(a);
+        delete pendingAttr.quote;
+        pendingAttr = null;
+
+        const gtIdx = findTagClose(afterAttr);
+        if (gtIdx < 0) {
+          // More attributes (including another dynamic attribute) before `>`.
+          const more = parseAttrsPrefix(afterAttr, true);
+          if (!more || !more.dangling) return null;
+          for (const a of more.attrs) childAttrs.push(a);
+          pendingAttr = {
+            name: more.dangling.name,
+            quote: more.dangling.quote,
+            parts: more.dangling.prefix.length > 0
+              ? [{ kind: 'literal', value: more.dangling.prefix }]
+              : [],
+          };
+          childAttrs.push(pendingAttr);
+          i++;
+          continue;
+        }
+        const moreAttrs = afterAttr.slice(0, gtIdx);
+        const rest = afterAttr.slice(gtIdx + 1);
+        const parsedMore = parseAttrsPrefix(moreAttrs, false);
+        if (!parsedMore) return null;
+        for (const a of parsedMore.attrs) childAttrs.push(a);
         state = 'children';
         if (rest.length > 0) {
           frags[i] = { kind: 'lit', value: rest };
           continue;
+        }
+        // Void element closing at end of fragment list (e.g. `<img src="` + u + `">`).
+        if (i === frags.length - 1 && html.VOID_ELEMENTS.has(childTag)) {
+          return finalizeChildShape(childTag, childAttrs, textParts);
         }
         i++;
         continue;
       }
       return null;
     }
+
     if (state === 'children') {
-      if (f.kind === 'expr' && textExpr == null) {
-        textExpr = f;
+      if (f.kind === 'expr') {
+        textParts.push({ kind: 'expr', start: f.start, end: f.end });
         i++;
         continue;
       }
       if (f.kind === 'lit') {
-        const closingRe = new RegExp('</' + childTag + '\\s*>', 'i');
-        if (closingRe.test(f.value)) {
+        const m = f.value.match(closeTagRe);
+        if (m) {
+          if (i !== frags.length - 1) return null;
+          if (m[1].length > 0) {
+            textParts.push({ kind: 'literal', value: html.decodeEntities(m[1], false) });
+          }
+          return finalizeChildShape(childTag, childAttrs, textParts);
+        }
+        // Pure static text chunk before another expression (must not contain `<`).
+        if (f.value.indexOf('<') < 0 && i < frags.length - 1) {
+          if (f.value.length > 0) {
+            textParts.push({ kind: 'literal', value: html.decodeEntities(f.value, false) });
+          }
           i++;
-          if (i < frags.length) return null;
-          // Strip the _pending flag before returning.
-          for (const a of childAttrs) delete a._pending;
-          return { childTag, childAttrs, textExpr };
+          continue;
         }
         return null;
       }
@@ -5328,17 +5586,23 @@ function parseLoopBodyFragments(rawFrags) {
   return null;
 }
 
-function parseStaticAttrsFragment(s) {
-  const out = [];
-  const re = /\s*([a-z][a-z0-9-]*)\s*=\s*"([^"]*)"/gi;
-  let m;
-  while ((m = re.exec(s)) !== null) {
-    out.push({
-      name: m[1].toLowerCase(),
-      parts: [{ kind: 'literal', value: m[2] }],
-    });
+function finalizeChildShape(childTag, childAttrs, textParts) {
+  for (const a of childAttrs) {
+    if ('quote' in a) delete a.quote;
   }
-  return out;
+  // Preserve `textExpr` when there is a single pure expression child for
+  // full backwards compatibility with callers inspecting `child.textExpr`,
+  // and attach `textParts` whenever text content is present.
+  let textExpr = null;
+  if (textParts.length === 1 && textParts[0].kind === 'expr') {
+    textExpr = { start: textParts[0].start, end: textParts[0].end };
+  }
+  return {
+    childTag,
+    childAttrs,
+    textExpr,
+    textParts: textParts.length > 0 ? textParts : null,
+  };
 }
 
 module.exports = {
@@ -5469,9 +5733,15 @@ function shouldAutoClose(openTag, newTag) {
 // table. Numeric references (&#NN; / &#xNN;) are handled
 // directly. Unknown named refs pass through unchanged so
 // round-tripped HTML preserves the exact byte sequence.
-const NAMED_ENTITIES = {
+const NAMED_ENTITIES = Object.assign(Object.create(null), {
   // Core HTML entities.
   amp: '&', lt: '<', gt: '>', quot: '"', apos: "'",
+  // Common HTML5 punctuation/syntax entities relevant to URL/XSS decoding.
+  colon: ':', tab: '\t', newline: '\n', sol: '/', bsol: '\\',
+  lpar: '(', rpar: ')', semi: ';', equals: '=', comma: ',', period: '.',
+  excl: '!', num: '#', percnt: '%', ast: '*', plus: '+', quest: '?',
+  commat: '@', lsqb: '[', rsqb: ']', Hat: '^', lowbar: '_', grave: '`',
+  lcub: '{', verbar: '|', rcub: '}', tilde: '~',
   // Spacing.
   nbsp: '\u00A0', ensp: '\u2002', emsp: '\u2003', thinsp: '\u2009',
   // Punctuation.
@@ -5492,47 +5762,144 @@ const NAMED_ENTITIES = {
   frac12: '\u00BD', frac14: '\u00BC', frac34: '\u00BE',
   sup1: '\u00B9', sup2: '\u00B2', sup3: '\u00B3',
   acute: '\u00B4', cedil: '\u00B8',
-};
+});
+
+// Legacy HTML4 named entities that browsers decode even without a trailing `;`
+// (unless followed by an ASCII alphanumeric or `=` in attributes).
+const LEGACY_NO_SEMI_ENTITIES = Object.assign(Object.create(null), {
+  amp: '&', AMP: '&',
+  lt: '<', LT: '<',
+  gt: '>', GT: '>',
+  quot: '"', QUOT: '"',
+  nbsp: '\u00A0', copy: '\u00A9', COPY: '\u00A9', reg: '\u00AE', REG: '\u00AE',
+});
+
+// Foreign content container tags (HTML5 §13.2.6.5) where `/>` self-closes
+// arbitrary elements (e.g. `<svg><path d="..."/><script/></svg>`).
+const FOREIGN_CONTAINERS = new Set(['svg', 'math']);
 
 // --- Entity decoding ----------------------------------------------------
 
-function decodeEntities(s) {
+function isAsciiDigit(code) { return code >= 48 && code <= 57; }
+function isAsciiHexDigit(code) {
+  return (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 70) ||
+    (code >= 97 && code <= 102);
+}
+function isAsciiAlnum(code) {
+  return (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122);
+}
+
+function decodeNumericCodePoint(cp) {
+  // HTML5 §13.2.5.80: NUL, surrogates, and out-of-range values map to U+FFFD.
+  if (cp === 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+    return '\uFFFD';
+  }
+  return String.fromCodePoint(cp);
+}
+
+function decodeEntities(s, inAttribute) {
   if (s.indexOf('&') < 0) return s;
   let out = '';
   let i = 0;
-  while (i < s.length) {
+  const n = s.length;
+  while (i < n) {
     const ch = s.charCodeAt(i);
     if (ch !== 38 /* & */) { out += s[i]; i++; continue; }
-    // Find the semicolon.
-    const end = s.indexOf(';', i + 1);
-    if (end < 0 || end - i > 10) {
+
+    // 1. Numeric character reference: `&#[0-9]+;?` or `&#[xX][0-9a-fA-F]+;?`
+    //    Handles arbitrary leading zeros (no 10-char truncation) and optional
+    //    missing semicolon per HTML5, while rejecting non-digit trailing chars
+    //    before `;` (e.g. `&#x41xyz;`).
+    if (i + 1 < n && s.charCodeAt(i + 1) === 35 /* # */) {
+      let j = i + 2;
+      let isHex = false;
+      if (j < n && (s.charCodeAt(j) === 120 /* x */ || s.charCodeAt(j) === 88 /* X */)) {
+        isHex = true;
+        j++;
+      }
+      const digitsStart = j;
+      let cp = 0;
+      const MAX_CP = 0x110000;
+      while (j < n) {
+        const dc = s.charCodeAt(j);
+        if (isHex) {
+          if (!isAsciiHexDigit(dc)) break;
+          const val = dc <= 57 ? dc - 48 : (dc <= 70 ? dc - 55 : dc - 87);
+          if (cp < MAX_CP) cp = cp * 16 + val;
+        } else {
+          if (!isAsciiDigit(dc)) break;
+          if (cp < MAX_CP) cp = cp * 10 + (dc - 48);
+        }
+        j++;
+      }
+      if (j > digitsStart) {
+        if (j < n && s.charCodeAt(j) === 59 /* ; */) {
+          out += decodeNumericCodePoint(cp);
+          i = j + 1;
+          continue;
+        }
+        // Per HTML5, numeric refs decode even without a trailing semicolon,
+        // unless immediately followed by alphanumeric characters before a `;`
+        // that would indicate malformed syntax like `&#x41xyz;`.
+        let looksMalformedSemicolon = false;
+        if (j < n && isAsciiAlnum(s.charCodeAt(j))) {
+          let k = j;
+          while (k < n && isAsciiAlnum(s.charCodeAt(k))) k++;
+          if (k < n && s.charCodeAt(k) === 59 /* ; */) {
+            looksMalformedSemicolon = true;
+          }
+        }
+        if (!looksMalformedSemicolon) {
+          out += decodeNumericCodePoint(cp);
+          i = j;
+          continue;
+        }
+      }
       out += s[i];
       i++;
       continue;
     }
-    const inner = s.slice(i + 1, end);
-    let decoded = null;
-    if (inner[0] === '#') {
-      // Numeric reference.
-      let cp;
-      if (inner[1] === 'x' || inner[1] === 'X') {
-        cp = parseInt(inner.slice(2), 16);
+
+    // 2. Named character reference: `&[A-Za-z0-9]+;` (exact own-property lookup)
+    //    or legacy HTML4 semicolon-less ref (`&amp`, `&lt`, `&gt`, `&quot`, ...).
+    let j = i + 1;
+    while (j < n && isAsciiAlnum(s.charCodeAt(j))) j++;
+    if (j > i + 1) {
+      const name = s.slice(i + 1, j);
+      if (j < n && s.charCodeAt(j) === 59 /* ; */) {
+        const decoded = NAMED_ENTITIES[name];
+        if (decoded !== undefined) {
+          out += decoded;
+          i = j + 1;
+          continue;
+        }
+        // Case-insensitive match for core uppercase HTML4 refs like `&AMP;`.
+        const upperDecoded = LEGACY_NO_SEMI_ENTITIES[name];
+        if (upperDecoded !== undefined) {
+          out += upperDecoded;
+          i = j + 1;
+          continue;
+        }
       } else {
-        cp = parseInt(inner.slice(1), 10);
+        // Semicolon-less legacy named ref: in attributes, must NOT be followed
+        // by `=` (or alnum, already excluded by scanning all alnum).
+        const nextCode = j < n ? s.charCodeAt(j) : -1;
+        if (!inAttribute || nextCode !== 61 /* = */) {
+          const decoded = LEGACY_NO_SEMI_ENTITIES[name];
+          if (decoded !== undefined) {
+            out += decoded;
+            i = j;
+            continue;
+          }
+        }
       }
-      if (Number.isFinite(cp) && cp >= 0 && cp <= 0x10FFFF) {
-        decoded = String.fromCodePoint(cp);
-      }
-    } else if (NAMED_ENTITIES[inner] !== undefined) {
-      decoded = NAMED_ENTITIES[inner];
     }
-    if (decoded != null) {
-      out += decoded;
-      i = end + 1;
-    } else {
-      out += s[i];
-      i++;
-    }
+
+    out += s[i];
+    i++;
   }
   return out;
 }
@@ -5550,29 +5917,51 @@ const TOK_CDATA = 'cdata';
 // tokenize(src) → Token[]. Each token is
 //   { type, start, end, ...payload }
 // Start/self tokens have `tagName` (lowercase) and
-// `attrs: Array<{name, value}>`. End tokens have `tagName`.
+// `attrs: Array<{name, nameRaw, value, quoted, boolean}>`. End tokens have `tagName`.
 // Text / comment / doctype / cdata tokens carry `value`.
 function tokenize(src) {
   const tokens = [];
   const n = src.length;
   let i = 0;
+  let foreignDepth = 0;
   while (i < n) {
     const ch = src.charCodeAt(i);
     if (ch === 60 /* < */) {
       // Possible tag-like construct. Peek ahead.
-      if (src.substr(i, 4) === '<!--') {
-        // Comment. Scan for -->.
-        const end = src.indexOf('-->', i + 4);
+      if (src.startsWith('<!--', i)) {
+        // HTML5 §13.2.5.42 abrupt-closing empty comments: `<!-->` and `<!--->`.
+        if (i + 4 < n && src.charCodeAt(i + 4) === 62 /* > */) {
+          tokens.push({ type: TOK_COMMENT, start: i, end: i + 5, value: '' });
+          i += 5;
+          continue;
+        }
+        if (i + 5 < n && src.charCodeAt(i + 4) === 45 /* - */ && src.charCodeAt(i + 5) === 62 /* > */) {
+          tokens.push({ type: TOK_COMMENT, start: i, end: i + 6, value: '' });
+          i += 6;
+          continue;
+        }
+        // Comments terminate at either `-->` or `--!>` (HTML5 §13.2.5.49).
+        const end1 = src.indexOf('-->', i + 4);
+        const end2 = src.indexOf('--!>', i + 4);
+        let end = -1;
+        let closeLen = 3;
+        if (end1 >= 0 && (end2 < 0 || end1 <= end2)) {
+          end = end1;
+          closeLen = 3;
+        } else if (end2 >= 0) {
+          end = end2;
+          closeLen = 4;
+        }
         if (end < 0) {
           tokens.push({ type: TOK_COMMENT, start: i, end: n, value: src.slice(i + 4) });
           i = n;
         } else {
-          tokens.push({ type: TOK_COMMENT, start: i, end: end + 3, value: src.slice(i + 4, end) });
-          i = end + 3;
+          tokens.push({ type: TOK_COMMENT, start: i, end: end + closeLen, value: src.slice(i + 4, end) });
+          i = end + closeLen;
         }
         continue;
       }
-      if (src.substr(i, 9) === '<![CDATA[') {
+      if (src.startsWith('<![CDATA[', i)) {
         const end = src.indexOf(']]>', i + 9);
         if (end < 0) {
           tokens.push({ type: TOK_CDATA, start: i, end: n, value: src.slice(i + 9) });
@@ -5583,7 +5972,7 @@ function tokenize(src) {
         }
         continue;
       }
-      if (src.substr(i, 2) === '<!') {
+      if (src.startsWith('<!', i)) {
         // Doctype or unknown markup declaration. Scan to next >.
         const end = src.indexOf('>', i + 2);
         if (end < 0) {
@@ -5605,14 +5994,24 @@ function tokenize(src) {
         while (j < n && src.charCodeAt(j) !== 62 /* > */) j++;
         const end = j < n ? j + 1 : n;
         tokens.push({ type: TOK_END, start: i, end, tagName, tagRaw });
+        if (FOREIGN_CONTAINERS.has(tagName) && foreignDepth > 0) foreignDepth--;
         i = end;
         continue;
       }
       // Start / self-close tag.
       const startTok = parseStartTag(src, i);
       if (startTok) {
+        // Outside foreign SVG/MathML content, HTML5 ignores `/` on raw-text
+        // elements (`<script/>alert(1)</script>` still opens raw-text mode).
+        if (foreignDepth === 0 && startTok.type === TOK_SELF &&
+            RAW_TEXT_ELEMENTS.has(startTok.tagName)) {
+          startTok.type = TOK_START;
+        }
         tokens.push(startTok);
         i = startTok.end;
+        if (startTok.type === TOK_START && FOREIGN_CONTAINERS.has(startTok.tagName)) {
+          foreignDepth++;
+        }
         // Raw-text elements (script, style, textarea, title,
         // iframe, noscript): everything from here up to the
         // matching close tag is a single TEXT token. The
@@ -5623,11 +6022,16 @@ function tokenize(src) {
         // inline <script> blocks via their single raw-text
         // child and re-parses the JS independently.
         //
-        // We scan forward looking for `</tagName` followed
-        // by whitespace or `>`, matching the legacy engine's
-        // htmldom tokenizer. Unterminated raw-text elements
-        // consume to the end of the input.
-        if (startTok.type === TOK_START && RAW_TEXT_ELEMENTS.has(startTok.tagName)) {
+        // Inside foreign content (<svg>/<math>), only <script>
+        // and <style> stay raw text; <title> is an HTML integration
+        // point. Outside foreign content, all RAW_TEXT_ELEMENTS
+        // enter raw-text mode.
+        const isRaw = startTok.type === TOK_START && (
+          foreignDepth === 0
+            ? RAW_TEXT_ELEMENTS.has(startTok.tagName)
+            : (startTok.tagName === 'script' || startTok.tagName === 'style')
+        );
+        if (isRaw) {
           const closePrefix = '</' + startTok.tagName;
           const rawStart = i;
           let k = i;
@@ -5638,8 +6042,7 @@ function tokenize(src) {
               // real end tag (followed by `>`, `/`, or
               // whitespace — not a longer tag name).
               let m = k + closePrefix.length;
-              while (m < n && isWs(src.charCodeAt(m))) m++;
-              if (m < n && (src.charCodeAt(m) === 62 /* > */ || src.charCodeAt(m) === 47 /* / */)) {
+              if (m < n && isTagNameTerminator(src.charCodeAt(m))) {
                 break;
               }
             }
@@ -5651,6 +6054,7 @@ function tokenize(src) {
               start: rawStart,
               end: k,
               value: src.slice(rawStart, k),  // NOT entity-decoded
+              raw: true,
             });
           }
           i = k;
@@ -5665,14 +6069,14 @@ function tokenize(src) {
     // Text run. Scan to next `<`.
     let j = i + 1;
     while (j < n && src.charCodeAt(j) !== 60) j++;
-    tokens.push({ type: TOK_TEXT, start: i, end: j, value: decodeEntities(src.slice(i, j)) });
+    tokens.push({ type: TOK_TEXT, start: i, end: j, value: decodeEntities(src.slice(i, j), false) });
     i = j;
   }
   return tokens;
 }
 
 function isTagNameTerminator(code) {
-  return code === 32 || code === 9 || code === 10 || code === 13 ||
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 ||
     code === 47 /* / */ || code === 62 /* > */;
 }
 
@@ -5724,6 +6128,7 @@ function parseStartTag(src, start) {
     const name = nameRaw.toLowerCase();
     let value = '';
     let quoted = null;   // null | '"' | "'"  — preserved for round-trip serialisation
+    let isBoolean = false;
     // Skip whitespace.
     while (i < n && isWs(src.charCodeAt(i))) i++;
     if (i < n && src.charCodeAt(i) === 61 /* = */) {
@@ -5736,20 +6141,20 @@ function parseStartTag(src, start) {
           i++;
           const valStart = i;
           while (i < n && src[i] !== quoted) i++;
-          value = decodeEntities(src.slice(valStart, i));
+          value = decodeEntities(src.slice(valStart, i), true);
           if (i < n) i++;   // consume closing quote
         } else {
           const valStart = i;
           while (i < n && !isWs(src.charCodeAt(i)) && src.charCodeAt(i) !== 62) i++;
-          value = decodeEntities(src.slice(valStart, i));
+          value = decodeEntities(src.slice(valStart, i), true);
         }
       }
     } else {
-      // Boolean attribute — value equals the attribute name per
-      // HTML5 when the attribute is present with no value.
+      // Boolean attribute — present with no `=` value.
       value = '';
+      isBoolean = true;
     }
-    attrs.push({ name, nameRaw, value, quoted });
+    attrs.push({ name, nameRaw, value, quoted, boolean: isBoolean });
   }
   // Ran out of input before closing `>`. Return an incomplete tag.
   return { type: TOK_START, start, end: n, tagName, tagRaw, attrs };
@@ -5770,6 +6175,7 @@ function parse(src) {
   const tokens = tokenize(src);
   const root = { type: 'fragment', children: [], loc: { start: 0, end: src.length } };
   const stack = [root];
+  let foreignDepth = 0;
   let i = 0;
   while (i < tokens.length) {
     const tok = tokens[i];
@@ -5797,42 +6203,50 @@ function parse(src) {
       }
       case TOK_SELF: {
         const elem = makeElement(tok);
+        if (foreignDepth > 0 || FOREIGN_CONTAINERS.has(tok.tagName)) {
+          elem.namespace = 'foreign';
+        }
         top.children.push(elem);
         i++;
         break;
       }
       case TOK_START: {
         const elem = makeElement(tok);
+        const enteringForeign = FOREIGN_CONTAINERS.has(tok.tagName);
+        if (foreignDepth > 0 || enteringForeign) {
+          elem.namespace = 'foreign';
+        }
         // Implicit close: if the current top of stack is an
         // element whose content is auto-terminated by the
         // incoming tag, pop it before pushing the new one. Run
         // in a loop so chained closes work
         // (e.g. `<td>a<td>b` pops the first `<td>`, and
         // `<tr><td>a<tr>` pops both td and tr).
-        while (stack.length > 1) {
-          const topEl = stack[stack.length - 1];
-          if (topEl.type === 'element' && shouldAutoClose(topEl.tag, tok.tagName)) {
-            topEl.loc.end = tok.start;
-            stack.pop();
-            continue;
+        if (foreignDepth === 0) {
+          while (stack.length > 1) {
+            const topEl = stack[stack.length - 1];
+            if (topEl.type === 'element' && shouldAutoClose(topEl.tag, tok.tagName)) {
+              topEl.loc.end = tok.start;
+              if (FOREIGN_CONTAINERS.has(topEl.tag) && foreignDepth > 0) foreignDepth--;
+              stack.pop();
+              continue;
+            }
+            break;
           }
-          break;
         }
         // `top` may have changed — re-read it.
         const parent = stack[stack.length - 1];
-        if (VOID_ELEMENTS.has(tok.tagName)) {
+        if (foreignDepth === 0 && VOID_ELEMENTS.has(tok.tagName)) {
           parent.children.push(elem);
           i++;
           break;
         }
-        if (RAW_TEXT_ELEMENTS.has(tok.tagName)) {
+        const isRaw = foreignDepth === 0
+          ? RAW_TEXT_ELEMENTS.has(tok.tagName)
+          : (tok.tagName === 'script' || tok.tagName === 'style');
+        if (isRaw) {
           // Consume tokens up to the matching close tag as a
-          // single raw-text node. The tokenizer already produced
-          // TEXT tokens for everything inside, but it ALSO
-          // recognised tag-like constructs inside — for raw
-          // elements we must concatenate the source range
-          // between the start tag's end and the matching close
-          // tag's start (skipping the intermediate tokens).
+          // single raw-text node.
           let j = i + 1;
           let rawEnd = tok.end;
           while (j < tokens.length) {
@@ -5872,6 +6286,7 @@ function parse(src) {
         // Normal element: push onto the stack.
         parent.children.push(elem);
         stack.push(elem);
+        if (enteringForeign) foreignDepth++;
         i++;
         break;
       }
@@ -5889,6 +6304,9 @@ function parse(src) {
           // then `found` itself.
           for (let k = stack.length - 1; k >= found; k--) {
             stack[k].loc.end = tok.end;
+            if (FOREIGN_CONTAINERS.has(stack[k].tag) && foreignDepth > 0) {
+              foreignDepth--;
+            }
           }
           stack.length = found;
         }
@@ -5907,15 +6325,18 @@ function parse(src) {
 }
 
 function makeElement(startTok) {
-  // Attribute map: case-insensitive key → value. Consumers
-  // that need the original casing read `attrList` below.
+  // Attribute map: case-insensitive key → value. Per HTML5 §13.2.5.33,
+  // duplicate attributes follow FIRST-wins semantics so later copies cannot
+  // mask an earlier `href="javascript:..."` or `onerror="..."` attribute.
   const attrs = Object.create(null);
-  for (const a of startTok.attrs) attrs[a.name] = a.value;
+  for (const a of startTok.attrs) {
+    if (!(a.name in attrs)) attrs[a.name] = a.value;
+  }
   return {
     type: 'element',
     tag: startTok.tagName,
     tagRaw: startTok.tagRaw,       // preserved original casing
-    attrs,                          // lowercase-keyed map
+    attrs,                          // lowercase-keyed map (first-wins)
     attrList: startTok.attrs.slice(),  // ordered list with nameRaw + quoted
     children: [],
     loc: { start: startTok.start, end: startTok.end },
@@ -5924,41 +6345,62 @@ function makeElement(startTok) {
 
 // --- Serialisation ------------------------------------------------------
 
-// serialize(node) → string. Round-trip for testing and for
-// the dom-convert consumer that wants to stringify a rewritten
-// subtree. Uses minimal escaping (no entity normalisation
-// beyond what's required for well-formed output).
-function serialize(node) {
-  if (node.type === 'text') return escapeText(node.value);
-  if (node.type === 'comment') return '<!--' + node.value + '-->';
-  if (node.type === 'doctype') return '<!' + node.value + '>';
-  if (node.type === 'fragment') {
-    let out = '';
-    for (const c of node.children) out += serialize(c);
-    return out;
-  }
-  if (node.type === 'element') {
-    let out = '<' + node.tag;
-    for (const name in node.attrs) {
-      out += ' ' + name + '="' + escapeAttr(node.attrs[name]) + '"';
+// serialize(node) → string. Iterative (O(1) JS stack) round-trip serializer
+// for testing and for the dom-convert consumer that wants to stringify a
+// rewritten subtree. Uses minimal escaping (no entity normalisation beyond
+// what's required for well-formed output).
+function serialize(rootNode) {
+  if (!rootNode) return '';
+  const parts = [];
+  const stack = [{ node: rootNode, rawText: false, closing: null }];
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (frame.closing != null) {
+      parts.push(frame.closing);
+      continue;
     }
-    if (VOID_ELEMENTS.has(node.tag)) {
-      out += '>';
-      return out;
+    const node = frame.node;
+    if (!node) continue;
+    if (node.type === 'text') {
+      parts.push(frame.rawText ? node.value : escapeText(node.value));
+      continue;
     }
-    out += '>';
-    if (RAW_TEXT_ELEMENTS.has(node.tag)) {
-      // Raw-text elements: don't escape inner content.
-      for (const c of node.children) {
-        out += c.type === 'text' ? c.value : serialize(c);
+    if (node.type === 'comment') {
+      parts.push('<!--' + node.value + '-->');
+      continue;
+    }
+    if (node.type === 'doctype') {
+      parts.push('<!' + node.value + '>');
+      continue;
+    }
+    if (node.type === 'fragment') {
+      const ch = node.children || [];
+      for (let i = ch.length - 1; i >= 0; i--) {
+        stack.push({ node: ch[i], rawText: frame.rawText, closing: null });
       }
-    } else {
-      for (const c of node.children) out += serialize(c);
+      continue;
     }
-    out += '</' + node.tag + '>';
-    return out;
+    if (node.type === 'element') {
+      let open = '<' + node.tag;
+      if (node.attrs) {
+        for (const name in node.attrs) {
+          open += ' ' + name + '="' + escapeAttr(node.attrs[name]) + '"';
+        }
+      }
+      if (VOID_ELEMENTS.has(node.tag) && node.namespace !== 'foreign') {
+        parts.push(open + '>');
+        continue;
+      }
+      parts.push(open + '>');
+      stack.push({ node: null, rawText: false, closing: '</' + node.tag + '>' });
+      const childRaw = RAW_TEXT_ELEMENTS.has(node.tag);
+      const ch = node.children || [];
+      for (let i = ch.length - 1; i >= 0; i--) {
+        stack.push({ node: ch[i], rawText: childRaw, closing: null });
+      }
+    }
   }
-  return '';
+  return parts.join('');
 }
 
 function escapeText(s) {
@@ -6014,10 +6456,12 @@ function escapeAttr(s) {
 // form that's stable regardless of input whitespace.
 function serializeTokens(tokens) {
   let out = '';
+  let inRawTag = null;
   for (const tok of tokens) {
     if (!tok) continue;
     if (tok.type === TOK_TEXT) {
       if (tok.replaceText != null) out += tok.replaceText;
+      else if (tok.raw || inRawTag !== null) out += tok.value;
       else out += escapeText(tok.value);
       continue;
     }
@@ -6049,9 +6493,15 @@ function serializeTokens(tokens) {
       }
       if (tok.type === TOK_SELF) out += ' />';
       else out += '>';
+      if (tok.type === TOK_START && RAW_TEXT_ELEMENTS.has(tok.tagName)) {
+        inRawTag = tok.tagName;
+      }
       continue;
     }
     if (tok.type === TOK_END) {
+      if (inRawTag !== null && tok.tagName === inRawTag) {
+        inRawTag = null;
+      }
       out += '</' + (tok.tagRaw || tok.tagName) + '>';
       continue;
     }
@@ -19412,7 +19862,38 @@ function maybeEmitSinkFlowForWrite(ctx, obj, propName, val, loc) {
 // the IR's calleeName / methodName hints. `callee.typeName`
 // is set when the receiver has a TypeDB type, so consumers
 // can filter by receiver type without re-classifying.
-function recordCallSite(ctx, instr, callee, thisValue, argValues, loc) {
+// snapshotCallArg — resolve heap fields on ObjectRef call arguments (with
+// cycle protection via `seenObjIds`) so trace consumers like fetch-trace can
+// inspect `init.method`, `init.headers`, and `init.body` off `trace.calls`.
+function snapshotCallArg(state, val, seenObjIds) {
+  if (!state || !state.heap || !val) return val;
+  if (val.kind === D.V.OBJECT && val.objId != null) {
+    if (seenObjIds.has(val.objId)) return val;
+    const cell = D.overlayGet(state.heap, val.objId);
+    if (!cell || !cell.fields) return val;
+    seenObjIds.add(val.objId);
+    const props = Object.create(null);
+    for (const k in cell.fields) {
+      if (k.startsWith('__proto_') || k === '__parent__') continue;
+      props[k] = snapshotCallArg(state, cell.fields[k], seenObjIds);
+    }
+    seenObjIds.delete(val.objId);
+    return Object.freeze(Object.assign({}, val, { props: Object.freeze(props) }));
+  }
+  if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
+    let changed = false;
+    const next = val.variants.map(v => {
+      const s = snapshotCallArg(state, v, seenObjIds);
+      if (s !== v) changed = true;
+      return s;
+    });
+    if (!changed) return val;
+    return Object.freeze(Object.assign({}, val, { variants: Object.freeze(next) }));
+  }
+  return val;
+}
+
+function recordCallSite(ctx, instr, callee, thisValue, argValues, loc, state) {
   if (!ctx.calls) return;
   const effMethod = instr.methodName || (callee && callee.boundMethod && callee.boundMethod.methodName) || null;
   const effType = (thisValue && thisValue.typeName) ||
@@ -19420,6 +19901,9 @@ function recordCallSite(ctx, instr, callee, thisValue, argValues, loc) {
   const text = effMethod
     ? (effType ? effType + '.' + effMethod : effMethod)
     : (instr.calleeName || '<anonymous>');
+  const snappedArgs = state && state.heap
+    ? argValues.map(a => snapshotCallArg(state, a, new Set()))
+    : argValues.slice();
   ctx.calls.push({
     callee: {
       text,
@@ -19430,7 +19914,7 @@ function recordCallSite(ctx, instr, callee, thisValue, argValues, loc) {
       // labels/assumptionIds without a second lookup.
       value: callee || null,
     },
-    args: argValues.slice(),
+    args: snappedArgs,
     thisArg: thisValue || null,
     site: loc,
     reachability: 'reachable',    // if we're in transfer, the instr is reachable
@@ -25125,22 +25609,27 @@ async function checkPathSat(formula, timeoutMs) {
   });
 }
 
-// --- getModel -------------------------------------------------------------
+// --- getModelWithStatus / getModel ----------------------------------------
 //
-// Ask Z3 to produce a satisfying assignment for `formula`. On
-// SAT, returns { [symName]: string | number | boolean } keyed
-// by the original sym names. On UNSAT or UNKNOWN, returns null.
-async function getModel(formula, timeoutMs) {
-  if (!formula) return Object.create(null);   // top — no constraints, empty witness
+// Ask Z3 to produce a satisfying assignment for `formula`.
+// `getModelWithStatus` returns:
+//   { status: 'sat',          model: { [symName]: primitive } }
+//   { status: 'unsat',        model: null }
+//   { status: 'unknown',      model: null }
+//   { status: 'incompatible', model: null }
+// so consumers never misreport solver timeouts or sort-incompatible
+// formulas as provably infeasible (`unsat`).
+async function getModelWithStatus(formula, timeoutMs) {
+  if (!formula) return { status: 'sat', model: Object.create(null) };
   if (formula.incompatible || (formula.sorts && formula.sorts.__conflict)) {
-    return null;
+    return { status: 'incompatible', model: null };
   }
 
   const asserted = formula.isBool
     ? formula.expr
     : SMT._internals.toBool(formula);
-  if (asserted === 'true') return Object.create(null);
-  if (asserted === 'false') return null;
+  if (asserted === 'true') return { status: 'sat', model: Object.create(null) };
+  if (asserted === 'false') return { status: 'unsat', model: null };
 
   const assertText = '(assert ' + asserted + ')\n';
   const z3 = await _initZ3();
@@ -25160,6 +25649,7 @@ async function getModel(formula, timeoutMs) {
   return _withSolverLock(async () => {
     let pushed = false;
     let completed = false;
+    let status = 'unknown';
     let out = null;
     try {
       _prepareSharedSolver(z3, formula, timeoutMs);
@@ -25168,6 +25658,7 @@ async function getModel(formula, timeoutMs) {
       _sharedSolver.fromString(assertText);
       const verdict = await _sharedSolver.check();
       if (verdict === 'sat') {
+        status = 'sat';
         const model = _sharedSolver.model();
         out = Object.create(null);
         for (const decl of model) {
@@ -25177,6 +25668,10 @@ async function getModel(formula, timeoutMs) {
           const ast = model.eval(decl.call());
           out[origName] = astToJs(ast, formula.sorts[origName]);
         }
+      } else if (verdict === 'unsat') {
+        status = 'unsat';
+      } else {
+        status = 'unknown';
       }
       completed = true;
     } finally {
@@ -25186,8 +25681,13 @@ async function getModel(formula, timeoutMs) {
         _sharedSolver.pop();
       }
     }
-    return out;
+    return { status, model: out };
   });
+}
+
+async function getModel(formula, timeoutMs) {
+  const res = await getModelWithStatus(formula, timeoutMs);
+  return res.status === 'sat' ? res.model : null;
 }
 
 // Decode SMT-LIB v2.6 `\u{hex}` escapes emitted by Z3's String
@@ -25279,6 +25779,7 @@ module.exports = {
   _initZ3,
   checkPathSat,
   getModel,
+  getModelWithStatus,
   refuteTrace,
   resetCache,
   _internals: { astToJs, decodeZ3StringEscapes },
@@ -25348,164 +25849,399 @@ module.exports = {
 
 const { analyze } = require('../src/index.js');
 const TDB = require('../src/default-typedb.js');
-const query = require('../src/query.js');
+const HTML = require('../src/html.js');
 
-// Network-capable callees whose URL argument goes into
-// `connect-src`. The key is either the global-function name
-// or the method name; the value is the index of the URL arg.
-// XHR.open is special: method is arg 0, URL is arg 1.
-const CONNECT_TARGETS = {
-  'fetch':                         0,
-  'Request':                       0,
-  'navigator.sendBeacon':          0,
-  'sendBeacon':                    0,
-  'WebSocket':                     0,
-  'EventSource':                   0,
-  'XMLHttpRequest.open':           1,
-  'open':                          1,   // method-only fallback
-};
+const JS_SCRIPT_TYPES = new Set([
+  '',
+  'module',
+  'text/javascript',
+  'application/javascript',
+  'application/ecmascript',
+  'text/ecmascript',
+  'application/x-javascript',
+  'application/x-ecmascript',
+]);
 
-// Worker callees → worker-src.
-const WORKER_TARGETS = {
-  'Worker':                        0,
-  'SharedWorker':                  0,
-  'ServiceWorkerContainer.register': 0,
-  'register':                      0,   // method-only fallback
-};
+function isJsScriptAttrs(attrs) {
+  const typeAttr = (attrs || []).find(a => a.name === 'type');
+  if (!typeAttr) return true;
+  const mime = String(typeAttr.value || '').split(';')[0].trim().toLowerCase();
+  return JS_SCRIPT_TYPES.has(mime);
+}
+
+// Match a CallInfo record to its connect-src / worker-src URL argument index,
+// qualifying `open` and `register` strictly by receiver type so `window.open`,
+// `indexedDB.open`, `caches.open`, and arbitrary `app.register` never inject
+// bogus `*` wildcards into CSP directives.
+function matchConnectUrlArgIdx(callee) {
+  if (!callee) return -1;
+  const text = callee.text || '';
+  const typeName = callee.typeName || null;
+  const methodName = callee.methodName || null;
+  const calleeName = callee.calleeName || null;
+  if (text === 'fetch' || text === 'Window.fetch' ||
+      (calleeName === 'fetch' && (!typeName || typeName === 'Window' || typeName === 'GlobalFetch')) ||
+      (methodName === 'fetch' && typeName === 'Window')) return 0;
+  if (text === 'Request' || text === 'Window.Request' ||
+      (calleeName === 'Request' && (!typeName || typeName === 'Window' || typeName === 'GlobalRequestCtor'))) return 0;
+  if (text === 'Navigator.sendBeacon' || text === 'navigator.sendBeacon' ||
+      (methodName === 'sendBeacon' && typeName === 'Navigator')) return 0;
+  if (text === 'WebSocket' || text === 'Window.WebSocket' ||
+      (calleeName === 'WebSocket' && (!typeName || typeName === 'Window' || typeName === 'GlobalWebSocketCtor'))) return 0;
+  if (text === 'EventSource' || text === 'Window.EventSource' ||
+      (calleeName === 'EventSource' && (!typeName || typeName === 'Window' || typeName === 'GlobalEventSourceCtor'))) return 0;
+  if (text === 'XMLHttpRequest.open' ||
+      (methodName === 'open' && typeName === 'XMLHttpRequest')) return 1;
+  return -1;
+}
+
+function matchWorkerUrlArgIdx(callee) {
+  if (!callee) return -1;
+  const text = callee.text || '';
+  const typeName = callee.typeName || null;
+  const methodName = callee.methodName || null;
+  const calleeName = callee.calleeName || null;
+  if (text === 'Worker' || text === 'Window.Worker' ||
+      (calleeName === 'Worker' && (!typeName || typeName === 'Window' || typeName === 'GlobalWorkerCtor'))) return 0;
+  if (text === 'SharedWorker' || text === 'Window.SharedWorker' ||
+      (calleeName === 'SharedWorker' && (!typeName || typeName === 'Window' || typeName === 'GlobalSharedWorkerCtor'))) return 0;
+  if (text === 'ServiceWorkerContainer.register' ||
+      (methodName === 'register' && typeName === 'ServiceWorkerContainer')) return 0;
+  return -1;
+}
+
+function isDynamicImportCall(callee) {
+  if (!callee) return false;
+  return callee.text === 'import' || (callee.calleeName === 'import' && !callee.typeName);
+}
+
+function isDefinitelyCallableValue(v) {
+  if (!v) return false;
+  if (v.kind === 'closure') return true;
+  if (v.boundCall || v.boundMethod) return true;
+  if (v.typeName === 'Function') return true;
+  if (v.kind === 'disjunct' && Array.isArray(v.variants) && v.variants.length > 0) {
+    return v.variants.every(isDefinitelyCallableValue);
+  }
+  return false;
+}
+
+function collectHtmlInputFiles(input) {
+  const out = [];
+  if (typeof input === 'string') {
+    if (/^\s*<(!doctype|html|head|body|script|style|iframe|img|link|div|form|base|object|embed|audio|video)/i.test(input)) {
+      out.push({ file: '<input>.html', content: input });
+    }
+    return out;
+  }
+  if (input && typeof input === 'object') {
+    for (const name of Object.keys(input)) {
+      if (/\.html?$/i.test(name) && typeof input[name] === 'string') {
+        out.push({ file: name, content: input[name] });
+      }
+    }
+  }
+  return out;
+}
+
+function extractCssUrls(cssText) {
+  const urls = [];
+  const re = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)/gi;
+  let m;
+  while ((m = re.exec(cssText)) !== null) {
+    const u = m[1] || m[2] || m[3];
+    if (u) urls.push(u.trim());
+  }
+  return urls;
+}
 
 async function derive(input, options) {
   options = options || {};
-  const trace = await analyze(input, {
+  const trace = options.trace || await analyze(input, {
     typeDB: options.typeDB || TDB,
-    
     accept: options.accept,
     watchers: options.watchers,
+    smtTimeoutMs: options.smtTimeoutMs,
   });
 
+  const defaultSrc = new Set(["'self'"]);
   const scriptSrc  = new Set();
   const connectSrc = new Set();
   const frameSrc   = new Set();
   const workerSrc  = new Set();
   const imgSrc     = new Set();
   const styleSrc   = new Set();
+  const mediaSrc   = new Set();
+  const fontSrc    = new Set();
+  const objectSrc  = new Set();
+  const baseUri    = new Set(["'self'"]);
+  const formAction = new Set(["'self'"]);
+
   const sources = {
+    'default-src': [],
     'script-src':  [],
     'connect-src': [],
     'frame-src':   [],
     'worker-src':  [],
     'img-src':     [],
     'style-src':   [],
+    'media-src':   [],
+    'font-src':    [],
+    'object-src':  [],
+    'base-uri':    [],
+    'form-action': [],
   };
 
-  // --- 1. Call sites: network / worker / eval / import ------------------
-  for (const c of trace.calls) {
-    const text = c.callee.text || '';
-    const baseName = text.split('.').pop();
+  let needsUnsafeInline = (trace.innerHtmlAssignments || []).length > 0;
+  let needsUnsafeEval = false;
 
-    // connect-src: any network-capable API
-    const connectIdx = CONNECT_TARGETS[text] != null
-      ? CONNECT_TARGETS[text]
-      : CONNECT_TARGETS[baseName];
-    if (connectIdx != null) {
-      const urlArg = c.args[connectIdx];
-      addOrigins(urlArg, connectSrc, sources['connect-src'], c.site);
+  function addStaticOrigin(rawUrl, set, list, site) {
+    const origin = originOf(rawUrl);
+    if (origin) {
+      set.add(origin);
+      list.push({ origin, site, source: 'html' });
+    }
+  }
+
+  function routeElementUrl(targetType, attrName, val, site) {
+    const t = targetType || '';
+    const attr = String(attrName || '').toLowerCase();
+    if (attr === 'src') {
+      if (/Script/i.test(t)) addOrigins(val, scriptSrc, sources['script-src'], site);
+      else if (/Iframe|Frame/i.test(t)) addOrigins(val, frameSrc, sources['frame-src'], site);
+      else if (/Img|Image/i.test(t)) addOrigins(val, imgSrc, sources['img-src'], site);
+      else if (/Video|Audio|Media|Source|Track/i.test(t)) addOrigins(val, mediaSrc, sources['media-src'], site);
+      else if (/Embed/i.test(t)) addOrigins(val, objectSrc, sources['object-src'], site);
+      return;
+    }
+    if (attr === 'href') {
+      if (/Link/i.test(t)) addOrigins(val, styleSrc, sources['style-src'], site);
+      else if (/Base/i.test(t)) addOrigins(val, baseUri, sources['base-uri'], site);
+      return;
+    }
+    if (attr === 'data' && /Object/i.test(t)) {
+      addOrigins(val, objectSrc, sources['object-src'], site);
+      return;
+    }
+    if ((attr === 'action' || attr === 'formaction') && /Form|Input|Button/i.test(t)) {
+      addOrigins(val, formAction, sources['form-action'], site);
+      return;
+    }
+    if (attr === 'poster' && /Video/i.test(t)) {
+      addOrigins(val, imgSrc, sources['img-src'], site);
+      return;
+    }
+    if (attr === 'srcdoc' && /Iframe|Frame/i.test(t)) {
+      needsUnsafeInline = true;
+    }
+  }
+
+  // --- 1. Call sites: network / worker / eval / import / doc.write / insertAdjacentHTML
+  for (const c of trace.calls || []) {
+    const callee = c.callee || {};
+    const text = callee.text || '';
+    const methodName = callee.methodName || null;
+    const calleeName = callee.calleeName || null;
+    const typeName = callee.typeName || null;
+
+    const connectIdx = matchConnectUrlArgIdx(callee);
+    if (connectIdx >= 0) {
+      addOrigins(c.args[connectIdx], connectSrc, sources['connect-src'], c.site);
       continue;
     }
 
-    // worker-src: new Worker / SharedWorker / SW register
-    const workerIdx = WORKER_TARGETS[text] != null
-      ? WORKER_TARGETS[text]
-      : WORKER_TARGETS[baseName];
-    if (workerIdx != null) {
-      const urlArg = c.args[workerIdx];
-      addOrigins(urlArg, workerSrc, sources['worker-src'], c.site);
+    const workerIdx = matchWorkerUrlArgIdx(callee);
+    if (workerIdx >= 0) {
+      addOrigins(c.args[workerIdx], workerSrc, sources['worker-src'], c.site);
       continue;
     }
 
-    // dynamic import(url) → script-src
-    if (text === 'import' || baseName === 'import') {
+    if (isDynamicImportCall(callee)) {
       addOrigins(c.args[0], scriptSrc, sources['script-src'], c.site);
       continue;
     }
-  }
 
-  // --- 2. DOM property writes via trace.domMutations -------------------
-  //
-  // Every write to a *.src / *.href on a DOM-chain receiver
-  // shows up in trace.domMutations. We classify by the
-  // receiver's typeName + the property name so script.src /
-  // img.src / iframe.src / link.href each feed the right
-  // directive.
-  for (const m of trace.domMutations) {
-    if (m.category !== 'property-set') continue;
-    const t = m.targetType || '';
-    const prop = m.kind;
-    const val = m.args[0];
-    if (prop === 'src') {
-      if (/Script/i.test(t)) {
-        addOrigins(val, scriptSrc, sources['script-src'], m.site);
-      } else if (/Iframe|Frame/i.test(t)) {
-        addOrigins(val, frameSrc, sources['frame-src'], m.site);
-      } else if (/Img|Image/i.test(t)) {
-        addOrigins(val, imgSrc, sources['img-src'], m.site);
-      }
-      continue;
+    if (text === 'Document.write' || text === 'Document.writeln' ||
+        text === 'document.write' || text === 'document.writeln' ||
+        methodName === 'insertAdjacentHTML') {
+      needsUnsafeInline = true;
     }
-    if (prop === 'href') {
-      if (/Link/i.test(t)) {
-        // <link rel="stylesheet" href="..."> → style-src
-        addOrigins(val, styleSrc, sources['style-src'], m.site);
-      }
-      // a.href is navigation, not a CSP source.
-      continue;
-    }
-    if (prop === 'srcdoc' && /Iframe|Frame/i.test(t)) {
-      // srcdoc creates an inline document — risk flag, not an origin.
-      continue;
-    }
-  }
 
-  // --- 3. Inline risk detection --------------------------------------
-  //
-  // innerHtmlAssignments — if ANY assignment is made (tainted or
-  // concrete), the bundle uses innerHTML as a DOM mutation, which
-  // requires `'unsafe-inline'` if the page enforces CSP on style
-  // attributes. Concrete assignments that only produce safe DOM
-  // subtrees are not a risk, but without a separate structural
-  // analysis we conservatively flag if ANY exist.
-  const needsUnsafeInline = trace.innerHtmlAssignments.length > 0;
-
-  // unsafe-eval detection: `eval`, `Function` constructor,
-  // `setTimeout` / `setInterval` with a string first arg.
-  let needsUnsafeEval = false;
-  for (const c of trace.calls) {
-    const text = c.callee.text || '';
-    const base = text.split('.').pop();
-    if (base === 'eval') { needsUnsafeEval = true; break; }
-    if (base === 'Function') { needsUnsafeEval = true; break; }
-    if (base === 'setTimeout' || base === 'setInterval') {
+    // unsafe-eval detection: eval, window.eval, Function, and setTimeout/setInterval
+    // when arg0 is a string OR a non-callable opaque/dynamic value.
+    const isEval = text === 'eval' || text === 'Window.eval' ||
+      (calleeName === 'eval' && (!typeName || typeName === 'Window' || typeName === 'GlobalEval')) ||
+      (methodName === 'eval' && typeName === 'Window');
+    const isFuncCtor = text === 'Function' || text === 'Window.Function' ||
+      (calleeName === 'Function' && (!typeName || typeName === 'Window' || typeName === 'GlobalFunctionCtor')) ||
+      (methodName === 'Function' && typeName === 'Window');
+    if (isEval || isFuncCtor) {
+      needsUnsafeEval = true;
+    } else if (text === 'setTimeout' || text === 'setInterval' ||
+               text === 'Window.setTimeout' || text === 'Window.setInterval' ||
+               ((calleeName === 'setTimeout' || calleeName === 'setInterval' ||
+                 methodName === 'setTimeout' || methodName === 'setInterval') &&
+                (!typeName || typeName === 'Window' || typeName === 'GlobalSetTimeout' || typeName === 'GlobalSetInterval'))) {
       const arg0 = c.args[0];
-      if (arg0 && arg0.kind === 'concrete' && typeof arg0.value === 'string') {
-        needsUnsafeEval = true;
-        break;
+      if (arg0 && !isDefinitelyCallableValue(arg0)) {
+        if ((arg0.kind === 'concrete' && typeof arg0.value === 'string') ||
+            arg0.kind === 'strPattern' ||
+            arg0.kind === 'oneOf' ||
+            arg0.kind === 'opaque' ||
+            arg0.kind === 'top') {
+          needsUnsafeEval = true;
+        }
       }
     }
   }
 
-  // --- 4. Default 'self' ---------------------------------------------
+  // --- 2. DOM property writes & setAttribute calls via trace.domMutations
+  for (const m of trace.domMutations || []) {
+    const t = m.targetType || '';
+    if (m.category === 'property-set') {
+      const prop = m.kind;
+      const val = m.args && m.args[0];
+      if (prop === 'src' || prop === 'href' || prop === 'data' ||
+          prop === 'action' || prop === 'formaction' || prop === 'poster' || prop === 'srcdoc') {
+        routeElementUrl(t, prop, val, m.site);
+      } else if ((prop === 'textContent' || prop === 'text' || prop === 'innerText') &&
+                 (/Script|Style/i.test(t))) {
+        needsUnsafeInline = true;
+      } else if (prop === 'cssText' || /CSSStyleDeclaration/i.test(t)) {
+        needsUnsafeInline = true;
+      }
+      continue;
+    }
+    if (m.category === 'method' && m.kind === 'setAttribute') {
+      const attrArg = m.args && m.args[0];
+      const valArg = m.args && m.args[1];
+      if (attrArg && attrArg.kind === 'concrete' && typeof attrArg.value === 'string') {
+        const attrName = attrArg.value.toLowerCase();
+        if (attrName.length > 2 && attrName.slice(0, 2) === 'on') {
+          needsUnsafeInline = true;
+        } else if (attrName === 'style') {
+          needsUnsafeInline = true;
+        } else {
+          routeElementUrl(t, attrName, valArg, m.site);
+        }
+      }
+    }
+  }
+
+  // --- 3. Static HTML markup inspection (scripts, iframes, imgs, links, forms, handlers)
+  for (const hf of collectHtmlInputFiles(input)) {
+    const tokens = HTML.tokenize(hf.content);
+    for (let ti = 0; ti < tokens.length; ti++) {
+      const tok = tokens[ti];
+      if (tok.type !== 'start' && tok.type !== 'self') continue;
+      const site = { file: hf.file, pos: tok.start, endPos: tok.end, line: 0, col: 0 };
+      const attrs = Object.create(null);
+      for (const a of tok.attrs || []) {
+        if (!(a.name in attrs)) attrs[a.name] = a.value;
+        if (a.name.length > 2 && a.name.slice(0, 2) === 'on') {
+          needsUnsafeInline = true;
+        } else if (a.name === 'style') {
+          needsUnsafeInline = true;
+          for (const u of extractCssUrls(a.value)) {
+            addStaticOrigin(u, imgSrc, sources['img-src'], site);
+          }
+        } else if ((a.name === 'href' || a.name === 'action' || a.name === 'formaction') &&
+                   /^\s*javascript:/i.test(String(a.value || '').replace(/[\t\n\r]+/g, ''))) {
+          needsUnsafeInline = true;
+        }
+      }
+
+      if (tok.tagName === 'script') {
+        if (attrs.src) {
+          addStaticOrigin(attrs.src, scriptSrc, sources['script-src'], site);
+        } else if (tok.type === 'start' && isJsScriptAttrs(tok.attrs)) {
+          // Check if non-empty inline script body exists.
+          let body = '';
+          for (let k = ti + 1; k < tokens.length; k++) {
+            if (tokens[k].type === 'end' && tokens[k].tagName === 'script') break;
+            if (tokens[k].type === 'text') body += tokens[k].value;
+          }
+          if (body.trim().length > 0) needsUnsafeInline = true;
+        }
+      } else if (tok.tagName === 'style') {
+        let body = '';
+        for (let k = ti + 1; k < tokens.length; k++) {
+          if (tokens[k].type === 'end' && tokens[k].tagName === 'style') break;
+          if (tokens[k].type === 'text') body += tokens[k].value;
+        }
+        if (body.trim().length > 0) {
+          needsUnsafeInline = true;
+          for (const u of extractCssUrls(body)) {
+            if (/\.(woff2?|ttf|otf|eot)(?:[?#]|$)/i.test(u)) {
+              addStaticOrigin(u, fontSrc, sources['font-src'], site);
+            } else {
+              addStaticOrigin(u, imgSrc, sources['img-src'], site);
+            }
+          }
+        }
+      } else if (tok.tagName === 'link' && attrs.href) {
+        const rel = String(attrs.rel || '').toLowerCase();
+        const asAttr = String(attrs.as || '').toLowerCase();
+        if (asAttr === 'font') {
+          addStaticOrigin(attrs.href, fontSrc, sources['font-src'], site);
+        } else if (rel.indexOf('stylesheet') >= 0 || asAttr === 'style') {
+          addStaticOrigin(attrs.href, styleSrc, sources['style-src'], site);
+        } else if (rel.indexOf('icon') >= 0 || asAttr === 'image') {
+          addStaticOrigin(attrs.href, imgSrc, sources['img-src'], site);
+        } else if (asAttr === 'script') {
+          addStaticOrigin(attrs.href, scriptSrc, sources['script-src'], site);
+        }
+      } else if (tok.tagName === 'img') {
+        if (attrs.src) addStaticOrigin(attrs.src, imgSrc, sources['img-src'], site);
+        if (attrs.srcset) {
+          for (const cand of attrs.srcset.split(',')) {
+            const urlPart = cand.trim().split(/\s+/)[0];
+            if (urlPart) addStaticOrigin(urlPart, imgSrc, sources['img-src'], site);
+          }
+        }
+      } else if (tok.tagName === 'iframe' || tok.tagName === 'frame') {
+        if (attrs.src) addStaticOrigin(attrs.src, frameSrc, sources['frame-src'], site);
+        if ('srcdoc' in attrs) needsUnsafeInline = true;
+      } else if (tok.tagName === 'object' && attrs.data) {
+        addStaticOrigin(attrs.data, objectSrc, sources['object-src'], site);
+      } else if (tok.tagName === 'embed' && attrs.src) {
+        addStaticOrigin(attrs.src, objectSrc, sources['object-src'], site);
+      } else if (tok.tagName === 'form' && attrs.action) {
+        addStaticOrigin(attrs.action, formAction, sources['form-action'], site);
+      } else if ((tok.tagName === 'button' || tok.tagName === 'input') && attrs.formaction) {
+        addStaticOrigin(attrs.formaction, formAction, sources['form-action'], site);
+      } else if (tok.tagName === 'base' && attrs.href) {
+        addStaticOrigin(attrs.href, baseUri, sources['base-uri'], site);
+      } else if (tok.tagName === 'audio' || tok.tagName === 'video' || tok.tagName === 'source' || tok.tagName === 'track') {
+        if (attrs.src) addStaticOrigin(attrs.src, mediaSrc, sources['media-src'], site);
+        if (attrs.poster) addStaticOrigin(attrs.poster, imgSrc, sources['img-src'], site);
+      }
+    }
+  }
+
+  // --- 4. Defaults ---------------------------------------------------
   scriptSrc.add("'self'");
   connectSrc.add("'self'");
   imgSrc.add("'self'");
   styleSrc.add("'self'");
+  mediaSrc.add("'self'");
+  fontSrc.add("'self'");
+  if (objectSrc.size === 0) objectSrc.add("'none'");
 
   return {
     schemaVersion: '1',
+    'default-src': Array.from(defaultSrc).sort(),
     'script-src':  Array.from(scriptSrc).sort(),
     'connect-src': Array.from(connectSrc).sort(),
     'frame-src':   Array.from(frameSrc).sort(),
     'worker-src':  Array.from(workerSrc).sort(),
     'img-src':     Array.from(imgSrc).sort(),
     'style-src':   Array.from(styleSrc).sort(),
+    'media-src':   Array.from(mediaSrc).sort(),
+    'font-src':    Array.from(fontSrc).sort(),
+    'object-src':  Array.from(objectSrc).sort(),
+    'base-uri':    Array.from(baseUri).sort(),
+    'form-action': Array.from(formAction).sort(),
     'report-unsafe-inline': needsUnsafeInline,
     'report-unsafe-eval':   needsUnsafeEval,
     meta: { sources },
@@ -25514,12 +26250,8 @@ async function derive(input, options) {
   };
 }
 
-// addOrigins — extract every URL origin from a Value and add
-// it to `set`, with provenance on `sources`. Handles concrete
-// strings, OneOf unions, and opaque-with-taint values.
 function addOrigins(value, set, sources, site) {
   if (!value) return;
-  // Concrete string: parse the origin.
   if (value.kind === 'concrete' && typeof value.value === 'string') {
     const origin = originOf(value.value);
     if (origin) {
@@ -25528,7 +26260,6 @@ function addOrigins(value, set, sources, site) {
     }
     return;
   }
-  // OneOf: enumerate every literal.
   if (value.kind === 'oneOf' && Array.isArray(value.values)) {
     for (const v of value.values) {
       if (typeof v === 'string') {
@@ -25541,7 +26272,6 @@ function addOrigins(value, set, sources, site) {
     }
     return;
   }
-  // StrPattern with a concrete prefix — use the prefix's origin.
   if (value.kind === 'strPattern' && value.prefix) {
     const origin = originOf(value.prefix);
     if (origin) {
@@ -25550,51 +26280,70 @@ function addOrigins(value, set, sources, site) {
     }
     return;
   }
-  // Opaque: we don't know the URL. Record a wildcard marker so
-  // the consumer's CSP policy reflects the imprecision.
   if (value.kind === 'opaque') {
-    set.add('*');   // wildcard
+    set.add('*');
     sources.push({ origin: '*', site, source: 'opaque', labels: Array.from(value.labels || []) });
     return;
   }
-  // Disjunct: fan out.
   if (value.kind === 'disjunct' && Array.isArray(value.variants)) {
     for (const v of value.variants) addOrigins(v, set, sources, site);
     return;
   }
 }
 
-// originOf(url) → 'https://example.com' or null. Falls back
-// to null on malformed URLs or relative URLs (which implicitly
-// mean same-origin, covered by 'self').
+// originOf(url) → 'https://example.com' | 'data:' | 'blob:' | ... | null.
+// Rejects non-network/dangerous schemes (`javascript:`, `vbscript:`, `about:`,
+// `mailto:`, `tel:`), handles case-insensitive special schemes (`DATA:`,
+// `BLOB:`), and resolves protocol-relative URLs (`//cdn.example.com/...`).
 function originOf(url) {
   if (typeof url !== 'string') return null;
-  // Special schemes.
-  if (url.startsWith('data:')) return 'data:';
-  if (url.startsWith('blob:')) return 'blob:';
-  if (url.startsWith('filesystem:')) return 'filesystem:';
-  // Absolute URLs have a scheme followed by `:`. Relative
-  // URLs are 'self'.
-  const schemeIdx = url.indexOf(':');
+  const trimmed = url.replace(/[\t\n\r]+/g, '').trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+
+  // Explicitly reject non-origin/dangerous schemes BEFORE any URL or regex parse.
+  if (lower.startsWith('javascript:') ||
+      lower.startsWith('vbscript:') ||
+      lower.startsWith('about:') ||
+      lower.startsWith('mailto:') ||
+      lower.startsWith('tel:')) {
+    return null;
+  }
+
+  // Case-insensitive CSP scheme-sources.
+  if (lower.startsWith('data:')) return 'data:';
+  if (lower.startsWith('blob:')) return 'blob:';
+  if (lower.startsWith('filesystem:')) return 'filesystem:';
+  if (lower.startsWith('mediastream:')) return 'mediastream:';
+
+  // Protocol-relative URL (`//cdn.example.com/lib.js`).
+  let candidate = trimmed;
+  if (trimmed.startsWith('//')) {
+    if (trimmed.length <= 2 || trimmed[2] === '/') return null;
+    candidate = 'https:' + trimmed;
+  }
+
+  const schemeIdx = candidate.indexOf(':');
   if (schemeIdx < 0) return null;   // relative path → 'self'
-  // URL global exists in Node 16+ and every modern browser.
+
+  // Only allow network schemes (`http:`, `https:`, `ws:`, `wss:`, `ftp:`).
+  const scheme = candidate.slice(0, schemeIdx).toLowerCase();
+  if (scheme !== 'http' && scheme !== 'https' && scheme !== 'ws' &&
+      scheme !== 'wss' && scheme !== 'ftp') {
+    return null;
+  }
+
   if (typeof URL === 'function') {
     // eslint-disable-next-line no-undef
-    const u = tryParseUrl(url);
-    if (u && u.protocol !== 'javascript:' && u.origin && u.origin !== 'null') {
+    const u = tryParseUrl(candidate);
+    if (u && u.origin && u.origin !== 'null') {
       return u.origin;
     }
   }
-  // Fallback: strip the path.
-  const m = url.match(/^([a-z][a-z0-9+\-.]*:\/\/[^/?#]+)/i);
+  const m = candidate.match(/^((?:https?|wss?|ftp):\/\/[^/?#]+)/i);
   return m ? m[1] : null;
 }
 
-// tryParseUrl — null on failure. Deliberately NOT using
-// try/catch per the project's no-catch policy outside the
-// index.js boundaries; consumer layer DOES allow catches
-// (the engine invariant is on jsanalyze/src/ only), so this
-// is fine.
 function tryParseUrl(url) {
   try { return new URL(url); } catch (_) { return null; }
 }
@@ -25692,9 +26441,148 @@ const HtmlTemplates = require('../src/html-templates.js');
 // prepended. It's idempotent: if the input already defines
 // `function __safeNav` we don't add a second copy.
 const NAV_SAFE_FILTER =
-  'function __safeNav(url){try{var u=new URL(url,location.href);' +
-  'if(u.protocol==="https:"||u.protocol==="http:")return url}' +
+  'function __safeNav(url){try{var s=String(url);var u=new URL(s,location.href);' +
+  'if(u.protocol==="https:"||u.protocol==="http:")return s}' +
   'catch(e){}return undefined}';
+
+// --- Safety & escaping helpers ------------------------------------------
+
+const URL_ATTRS = new Set(['href', 'src', 'action', 'formaction', 'data', 'xlink:href']);
+
+const JS_SCRIPT_TYPES = new Set([
+  '',
+  'module',
+  'text/javascript',
+  'application/javascript',
+  'application/ecmascript',
+  'text/ecmascript',
+  'application/x-javascript',
+  'application/x-ecmascript',
+  'text/javascript1.0',
+  'text/javascript1.1',
+  'text/javascript1.2',
+  'text/javascript1.3',
+  'text/javascript1.4',
+  'text/javascript1.5',
+  'text/jscript',
+  'text/livescript',
+  'text/x-javascript',
+  'text/x-ecmascript',
+]);
+
+const SINGLE_STMT_PARENTS = new Set([
+  'IfStatement',
+  'ForStatement',
+  'WhileStatement',
+  'DoWhileStatement',
+  'ForInStatement',
+  'ForOfStatement',
+  'WithStatement',
+  'LabeledStatement',
+]);
+
+function isUrlAttr(name) {
+  return URL_ATTRS.has(String(name || '').toLowerCase());
+}
+
+function isEventAttr(name) {
+  const n = String(name || '').toLowerCase();
+  return n.length > 2 && n.slice(0, 2) === 'on';
+}
+
+function isJsScriptTag(attrs) {
+  if (!Array.isArray(attrs)) return true;
+  const typeAttr = attrs.find(a => a.name === 'type');
+  if (!typeAttr) return true;
+  const mime = String(typeAttr.value || '').split(';')[0].trim().toLowerCase();
+  return JS_SCRIPT_TYPES.has(mime);
+}
+
+// Escape a JS single-quoted string literal cleanly so untrusted HTML ids,
+// attribute names, and CSS properties/values can NEVER break out of quotes.
+function jsSingleQuote(s) {
+  const str = String(s == null ? '' : s);
+  let out = "'";
+  for (let i = 0; i < str.length; i++) {
+    const c = str[i];
+    if (c === '\\') out += '\\\\';
+    else if (c === "'") out += "\\'";
+    else if (c === '\n') out += '\\n';
+    else if (c === '\r') out += '\\r';
+    else if (c === '\u2028') out += '\\u2028';
+    else if (c === '\u2029') out += '\\u2029';
+    else out += c;
+  }
+  return out + "'";
+}
+
+// Normalize a URL attribute value per WHATWG URL parsing rules:
+// strip ASCII tabs/newlines/CRs anywhere and trim leading/trailing C0 controls
+// and spaces before checking the scheme.
+function normalizeUrlSchemeCandidate(val) {
+  return String(val == null ? '' : val)
+    .replace(/[\t\n\r]+/g, '')
+    .replace(/^[\x00-\x20]+/, '');
+}
+
+function extractJsSchemeBody(val) {
+  const norm = normalizeUrlSchemeCandidate(val);
+  if (norm.slice(0, 11).toLowerCase() === 'javascript:') {
+    return norm.slice(11);
+  }
+  return null;
+}
+
+function isDangerousStaticUrl(val) {
+  const norm = normalizeUrlSchemeCandidate(val);
+  return /^(?:javascript|vbscript):/i.test(norm) ||
+    /^data:\s*text\/html/i.test(norm);
+}
+
+// Strict check that a JS expression string is a single string literal with no
+// concatenation (rejects `"javascript:" + location.hash + ""`).
+function isPureStringLiteralExpr(s) {
+  return /^(?:"(?:[^"\\\r\n]|\\[\s\S])*"|'(?:[^'\\\r\n]|\\[\s\S])*')$/.test(s);
+}
+
+function splitTopLevelCallArgs(argText) {
+  const args = [];
+  let depth = 0;
+  let quote = null;
+  let start = 0;
+  for (let i = 0; i < argText.length; i++) {
+    const ch = argText[i];
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '/' && argText[i + 1] === '/') {
+      const nl = argText.indexOf('\n', i + 2);
+      i = nl < 0 ? argText.length : nl;
+      continue;
+    }
+    if (ch === '/' && argText[i + 1] === '*') {
+      const end = argText.indexOf('*/', i + 2);
+      i = end < 0 ? argText.length : end + 1;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth > 0) depth--;
+    } else if (ch === ',' && depth === 0) {
+      args.push(argText.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = argText.slice(start).trim();
+  if (tail.length > 0 || args.length > 0) args.push(tail);
+  return args;
+}
 
 // --- CSS declaration parser ---------------------------------------------
 //
@@ -25751,10 +26639,16 @@ function parseStyleDecls(styleVal) {
   return result;
 }
 
-// --- Filename derivation -------------------------------------------------
+// --- Filename & relative-path derivation --------------------------------
+
+function dirOf(filePath) {
+  const normalized = String(filePath || '').replace(/\\/g, '/');
+  const slashIdx = normalized.lastIndexOf('/');
+  return slashIdx >= 0 ? normalized.slice(0, slashIdx + 1) : '';
+}
 
 function baseNameOf(pagePath) {
-  let b = pagePath;
+  let b = String(pagePath || '').replace(/\\/g, '/');
   const slashIdx = b.lastIndexOf('/');
   if (slashIdx >= 0) b = b.slice(slashIdx + 1);
   const dotIdx = b.lastIndexOf('.');
@@ -25762,32 +26656,45 @@ function baseNameOf(pagePath) {
   return b;
 }
 
+function resolveRelativePath(baseDir, ref) {
+  if (!ref) return null;
+  const cleaned = String(ref).trim().split('#')[0].split('?')[0];
+  if (!cleaned) return null;
+  // External / non-project URLs stay untouched.
+  if (/^[a-z][a-z0-9+.-]*:/i.test(cleaned) || cleaned.startsWith('//')) return null;
+  const combined = cleaned.startsWith('/')
+    ? cleaned.slice(1)
+    : (baseDir + cleaned);
+  const segs = combined.split('/');
+  const out = [];
+  for (const seg of segs) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (out.length > 0) out.pop();
+    } else {
+      out.push(seg);
+    }
+  }
+  return out.join('/');
+}
+
 // --- HTML-side conversion -----------------------------------------------
 //
 // convertHtmlMarkup(htmlContent, pagePath, reservedIdents?) →
 //   { html, handlers, extractedScripts, extractedStyles }
 //
-// Walks the HTML token stream and applies every HTML-side
-// rewrite listed in the file header. Returns:
-//
-//   html              — the rewritten HTML source
-//   handlers          — { name, content } for the generated
-//                       handlers file, or null if there are
-//                       no inline events/styles/javascript: hrefs
-//   extractedScripts  — Array<{ name, content }> for each
-//                       inline <script> that was lifted out
-//   extractedStyles   — Array<{ name, content }> for each
-//                       inline <style> that was lifted out
-//
-// `pagePath` is used to derive output filenames (`page.js`,
-// `page.handlers.js`, `page.css`). `reservedIdents` is an
-// optional Set<string> of identifier names to avoid when
-// generating handler variable names (unused in the current
-// implementation but preserved for compatibility with the
-// legacy signature).
+// Walks the HTML token stream and applies every HTML-side rewrite:
+//   * inline JS <script> (preserving non-JS data/importmap script types)
+//   * inline <style>
+//   * inline on* handlers, style attrs, and javascript: href/action/src/data
+// Escapes all interpolated identifiers/properties so generated handler JS
+// is immune to string-breakout code injection, and scopes generated output
+// filenames to `pagePath`'s directory to avoid subdirectory collisions.
 function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-disable-line no-unused-vars
+  const pageDir = dirOf(pagePath || 'page.html');
   const baseName = baseNameOf(pagePath || 'page.html');
-  const handlersFile = baseName + '.handlers.js';
+  const handlersRel = baseName + '.handlers.js';
+  const handlersFull = pageDir + handlersRel;
 
   const tokens = html.tokenize(htmlContent);
   let elemCounter = 0;
@@ -25797,10 +26704,6 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
   let scriptIdx = 0;
   let styleIdx = 0;
 
-  // Helper: find the closing tag for a raw-text element
-  // starting at token index `startIdx` (inclusive, pointing
-  // at the TOK_START). Returns the index of the matching
-  // TOK_END, or -1 if none found.
   function findRawClose(startIdx, tagName) {
     for (let j = startIdx + 1; j < tokens.length; j++) {
       if (tokens[j].type === 'end' && tokens[j].tagName === tagName) return j;
@@ -25808,9 +26711,9 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
     return -1;
   }
 
-  // First walk: extract inline <script> and <style> blocks
-  // into external files. We replace the token stream in place
-  // so the second walk sees the rewritten elements.
+  // First walk: extract executable inline <script> and <style> blocks
+  // into external files. Non-JS script types (application/json, importmap,
+  // application/ld+json, text/template, etc.) are preserved untouched.
   for (let ti = 0; ti < tokens.length; ti++) {
     const tok = tokens[ti];
     if (tok.type !== 'start') continue;
@@ -25818,22 +26721,20 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
     if (tok.tagName === 'script') {
       const hasSrc = tok.attrs.some(a => a.name === 'src');
       if (hasSrc) continue;
+      if (!isJsScriptTag(tok.attrs)) continue;
       const closeIdx = findRawClose(ti, 'script');
       if (closeIdx < 0) continue;
-      // Collect inner TEXT token values — the tokenizer
-      // reuses the TOK_START.end/TOK_END.start range for raw
-      // text, so grab anything between.
       let body = '';
       for (let k = ti + 1; k < closeIdx; k++) {
         if (tokens[k].type === 'text') body += tokens[k].value;
       }
       body = body.trim();
       if (!body) continue;
-      const name = scriptIdx === 0 ? baseName + '.js' : baseName + '.' + scriptIdx + '.js';
+      const relName = scriptIdx === 0 ? baseName + '.js' : baseName + '.' + scriptIdx + '.js';
+      const fullName = pageDir + relName;
       scriptIdx++;
-      extractedScripts.push({ name, content: body });
-      // Rewrite: add src attribute, blank the inner text, drop the close.
-      tok.attrs.push({ name: 'src', nameRaw: 'src', value: name, quoted: '"' });
+      extractedScripts.push({ name: fullName, relName, content: body });
+      tok.attrs.push({ name: 'src', nameRaw: 'src', value: relName, quoted: '"', boolean: false });
       for (let k = ti + 1; k < closeIdx; k++) {
         tokens[k] = { type: 'text', value: '', start: 0, end: 0 };
       }
@@ -25850,20 +26751,19 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
       }
       body = body.trim();
       if (!body) continue;
-      const name = styleIdx === 0 ? baseName + '.css' : baseName + '.' + styleIdx + '.css';
+      const relName = styleIdx === 0 ? baseName + '.css' : baseName + '.' + styleIdx + '.css';
+      const fullName = pageDir + relName;
       styleIdx++;
-      extractedStyles.push({ name, content: body });
-      // Rewrite the <style> token into a <link> self-close.
+      extractedStyles.push({ name: fullName, relName, content: body });
       tokens[ti] = {
         type: 'self',
         tagName: 'link',
         tagRaw: 'link',
         attrs: [
-          { name: 'rel', nameRaw: 'rel', value: 'stylesheet', quoted: '"' },
-          { name: 'href', nameRaw: 'href', value: name, quoted: '"' },
+          { name: 'rel', nameRaw: 'rel', value: 'stylesheet', quoted: '"', boolean: false },
+          { name: 'href', nameRaw: 'href', value: relName, quoted: '"', boolean: false },
         ],
       };
-      // Blank everything through the closing </style>.
       for (let k = ti + 1; k <= closeIdx; k++) {
         tokens[k] = { type: 'text', value: '', start: 0, end: 0 };
       }
@@ -25872,8 +26772,8 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
     }
   }
 
-  // Second walk: for each start/self tag, extract inline
-  // event handlers + style attributes + javascript: hrefs.
+  // Second walk: for each start/self tag, extract inline event handlers +
+  // style attributes + javascript: URLs (href, action, formaction, src, data).
   for (let ti = 0; ti < tokens.length; ti++) {
     const tok = tokens[ti];
     if (tok.type !== 'start' && tok.type !== 'self') continue;
@@ -25881,17 +26781,37 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
     const events = [];
     let styleVal = null;
     let jsHref = null;
+    let jsAction = null;
     let existingId = null;
     const keepAttrs = [];
+    const seenAttrNames = new Set();
 
     for (const attr of tok.attrs) {
-      if (attr.name.length > 2 && attr.name.slice(0, 2) === 'on') {
+      // HTML5 first-wins duplicate attribute semantics: ignore duplicates.
+      if (seenAttrNames.has(attr.name)) continue;
+      seenAttrNames.add(attr.name);
+
+      if (isEventAttr(attr.name)) {
         events.push({ event: attr.name.slice(2), handler: attr.value });
         continue;
       }
-      if (attr.name === 'href' &&
-          attr.value.slice(0, 11).toLowerCase() === 'javascript:') {
-        jsHref = attr.value.slice(11);
+      if (attr.name === 'href') {
+        const jsBody = extractJsSchemeBody(attr.value);
+        if (jsBody !== null) {
+          jsHref = jsBody;
+          continue;
+        }
+      }
+      if (attr.name === 'action' || attr.name === 'formaction') {
+        const jsBody = extractJsSchemeBody(attr.value);
+        if (jsBody !== null) {
+          jsAction = { attr: attr.name, body: jsBody };
+          continue;
+        }
+      }
+      if ((attr.name === 'src' || attr.name === 'data') &&
+          extractJsSchemeBody(attr.value) !== null) {
+        // Strip javascript: from iframe/embed/object/script src/data.
         continue;
       }
       if (attr.name === 'style') {
@@ -25902,12 +26822,15 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
       keepAttrs.push(attr);
     }
 
-    if (events.length === 0 && !jsHref && !styleVal) continue;
+    if (events.length === 0 && jsHref === null && jsAction === null && !styleVal) {
+      tok.attrs = keepAttrs;
+      continue;
+    }
 
-    // Build the selector expression.
+    // Build the selector expression with safe JS string escaping.
     let sel;
     if (existingId) {
-      sel = 'document.getElementById(\'' + existingId + '\')';
+      sel = 'document.getElementById(' + jsSingleQuote(existingId) + ')';
     } else {
       const handlerId = String(elemCounter++);
       sel = 'document.querySelector(\'[data-handler="' + handlerId + '"]\')';
@@ -25916,12 +26839,11 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
         nameRaw: 'data-handler',
         value: handlerId,
         quoted: '"',
+        boolean: false,
       });
     }
 
-    // Group operations into an IIFE when there's more than
-    // one, so we don't repeat the selector.
-    let opCount = events.length + (jsHref ? 1 : 0);
+    let opCount = events.length + (jsHref !== null ? 1 : 0) + (jsAction !== null ? 1 : 0);
     if (styleVal) opCount += parseStyleDecls(styleVal).length;
     const useVar = opCount > 1;
     const ref = useVar ? 'el' : sel;
@@ -25933,34 +26855,39 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
 
     for (const ev of events) {
       const body = ev.handler.trim();
-      // If the handler body contains `return`, wrap it in an
-      // IIFE and check the return value for preventDefault
-      // (classic onfoo="return false" pattern).
+      const evLit = jsSingleQuote(ev.event);
       const returnsSomething = /\breturn\b/.test(body);
       if (returnsSomething) {
-        jsLines.push(ref + '.addEventListener(\'' + ev.event + '\', function(event) {');
+        jsLines.push(ref + '.addEventListener(' + evLit + ', function(event) {');
         jsLines.push('  var __r = (function() { ' + body + ' }).call(this);');
         jsLines.push('  if (__r === false) event.preventDefault();');
         jsLines.push('});');
       } else {
-        jsLines.push(ref + '.addEventListener(\'' + ev.event +
-          '\', function(event) { ' + body + ' });');
+        jsLines.push(ref + '.addEventListener(' + evLit +
+          ', function(event) { ' + body + ' });');
       }
     }
 
-    if (jsHref) {
+    if (jsHref !== null) {
       jsLines.push(ref + '.addEventListener(\'click\', function(event) {');
       jsLines.push('  event.preventDefault();');
       jsLines.push('  ' + jsHref);
       jsLines.push('});');
     }
 
+    if (jsAction !== null) {
+      const evName = jsAction.attr === 'action' ? 'submit' : 'click';
+      jsLines.push(ref + '.addEventListener(' + jsSingleQuote(evName) + ', function(event) {');
+      jsLines.push('  event.preventDefault();');
+      jsLines.push('  ' + jsAction.body);
+      jsLines.push('});');
+    }
+
     if (styleVal) {
       const decls = parseStyleDecls(styleVal);
       for (const d of decls) {
-        const escaped = d.value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-        jsLines.push(ref + '.style.setProperty(\'' + d.prop + '\', \'' + escaped + '\'' +
-          (d.important ? ', \'important\'' : '') + ');');
+        jsLines.push(ref + '.style.setProperty(' + jsSingleQuote(d.prop) + ', ' +
+          jsSingleQuote(d.value) + (d.important ? ', \'important\'' : '') + ');');
       }
     }
 
@@ -25971,16 +26898,14 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
     tok.attrs = keepAttrs;
   }
 
-  // Insert the handlers script reference right before
-  // </body>, or before the first existing <script> if there's
-  // no body close tag (so the handlers file runs before any
-  // user scripts that might replace body content).
+  // Insert the handlers script reference right before </body>, or before the
+  // first existing <script>, or at the end of the document.
   if (jsLines.length) {
     const handlerStart = {
       type: 'start',
       tagName: 'script',
       tagRaw: 'script',
-      attrs: [{ name: 'src', nameRaw: 'src', value: handlersFile, quoted: '"' }],
+      attrs: [{ name: 'src', nameRaw: 'src', value: handlersRel, quoted: '"', boolean: false }],
     };
     const handlerEnd = { type: 'end', tagName: 'script', tagRaw: 'script' };
     const newline = { type: 'text', value: '\n' };
@@ -26010,77 +26935,95 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
 
   return {
     html: html.serializeTokens(tokens),
-    handlers: jsLines.length ? { name: handlersFile, content: jsLines.join('\n') } : null,
+    handlers: jsLines.length ? { name: handlersFull, relName: handlersRel, content: jsLines.join('\n') } : null,
     extractedScripts,
     extractedStyles,
   };
 }
 
 // --- JS-side conversion -------------------------------------------------
+
+// emitStaticAttrLines(varName, attr) — emit a safe setAttribute call for a
+// static HTML attribute, stripping inline on* handlers, srcdoc, and dangerous
+// javascript:/vbscript:/data:text/html URLs.
+function emitStaticAttrLines(varName, attr, lines) {
+  const name = String(attr.name || '').toLowerCase();
+  if (isEventAttr(name) || name === 'srcdoc') {
+    lines.push('/* [blocked: unsafe attribute ' + JSON.stringify(name) + '] */');
+    return;
+  }
+  if (isUrlAttr(name) && isDangerousStaticUrl(attr.value)) {
+    lines.push('/* [blocked: unsafe URL attribute ' + JSON.stringify(name) + '] */');
+    return;
+  }
+  lines.push(varName + '.setAttribute(' + JSON.stringify(name) +
+    ', ' + JSON.stringify(attr.value) + ');');
+}
+
+// emitDomCalls(node, receiverExpr, depth?, varCounter?)
 //
-// emitDomCalls(node, receiverExpr, depth?, varPool?)
-//
-// Recursive DOM-call emitter. Given an HtmlNode (fragment or
-// element) and a JavaScript expression referring to the
-// receiver element (e.g. `document.body`), returns a
-// multi-line string of imperative DOM calls that produce the
-// same subtree. Void elements emit a single createElement +
-// setAttribute chain; container elements push the created
-// child and recursively emit their own children against it.
-//
-// Variable allocation: each non-text child becomes a
-// locally-scoped `__n` variable so setAttribute / appendChild
-// references resolve unambiguously. `depth` threads the
-// nesting level so inner variables don't collide.
-function emitDomCalls(node, receiverExpr, depth, varCounter) {
-  if (depth == null) depth = 0;
+// Iterative O(1)-stack DOM-call emitter. Given an HtmlNode (fragment or
+// element) and a JS receiver expression, returns imperative DOM calls that
+// construct the subtree safely:
+//   * NEVER turns `<script>` inside innerHTML/outerHTML/insertAdjacentHTML
+//     into live executing `document.createElement("script")` (HTML5 treats
+//     `<script>` inserted via innerHTML as inert; converting to createElement
+//     would escalate it into live script execution!).
+//   * Strips inline `on*` event attributes, `srcdoc`, and dangerous URLs.
+function emitDomCalls(rootNode, receiverExpr, depth, varCounter) {
+  if (!rootNode) return '';
   if (!varCounter) varCounter = { n: 0 };
   const lines = [];
-  for (const child of node.children) {
+  const stack = [];
+  const initChildren = rootNode.children || [];
+  for (let i = initChildren.length - 1; i >= 0; i--) {
+    stack.push({ child: initChildren[i], parent: receiverExpr });
+  }
+  while (stack.length > 0) {
+    const { child, parent } = stack.pop();
+    if (!child) continue;
     if (child.type === 'text') {
-      // Only emit non-empty text nodes. Whitespace-only text
-      // between siblings is preserved as a text node so the
-      // rendered layout matches the original.
       if (child.value === '') continue;
-      lines.push(receiverExpr + '.appendChild(document.createTextNode(' +
+      lines.push(parent + '.appendChild(document.createTextNode(' +
         JSON.stringify(child.value) + '));');
       continue;
     }
     if (child.type === 'comment') {
-      lines.push(receiverExpr + '.appendChild(document.createComment(' +
+      lines.push(parent + '.appendChild(document.createComment(' +
         JSON.stringify(child.value) + '));');
       continue;
     }
     if (child.type !== 'element') continue;
+    // Security invariant: `<script>` inserted via innerHTML/outerHTML/
+    // insertAdjacentHTML is inert per HTML5. Emitting createElement("script")
+    // would execute it! Replace with an inert comment node instead.
+    if (child.tag === 'script') {
+      lines.push(parent + '.appendChild(document.createComment("[inert script removed]"));');
+      continue;
+    }
     const varName = '__n' + (varCounter.n++);
     lines.push('var ' + varName + ' = document.createElement(' +
       JSON.stringify(child.tag) + ');');
-    // setAttribute for every attr in source order so the
-    // emitted code preserves the original ordering.
+    const seenAttrs = new Set();
     for (const attr of child.attrList || []) {
-      lines.push(varName + '.setAttribute(' + JSON.stringify(attr.name) +
-        ', ' + JSON.stringify(attr.value) + ');');
+      if (seenAttrs.has(attr.name)) continue;
+      seenAttrs.add(attr.name);
+      emitStaticAttrLines(varName, attr, lines);
     }
-    lines.push(receiverExpr + '.appendChild(' + varName + ');');
-    if (child.children && child.children.length > 0) {
-      const inner = emitDomCalls(child, varName, depth + 1, varCounter);
-      if (inner) lines.push(inner);
+    lines.push(parent + '.appendChild(' + varName + ');');
+    const grand = child.children || [];
+    for (let i = grand.length - 1; i >= 0; i--) {
+      stack.push({ child: grand[i], parent: varName });
     }
   }
   return lines.join('\n');
 }
 
-// sliceStatement(source, loc) → string. Extracts the source
-// text for a Location record using pos / endPos.
 function sliceStatement(source, loc) {
   if (!loc || loc.pos == null || loc.endPos == null) return '';
   return source.slice(loc.pos, loc.endPos);
 }
 
-// detectLineIndent(source, pos) — return the whitespace
-// prefix of the line containing `pos`. Used by the loop
-// emitter to align the emitted child-block with the
-// accumulator-append statement's original indentation.
 function detectLineIndent(source, pos) {
   let lineStart = pos;
   while (lineStart > 0 && source[lineStart - 1] !== '\n') lineStart--;
@@ -26093,21 +27036,14 @@ function detectLineIndent(source, pos) {
   return source.slice(lineStart, end);
 }
 
-// findOpenStmtEnd(source, openStart, loopStart) — walk
-// forward from the open-accum var declaration's start
-// position and return the position just past the `;`
-// terminator. The open-accum is always the FIRST statement
-// in the replacement range, and it ends before any
-// bookkeeping statements (which we want to re-emit
-// between `pre` and the rewritten loop).
+// Fallback scanner for hand-crafted templates lacking AST `betweenRange`.
+// Respects strings, line/block comments, and ASI newlines.
 function findOpenStmtEnd(source, openStart, loopStart) {
-  // Scan for the first `;` after openStart that isn't
-  // inside a string literal. We use a tiny state machine
-  // because the open literal itself contains HTML with `;`
-  // characters that shouldn't count.
   let i = openStart;
   let state = 'code';
   let quote = null;
+  let sawEq = false;
+  let sawLiteral = false;
   while (i < loopStart) {
     const ch = source[i];
     if (state === 'code') {
@@ -26117,13 +27053,47 @@ function findOpenStmtEnd(source, openStart, loopStart) {
         i++;
         continue;
       }
+      if (ch === '/' && source[i + 1] === '/') {
+        state = 'line-comment';
+        i += 2;
+        continue;
+      }
+      if (ch === '/' && source[i + 1] === '*') {
+        state = 'block-comment';
+        i += 2;
+        continue;
+      }
+      if (ch === '=') sawEq = true;
       if (ch === ';') return i + 1;
+      if ((ch === '\n' || ch === '\r') && sawEq && sawLiteral) return i + 1;
       i++;
       continue;
     }
     if (state === 'string') {
       if (ch === '\\') { i += 2; continue; }
-      if (ch === quote) { state = 'code'; i++; continue; }
+      if (ch === quote) {
+        state = 'code';
+        if (sawEq) sawLiteral = true;
+        i++;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (state === 'line-comment') {
+      if (ch === '\n' || ch === '\r') {
+        state = 'code';
+        if (sawEq && sawLiteral) return i + 1;
+      }
+      i++;
+      continue;
+    }
+    if (state === 'block-comment') {
+      if (ch === '*' && source[i + 1] === '/') {
+        state = 'code';
+        i += 2;
+        continue;
+      }
       i++;
       continue;
     }
@@ -26131,56 +27101,72 @@ function findOpenStmtEnd(source, openStart, loopStart) {
   return loopStart;
 }
 
-// emitChildBlock(child, parentRef, jsSource) — return the
-// list of source lines that re-create one accumulator-append
-// site's child element (a `var __c = …; parent.appendChild
-// (__c); __c.appendChild(textNode);` sequence). The caller
-// joins the lines with its chosen indent and splices the
-// result into the surrounding loop-body source.
-//
-// Factored out so the loop emitter can call it once per
-// accumSite — multiple sites arise when the loop body
-// contains branching `H += …` appends (one per branch).
+// emitChildBlock(child, parentRef, jsSource) — return lines creating one
+// dynamic child element safely:
+//   * Blocks `<script>` tags (inert comment instead of live script).
+//   * Strips `on*` and `srcdoc` attributes.
+//   * Guards dynamic URL attributes (`href`/`src`/`action`/`formaction`/`data`)
+//     with `__safeNav(...)` and blocks dangerous static URLs.
+//   * Emits all `textParts` (prefix/suffix text + expressions) without loss.
 function emitChildBlock(child, parentRef, jsSource) {
+  if (child.tag === 'script') {
+    return [parentRef + '.appendChild(document.createComment("[inert script removed]"));'];
+  }
   const lines = [];
   lines.push('var __c = document.createElement(' + JSON.stringify(child.tag) + ');');
-  for (const attr of child.attrs) {
+  const seenAttrs = new Set();
+  for (const attr of child.attrs || []) {
+    const name = String(attr.name || '').toLowerCase();
+    if (seenAttrs.has(name)) continue;
+    seenAttrs.add(name);
+    if (isEventAttr(name) || name === 'srcdoc') {
+      lines.push('/* [blocked: unsafe attribute ' + JSON.stringify(name) + '] */');
+      continue;
+    }
     if (attr.parts.length === 1 && attr.parts[0].kind === 'literal') {
-      lines.push('__c.setAttribute(' + JSON.stringify(attr.name) + ', ' +
-        JSON.stringify(attr.parts[0].value) + ');');
+      emitStaticAttrLines('__c', { name, value: attr.parts[0].value }, lines);
       continue;
     }
     const pieces = attr.parts.map(p => {
       if (p.kind === 'literal') return JSON.stringify(p.value);
       return '(' + jsSource.slice(p.start, p.end) + ')';
     });
-    lines.push('__c.setAttribute(' + JSON.stringify(attr.name) + ', ' +
-      pieces.join(' + ') + ');');
+    const valExpr = pieces.join(' + ');
+    if (isUrlAttr(name)) {
+      lines.push('var __u = __safeNav(' + valExpr + ');');
+      lines.push('if (__u !== undefined) __c.setAttribute(' +
+        JSON.stringify(name) + ', __u);');
+    } else {
+      lines.push('__c.setAttribute(' + JSON.stringify(name) + ', ' + valExpr + ');');
+    }
   }
   lines.push(parentRef + '.appendChild(__c);');
-  if (child.textExpr) {
+  if (Array.isArray(child.textParts) && child.textParts.length > 0) {
+    for (const p of child.textParts) {
+      if (p.kind === 'literal') {
+        if (p.value !== '') {
+          lines.push('__c.appendChild(document.createTextNode(' +
+            JSON.stringify(p.value) + '));');
+        }
+      } else if (p.kind === 'expr') {
+        const textSrc = jsSource.slice(p.start, p.end);
+        lines.push('__c.appendChild(document.createTextNode(' + textSrc + '));');
+      }
+    }
+  } else if (child.textExpr) {
     const textSrc = jsSource.slice(child.textExpr.start, child.textExpr.end);
     lines.push('__c.appendChild(document.createTextNode(' + textSrc + '));');
   }
   return lines;
 }
 
-// emitBranchBody — emit DOM calls for a nested template
-// inside a caller-provided receiver expression. Used by the
-// `branch` emitter to recursively lower each if/else
-// branch. Returns null when the nested template can't be
-// emitted (opaque / unknown kind).
+// emitBranchBody — emit DOM calls for a nested template inside a caller-provided
+// receiver expression (or fragment `__f` for outerHTML).
 function emitBranchBody(tmpl, receiver, jsSource) {
   if (!tmpl) return null;
   if (tmpl.kind === 'concrete' && tmpl.nodes) {
     return emitDomCalls(tmpl.nodes, receiver);
   }
-  // Nested branch (else-if chain, nested ternary). Emit an
-  // inner if/else whose each arm recursively emits its own
-  // template. The nested emission does NOT prepend
-  // replaceChildren — only the outermost branch clears the
-  // receiver; inner arms just emit their own createElement
-  // calls inside the inherited control flow.
   if (tmpl.kind === 'branch') {
     const testSrc = jsSource.slice(tmpl.testExpr.start, tmpl.testExpr.end);
     const lines = [];
@@ -26197,29 +27183,39 @@ function emitBranchBody(tmpl, receiver, jsSource) {
     lines.push('}');
     return lines.join('\n');
   }
-  // Loop inside a branch arm. The `block-loop` template
-  // carries the extracted loop shape (outer wrapper, loop
-  // header, accumSites) without the top-level replaceChildren
-  // concerns that apply to the primary loop emitter. We
-  // emit into the outer branch's receiver: a
-  // document.createElement for the wrapper, append it, then
-  // the original loop source with each accumSite replaced
-  // by its child block keyed to the wrapper parent.
   if (tmpl.kind === 'block-loop') {
     const sh = tmpl.loopShape;
     const lines = [];
+    if (tmpl.beforeRange) {
+      const beforeSrc = jsSource.slice(tmpl.beforeRange.start, tmpl.beforeRange.end).trim();
+      if (beforeSrc) lines.push(beforeSrc);
+    }
     let parentRef;
     if (tmpl.outer) {
+      if (tmpl.outer.tag === 'script') {
+        lines.push(receiver + '.appendChild(document.createComment("[inert script removed]"));');
+        if (tmpl.afterRange) {
+          const afterSrc = jsSource.slice(tmpl.afterRange.start, tmpl.afterRange.end).trim();
+          if (afterSrc) lines.push(afterSrc);
+        }
+        return lines.join('\n');
+      }
       lines.push('var __p = document.createElement(' +
         JSON.stringify(tmpl.outer.tag) + ');');
-      for (const a of tmpl.outer.attrList) {
-        lines.push('__p.setAttribute(' + JSON.stringify(a.name) + ', ' +
-          JSON.stringify(a.value) + ');');
+      const seenAttrs = new Set();
+      for (const a of tmpl.outer.attrList || []) {
+        if (seenAttrs.has(a.name)) continue;
+        seenAttrs.add(a.name);
+        emitStaticAttrLines('__p', a, lines);
       }
       lines.push(receiver + '.appendChild(__p);');
       parentRef = '__p';
     } else {
       parentRef = receiver;
+    }
+    if (tmpl.betweenRange) {
+      const betweenSrc = jsSource.slice(tmpl.betweenRange.start, tmpl.betweenRange.end).trim();
+      if (betweenSrc) lines.push(betweenSrc);
     }
     const sites = (tmpl.accumSites || []).slice().sort((a, b) => a.start - b.start);
     let loopSrc = jsSource.slice(sh.loopStart, sh.headerEnd);
@@ -26234,34 +27230,20 @@ function emitBranchBody(tmpl, receiver, jsSource) {
     loopSrc += jsSource.slice(cursor, sh.bodyEnd);
     loopSrc += jsSource.slice(sh.bodyEnd, sh.loopEnd);
     lines.push(loopSrc);
+    if (tmpl.afterRange) {
+      const afterSrc = jsSource.slice(tmpl.afterRange.start, tmpl.afterRange.end).trim();
+      if (afterSrc) lines.push(afterSrc);
+    }
     return lines.join('\n');
   }
   return null;
 }
 
 // --- Emit code from a structured HtmlTemplate ---------------------------
-//
-// The engine's src/html-templates.js attaches a template to
-// every innerHtmlAssignment on the trace. This function
-// consumes the template and returns a source-range
-// replacement record `{start, end, replacement}` that the
-// convertJsFile replacement applier splices into the file.
-//
-// Supported template kinds:
-//
-//   * 'concrete' — fully static HTML. Emit createElement /
-//                  setAttribute / appendChild calls via
-//                  emitDomCalls on the parsed tree.
-//   * 'loop'     — accumulator loop. Emit replaceChildren()
-//                  + optional outer wrapper element + a for
-//                  loop that creates the per-iteration child
-//                  from the template's shape.
-//   * 'opaque'   — template extractor couldn't match the
-//                  site; return null and let convertJsFile
-//                  leave the source alone.
 function emitFromTemplate(jsSource, ih) {
   const tmpl = ih.template;
   if (!tmpl) return null;
+  const isOuter = ih.kind === 'outerHTML' || tmpl.targetProp === 'outerHTML';
 
   if (tmpl.kind === 'concrete' && ih.parsedHtml) {
     const stmtText = sliceStatement(jsSource, ih.location);
@@ -26269,13 +27251,7 @@ function emitFromTemplate(jsSource, ih) {
     if (!m) return null;
     const receiver = m[1];
 
-    // outerHTML replaces the element itself, not its
-    // contents. We build a DocumentFragment holding the new
-    // nodes and call `receiver.parentNode.replaceChild
-    // (__f, receiver)` so the fragment's children take
-    // receiver's position in the tree and receiver is
-    // removed.
-    if (ih.kind === 'outerHTML') {
+    if (isOuter) {
       const body = emitDomCalls(ih.parsedHtml, '__f');
       const lines = [];
       lines.push('var __f = document.createDocumentFragment();');
@@ -26285,6 +27261,8 @@ function emitFromTemplate(jsSource, ih) {
         start: ih.location.pos,
         end: ih.location.endPos,
         replacement: lines.join('\n'),
+        isMultiStmt: true,
+        singleSite: true,
       };
     }
 
@@ -26292,52 +27270,73 @@ function emitFromTemplate(jsSource, ih) {
     return {
       start: ih.location.pos,
       end: ih.location.endPos,
-      replacement: receiver + '.replaceChildren();\n' + body,
+      replacement: body ? (receiver + '.replaceChildren();\n' + body) : (receiver + '.replaceChildren();'),
+      isMultiStmt: !!body,
+      singleSite: true,
     };
   }
 
   if (tmpl.kind === 'append') {
-    // innerHTML `=` or `+=` assignment whose RHS is a
-    // string-shaped expression (literal, concat chain, or
-    // TemplateLiteral). The template carries either a
-    // parsed node list (for static content) or a single-
-    // child descriptor (for one-element RHS). The emitter
-    // prepends `receiver.replaceChildren();` when the
-    // operator is '=' so existing children are cleared
-    // before the new nodes go in; for '+=' the existing
-    // children stay in place and only the new nodes are
-    // appended.
     const receiver = jsSource.slice(tmpl.receiver.start, tmpl.receiver.end);
+    const targetRef = isOuter ? '__f' : receiver;
     let body;
     if (tmpl.nodes) {
-      body = emitDomCalls(tmpl.nodes, receiver);
+      body = emitDomCalls(tmpl.nodes, targetRef);
     } else if (tmpl.child) {
-      body = emitChildBlock(tmpl.child, receiver, jsSource).join('\n');
+      body = emitChildBlock(tmpl.child, targetRef, jsSource).join('\n');
     } else {
       return null;
+    }
+    if (isOuter) {
+      const lines = ['var __f = document.createDocumentFragment();'];
+      if (body) lines.push(body);
+      lines.push(receiver + '.parentNode.replaceChild(__f, ' + receiver + ');');
+      return {
+        start: tmpl.rangeStart,
+        end: tmpl.rangeEnd,
+        replacement: lines.join('\n'),
+        isMultiStmt: true,
+        singleSite: true,
+      };
     }
     const pre = tmpl.operator === '=' ? receiver + '.replaceChildren();\n' : '';
     return {
       start: tmpl.rangeStart,
       end: tmpl.rangeEnd,
       replacement: pre + body,
+      isMultiStmt: true,
+      singleSite: true,
     };
   }
 
   if (tmpl.kind === 'switch') {
     const receiver = jsSource.slice(tmpl.receiver.start, tmpl.receiver.end);
+    const targetRef = isOuter ? '__f' : receiver;
     const discSrc = jsSource.slice(tmpl.discriminant.start, tmpl.discriminant.end);
     const lines = [];
-    lines.push(receiver + '.replaceChildren();');
+    if (isOuter) {
+      lines.push('var __f = document.createDocumentFragment();');
+    } else {
+      lines.push(receiver + '.replaceChildren();');
+    }
     lines.push('switch (' + discSrc + ') {');
     for (const c of tmpl.cases) {
+      if (c.fallthrough) {
+        if (c.testExpr) {
+          const testSrc = jsSource.slice(c.testExpr.start, c.testExpr.end);
+          lines.push('  case ' + testSrc + ':');
+        } else {
+          lines.push('  default:');
+        }
+        continue;
+      }
       if (c.testExpr) {
         const testSrc = jsSource.slice(c.testExpr.start, c.testExpr.end);
         lines.push('  case ' + testSrc + ': {');
       } else {
         lines.push('  default: {');
       }
-      const body = emitBranchBody(c.template, receiver, jsSource);
+      const body = emitBranchBody(c.template, targetRef, jsSource);
       if (body) {
         for (const l of body.split('\n')) lines.push('    ' + l);
       }
@@ -26345,64 +27344,86 @@ function emitFromTemplate(jsSource, ih) {
       lines.push('  }');
     }
     lines.push('}');
+    if (isOuter) {
+      lines.push(receiver + '.parentNode.replaceChild(__f, ' + receiver + ');');
+    }
     return {
       start: tmpl.rangeStart,
       end: tmpl.rangeEnd,
       replacement: lines.join('\n'),
+      isMultiStmt: true,
+      singleSite: false,
     };
   }
 
   if (tmpl.kind === 'branch') {
     const receiver = jsSource.slice(tmpl.receiver.start, tmpl.receiver.end);
+    const targetRef = isOuter ? '__f' : receiver;
     const testSrc = jsSource.slice(tmpl.testExpr.start, tmpl.testExpr.end);
     const lines = [];
-    lines.push(receiver + '.replaceChildren();');
+    if (isOuter) {
+      lines.push('var __f = document.createDocumentFragment();');
+    } else {
+      lines.push(receiver + '.replaceChildren();');
+    }
     lines.push('if (' + testSrc + ') {');
-    const conseqBody = emitBranchBody(tmpl.consequent, receiver, jsSource);
+    const conseqBody = emitBranchBody(tmpl.consequent, targetRef, jsSource);
     if (conseqBody) {
       for (const l of conseqBody.split('\n')) lines.push('  ' + l);
     }
     lines.push('} else {');
-    const altBody = emitBranchBody(tmpl.alternate, receiver, jsSource);
+    const altBody = emitBranchBody(tmpl.alternate, targetRef, jsSource);
     if (altBody) {
       for (const l of altBody.split('\n')) lines.push('  ' + l);
     }
     lines.push('}');
+    if (isOuter) {
+      lines.push(receiver + '.parentNode.replaceChild(__f, ' + receiver + ');');
+    }
     return {
       start: tmpl.rangeStart,
       end: tmpl.rangeEnd,
       replacement: lines.join('\n'),
+      isMultiStmt: true,
+      singleSite: false,
     };
   }
 
   if (tmpl.kind === 'loop') {
     const receiver = jsSource.slice(tmpl.receiver.start, tmpl.receiver.end);
+    const targetRef = isOuter ? '__f' : receiver;
     const pre = [];
-    pre.push(receiver + '.replaceChildren();');
+    if (isOuter) {
+      pre.push('var __f = document.createDocumentFragment();');
+    } else {
+      pre.push(receiver + '.replaceChildren();');
+    }
     let parentRef;
     if (tmpl.outer) {
-      pre.push('var __p = document.createElement(' + JSON.stringify(tmpl.outer.tag) + ');');
-      for (const a of tmpl.outer.attrList) {
-        pre.push('__p.setAttribute(' + JSON.stringify(a.name) + ', ' +
-          JSON.stringify(a.value) + ');');
+      if (tmpl.outer.tag === 'script') {
+        pre.push(targetRef + '.appendChild(document.createComment("[inert script removed]"));');
+        if (isOuter) pre.push(receiver + '.parentNode.replaceChild(__f, ' + receiver + ');');
+        return {
+          start: tmpl.rangeStart,
+          end: tmpl.rangeEnd,
+          replacement: pre.join('\n'),
+          isMultiStmt: true,
+          singleSite: false,
+        };
       }
-      pre.push(receiver + '.appendChild(__p);');
+      pre.push('var __p = document.createElement(' + JSON.stringify(tmpl.outer.tag) + ');');
+      const seenAttrs = new Set();
+      for (const a of tmpl.outer.attrList || []) {
+        if (seenAttrs.has(a.name)) continue;
+        seenAttrs.add(a.name);
+        emitStaticAttrLines('__p', a, pre);
+      }
+      pre.push(targetRef + '.appendChild(__p);');
       parentRef = '__p';
     } else {
-      parentRef = receiver;
+      parentRef = targetRef;
     }
 
-    // Emit the per-iteration child element creation. The
-    // library's template gives us one `accumSite` per
-    // accumulator-append statement found anywhere in the
-    // loop body (including inside nested IfStatement
-    // branches). We walk the original loop-body source from
-    // `headerEnd` to `bodyEnd`, splicing each site's child
-    // block in place of its statement and re-emitting
-    // everything else verbatim. The surrounding loop header
-    // and closing brace are sliced verbatim from the source
-    // so while / do-while / for-in / for-of all work without
-    // per-type handling.
     const sh = tmpl.loopShape;
     const sites = (tmpl.accumSites || []).slice().sort((a, b) => a.start - b.start);
 
@@ -26410,12 +27431,6 @@ function emitFromTemplate(jsSource, ih) {
     let cursor = sh.headerEnd;
     for (const site of sites) {
       loopSrc += jsSource.slice(cursor, site.start);
-      // Match the indentation of the accumulator-append
-      // statement at this site so the spliced-in child-
-      // block aligns with its neighbours. The first line's
-      // indent is already supplied by the verbatim slice
-      // ending at `site.start`; subsequent lines need the
-      // indent prefix.
       const indent = detectLineIndent(jsSource, site.start);
       const childLines = emitChildBlock(site.child, parentRef, jsSource);
       loopSrc += childLines.join('\n' + indent);
@@ -26424,61 +27439,60 @@ function emitFromTemplate(jsSource, ih) {
     loopSrc += jsSource.slice(cursor, sh.bodyEnd);
     loopSrc += jsSource.slice(sh.bodyEnd, sh.loopEnd);
 
-    // Preserve bookkeeping statements that live BETWEEN
-    // the openStmt and the loopStmt (e.g. `var i = 0;`
-    // before a while-loop). They sit inside the replacement
-    // range so we re-emit them verbatim between pre and
-    // the rewritten loop.
-    //
-    // We slice from the end of openStmt to the start of
-    // the loop, stripping the open-accum's own text, to
-    // recover the original bookkeeping region.
-    const openStmtEnd = findOpenStmtEnd(jsSource, tmpl.rangeStart, sh.loopStart);
-    const bookkeeping = jsSource.slice(openStmtEnd, sh.loopStart);
+    let bookkeeping = '';
+    if (tmpl.betweenRange) {
+      bookkeeping = jsSource.slice(tmpl.betweenRange.start, tmpl.betweenRange.end).trim();
+      if (bookkeeping) bookkeeping += '\n';
+    } else {
+      const openStmtEnd = findOpenStmtEnd(jsSource, tmpl.rangeStart, sh.loopStart);
+      bookkeeping = jsSource.slice(openStmtEnd, sh.loopStart).trimStart();
+    }
+
+    const post = isOuter
+      ? '\n' + receiver + '.parentNode.replaceChild(__f, ' + receiver + ');'
+      : '';
 
     return {
       start: tmpl.rangeStart,
       end: tmpl.rangeEnd,
-      replacement: pre.join('\n') + '\n' + bookkeeping.trimStart() + loopSrc,
+      replacement: pre.join('\n') + '\n' + bookkeeping + loopSrc + post,
+      isMultiStmt: true,
+      singleSite: false,
     };
   }
 
   return null;
 }
 
+// Wrap a single-site multi-statement replacement when it sits inside a
+// braceless control-flow slot (`if (c) el.innerHTML = ...;`) or an expression
+// context (`() => el.innerHTML = ...`).
+function wrapReplacementForContext(rewrite, site) {
+  if (!rewrite || !site || !rewrite.singleSite || !rewrite.isMultiStmt) return rewrite;
+  if (site.parentType && site.parentType !== 'ExpressionStatement') {
+    const indented = rewrite.replacement.split('\n').map(l => '  ' + l).join('\n');
+    return {
+      start: rewrite.start,
+      end: rewrite.end,
+      replacement: '(function() {\n' + indented + '\n})()',
+    };
+  }
+  if (site.parentType === 'ExpressionStatement' &&
+      site.enclosingStmtType && SINGLE_STMT_PARENTS.has(site.enclosingStmtType)) {
+    const indented = rewrite.replacement.split('\n').map(l => '  ' + l).join('\n');
+    return {
+      start: site.stmtStart != null ? site.stmtStart : rewrite.start,
+      end: site.stmtEnd != null ? site.stmtEnd : rewrite.end,
+      replacement: '{\n' + indented + '\n}',
+    };
+  }
+  return rewrite;
+}
 
 // convertJsFile(jsSource, trace, filename?) → string
-//
-// Applies every JS-side rewrite to `jsSource` based on what
-// the trace observed for `filename` (or the first file in the
-// trace if only one was analysed):
-//
-//   * innerHTML / outerHTML assignments whose value is a
-//     concrete string become a sequence of createElement /
-//     setAttribute / appendChild calls.
-//   * Tainted navigation — assignments to `location.href`,
-//     `location` itself, and `<iframe|frame>.src` whose RHS
-//     is tainted — get wrapped in a `__safeNav(rhs)` protocol
-//     filter, matching the legacy engine's wrapper form.
-//   * `eval(dynamic)` calls become `/* [blocked: eval with
-//     dynamic argument] */ void 0`. Constant-string eval is
-//     left alone.
-//   * `document.write(literal)` becomes
-//     `document.body.appendChild(document.createTextNode(literal))`.
-//     Non-literal document.write is currently left alone (the
-//     legacy engine has a sanitizer pass for it, out of scope
-//     for this commit).
-//
-// Rewrites are applied in REVERSE source order so earlier
-// positions are still valid while we edit later ones. A final
-// pass prepends the `__safeNav` helper if any rewrite
-// introduced a reference to it.
 function convertJsFile(jsSource, trace, filename) {
   const replacements = [];
 
-  // Build a per-file filter. The trace may span multiple
-  // files; a rewrite is only applicable to `jsSource` if its
-  // location.file matches.
   const matchesFile = loc => {
     if (!loc) return false;
     if (filename == null) return true;
@@ -26487,133 +27501,196 @@ function convertJsFile(jsSource, trace, filename) {
 
   // --- 1. innerHTML / outerHTML → DOM calls -----------------------------
   //
-  // Completeness principle (DESIGN-DECISIONS.md §D19):
-  // DOM conversion must rewrite EVERY syntactic sink,
-  // regardless of whether the engine's reachability analysis
-  // walked the block that contains it. The rewrite preserves
-  // runtime semantics, and leaving an unreachable-per-analysis
-  // sink un-rewritten would become a security hole the
-  // moment the runtime takes a path the analysis ruled out
-  // (refutation is sound w.r.t. the model, not the world).
-  //
-  // We therefore get the site list from the AST via
-  // html-templates.findAllAssignments — not from
-  // trace.innerHtmlAssignments, which is filtered to walked
-  // blocks. The trace entries are still consulted
-  // opportunistically: when a trace entry matches a site,
-  // its pre-built template is used; otherwise we re-run the
-  // template extractor on the AST, which works identically
-  // on dead code because it's pure source-level.
+  // Aggregate ALL walked innerHtmlAssignments at the same source position so
+  // multi-caller functions (`render("<b>a</b>"); render(userInput);`) NEVER
+  // hardcode the site to the first caller's concrete string!
   const traceByPos = Object.create(null);
+  const concreteConflict = new Set();
   for (const ih of trace.innerHtmlAssignments || []) {
     if (!matchesFile(ih.location)) continue;
     const k = ih.location.pos + ':' + ih.location.endPos;
-    if (!traceByPos[k]) traceByPos[k] = ih;
+    const existing = traceByPos[k];
+    if (!existing) {
+      traceByPos[k] = Object.assign({}, ih);
+    } else {
+      if (existing.concrete !== ih.concrete || ih.concrete == null) {
+        concreteConflict.add(k);
+      }
+    }
   }
-  // Positions the walker executed but whose receiver was
-  // NOT a DOM element (plain-object `.innerHTML = …` field
-  // writes). These are in `trace.walkedHtmlSites` but NOT
-  // in `trace.innerHtmlAssignments`, so the set difference
-  // is our "walked non-DOM" signal. Rewriting such sites
-  // would break programs that intentionally use `innerHTML`
-  // as a field name on their own data objects.
+  for (const k of concreteConflict) {
+    const rec = traceByPos[k];
+    rec.concrete = null;
+    rec.parsedHtml = null;
+    if (rec.template && rec.template.kind === 'concrete') {
+      rec.template = null;
+    }
+  }
+
   const walkedNonDom = new Set();
   for (const w of trace.walkedHtmlSites || []) {
     if (!matchesFile(w)) continue;
     const k = w.pos + ':' + w.endPos;
     if (!traceByPos[k]) walkedNonDom.add(k);
   }
-  // Enumerate every syntactic innerHTML / outerHTML site.
-  const siteList = HtmlTemplates.findAllAssignments(
-    jsSource, filename || '<input>.js');
-  const stmtOffsets = new Set();
+
   const astCache = Object.create(null);
+  const siteList = HtmlTemplates.findAllAssignments(
+    jsSource, filename || '<input>.js', astCache);
+  const siteContextByPos = Object.create(null);
+  for (const site of siteList) {
+    siteContextByPos[site.pos + ':' + site.endPos] = site;
+  }
+
+  const stmtOffsets = new Set();
   for (const site of siteList) {
     if (site.kind !== 'innerHTML' && site.kind !== 'outerHTML') continue;
     const key = site.pos + ':' + site.endPos;
     if (stmtOffsets.has(key)) continue;
     stmtOffsets.add(key);
-    // Case A: walked, plain-object receiver — skip. The
-    // rewrite would turn a harmless field write into a
-    // broken createElement call on a non-DOM object.
     if (walkedNonDom.has(key)) continue;
-    // Case B: walked, DOM receiver — use the trace record.
-    // It carries the full lattice-derived value plus the
-    // (usually richer) template built during analyse().
-    // Case C: not walked — dead branch or uncalled
-    // function. Per the completeness principle, we still
-    // rewrite based on whatever the AST template extractor
-    // can see structurally. This is safe because
-    // html-templates operates purely on source and never
-    // consults the lattice.
+
     let ih = traceByPos[key];
-    if (!ih) {
+    if (!ih || !ih.template) {
       const tmpl = HtmlTemplates.extractTemplate(
         jsSource, site.pos, filename || '<input>.js', astCache);
-      ih = {
-        kind: site.kind,
-        location: {
-          file: site.file, line: site.line, col: site.col,
-          pos: site.pos, endPos: site.endPos,
-        },
-        value: null,
-        labels: [],
-        concrete: tmpl && tmpl.kind === 'concrete' ? tmpl.html : null,
-        parsedHtml: tmpl && tmpl.kind === 'concrete' ? tmpl.nodes : null,
-        template: tmpl,
-      };
+      if (!ih) {
+        ih = {
+          kind: site.kind,
+          location: {
+            file: site.file, line: site.line, col: site.col,
+            pos: site.pos, endPos: site.endPos,
+          },
+          value: null,
+          labels: [],
+          concrete: tmpl && tmpl.kind === 'concrete' ? tmpl.html : null,
+          parsedHtml: tmpl && tmpl.kind === 'concrete' ? tmpl.nodes : null,
+          template: tmpl,
+        };
+      } else {
+        ih.template = tmpl;
+        if (tmpl && tmpl.kind === 'concrete') {
+          ih.concrete = tmpl.html;
+          ih.parsedHtml = tmpl.nodes;
+        }
+      }
     }
-    const rewrite = emitFromTemplate(jsSource, ih);
+    const rawRewrite = emitFromTemplate(jsSource, ih);
+    const rewrite = wrapReplacementForContext(rawRewrite, site);
     if (rewrite) replacements.push(rewrite);
   }
 
-  // --- 2. Tainted navigation → __safeNav wrap ---------------------------
+  // --- 2. Tainted navigation / URL / setAttribute sinks → __safeNav / block -
+  const handledSinkSpans = new Set();
   for (const flow of trace.taintFlows || []) {
     if (!matchesFile(flow.sink && flow.sink.location)) continue;
     if (!flow.sink) continue;
+    const spanKey = flow.sink.location.pos + ':' + flow.sink.location.endPos;
+    if (handledSinkSpans.has(spanKey)) continue;
+
     const sinkKind = flow.sink.kind;
-    const sinkProp = flow.sink.prop;
-    // Navigation sinks per the default TypeDB: 'navigation'
-    // kind on Location.href / Location.assign / etc., plus
-    // `url` kind on HTMLIFrameElement.src / .srcdoc.
+    const sinkProp = flow.sink.prop || '';
+    const isSetAttrSink = sinkProp === 'setAttribute' || sinkProp.startsWith('setAttribute(');
     const isNav = sinkKind === 'navigation' ||
-      (sinkKind === 'url' && (sinkProp === 'src' || sinkProp === 'href'));
-    if (!isNav) continue;
+      (sinkKind === 'url' && (
+        sinkProp === 'src' || sinkProp === 'href' ||
+        sinkProp === 'action' || sinkProp === 'formaction' ||
+        sinkProp === 'data' || isSetAttrSink
+      ));
+    const isEventSetAttr = sinkKind === 'code' && isSetAttrSink;
+    if (!isNav && !isEventSetAttr) continue;
+
     const stmtText = sliceStatement(jsSource, flow.sink.location);
     if (!stmtText) continue;
-    // Match `target = rhs;` or `target = rhs`.
-    const assign = stmtText.match(/^([^=]+?)\s*=\s*([\s\S]+?);?$/);
-    if (!assign) continue;
-    const target = assign[1].trim();
-    const rhs = assign[2].trim();
-    // Skip if the RHS is a string literal — string literals
-    // are safe at compile time.
-    if (/^(["']).*\1$/.test(rhs)) continue;
-    const wrapped = '(function(){var __u=__safeNav(' + rhs +
-      ');if(__u!==undefined)' + target + '=__u}())';
-    replacements.push({
-      start: flow.sink.location.pos,
-      end: flow.sink.location.endPos,
-      replacement: wrapped,
-    });
+
+    // Case 2a: `el.setAttribute(attr, val)`
+    const setAttrMatch = stmtText.match(/^([\s\S]+?)\.setAttribute\s*\(([\s\S]*)\)\s*;?$/);
+    if (setAttrMatch) {
+      const recv = setAttrMatch[1].trim();
+      const args = splitTopLevelCallArgs(setAttrMatch[2]);
+      if (args.length >= 2) {
+        if (isEventSetAttr) {
+          handledSinkSpans.add(spanKey);
+          replacements.push({
+            start: flow.sink.location.pos,
+            end: flow.sink.location.endPos,
+            replacement: '/* [blocked: unsafe setAttribute event handler] */ void 0',
+          });
+          continue;
+        }
+        const attrExpr = args[0];
+        const valExpr = args[1];
+        const restArgs = args.length > 2 ? ', ' + args.slice(2).join(', ') : '';
+        handledSinkSpans.add(spanKey);
+        replacements.push({
+          start: flow.sink.location.pos,
+          end: flow.sink.location.endPos,
+          replacement: '(function(){var __u=__safeNav(' + valExpr +
+            ');if(__u!==undefined)' + recv + '.setAttribute(' + attrExpr +
+            ',__u' + restArgs + ')}())',
+        });
+        continue;
+      }
+    }
+
+    // Case 2b: call-based navigation (`location.assign(x)`, `location.replace(x)`,
+    // `navigation.navigate(x)`, `window.open(x, ...)`, `open(x, ...)`).
+    const navCallMatch = stmtText.match(/^([\s\S]+?)\(([\s\S]*)\)\s*;?$/);
+    const assignMatch = stmtText.match(/^([^=()]+?)\s*=\s*([\s\S]+?);?$/);
+    if (isNav && !assignMatch && navCallMatch) {
+      const calleeText = navCallMatch[1].trim();
+      const args = splitTopLevelCallArgs(navCallMatch[2]);
+      if (args.length >= 1) {
+        const urlArg = args[0];
+        const tailArgs = args.length > 1 ? ', ' + args.slice(1).join(', ') : '';
+        handledSinkSpans.add(spanKey);
+        replacements.push({
+          start: flow.sink.location.pos,
+          end: flow.sink.location.endPos,
+          replacement: '(function(){var __u=__safeNav(' + urlArg +
+            ');if(__u!==undefined)' + calleeText + '(__u' + tailArgs + ')}())',
+        });
+        continue;
+      }
+    }
+
+    // Case 2c: assignment (`location.href = rhs`, `el.src = rhs`, `window.location = rhs`, etc.).
+    if (isNav && assignMatch) {
+      const target = assignMatch[1].trim();
+      const rhs = assignMatch[2].trim();
+      // Only skip if RHS is a pure single safe string literal (NEVER fooled
+      // by `"javascript:" + location.hash + ""`).
+      if (isPureStringLiteralExpr(rhs) && !isDangerousStaticUrl(rhs.slice(1, -1))) {
+        continue;
+      }
+      handledSinkSpans.add(spanKey);
+      const wrapped = '(function(){var __u=__safeNav(' + rhs +
+        ');if(__u!==undefined)' + target + '=__u}())';
+      replacements.push({
+        start: flow.sink.location.pos,
+        end: flow.sink.location.endPos,
+        replacement: wrapped,
+      });
+    }
   }
 
-  // --- 3. eval(dynamic) → blocked ---------------------------------------
+  // --- 3. eval(dynamic) / window.eval(dynamic) → blocked ----------------
   // --- 4. document.write(literal) → createTextNode ---------------------
+  // --- 4b. setAttribute("on...", ...) static/unwalked event handler block
   for (const c of trace.calls || []) {
     if (!matchesFile(c.site)) continue;
     const text = c.callee.text;
     const isEval = text === 'eval' ||
+      text === 'Window.eval' ||
+      (c.callee.methodName === 'eval' && c.callee.typeName === 'Window') ||
       (c.callee.calleeName === 'eval' && !c.callee.typeName);
     const isDocWrite =
       text === 'Document.write' || text === 'document.write' ||
       text === 'Document.writeln' || text === 'document.writeln';
-    if (!isEval && !isDocWrite) continue;
-    const arg0 = c.args[0];
+    const isSetAttr = c.callee.methodName === 'setAttribute';
+
     if (isEval) {
-      // Only block dynamic eval. If the arg is a concrete
-      // string, leave it alone (or ideally inline-walk it —
-      // out of scope for this commit).
+      const arg0 = c.args[0];
       if (arg0 && arg0.kind === 'concrete' && typeof arg0.value === 'string') continue;
       replacements.push({
         start: c.site.pos,
@@ -26623,9 +27700,7 @@ function convertJsFile(jsSource, trace, filename) {
       continue;
     }
     if (isDocWrite) {
-      // Only rewrite concrete-literal document.write — dynamic
-      // document.write is a bigger sanitization problem that
-      // needs a runtime guard, out of scope for this commit.
+      const arg0 = c.args[0];
       if (!arg0 || arg0.kind !== 'concrete' || typeof arg0.value !== 'string') continue;
       replacements.push({
         start: c.site.pos,
@@ -26635,26 +27710,37 @@ function convertJsFile(jsSource, trace, filename) {
       });
       continue;
     }
+    if (isSetAttr) {
+      const attrArg = c.args[0];
+      const valArg = c.args[1];
+      const spanKey = c.site.pos + ':' + c.site.endPos;
+      if (handledSinkSpans.has(spanKey)) continue;
+      if (attrArg && attrArg.kind === 'concrete' && typeof attrArg.value === 'string') {
+        const attrName = attrArg.value.toLowerCase();
+        if (isEventAttr(attrName)) {
+          handledSinkSpans.add(spanKey);
+          replacements.push({
+            start: c.site.pos,
+            end: c.site.endPos,
+            replacement: '/* [blocked: unsafe setAttribute event handler] */ void 0',
+          });
+          continue;
+        }
+        if (isUrlAttr(attrName) && valArg && valArg.kind === 'concrete' &&
+            typeof valArg.value === 'string' && isDangerousStaticUrl(valArg.value)) {
+          handledSinkSpans.add(spanKey);
+          replacements.push({
+            start: c.site.pos,
+            end: c.site.endPos,
+            replacement: '/* [blocked: unsafe URL setAttribute] */ void 0',
+          });
+          continue;
+        }
+      }
+    }
   }
 
   // --- 5. insertAdjacentHTML → createElement + insertBefore/appendChild -
-  //
-  // `el.insertAdjacentHTML(position, html)` is a DOM-sink
-  // method call — the engine records it in trace.calls with
-  // methodName === 'insertAdjacentHTML'. For concrete-literal
-  // html values we parse the HTML via the library's
-  // html.parse and emit DOM construction targeted at the
-  // position-correct parent.
-  //
-  //   * 'beforebegin' → parent.insertBefore(new, el)
-  //   * 'afterbegin'  → el.insertBefore(new, el.firstChild)
-  //   * 'beforeend'   → el.appendChild(new)
-  //   * 'afterend'    → parent.insertBefore(new, el.nextSibling)
-  //
-  // We build into a DocumentFragment so the same emitDomCalls
-  // path works for every position and a single DOM operation
-  // at the end places all new nodes. Non-concrete positions /
-  // non-concrete html / unknown positions fall through.
   for (const c of trace.calls || []) {
     if (!matchesFile(c.site)) continue;
     if (!c.callee || c.callee.methodName !== 'insertAdjacentHTML') continue;
@@ -26667,11 +27753,6 @@ function convertJsFile(jsSource, trace, filename) {
     const known = ['beforebegin', 'afterbegin', 'beforeend', 'afterend'];
     if (known.indexOf(position) < 0) continue;
 
-    // Recover the receiver text from the call site's source
-    // slice: `recv.insertAdjacentHTML(…)`. The IR hasn't
-    // preserved the receiver's source range, but the call
-    // site's pos / endPos covers the whole expression and
-    // the call shape is unambiguous.
     const stmtText = jsSource.slice(c.site.pos, c.site.endPos);
     const m = stmtText.match(/^(.+?)\.insertAdjacentHTML\s*\(/);
     if (!m) continue;
@@ -26690,26 +27771,30 @@ function convertJsFile(jsSource, trace, filename) {
     } else if (position === 'afterend') {
       lines.push(recv + '.parentNode.insertBefore(__f, ' + recv + '.nextSibling);');
     }
-    replacements.push({
+    const rawRewrite = {
       start: c.site.pos,
       end: c.site.endPos,
       replacement: lines.join('\n'),
-    });
+      isMultiStmt: true,
+      singleSite: true,
+    };
+    const siteCtx = siteContextByPos[c.site.pos + ':' + c.site.endPos] || null;
+    replacements.push(wrapReplacementForContext(rawRewrite, siteCtx));
   }
 
-  // --- Apply replacements in reverse order ------------------------------
-  replacements.sort((a, b) => b.start - a.start);
-  // Drop overlapping replacements (keep the earlier / outer one).
+  // --- Prune overlaps keeping OUTER / earlier spans, then apply reverse -
+  replacements.sort((a, b) => (a.start - b.start) || (b.end - a.end));
   const pruned = [];
-  let lastStart = Infinity;
+  let lastEnd = -1;
   for (const r of replacements) {
-    if (r.end > lastStart) continue;
+    if (r.start < lastEnd) continue;
     pruned.push(r);
-    lastStart = r.start;
+    lastEnd = r.end;
   }
 
   let result = jsSource;
-  for (const r of pruned) {
+  for (let i = pruned.length - 1; i >= 0; i--) {
+    const r = pruned[i];
     result = result.slice(0, r.start) + r.replacement + result.slice(r.end);
   }
 
@@ -26725,18 +27810,6 @@ function convertJsFile(jsSource, trace, filename) {
 // --- Project-level entry point ------------------------------------------
 //
 // convertProject(files, options?) → { filename: content }
-//
-// For each HTML file in `files`, runs convertHtmlMarkup and
-// merges the extracted JS/CSS into the output map. The
-// consumer's caller gets back only files that CHANGED — if an
-// HTML file had no inline events/styles/scripts, it's not in
-// the output.
-//
-// For each JS file (including inline scripts extracted from
-// HTML), we run the engine via `analyze()` to get a Trace and
-// then call `convertJsFile` to apply the source-range
-// rewrites. Only files that actually changed appear in the
-// output.
 async function convertProject(files, options) {
   options = options || {};
   const output = {};
@@ -26744,37 +27817,36 @@ async function convertProject(files, options) {
   const htmlPaths = keys.filter(p => /\.html?$/i.test(p)).sort();
 
   // --- Stage 1: HTML-side conversion ------------------------------------
-  //
-  // For each HTML page we extract inline <script>, inline
-  // <style>, and per-element inline events + styles into
-  // separate files. The extracted scripts are remembered in
-  // per-page script-src order so Stage 2 knows which files
-  // are siblings (analyzed together with shared scope).
-  const pageScripts = Object.create(null);  // page → [jsPath, ...] in source order
-  const pendingJs = Object.create(null);    // filename → source
+  const pageScripts = Object.create(null);  // page → [resolvedJsPath, ...] in source order
+  const pendingJs = Object.create(null);    // resolvedPath → source
+  const generatedJs = new Set();            // files newly generated by Stage 1
   for (const page of htmlPaths) {
+    const pageDir = dirOf(page);
     const result = convertHtmlMarkup(files[page], page);
     let anyChange = false;
     if (result.handlers) {
       output[result.handlers.name] = result.handlers.content;
+      pendingJs[result.handlers.name] = result.handlers.content;
+      generatedJs.add(result.handlers.name);
       anyChange = true;
     }
-    // Walk the rewritten HTML's tokens and record every
-    // <script src="..."> in source order so Stage 2 can
-    // analyze the page's scripts as siblings.
+
     const pageScriptList = [];
     const orderedTokens = html.tokenize(result.html);
     for (const tok of orderedTokens) {
       if (tok.type !== 'start' || tok.tagName !== 'script') continue;
+      if (!isJsScriptTag(tok.attrs)) continue;
       const srcAttr = (tok.attrs || []).find(a => a.name === 'src');
       if (!srcAttr) continue;
-      pageScriptList.push(srcAttr.value);
+      const resolved = resolveRelativePath(pageDir, srcAttr.value);
+      if (resolved) pageScriptList.push(resolved);
     }
     pageScripts[page] = pageScriptList;
 
     for (const s of result.extractedScripts) {
       output[s.name] = s.content;
       pendingJs[s.name] = s.content;
+      generatedJs.add(s.name);
       anyChange = true;
     }
     for (const s of result.extractedStyles) {
@@ -26787,74 +27859,68 @@ async function convertProject(files, options) {
   }
 
   // --- Stage 2: JS-side conversion with project-level scope ------------
-  //
-  // Each HTML page's scripts are siblings — declarations in
-  // one are visible in later ones because the runtime evaluates
-  // them in order into the same global scope. The new engine
-  // supports this via `analyze(files, {project: [...ordered
-  // filenames...]})`: the files in `project` are parsed
-  // individually but joined into ONE top-function whose
-  // body is the concatenation of their top-level
-  // statements, preserving per-instruction file+pos
-  // locations for trace projection.
-  //
-  // Files not referenced by any HTML page are analyzed
-  // standalone, one per analyze() call.
-  const jsPaths = keys.filter(p => /\.m?js$/.test(p));
+  const jsPaths = keys.filter(p => /\.m?js$/i.test(p));
   for (const p of jsPaths) pendingJs[p] = files[p];
 
   const { analyze } = require('../src/index.js');
   const TDB = options.typeDB || require('../src/default-typedb.js');
 
-  // Which JS file is loaded by which HTML page (if any).
-  // A JS file that's not loaded by any HTML page analyses
-  // as a standalone single-file project.
-  const pageOfJs = Object.create(null);
-  for (const page of htmlPaths) {
-    for (const sp of (pageScripts[page] || [])) {
-      if (pageOfJs[sp] == null) pageOfJs[sp] = page;
-    }
-  }
-
-  // Group JS files by their owning HTML page (or null for
-  // standalone). The project order for each group is the
-  // page's script-src order; standalone files each form a
-  // single-element group.
-  const projects = [];    // Array<{ order: string[], files: {name: src} }>
-  const seen = new Set();
+  const projects = [];
+  const seenInProject = new Set();
   for (const page of htmlPaths) {
     const order = pageScripts[page] || [];
     if (order.length === 0) continue;
     const projFiles = Object.create(null);
+    const projOrder = [];
     for (const p of order) {
-      if (pendingJs[p] != null) {
+      if (pendingJs[p] != null && projFiles[p] == null) {
         projFiles[p] = pendingJs[p];
-        seen.add(p);
+        projOrder.push(p);
+        seenInProject.add(p);
       }
     }
-    if (Object.keys(projFiles).length > 0) {
-      projects.push({ order, files: projFiles });
+    if (projOrder.length > 0) {
+      projects.push({ order: projOrder, files: projFiles });
     }
   }
   for (const p of Object.keys(pendingJs)) {
-    if (seen.has(p)) continue;
+    if (seenInProject.has(p)) continue;
     projects.push({ order: [p], files: { [p]: pendingJs[p] } });
   }
-  // Analyse each project and rewrite every file in it. The
-  // new engine's `project: [...]` option tells it to treat
-  // the files as ordered siblings sharing the top-level
-  // scope, so `app.js` sees `var items` declared in
-  // `store.js` without needing a precedingCode hack.
+
+  // Track latest rewritten content per JS path so a shared script loaded by
+  // multiple HTML pages accumulates rewrites cleanly without overwriting an
+  // earlier page's rewrite with unmodified original source.
+  const currentJs = Object.assign(Object.create(null), pendingJs);
+
+  const canReusePrecomputedTrace =
+    options.trace != null &&
+    generatedJs.size === 0 &&
+    projects.length === 1 &&
+    htmlPaths.length === 0;
+
   for (const project of projects) {
-    const trace = await analyze(project.files, {
+    const liveFiles = Object.create(null);
+    for (const p of project.order) liveFiles[p] = currentJs[p];
+
+    const analyzeOpts = {
       typeDB: TDB,
       project: project.order,
-    });
+    };
+    if (options.accept !== undefined) analyzeOpts.accept = options.accept;
+    if (options.smtTimeoutMs !== undefined) analyzeOpts.smtTimeoutMs = options.smtTimeoutMs;
+    if (options.z3 !== undefined) analyzeOpts.z3 = options.z3;
+
+    const trace = canReusePrecomputedTrace
+      ? options.trace
+      : await analyze(liveFiles, analyzeOpts);
+
     for (const jsPath of project.order) {
-      const src = project.files[jsPath];
+      const src = currentJs[jsPath];
       if (src == null) continue;
       const rewritten = convertJsFile(src, trace, jsPath);
       if (rewritten !== src) {
+        currentJs[jsPath] = rewritten;
         output[jsPath] = rewritten;
       }
     }
@@ -26942,37 +28008,57 @@ module.exports = {
 const { analyze } = require('../src/index.js');
 const TDB = require('../src/default-typedb.js');
 
-// Callees whose URL goes into the fetch-trace output. Key:
-// method/callee name; value: { api, urlArgIdx, initArgIdx? }.
-// `initArgIdx` is the index of the options object for APIs
-// that take one (fetch/Request), which is where the method,
-// headers, and body live.
-const FETCH_APIS = {
-  'fetch':                      { api: 'fetch',          urlArgIdx: 0, initArgIdx: 1 },
-  'Request':                    { api: 'Request',        urlArgIdx: 0, initArgIdx: 1 },
-  'XMLHttpRequest.open':        { api: 'XMLHttpRequest', urlArgIdx: 1, methodArgIdx: 0 },
-  'open':                       { api: 'XMLHttpRequest', urlArgIdx: 1, methodArgIdx: 0 },
-  'navigator.sendBeacon':       { api: 'Beacon',         urlArgIdx: 0, bodyArgIdx: 1 },
-  'sendBeacon':                 { api: 'Beacon',         urlArgIdx: 0, bodyArgIdx: 1 },
-  'WebSocket':                  { api: 'WebSocket',      urlArgIdx: 0 },
-  'EventSource':                { api: 'EventSource',    urlArgIdx: 0 },
-};
+// Match a CallInfo record to its network API descriptor while qualifying
+// ambiguous method names (`open`, `sendBeacon`) by receiver type so
+// `window.open`, `indexedDB.open`, `caches.open`, and arbitrary `obj.open`
+// are NEVER misclassified as XMLHttpRequest.
+function matchFetchApi(callee) {
+  if (!callee) return null;
+  const text = callee.text || '';
+  const typeName = callee.typeName || null;
+  const methodName = callee.methodName || null;
+  const calleeName = callee.calleeName || null;
+
+  if (text === 'fetch' || text === 'Window.fetch' ||
+      (calleeName === 'fetch' && (!typeName || typeName === 'Window' || typeName === 'GlobalFetch')) ||
+      (methodName === 'fetch' && typeName === 'Window')) {
+    return { api: 'fetch', urlArgIdx: 0, initArgIdx: 1 };
+  }
+  if (text === 'Request' || text === 'Window.Request' ||
+      (calleeName === 'Request' && (!typeName || typeName === 'Window' || typeName === 'GlobalRequestCtor'))) {
+    return { api: 'Request', urlArgIdx: 0, initArgIdx: 1 };
+  }
+  if (text === 'XMLHttpRequest.open' ||
+      (methodName === 'open' && typeName === 'XMLHttpRequest')) {
+    return { api: 'XMLHttpRequest', urlArgIdx: 1, methodArgIdx: 0 };
+  }
+  if (text === 'Navigator.sendBeacon' || text === 'navigator.sendBeacon' ||
+      (methodName === 'sendBeacon' && typeName === 'Navigator')) {
+    return { api: 'Beacon', urlArgIdx: 0, bodyArgIdx: 1 };
+  }
+  if (text === 'WebSocket' || text === 'Window.WebSocket' ||
+      (calleeName === 'WebSocket' && (!typeName || typeName === 'Window' || typeName === 'GlobalWebSocketCtor'))) {
+    return { api: 'WebSocket', urlArgIdx: 0 };
+  }
+  if (text === 'EventSource' || text === 'Window.EventSource' ||
+      (calleeName === 'EventSource' && (!typeName || typeName === 'Window' || typeName === 'GlobalEventSourceCtor'))) {
+    return { api: 'EventSource', urlArgIdx: 0 };
+  }
+  return null;
+}
 
 async function trace(input, options) {
   options = options || {};
-  const t = await analyze(input, {
+  const t = options.trace || await analyze(input, {
     typeDB: options.typeDB || TDB,
-    
     accept: options.accept,
     watchers: options.watchers,
+    smtTimeoutMs: options.smtTimeoutMs,
   });
 
   const out = [];
-  for (const c of t.calls) {
-    const text = c.callee.text || '';
-    const base = text.split('.').pop();
-    // Exact-match first, fall back to method-name match.
-    const desc = FETCH_APIS[text] || FETCH_APIS[base];
+  for (const c of t.calls || []) {
+    const desc = matchFetchApi(c.callee);
     if (!desc) continue;
 
     const urlValue = c.args[desc.urlArgIdx] || null;
@@ -26980,11 +28066,6 @@ async function trace(input, options) {
     const queryKeys = extractQueryKeys(url);
     const urlLabels = valueLabels(urlValue);
 
-    // Method resolution:
-    //   * XHR: arg 0 is the method.
-    //   * fetch / Request: init.method if the init object is
-    //     a concrete literal we can inspect, else default GET.
-    //   * WebSocket / EventSource / Beacon: no method.
     let method = 'GET';
     if (desc.methodArgIdx != null) {
       const m = concreteString(c.args[desc.methodArgIdx]);
@@ -26994,18 +28075,15 @@ async function trace(input, options) {
       const m = readInitField(init, 'method');
       if (m && typeof m === 'string') method = m.toUpperCase();
     }
-    if (desc.api === 'Beacon') method = 'POST';   // sendBeacon is always POST
+    if (desc.api === 'Beacon') method = 'POST';
 
-    // Headers resolution: init.headers for fetch / Request.
     let headers = null;
     if (desc.initArgIdx != null) {
       const init = c.args[desc.initArgIdx];
-      const h = readInitField(init, 'headers');
+      const h = readInitFieldRaw(init, 'headers');
       headers = canonicalizeHeaders(h);
     }
 
-    // Body resolution: init.body for fetch / Request;
-    // arg N for sendBeacon.
     let bodyValue = null;
     if (desc.initArgIdx != null) {
       const init = c.args[desc.initArgIdx];
@@ -27033,9 +28111,6 @@ async function trace(input, options) {
   return out;
 }
 
-// concreteString — return the concrete string value of a
-// Value if known, else null. Handles Concrete, single-element
-// OneOf, and StrPattern with both prefix AND suffix (rare).
 function concreteString(v) {
   if (!v) return null;
   if (v.kind === 'concrete' && typeof v.value === 'string') return v.value;
@@ -27046,7 +28121,6 @@ function concreteString(v) {
   return null;
 }
 
-// valueLabels — return the array form of a Value's labels.
 function valueLabels(v) {
   if (!v || !v.labels) return [];
   if (v.labels instanceof Set) return Array.from(v.labels).sort();
@@ -27054,9 +28128,14 @@ function valueLabels(v) {
   return [];
 }
 
-// extractQueryKeys(url) — parse the query string of a URL
-// and return the set of parameter keys, sorted. Null URLs
-// and URLs without a query string return [].
+function safeDecodeURIComponent(s) {
+  try {
+    return decodeURIComponent(s);
+  } catch (_) {
+    return s;
+  }
+}
+
 function extractQueryKeys(url) {
   if (!url || typeof url !== 'string') return [];
   const qIdx = url.indexOf('?');
@@ -27066,44 +28145,55 @@ function extractQueryKeys(url) {
   for (const pair of query.split('&')) {
     const eq = pair.indexOf('=');
     const key = eq >= 0 ? pair.slice(0, eq) : pair;
-    if (key) keys.add(decodeURIComponent(key));
+    if (key) keys.add(safeDecodeURIComponent(key));
   }
   return Array.from(keys).sort();
 }
 
-// readInitField — look up a field on an object-shaped Value.
-// Returns the concrete value if the field is a concrete
-// primitive, else null.
 function readInitField(initValue, fieldName) {
   const raw = readInitFieldRaw(initValue, fieldName);
   return concreteString(raw) || (raw && raw.kind === 'concrete' ? raw.value : null);
 }
 
-// readInitFieldRaw — raw Value access on an object-shaped
-// Value. `initValue` may be a Value with `fields` (rare) or
-// an 'object' kind with `props` (the public projection).
-// Returns the field's Value or null.
 function readInitFieldRaw(initValue, fieldName) {
   if (!initValue) return null;
+  if (initValue.kind === 'disjunct' && Array.isArray(initValue.variants)) {
+    for (const v of initValue.variants) {
+      const found = readInitFieldRaw(v, fieldName);
+      if (found) return found;
+    }
+    return null;
+  }
   if (initValue.kind !== 'object') return null;
   const props = initValue.props || initValue.fields || null;
   if (!props) return null;
   return props[fieldName] || null;
 }
 
-// canonicalizeHeaders — convert a headers Value into a plain
-// object, if the value is fully enumerable. Returns null for
-// non-enumerable values so consumers know to fall back to the
-// taint labels on the headers Value.
 function canonicalizeHeaders(headersValue) {
   if (!headersValue || headersValue.kind !== 'object') return null;
   const props = headersValue.props || headersValue.fields || null;
   if (!props) return null;
   const out = {};
-  for (const k in props) {
-    const v = props[k];
-    const concrete = concreteString(v);
-    if (concrete != null) out[k] = concrete;
+  if (headersValue.typeName === 'Array') {
+    // Array of `[name, value]` tuples.
+    for (const idx in props) {
+      if (!/^\d+$/.test(idx)) continue;
+      const entry = props[idx];
+      if (!entry || entry.kind !== 'object') continue;
+      const ep = entry.props || entry.fields || null;
+      if (!ep) continue;
+      const k = concreteString(ep['0']);
+      const v = concreteString(ep['1']);
+      if (k != null && v != null) out[k] = v;
+    }
+  } else {
+    for (const k in props) {
+      if (k === 'length') continue;
+      const v = props[k];
+      const concrete = concreteString(v);
+      if (concrete != null) out[k] = concrete;
+    }
   }
   return Object.keys(out).length > 0 ? out : null;
 }
@@ -27223,11 +28313,10 @@ const DEFAULT_DELIVERY_EMITTERS = {
     ],
   }),
   'window-name': (value) => ({
-    // `window.name` survives navigation; set on opener before
-    // calling window.open.
-    preopen: [
-      'w.name = ' + jsRepr(value) + ';',
-    ],
+    // `window.name` survives cross-origin navigation when supplied as the
+    // second argument to `window.open(url, name)` — assigning `w.name = ...`
+    // after opening throws `SecurityError` cross-origin.
+    windowName: typeof value === 'string' ? value : JSON.stringify(value),
   }),
   'referrer': () => ({
     note: '// NOTE: the flow reads `document.referrer`. Host the ' +
@@ -27282,10 +28371,12 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
 
   // Concrete-literal flow: no solving needed.
   if (val && val.value && typeof val.value.val === 'string') {
+    const direct = buildDirectBindings(flow, val.value.val);
     return {
       verdict: 'trivial',
       payload: val.value.val,
-      bindings: buildDirectBindings(flow, val.value.val),
+      bindings: direct.bindings,
+      deliveries: direct.deliveries,
       prerequisites: [],
       attempt: 'concrete',
       witness: { __const__: val.value.val },
@@ -27303,6 +28394,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       verdict: 'unsolvable',
       payload: null,
       bindings: {},
+      deliveries: [],
       prerequisites: [],
       attempt: null,
       witness: null,
@@ -27312,15 +28404,15 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     };
   }
 
-  // Direct attacker-controlled flow (no path / no symbolic
-  // value). The attacker supplies the source bytes directly,
-  // so the first attempt's payload IS the sink-arriving value.
+  // Direct attacker-controlled flow (no path / no symbolic value).
   if (!flow.pathFormula && !val) {
     const primary = attempts[0];
+    const direct = buildDirectBindings(flow, primary.payload);
     return {
       verdict: 'synthesised',
       payload: primary.payload,
-      bindings: buildDirectBindings(flow, primary.payload),
+      bindings: direct.bindings,
+      deliveries: direct.deliveries,
       prerequisites: [],
       attempt: primary.name,
       witness: null,
@@ -27330,47 +28422,61 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
   }
 
   // Constrained flow: try each attempt. Conjoin
-  // pathFormula ∧ trigger(valueFormula, payload). First SAT
-  // wins; the attempt's payload is the value arriving at the
-  // sink, Z3's witness is per-source-symbol attacker input.
+  // pathFormula ∧ trigger(valueFormula, payload). First SAT wins.
+  // Track solver `unknown` / `incompatible` outcomes separately from `unsat`
+  // so timeouts and sort conflicts NEVER get mislabeled green `infeasible`.
   const basePath = flow.pathFormula || null;
   const notes = [];
+  let hadUnknownOrIncompatible = false;
   for (const attempt of attempts) {
     const trig = TRIGGERS[attempt.trigger];
     if (!trig) {
       notes.push(attempt.name + ': unknown trigger `' + attempt.trigger + '`');
+      hadUnknownOrIncompatible = true;
       continue;
     }
     let formula = basePath;
-    let exploited = false;
     if (val) {
       const c = trig(val, attempt.payload);
       if (c) {
         formula = formula ? SMT.mkAnd(formula, c) : c;
-        exploited = true;
       }
     }
     if (!formula) {
+      const direct = buildDirectBindings(flow, attempt.payload);
       return {
         verdict: 'synthesised',
         payload: attempt.payload,
-        bindings: buildDirectBindings(flow, attempt.payload),
+        bindings: direct.bindings,
+        deliveries: direct.deliveries,
         prerequisites: [],
         attempt: attempt.name,
         witness: null,
         note: 'path and value are unconstrained; direct delivery',
       };
     }
-    const witness = await Z3.getModel(formula, timeoutMs);
+    const res = typeof Z3.getModelWithStatus === 'function'
+      ? await Z3.getModelWithStatus(formula, timeoutMs)
+      : (() => { return null; })();
+    const status = res ? res.status : null;
+    const witness = res
+      ? (res.status === 'sat' ? res.model : null)
+      : await Z3.getModel(formula, timeoutMs);
     if (witness === null) {
-      notes.push(attempt.name + ': UNSAT');
+      if (status === 'unknown' || status === 'incompatible') {
+        hadUnknownOrIncompatible = true;
+        notes.push(attempt.name + ': ' + status.toUpperCase());
+      } else {
+        notes.push(attempt.name + ': UNSAT');
+      }
       continue;
     }
     const split = witnessToBindings(witness, flow, sourceSchema, symbolTable);
     return {
       verdict: 'synthesised',
-      payload: attempt.payload,           // value at the sink
+      payload: attempt.payload,
       bindings: split.bindings,
+      deliveries: split.deliveries,
       prerequisites: split.prerequisites,
       attempt: attempt.name,
       witness,
@@ -27378,10 +28484,24 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     };
   }
 
+  if (hadUnknownOrIncompatible) {
+    return {
+      verdict: 'unsolvable',
+      payload: null,
+      bindings: {},
+      deliveries: [],
+      prerequisites: [],
+      attempt: null,
+      witness: null,
+      note: 'solver returned unknown/incompatible for one or more exploit attempts (not proven infeasible): ' + notes.join('; '),
+    };
+  }
+
   return {
     verdict: 'infeasible',
     payload: null,
     bindings: {},
+    deliveries: [],
     prerequisites: [],
     attempt: null,
     witness: null,
@@ -27390,72 +28510,78 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
 }
 
 function buildDirectBindings(flow, payload) {
-  const out = {};
-  const sources = flow.source || [];
+  const bindings = {};
+  const deliveries = [];
+  const sources = (flow && flow.source) || [];
   if (sources.length === 0) {
-    out['attacker-input'] = payload;
-    return out;
+    bindings['attacker-input'] = payload;
+    deliveries.push({ label: 'attacker-input', delivery: null, value: payload, symbol: null });
+    return { bindings, deliveries };
   }
+  const seenDeliv = new Set();
   for (const s of sources) {
-    const k = s.label || 'attacker-input';
-    out[k] = payload;
+    const label = s.label || 'attacker-input';
+    const delivery = s.delivery || null;
+    const key = label + '|' + (delivery || '');
+    if (seenDeliv.has(key)) continue;
+    seenDeliv.add(key);
+    const bindKey = (!(label in bindings)) ? label : (delivery || label);
+    bindings[bindKey] = payload;
+    deliveries.push({ label, delivery, value: payload, symbol: null });
   }
-  return out;
+  return { bindings, deliveries };
 }
 
-// Group a Z3 witness by its source-schema parents. Given a
-// witness like { 'ev.data_1.action_2': 'run',
-// 'ev.data_1.payload_3': 'alert(1)' } and a sourceSchema
-// mapping 'ev.data_1' → [{name: '*.action_2', prop: 'action'},
-// {name: '*.payload_3', prop: 'payload'}], produce an
-// assembled object { action: 'run', payload: 'alert(1)' } per
-// parent. Returns:
-//
-//   { [parentSymName]: { object: {...}, label: '...' } }
-//
-// Parents that have no children in the schema (ordinary flat
-// symbols like location.hash) map to { scalar: value }.
+// Group a Z3 witness by its source-schema parents. Handles BOTH parent-before-child
+// and child-before-parent key orders (e.g. `if (ev.data) eval(ev.data.cmd)` puts
+// both `ev.data_1` and `ev.data_1.cmd_2` in the same witness without crashing).
 function groupWitnessByParent(witness, flow, schema, symbolTable) {
   if (!witness) return {};
   schema = schema || {};
   symbolTable = symbolTable || {};
-  const groups = {};
-  // Reverse-index: childSymName → parentSymName.
+  const groups = Object.create(null);
   const childToParent = Object.create(null);
   for (const parent in schema) {
     for (const c of schema[parent]) {
       childToParent[c.name] = { parent, prop: c.prop };
     }
   }
-  // `members` tracks every witness symbol that fed a group so
-  // the own-vs-prerequisite classification below can consult
-  // the symbol table for each of them.
   for (const sym of Object.keys(witness)) {
     const pc = childToParent[sym];
     if (pc) {
-      if (!groups[pc.parent]) groups[pc.parent] = { object: {}, members: [] };
+      if (!groups[pc.parent]) {
+        groups[pc.parent] = { object: {}, members: [] };
+      } else if (!groups[pc.parent].object) {
+        // Parent appeared earlier as a scalar truthiness check (`if (ev.data)`):
+        // upgrade cleanly to the structured object so child fields populate it.
+        groups[pc.parent].object = {};
+        delete groups[pc.parent].scalar;
+      }
       groups[pc.parent].object[pc.prop] = witness[sym];
       groups[pc.parent].members.push(sym);
     } else {
-      // Top-level sym — flat scalar (e.g. location.hash_1).
-      groups[sym] = { scalar: witness[sym], members: [sym] };
+      if (!groups[sym]) {
+        groups[sym] = { scalar: witness[sym], members: [sym] };
+      } else {
+        // Already upgraded to an object by a child property — just record membership.
+        groups[sym].members.push(sym);
+      }
     }
   }
-  // Attach per-group source label + delivery. The symbol table
-  // is authoritative — it records what the engine actually read
-  // at the site that minted the symbol. `flow.source` is the
-  // fallback for traces produced before the table existed.
+
   const sources = (flow && flow.source) || [];
   for (const parent in groups) {
     const g = groups[parent];
-    const meta = symbolTable[parent] ||
-      symbolTable[g.members.length === 1 ? g.members[0] : parent] || null;
+    let meta = symbolTable[parent] || null;
+    if (!meta) {
+      for (const mSym of g.members) {
+        if (symbolTable[mSym]) { meta = symbolTable[mSym]; break; }
+      }
+    }
     if (meta && (meta.label || meta.delivery)) {
       g.label    = meta.label    || null;
       g.delivery = meta.delivery || null;
     } else {
-      // Strip trailing `_N` counter from the sym name to get the
-      // discriminator.
       const m = parent.match(/^(.*)_\d+$/);
       const stem = m ? m[1] : parent;
       let found = null;
@@ -27466,35 +28592,27 @@ function groupWitnessByParent(witness, flow, schema, symbolTable) {
       g.delivery = found ? found.delivery : (sources.length === 1 ? sources[0].delivery : null);
     }
     g.own = groupIsOwn(g, parent, flow, symbolTable);
+    g.reachesValue = groupReachesValue(g, parent, flow);
   }
   return groups;
 }
 
-// A witness group belongs to the flow itself when its value
-// reaches the sink, or when it was read inside the same
-// function the sink sits in. Anything else is a PREREQUISITE:
-// an input some other handler must receive before the guard on
-// the shared state it writes will let this flow fire.
-//
-// Both tests matter. The symbol may reach the sink without
-// appearing in the value (a same-handler path guard like
-// `if (ev.data.action === "run") eval(ev.data.payload)` puts
-// `action` in the path only), and it may be same-handler
-// without being in the value at all.
-function groupIsOwn(group, parent, flow, symbolTable) {
+function groupReachesValue(group, parent, flow) {
   const valueSorts = (flow && flow.valueFormula && flow.valueFormula.sorts) || null;
-  if (valueSorts) {
-    for (const sym of group.members) {
-      if (sym in valueSorts) return true;
-    }
-    if (parent in valueSorts) return true;
+  if (!valueSorts) return false;
+  if (parent in valueSorts) return true;
+  for (const sym of group.members) {
+    if (sym in valueSorts) return true;
   }
+  return false;
+}
+
+function groupIsOwn(group, parent, flow, symbolTable) {
+  if (groupReachesValue(group, parent, flow)) return true;
   const sinkFnId = flow && flow.sink && flow.sink.fnId;
-  if (sinkFnId == null) return true;   // no attribution — keep old behaviour
+  if (sinkFnId == null) return true;
   for (const sym of group.members) {
     const meta = symbolTable[sym];
-    // A symbol the table doesn't know about can't be attributed
-    // to another handler, so it stays with the flow.
     if (!meta || meta.fnId == null) return true;
     if (meta.fnId === sinkFnId) return true;
   }
@@ -27505,24 +28623,24 @@ function groupValue(g) {
   return g.object ? g.object : g.scalar;
 }
 
-// Split a witness into the flow's own source bindings and the
+// Split a witness into the flow's own source bindings/deliveries and
 // prerequisite deliveries other handlers need first.
 //
-//   bindings:      { [sourceLabel]: value }        (unchanged shape)
-//   prerequisites: [{ label, delivery, value, symbol, handlerContext }]
-//
-// Prerequisites are a list rather than a map because two of them
-// can share a label — two `message` handlers both read
-// `event.data`, and collapsing them onto one `postMessage` key
-// would silently drop one of the messages the exploit needs.
+// `deliveries` preserves EVERY distinct own source with its exact `delivery`
+// code (e.g. both `postMessage:origin` and `postMessage:data`, or both
+// `location-search` and `location-fragment`) so same-label sources never
+// clobber each other or pick the wrong URL slot.
 function witnessToBindings(witness, flow, schema, symbolTable) {
   const groups = groupWitnessByParent(witness, flow, schema, symbolTable);
   const bindings = {};
+  const deliveries = [];
   const prerequisites = [];
+  const ownGroups = [];
+
   for (const parent in groups) {
     const g = groups[parent];
     if (g.own) {
-      bindings[g.label || parent] = groupValue(g);
+      ownGroups.push({ parent, g });
       continue;
     }
     const meta = (symbolTable && symbolTable[parent]) || null;
@@ -27534,7 +28652,31 @@ function witnessToBindings(witness, flow, schema, symbolTable) {
       handlerContext: meta ? meta.handlerContext || null : null,
     });
   }
-  return { bindings, prerequisites };
+
+  // Order value-reaching own groups first so the primary label key in
+  // `bindings` (e.g. `bindings.postMessage`) always maps to the value-carrying
+  // source (`ev.data`) rather than a same-label guard (`ev.origin`), while
+  // same-label guards still appear under a distinct key (`postMessage:origin`)
+  // and in `deliveries`.
+  ownGroups.sort((a, b) => (b.g.reachesValue ? 1 : 0) - (a.g.reachesValue ? 1 : 0));
+
+  for (const { parent, g } of ownGroups) {
+    const val = groupValue(g);
+    const label = g.label || parent;
+    const delivery = g.delivery || null;
+    const bindKey = (!(label in bindings))
+      ? label
+      : (delivery && !(delivery in bindings) ? delivery : parent);
+    bindings[bindKey] = val;
+    deliveries.push({
+      label,
+      delivery,
+      value: val,
+      symbol: parent,
+    });
+  }
+
+  return { bindings, deliveries, prerequisites };
 }
 
 // --- Reproducer emission ---------------------------------------------------
@@ -27545,6 +28687,48 @@ function resolveDelivery(label, flow) {
     if (s.label === label && s.delivery) return s.delivery;
   }
   return null;
+}
+
+// Safely splice pathname, query, and fragment into `contextUrl` while
+// preserving `scheme://authority` (never wiping the hostname!) and properly
+// ordering `?search` BEFORE `#hash` even when `contextUrl` already has a `#hash`.
+function assembleVictimUrl(contextUrl, urlPath, urlSearch, urlHash) {
+  const m = String(contextUrl || 'https://example.com/')
+    .match(/^([a-z][a-z0-9+.-]*:\/\/[^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/i);
+  if (!m) {
+    let url = String(contextUrl || 'https://example.com/');
+    const hashIdx = url.indexOf('#');
+    let existingHash = '';
+    if (hashIdx >= 0) {
+      existingHash = url.slice(hashIdx);
+      url = url.slice(0, hashIdx);
+    }
+    if (urlSearch != null) {
+      url += (url.indexOf('?') >= 0 ? '&' : '?') + String(urlSearch).replace(/^\?/, '');
+    }
+    if (urlHash != null) {
+      url += '#' + String(urlHash).replace(/^#/, '');
+    } else if (existingHash) {
+      url += existingHash;
+    }
+    return url;
+  }
+  const origin = m[1];
+  let pathname = m[2] || '/';
+  let search = m[3] || '';
+  let hash = m[4] || '';
+
+  if (urlPath != null) {
+    pathname = '/' + String(urlPath).replace(/^\/+/, '');
+  }
+  if (urlSearch != null) {
+    const extra = String(urlSearch).replace(/^\?/, '');
+    search = search ? (search + '&' + extra) : ('?' + extra);
+  }
+  if (urlHash != null) {
+    hash = '#' + String(urlHash).replace(/^#/, '');
+  }
+  return origin + pathname + search + hash;
 }
 
 function buildReproducer(flow, pocRecord, db, options) {
@@ -27562,9 +28746,8 @@ function buildReproducer(flow, pocRecord, db, options) {
   let urlSearch   = null;
   let urlPath     = null;
   let urlFull     = null;
+  let windowName  = null;
 
-  // One delivery. Returns nothing; everything lands in the
-  // accumulators above.
   function deliver(label, value, deliveryCode) {
     if (!deliveryCode) {
       notes.push('// delivery unknown for source `' + label +
@@ -27583,10 +28766,11 @@ function buildReproducer(flow, pocRecord, db, options) {
       return;
     }
     if (!result) return;
-    if (result.urlHash   != null) urlHash   = result.urlHash;
-    if (result.urlSearch != null) urlSearch = result.urlSearch;
-    if (result.urlPath   != null) urlPath   = result.urlPath;
-    if (result.urlFull   != null) urlFull   = result.urlFull;
+    if (result.urlHash    != null) urlHash    = result.urlHash;
+    if (result.urlSearch  != null) urlSearch  = result.urlSearch;
+    if (result.urlPath    != null) urlPath    = result.urlPath;
+    if (result.urlFull    != null) urlFull    = result.urlFull;
+    if (result.windowName != null) windowName = result.windowName;
     if (result.setup)    for (const s of result.setup)    setup.push(s);
     if (result.preopen)  for (const s of result.preopen)  preopen.push(s);
     if (result.postload) for (const s of result.postload) postload.push(s);
@@ -27594,10 +28778,7 @@ function buildReproducer(flow, pocRecord, db, options) {
     if (result.selfXssLure) lures.push(Object.assign({ label }, result.selfXssLure));
   }
 
-  // Prerequisites FIRST. These are inputs another handler must
-  // receive before the guard on the state it writes lets this
-  // flow fire, so their snippets have to precede the payload in
-  // every stage they share (postMessage ordering in particular).
+  // Prerequisites FIRST.
   const prereqs = pocRecord.prerequisites || [];
   for (const p of prereqs) {
     const where = p.handlerContext && p.handlerContext.event
@@ -27610,17 +28791,16 @@ function buildReproducer(flow, pocRecord, db, options) {
     deliver(p.label, p.value, p.delivery);
   }
 
-  for (const label in pocRecord.bindings) {
-    deliver(label, pocRecord.bindings[label], resolveDelivery(label, flow));
+  if (Array.isArray(pocRecord.deliveries) && pocRecord.deliveries.length > 0) {
+    for (const d of pocRecord.deliveries) {
+      deliver(d.label, d.value, d.delivery || resolveDelivery(d.label, flow));
+    }
+  } else {
+    for (const label in pocRecord.bindings) {
+      deliver(label, pocRecord.bindings[label], resolveDelivery(label, flow));
+    }
   }
 
-  // Self-XSS lure block. When one or more sources require user
-  // cooperation (file drop, paste, form typing), emit a
-  // self-contained lure that opens the victim page, builds a
-  // floating instruction panel on the attacker window, and
-  // tells the victim exactly what to type/paste/drop. The PoC
-  // is still end-to-end runnable — the human cooperator IS the
-  // `ui-interaction` assumption.
   if (lures.length > 0) {
     setup.push('// === Self-XSS lure (requires user cooperation) ===');
     setup.push('var __lure = document.createElement("div");');
@@ -27629,23 +28809,14 @@ function buildReproducer(flow, pocRecord, db, options) {
     setup.push('document.body.appendChild(__lure);');
   }
 
-  // Build the victim URL.
-  let url;
-  if (urlFull != null) {
-    url = urlFull;
-  } else {
-    url = contextUrl;
-    if (urlPath) {
-      // Path override: replace the context URL's path.
-      url = url.replace(/\/[^?#]*(?=($|[?#]))/, '/' + urlPath.replace(/^\//, ''));
-    }
-    if (urlSearch) {
-      url += (url.indexOf('?') >= 0 ? '&' : '?') + urlSearch.replace(/^\?/, '');
-    }
-    if (urlHash) {
-      url += '#' + urlHash.replace(/^#/, '');
-    }
-  }
+  // Build the victim URL safely without corrupting hostname or #hash.
+  const url = urlFull != null
+    ? urlFull
+    : assembleVictimUrl(contextUrl, urlPath, urlSearch, urlHash);
+
+  const openCall = windowName != null
+    ? 'window.open(' + jsRepr(url) + ', ' + jsRepr(windowName) + ')'
+    : 'window.open(' + jsRepr(url) + ')';
 
   const body = [];
   body.push('(function () {');
@@ -27661,30 +28832,25 @@ function buildReproducer(flow, pocRecord, db, options) {
   }
   const needsOpener = preopen.length > 0 || postload.length > 0;
   if (needsOpener) {
-    body.push('  var w = window.open(' + jsRepr(url) + ');');
+    body.push('  var w = ' + openCall + ';');
     if (preopen.length) {
-      for (const s of preopen) body.push(s);
+      for (const s of preopen) body.push('  ' + s);
     }
     if (postload.length) {
       body.push('  // Wait for the victim page to load before');
-      body.push('  // delivering post-load inputs (postMessage etc.).');
-      body.push('  w.addEventListener("load", function () {');
-      for (const s of postload) body.push(s);
-      body.push('  });');
+      body.push('  // delivering cross-origin postMessage inputs.');
+      body.push('  setTimeout(function () {');
+      for (const s of postload) body.push('  ' + s);
+      body.push('  }, 1000);');
     }
   } else {
     body.push('  // Navigate the victim to the exploit URL:');
-    body.push('  window.open(' + jsRepr(url) + ');');
+    body.push('  ' + openCall + ';');
   }
   body.push('})();');
   return body.join('\n');
 }
 
-// Render the self-XSS instruction panel HTML as a static
-// string (escaped for safe innerHTML; this is our own UI, the
-// payload is in a <pre> so it renders as text). Each lure
-// carries `instruction` + `value` + `kind` (file-drop /
-// clipboard-paste / form-input).
 function renderLureHtml(lures) {
   function esc(s) {
     return String(s)
@@ -27741,6 +28907,7 @@ async function synthesisePocs(trace, options) {
         verdict: 'unsolvable',
         payload: null,
         bindings: {},
+        deliveries: [],
         prerequisites: [],
         attempt: null,
         witness: null,
@@ -27755,7 +28922,7 @@ async function synthesisePocs(trace, options) {
 
 async function analyzeReport(input, options) {
   options = options || {};
-  const trace = await analyze(input, {
+  const trace = options.trace || await analyze(input, {
     typeDB: options.typeDB || TDB,
     accept: options.accept,
     watchers: options.watchers,
@@ -27773,8 +28940,11 @@ async function analyzeReport(input, options) {
   const byFile = Object.create(null);
 
   for (const f of flows) {
+    const seenSrc = new Set();
     for (const srcEntry of f.source || []) {
       const k = srcEntry.label || '<unknown>';
+      if (seenSrc.has(k)) continue;
+      seenSrc.add(k);
       if (!bySource[k]) bySource[k] = [];
       bySource[k].push(f);
     }
@@ -27790,11 +28960,12 @@ async function analyzeReport(input, options) {
   }
 
   const counts = {
-    total:   flows.length,
-    high:    (bySeverity.high || []).length,
-    medium:  (bySeverity.medium || []).length,
-    low:     (bySeverity.low || []).length,
-    refuted: refuted.length,
+    total:    flows.length,
+    critical: (bySeverity.critical || []).length,
+    high:     (bySeverity.high || []).length,
+    medium:   (bySeverity.medium || []).length,
+    low:      (bySeverity.low || []).length,
+    refuted:  refuted.length,
   };
 
   return {
@@ -27814,10 +28985,11 @@ function render(report, opts) {
   const lines = [];
   const c = report.counts;
   lines.push('taint report: ' + c.total + ' flow(s) total' +
-    (c.high   ? '  ' + c.high   + ' high'   : '') +
-    (c.medium ? '  ' + c.medium + ' medium' : '') +
-    (c.low    ? '  ' + c.low    + ' low'    : '') +
-    (c.refuted ? '  (' + c.refuted + ' refuted by SMT)' : ''));
+    (c.critical ? '  ' + c.critical + ' critical' : '') +
+    (c.high     ? '  ' + c.high     + ' high'     : '') +
+    (c.medium   ? '  ' + c.medium   + ' medium'   : '') +
+    (c.low      ? '  ' + c.low      + ' low'      : '') +
+    (c.refuted  ? '  (' + c.refuted + ' refuted by SMT)' : ''));
   if (report.partial) lines.push('  partial trace — analysis incomplete');
   if (report.warnings && report.warnings.length) {
     for (const w of report.warnings) {
@@ -27825,16 +28997,22 @@ function render(report, opts) {
     }
   }
   const groupBy = opts.groupBy || 'source';
-  if (groupBy === 'source') {
-    for (const src of Object.keys(report.grouped.bySource).sort()) {
-      lines.push('');
-      lines.push('  source: ' + src + ' (' + report.grouped.bySource[src].length + ')');
-      for (const f of report.grouped.bySource[src]) {
-        const loc = f.sink && f.sink.location;
-        const poc = f.poc && f.poc.payload != null ? '  payload: ' + f.poc.payload : '';
-        lines.push('    ' + (loc ? loc.file + ':' + loc.line : '?') +
-          '  ->  ' + ((f.sink && f.sink.prop) || '?') + poc);
-      }
+  const groupMap = {
+    source:   { label: 'source',   buckets: report.grouped && report.grouped.bySource },
+    sink:     { label: 'sink',     buckets: report.grouped && report.grouped.bySink },
+    severity: { label: 'severity', buckets: report.grouped && report.grouped.bySeverity },
+    file:     { label: 'file',     buckets: report.grouped && report.grouped.byFile },
+  };
+  const chosen = groupMap[groupBy] || groupMap.source;
+  const buckets = chosen.buckets || {};
+  for (const key of Object.keys(buckets).sort()) {
+    lines.push('');
+    lines.push('  ' + chosen.label + ': ' + key + ' (' + buckets[key].length + ')');
+    for (const f of buckets[key]) {
+      const loc = f.sink && f.sink.location;
+      const poc = f.poc && f.poc.payload != null ? '  payload: ' + f.poc.payload : '';
+      lines.push('    ' + (loc ? loc.file + ':' + loc.line : '?') +
+        '  ->  ' + ((f.sink && f.sink.prop) || '?') + poc);
     }
   }
   return lines.join('\n');
