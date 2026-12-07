@@ -452,30 +452,51 @@ function sourceLabelToReason(label) {
 // block) and `valueFormula` (the value at the sink).
 function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
   if (!ctx.taintFlows) return;
+  if (ctx.taintEnabled === false) return;
   if (!value || !value.labels || value.labels.size === 0) return;
 
-  // Dedup key: a single flow is identified by its sink location,
-  // sink kind+prop, and the set of source labels at the source
-  // location. The worklist re-processes a block every time its
-  // in-state grows (a normal consequence of loop fixpoint
-  // iteration), so a SetProp / Call instruction inside a loop
-  // body fires multiple times. Without dedup the trace gets N
-  // copies of the same flow. The key is stable across re-fires
-  // because the sink location is fixed by the instruction and
-  // the label set stabilises once the lattice reaches fixpoint.
-  if (!ctx._emittedFlowKeys) ctx._emittedFlowKeys = new Set();
+  // Dedup/merge key: one flow per (sinkLoc, sinkType, sinkProp,
+  // targetType, labels). If the same sink is reached again under
+  // a different path condition (e.g. first under a restricted/
+  // refuted guard and later unconditionally), disjoin the new
+  // pathFormula into the existing flow so an earlier restricted
+  // call can never lock out a later reachable flow.
+  if (!ctx._emittedFlowsByKey) ctx._emittedFlowsByKey = new Map();
   const labelsList = [];
   for (const l of value.labels) labelsList.push(l);
   labelsList.sort();
   const sinkKey = (sinkLoc ? sinkLoc.file + ':' + sinkLoc.pos : '?') +
     '|' + (sinkInfo.type || '') + '|' + (sinkInfo.prop || '') +
-    '|' + labelsList.join(',');
-  if (ctx._emittedFlowKeys.has(sinkKey)) return;
-  ctx._emittedFlowKeys.add(sinkKey);
+    '|' + (targetType || '') + '|' + labelsList.join(',');
+  const existingFlow = ctx._emittedFlowsByKey.get(sinkKey);
+  if (existingFlow) {
+    const newPath = ctx.currentPath || null;
+    existingFlow.pathFormula = D.joinPaths(existingFlow.pathFormula, newPath);
+    if (!existingFlow.valueFormula && value.formula) {
+      existingFlow.valueFormula = value.formula;
+    }
+    const idSet = new Set(existingFlow.assumptionIds || []);
+    if (value.assumptionIds) for (const id of value.assumptionIds) idSet.add(id);
+    if (ctx._stateAssumptionIds) for (const id of ctx._stateAssumptionIds) idSet.add(id);
+    existingFlow.assumptionIds = Array.from(idSet);
+    return;
+  }
 
-  // Extract sources from the value's labels. Each label gets a
-  // location from the value's provenance (the deepest provenance
-  // entry is the most recent — use it as the source location).
+  // Extract sources from the value's labels. Prefer the exact
+  // delivery recorded in ctx._symbolTable for symbols referenced
+  // in `value.formula` so reading `location.hash` later in the
+  // file doesn't clobber an earlier `location.search` flow's
+  // delivery mechanism.
+  const formulaDeliveryByLabel = Object.create(null);
+  if (value.formula && value.formula.sorts && ctx._symbolTable) {
+    for (const symName in value.formula.sorts) {
+      if (symName === '__conflict') continue;
+      const meta = ctx._symbolTable[symName];
+      if (meta && meta.label && meta.delivery && !formulaDeliveryByLabel[meta.label]) {
+        formulaDeliveryByLabel[meta.label] = meta.delivery;
+      }
+    }
+  }
   const prov = (value.provenance && value.provenance.length > 0)
     ? value.provenance
     : [sinkLoc];
@@ -484,37 +505,10 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
     sources.push({
       label,
       location: prov[prov.length - 1] || sinkLoc,
-      // `delivery` names the mechanism an attacker uses to
-      // supply a value for this source. Looked up from the
-      // TypeDB by label; used by PoC consumers to emit a
-      // runnable reproducer. Null when no delivery is
-      // declared — the reproducer will fall back to a generic
-      // comment placeholder.
-      delivery: sourceDeliveryForLabel(ctx, label),
-      // `handlerContext` is { event, registrationSite,
-      // calleeName } when this source was read inside a
-      // callback registered via an API with callbackArgs
-      // (addEventListener, setTimeout+string, etc.). Null for
-      // top-level reads. The PoC consumer uses this to
-      // sequence deliveries across handlers.
+      delivery: formulaDeliveryByLabel[label] || sourceDeliveryForLabel(ctx, label),
       handlerContext: ctx._currentHandlerContext || null,
     });
   }
-  // Flow assumption ids are the union of:
-  //
-  //   * `value.assumptionIds` — assumptions attached to the
-  //     specific value that reached the sink (imprecise-index
-  //     over-approximations, Opaque source chains, widened
-  //     Top envelopes).
-  //
-  //   * The current state's `_stateAssumptionIds` — per-block
-  //     assumptions (loop-widening fired on back-edges, summary-
-  //     reused flagged on summary cache hits) that apply to
-  //     everything reaching the sink in this block.
-  //
-  // Keeping both sources prevents the "I saw widening happen
-  // but the flow's audit trail is empty" problem. The UI
-  // dedups by reason when rendering chips.
   const valueIds = value.assumptionIds ? value.assumptionIds.slice() : [];
   const blockIds = (ctx._stateAssumptionIds &&
                     ctx._stateAssumptionIds.length)
@@ -527,14 +521,6 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
       if (!seen.has(id)) { seen.add(id); flowIds.push(id); }
     }
   }
-  // Resolve the element tag name from the receiver's
-  // typeName via the TypeDB's tagMap. `HTMLIFrameElement`
-  // → `iframe`, `HTMLScriptElement` → `script`, etc. The
-  // UI renders this as "src on <iframe>" so reviewers can
-  // tell iframe.src (an XSS sink) from video.src (a
-  // network-fetch, not a sink) at a glance. The targetType
-  // field stays too so consumers that want the raw IDL
-  // interface name get both.
   const tagName = resolveTagFromType(ctx, targetType);
   const flow = {
     id: ctx.nextFlowId++,
@@ -545,16 +531,7 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
       targetType: targetType || null,
       elementTag: tagName,
       location: sinkLoc,
-      // `exploit` names the attempt library in
-      // `typeDB.exploits[...]` for this sink. Consumers use it
-      // to run sink-appropriate exploit solving without any
-      // hardcoded knowledge about sink kinds.
       exploit: sinkInfo.exploit || null,
-      // IR function the sink sits in. Paired with
-      // `trace.symbolTable[sym].fnId`, this is how a consumer
-      // tells the flow's OWN inputs from inputs another handler
-      // must receive first for the guard on shared state to
-      // hold (see domain.gatherStates).
       fnId: ctx._currentFnId != null ? ctx._currentFnId : null,
     },
     severity: sinkInfo.severity,
@@ -563,6 +540,7 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
     valueFormula: (value.formula) || null,     // SMT formula for the value at the sink
     assumptionIds: flowIds,
   };
+  ctx._emittedFlowsByKey.set(sinkKey, flow);
   ctx.taintFlows.push(flow);
 }
 
@@ -2268,7 +2246,7 @@ async function walkRegisteredCallback(ctx, cb, persistedState) {
   if (!cb.fn || !cb.fn.cfg) return null;
   let init = buildCallbackInitState(ctx, cb, persistedState);
   const fp = buildArgsFingerprint(cb.fn, init, cb.fn.captures || [], null);
-  const frame = { funcId: cb.fn.id, argsFp: fp };
+  const frame = { funcId: cb.fn.id, argsFp: fp, callSiteId: 'cb:' + cb.fn.id };
   if (D.callStackContains(init, frame)) return null;
   init = D.pushCallStack(init, frame);
 
@@ -2276,7 +2254,8 @@ async function walkRegisteredCallback(ctx, cb, persistedState) {
   const savedBlockId = ctx.currentBlockId;
   const savedThis = ctx._currentThisValue;
   const savedHandlerCtx = ctx._currentHandlerContext;
-  if (cb.handlerContext) ctx._currentHandlerContext = cb.handlerContext;
+  ctx._currentThisValue = null;
+  ctx._currentHandlerContext = cb.handlerContext || null;
   try {
     const analyse = getAnalyseFunction();
     const result = await analyse(ctx.module, cb.fn, init, ctx);
@@ -2364,6 +2343,7 @@ function writeHeapField(state, objId, field, value) {
   });
   if (!state._frozen) {
     state.heap.own.set(objId, newCell);
+    state.heap._ver = (state.heap._ver || 0) + 1;
     return state;
   }
   const newHeap = { own: new Map([[objId, newCell]]), parent: state.heap };
@@ -2382,7 +2362,7 @@ function writeHeapField(state, objId, field, value) {
 
 function applyAlloc(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
-  const objId = nextObjId(ctx);
+  const objId = siteObjId(ctx, state, instr, 'a');
   const fields = Object.create(null);
   if (instr.fields) {
     for (const [key, reg] of instr.fields) {
@@ -2525,17 +2505,16 @@ function applyAlloc(ctx, state, instr) {
     typeName: cellTypeName,
     origin: loc,
   });
-  // The ObjectRef's typeName mirrors the cell's typeName (for
-  // class objects) or the IR kind (for plain objects/arrays).
-  // For plain objects we keep the legacy behaviour of passing
-  // instr.kind through.
+  const existingCell = D.overlayGet(state.heap, objId);
+  const finalCell = existingCell ? D.joinObject(existingCell, cell, null, null, null, D.join) : cell;
   const refTypeName = instr.kind === 'Class' ? 'class:' + (instr.className || 'anon')
     : (instr.kind || null);
   if (!state._frozen) {
-    state.heap.own.set(objId, cell);
+    state.heap.own.set(objId, finalCell);
+    state.heap._ver = (state.heap._ver || 0) + 1;
     return D.setReg(state, instr.dest, D.objectRef(objId, refTypeName, loc));
   }
-  const newHeap = { own: new Map([[objId, cell]]), parent: state.heap };
+  const newHeap = { own: new Map([[objId, finalCell]]), parent: state.heap };
   const newState = Object.freeze({
     regs: state.regs,
     heap: newHeap,
@@ -2550,18 +2529,6 @@ function applyAlloc(ctx, state, instr) {
 
 function applyFunc(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
-  // Closure captures: snapshot each captured outer register's
-  // CURRENT value from the state at Func-instr time. The IR
-  // builder places the Func instruction at the source-order
-  // declaration point (not at hoist time), so by the time
-  // the worklist reaches it all preceding var initializers
-  // in the enclosing function have already run — captures
-  // see the correct values.
-  //
-  // The snapshotted values are bundled with the closure so
-  // the closure can escape its defining function (e.g. via
-  // return) and still be called from a different function
-  // whose state lacks the defining function's registers.
   const captureEntries = [];
   if (instr.captures && instr.captures.length > 0) {
     for (const c of instr.captures) {
@@ -2577,22 +2544,6 @@ function applyFunc(ctx, state, instr) {
     D.closure(instr.functionId, captureEntries, loc));
 }
 
-// buildArgsFingerprint — stable string summary of a callee's
-// input state, per D7. Two calls that hash to the same
-// fingerprint share a summary. Components:
-//
-//   * Each parameter's value fingerprint (in param order).
-//   * Each closure-captured value's fingerprint (in capture
-//     order). A call into the same body with different
-//     captures is a different context and gets its own entry.
-//   * `this` fingerprint.
-//   * A stable heap-identity tag: D.callStackContains handles
-//     recursion, but the cache still needs to know when the
-//     heap differs — two calls with the same args but
-//     different heap shapes can produce different exit
-//     states, so they can't share a summary.
-//
-// Returns a deterministic string.
 function buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, thisValue) {
   const parts = [];
   if (calleeFn.params) {
@@ -2616,28 +2567,19 @@ function buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, thisValue) 
     parts.push('|t=');
     parts.push(D.valueFingerprint(thisValue));
   }
-  // Heap identity: reuse the caller's heap-overlay identity
-  // tag so a function that doesn't touch the heap shares a
-  // single cache entry across repeated calls.
   parts.push('|h=');
   parts.push(heapIdentityTag(calleeInit.heap));
   return parts.join('');
 }
 
-// Assign a stable, process-unique id to each heap overlay
-// object. Two calls with the same overlay REFERENCE get the
-// same id; any other overlay gets a fresh id. Because overlays
-// are frozen once built, reference-equality implies content-
-// equality: a cache hit under this key is always sound.
+// Assign a stable, process-unique id + in-place mutation epoch to
+// each heap overlay object. Unfrozen intra-block mutations bump
+// `o._ver`, so a heap write between two calls in the same basic
+// block always invalidates the summary cache key.
 const _heapIdMap = new WeakMap();
 let _nextHeapId = 1;
 function heapIdentityTag(heap) {
   if (!heap) return '0';
-  // Walk through empty overlays: an overlay with no local
-  // writes is observationally equivalent to its parent, so
-  // they should share a cache-key identity. Without this, a
-  // function called repeatedly would miss the cache even when
-  // no heap state has actually changed between calls.
   let o = heap;
   while (o && o.own && o.own.size === 0 && o.parent) o = o.parent;
   if (!o) return '0';
@@ -2646,7 +2588,7 @@ function heapIdentityTag(heap) {
     id = _nextHeapId++;
     _heapIdMap.set(o, id);
   }
-  return String(id);
+  return id + ':' + (o._ver || 0);
 }
 
 // True iff `candidate` is an empty overlay chain over `base` —
@@ -2899,27 +2841,14 @@ async function applyCall(ctx, state, instr) {
       // Collect the remaining args into a fresh Array object.
       const restParamReg = calleeFn.params[restIdx];
       const tailArgs = effectiveArgs.slice(restIdx);
-      const restObj = allocRestArray(ctx, tailArgs, loc);
+      const restObj = allocRestArray(ctx, state, instr, tailArgs, loc);
       calleeInit = writeHeapCell(calleeInit, restObj.objId, restObj.cell);
       calleeInit = D.setReg(calleeInit, restParamReg, restObj.ref);
     }
 
-    // --- D7: k-CFA summary cache + (body, args) recursion guard ---
-    //
-    // Recursion detection: per D7, a call with the same body
-    // AND same arg fingerprint already on the callStack returns
-    // opaque. Different arg fingerprints for the same body
-    // proceed — they represent distinct call contexts. The
-    // callStack is threaded through every state (not a ctx-
-    // level side channel), so the check is local to the
-    // caller's variant and two variants with different
-    // callStacks decide independently.
     const argsFingerprint = buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, thisValue);
-    const recursionFrame = { funcId: calleeFn.id, argsFp: argsFingerprint };
+    const recursionFrame = { funcId: calleeFn.id, argsFp: argsFingerprint, callSiteId: instr._id };
     if (D.callStackContains(state, recursionFrame)) {
-      // Recursion fallback. Raise an unimplemented assumption
-      // so the precision floor is auditable and conservatively
-      // union the argument labels into the return value.
       const a = ctx.assumptions.raise(
         REASONS.UNIMPLEMENTED,
         'recursive call to `' + (calleeFn.name || calleeFn.id) +
@@ -2947,30 +2876,17 @@ async function applyCall(ctx, state, instr) {
     }
 
     // --- C3 (D7): state-correlated function summary cache ---
-    //
-    // Key shape per D7: `(body range, argument fingerprint,
-    // this fingerprint)`. Two calls with the same (body, argsFp,
-    // thisFp) share a summary regardless of where they're
-    // called from; the entry value is { exitState }. The
-    // callerPath seeding is NOT part of the key — the callee
-    // analyses the same way structurally regardless of caller
-    // context, and per-caller pathFormula propagation is
-    // handled by the worklist's Layer 5 cascade running during
-    // this walk, not by re-walking per caller.
-    //
-    // Cache lives on calleeFn (body-local) so repeated calls
-    // across analyze() invocations on the same module share
-    // summaries without ctx-level bookkeeping.
-    // Summary cache: the `accept` set decides whether we use
-    // it. A consumer that rejects `summary-reused` gets full
-    // context sensitivity — every call walks the callee body
-    // fresh regardless of argument fingerprint. Otherwise the
-    // cache is consulted; a hit raises SUMMARY_REUSED so the
-    // consumer can audit where shortcuts fired.
+    // Key includes body id, argument/capture/this/heap-version
+    // fingerprint, callerPath (so a call under a refuting branch
+    // cannot suppress an unconditional call), and handler context.
+    // Only side-effect-free (heap-preserving) summaries are cached
+    // so allocating factories keep distinct site-keyed ObjIds.
     const cacheAllowed = ctx.accept == null ||
       ctx.accept.has(REASONS.SUMMARY_REUSED);
     if (!calleeFn._summaryCache) calleeFn._summaryCache = new Map();
-    const cacheKey = 'b=' + calleeFn.id + '|a=' + argsFingerprint;
+    const pathKey = ctx.currentPath ? ctx.currentPath.expr : '';
+    const handlerKey = ctx._currentHandlerContext ? (ctx._currentHandlerContext.event || '') : '';
+    const cacheKey = 'b=' + calleeFn.id + '|a=' + argsFingerprint + '|p=' + pathKey + '|e=' + handlerKey;
     let calleeResult = cacheAllowed
       ? (calleeFn._summaryCache.get(cacheKey) || null)
       : null;
@@ -2983,17 +2899,15 @@ async function applyCall(ctx, state, instr) {
       );
     }
 
-    // Push the current frame onto the callee's callStack so
-    // nested recursive calls see it.
     calleeInit = D.pushCallStack(calleeInit, recursionFrame);
 
-    // Save and restore worklist-level ctx fields so the
-    // callee's analysis runs in its own scope.
     const savedPath = ctx.currentPath;
     const savedBlockId = ctx.currentBlockId;
     const savedThis = ctx._currentThisValue;
     if (!cacheHit) {
-      if (thisValue) ctx._currentThisValue = thisValue;
+      ctx._currentThisValue = thisValue || null;
+      const flowsBefore = ctx.taintFlows ? ctx.taintFlows.length : 0;
+      const cbsBefore = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
       try {
         const analyse = getAnalyseFunction();
         calleeResult = await analyse(ctx.module, calleeFn, calleeInit, ctx);
@@ -3002,7 +2916,11 @@ async function applyCall(ctx, state, instr) {
         ctx.currentBlockId = savedBlockId;
         ctx._currentThisValue = savedThis;
       }
-      if (cacheAllowed && calleeResult && calleeResult.exitState) {
+      const flowsAfter = ctx.taintFlows ? ctx.taintFlows.length : 0;
+      const cbsAfter = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
+      if (cacheAllowed && calleeResult && calleeResult.exitState &&
+          isEmptyOverlayOver(calleeResult.exitState.heap, state.heap) &&
+          flowsAfter === flowsBefore && cbsAfter === cbsBefore) {
         calleeFn._summaryCache.set(cacheKey, {
           exitState: calleeResult.exitState,
         });
@@ -3764,7 +3682,7 @@ async function applyNew(ctx, state, instr) {
   // classification can use the TypeDB to walk the prototype
   // chain.
   const typeName = classTypeName || ctorTypeName(ctx, ctorValue, instr);
-  const objId = nextObjId(ctx);
+  const objId = siteObjId(ctx, state, instr, 'n');
   const thisRef = D.objectRef(objId, typeName, loc);
   // Initialise an empty heap cell for the new object so
   // constructor-body SetProps land somewhere.
@@ -3796,23 +3714,8 @@ async function applyNew(ctx, state, instr) {
     }
     if (calleeFn && calleeFn.cfg) chainFns.push(calleeFn);
   }
-  // Walk every ctor in the chain, root first. Each ctor sees
-  // the same `this` and (for simplicity) the same args — real
-  // JS would forward only what the child explicitly passes to
-  // super(args), but our Super support is coarse so we pass
-  // all args to every ctor. Overrides: a child ctor's SetProp
-  // on the same field replaces the parent's value.
   for (const fn of chainFns) {
-    // D7 recursion guard at the state-level: skip ctor walks
-    // already on this state's callStack with the same argsFp.
-    const ctorArgsFp = buildArgsFingerprint(fn, newState, fn.captures || [], thisRef);
-    const ctorFrame = { funcId: fn.id, argsFp: ctorArgsFp };
-    if (D.callStackContains(newState, ctorFrame)) continue;
     let calleeInit = D.createStateSharingHeap(newState);
-    // Closure captures: bind each captured register in the
-    // callee's state to the outer register's current value in
-    // the caller's state (which is `state` here — the outer
-    // function invoking `new`).
     if (fn.captures && fn.captures.length > 0) {
       for (const cap of fn.captures) {
         const outerVal = D.getReg(state, cap.outerReg);
@@ -3826,13 +3729,12 @@ async function applyNew(ctx, state, instr) {
       const argValue = argValues[i] || D.concrete(undefined, undefined, loc);
       calleeInit = D.setReg(calleeInit, paramReg, argValue);
     }
-    // Seed the ctor's initial path from the caller's current
-    // path so interprocedural refutations apply inside
-    // constructors too.
+    // Compute fingerprint AFTER binding params and captures into calleeInit!
+    const ctorArgsFp = buildArgsFingerprint(fn, calleeInit, fn.captures || [], thisRef);
+    const ctorFrame = { funcId: fn.id, argsFp: ctorArgsFp, callSiteId: instr._id };
+    if (D.callStackContains(newState, ctorFrame)) continue;
     const ctorCallerPath = ctx.currentPath || null;
     if (ctorCallerPath) calleeInit = D.withPath(calleeInit, ctorCallerPath);
-    // Push this ctor's frame onto the callStack so any nested
-    // `new` or user call inside the body can see the chain.
     calleeInit = D.pushCallStack(calleeInit, ctorFrame);
 
     const savedPath = ctx.currentPath;
@@ -3848,9 +3750,6 @@ async function applyNew(ctx, state, instr) {
       ctx.currentBlockId = savedBlockId;
       ctx._currentThisValue = savedThis;
     }
-    // Adopt the callee's heap so the caller sees each ctor's
-    // SetProps on `this`. Subsequent ctors in the chain run
-    // against this updated state.
     if (calleeResult && calleeResult.exitState) {
       newState = D.withHeap(newState, calleeResult.exitState.heap);
     }
@@ -3859,17 +3758,7 @@ async function applyNew(ctx, state, instr) {
 }
 
 // expandSpreadArgs — expand SpreadElement positions in a call's
-// argument list into positional arguments. `spreadAt` is a
-// (possibly undefined) array of indices whose corresponding
-// entries in `argValues` should be spread. The spread source
-// is read as an array-shaped ObjectRef: we pull out the
-// integer-keyed fields up to the length, and any missing ones
-// fall through as undefined.
-//
-// When the spread source isn't a known ObjectRef (it's an
-// opaque, a disjunct, or not an array shape), we append a
-// single "opaque remainder" value marked with the source's
-// labels — sound but imprecise about the arity.
+// argument list into positional arguments.
 function expandSpreadArgs(state, argValues, spreadAt, loc) {
   if (!spreadAt || spreadAt.length === 0) return argValues;
   const out = [];
@@ -3889,7 +3778,6 @@ function expandSpreadArgs(state, argValues, spreadAt, loc) {
             typeof lengthVal.value === 'number') {
           length = lengthVal.value;
         } else {
-          // Unknown length — enumerate integer-keyed fields.
           for (const k of Object.keys(cell.fields)) {
             if (/^\d+$/.test(k)) {
               const n = parseInt(k, 10) + 1;
@@ -3904,22 +3792,15 @@ function expandSpreadArgs(state, argValues, spreadAt, loc) {
         continue;
       }
     }
-    // Unknown spread source — conservatively propagate its
-    // labels into the return via a single remainder Opaque.
-    // The callee may or may not reference the spread portion;
-    // we attach the source's labels so taint flows through.
     const lbls = (src && src.labels) || D.EMPTY_LABELS;
     out.push(D.opaque([], null, loc, lbls));
   }
   return out;
 }
 
-// allocRestArray — create a fresh Array-shaped heap cell holding
-// `values` as its integer-keyed fields and a Concrete `length`.
-// Returns { objId, cell, ref } so the caller can both write the
-// cell and bind the ObjectRef to the rest param register.
-function allocRestArray(ctx, values, loc) {
-  const objId = nextObjId(ctx);
+// allocRestArray — create an Array-shaped heap cell keyed by call site.
+function allocRestArray(ctx, state, instr, values, loc) {
+  const objId = siteObjId(ctx, state, instr, 'r');
   const fields = Object.create(null);
   for (let i = 0; i < values.length; i++) {
     fields[String(i)] = values[i];
@@ -3935,15 +3816,15 @@ function allocRestArray(ctx, values, loc) {
   return { objId, cell, ref };
 }
 
-// writeHeapCell — write a complete cell for `objId` into the
-// state's heap overlay. Used by applyCall / applyNew to install
-// fresh alloc cells during pre-call state setup.
 function writeHeapCell(state, objId, cell) {
+  const existing = D.overlayGet(state.heap, objId);
+  const finalCell = existing ? D.joinObject(existing, cell, null, null, null, D.join) : cell;
   if (!state._frozen) {
-    state.heap.own.set(objId, cell);
+    state.heap.own.set(objId, finalCell);
+    state.heap._ver = (state.heap._ver || 0) + 1;
     return state;
   }
-  const newHeap = { own: new Map([[objId, cell]]), parent: state.heap };
+  const newHeap = { own: new Map([[objId, finalCell]]), parent: state.heap };
   return Object.freeze({
     regs: state.regs,
     heap: newHeap,
@@ -3955,10 +3836,9 @@ function writeHeapCell(state, objId, cell) {
   });
 }
 
-// initHeapCell — create an empty heap cell for a freshly
-// allocated object. Used by applyNew before walking the
-// constructor body so SetProp writes land in the cell.
 function initHeapCell(state, objId, typeName) {
+  const existing = D.overlayGet(state.heap, objId);
+  if (existing) return state;
   const emptyCell = Object.freeze({
     kind: 'object',
     fields: Object.freeze(Object.create(null)),
@@ -3967,6 +3847,7 @@ function initHeapCell(state, objId, typeName) {
   });
   if (!state._frozen) {
     state.heap.own.set(objId, emptyCell);
+    state.heap._ver = (state.heap._ver || 0) + 1;
     return state;
   }
   const newHeap = { own: new Map([[objId, emptyCell]]), parent: state.heap };
@@ -3991,9 +3872,6 @@ function ctorTypeName(ctx, ctorValue, instr) {
 }
 
 function applyCast(ctx, state, instr) {
-  // Cast just re-tags the source register's value with a new type
-  // for branch refinement purposes. In the minimal slice it's a
-  // no-op; the refiner will fill this in.
   const src = D.getReg(state, instr.source);
   return D.setReg(state, instr.dest, src);
 }
@@ -4009,7 +3887,29 @@ function applyOpaqueInstr(ctx, state, instr) {
   return D.setReg(state, instr.dest, D.opaque([a.id], null, loc));
 }
 
-// --- Object id allocator ------------------------------------------------
+// --- Site-keyed object id allocator -------------------------------------
+//
+// Per ABSTRACT-DOMAIN.md, ObjIds are stable per allocation site +
+// finite call-site chain rather than monotonically incremented per
+// execution. Repeated iterations of a loop or whole-program callback
+// fixpoint reuse the same ObjId so the heap domain has finite height
+// while distinct call sites to a factory function still get distinct
+// ObjIds.
+function siteObjId(ctx, state, instr, tag) {
+  const site = (instr && instr._id != null)
+    ? ('i' + instr._id)
+    : ('u' + (++ctx.nextObjId));
+  let cs = '';
+  if (state && state.callStack && state.callStack.length > 0) {
+    const parts = [];
+    for (let i = 0; i < state.callStack.length; i++) {
+      const fr = state.callStack[i];
+      parts.push(fr.callSiteId != null ? ('c' + fr.callSiteId) : fr.funcId);
+    }
+    cs = '@' + parts.join('/');
+  }
+  return 'O:' + (tag || 'a') + ':' + site + cs;
+}
 
 function nextObjId(ctx) {
   ctx.nextObjId = (ctx.nextObjId || 0) + 1;

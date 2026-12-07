@@ -172,20 +172,25 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin) {
       if (existing._fromBlock !== newState._fromBlock) continue;
       const joined = D.widenStates(existing, newState);
       if (D.stateEquals(joined, existing)) {
-        // Widening is a no-op: the existing variant already
-        // subsumes the newcomer. Still merge path and
-        // assumption ids in case those are the only things
-        // that grew.
-        const mergedPath = D.joinPaths(existing.path, newState.path);
+        // Widening is a no-op on (regs, heap): widen the path
+        // condition structurally (conjunct intersection) and
+        // merge assumption ids so back-edges always converge.
+        const mergedPath = D.widenPaths(existing.path, newState.path);
         const pcChanged = (existing.path ? existing.path.expr : '') !==
           (mergedPath ? mergedPath.expr : '');
-        if (!pcChanged) return { added: false, variantIdx: i };
+        const seen = new Set(existing.assumptionIds);
+        const mergedIds = existing.assumptionIds.slice();
+        let idsChanged = false;
+        for (const id of newState.assumptionIds) {
+          if (!seen.has(id)) { seen.add(id); mergedIds.push(id); idsChanged = true; }
+        }
+        if (!pcChanged && !idsChanged) return { added: false, variantIdx: i };
         list[i] = Object.freeze({
           regs: existing.regs,
           heap: existing.heap,
           path: mergedPath,
           effects: existing.effects,
-          assumptionIds: existing.assumptionIds,
+          assumptionIds: Object.freeze(mergedIds),
           callStack: existing.callStack,
           _fromBlock: existing._fromBlock,
           _frozen: true,
@@ -482,40 +487,24 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     // functions must not mutate it.
     const currentPath = state.path;
     const prevPath = ctx.currentPath;
+    const prevBlockId = ctx.currentBlockId;
+    const prevStateIds = ctx._stateAssumptionIds;
     ctx.currentPath = currentPath;
     ctx.currentBlockId = blockId;
-
-    // Per-variant assumption ids: every assumption attached to
-    // the variant's state (e.g. loop-widening raised when this
-    // variant entered a loop header) surfaces on any taint
-    // flow emitted while walking this block. emitTaintFlow
-    // reads `ctx._stateAssumptionIds` and unions it with the
-    // flowing value's own ids.
-    const prevStateIds = ctx._stateAssumptionIds;
     ctx._stateAssumptionIds = state.assumptionIds || [];
 
-    // Intra-block fast path: unfreeze, write in place, refreeze.
-    // PHI instructions are already resolved by bakePhis at
-    // enqueue time, so we skip them in the block body. Running
-    // applyInstruction on a PHI would re-join across all
-    // predecessors and clobber the per-variant values that
-    // bakePhis just installed.
-    //
-    // applyInstruction is async — CALL / NEW walk user
-    // functions via this same analyseFunction, which is async
-    // for Z3 Layer 5. Every op returns Promise<State>; the
-    // `await` here is the cost of proper async discipline
-    // (one resolved-promise microtask per sync op), not an
-    // optimisation knob to hack around.
-    state = D.unfreezeState(state);
-    for (const instr of block.instructions) {
-      if (instr.op === OP.PHI) continue;
-      state = await applyInstruction(ctx, state, instr);
+    try {
+      state = D.unfreezeState(state);
+      for (const instr of block.instructions) {
+        if (instr.op === OP.PHI) continue;
+        state = await applyInstruction(ctx, state, instr);
+      }
+      state = D.freezeState(state);
+    } finally {
+      ctx.currentPath = prevPath;
+      ctx.currentBlockId = prevBlockId;
+      ctx._stateAssumptionIds = prevStateIds;
     }
-    state = D.freezeState(state);
-
-    ctx.currentPath = prevPath;
-    ctx._stateAssumptionIds = prevStateIds;
 
     // Stash the per-variant out-state for phi resolution in
     // successors and for exit collection.

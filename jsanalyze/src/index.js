@@ -131,7 +131,11 @@ async function analyze(input, options) {
   // one, we use the default set which accepts every reason
   // except 'smt-skipped' (Z3 runs by default).
   const accept = options.accept != null
-    ? new Set(Array.isArray(options.accept) ? options.accept : [])
+    ? (options.accept instanceof Set
+        ? new Set(options.accept)
+        : new Set(Array.isArray(options.accept)
+          ? options.accept
+          : (typeof options.accept[Symbol.iterator] === 'function' ? options.accept : [])))
     : DEFAULT_ACCEPT;
   // Derived shortcut gates — read directly from `accept` so
   // the same Set controls every engine decision uniformly.
@@ -165,53 +169,18 @@ async function analyze(input, options) {
     rejectedAssumptions: [],
     warnings: [],
     partial: false,
-    // Symbolic-object schema: for every SMT source symbol that
-    // had property reads during the walk, we record its child
-    // symbols keyed by the parent symbol's name. This lets the
-    // taint-report consumer reconstruct object shapes from a
-    // Z3 witness — a flat witness of
-    //   { 'ev.data_1.action' = 'run', 'ev.data_1.payload' = 'alert(1)' }
-    // rebuilds as the object {action: 'run', payload: 'alert(1)'}
-    // that the reproducer passes to postMessage. Structure:
-    //   { [parentSymName]: [{ name: childSymName, prop: string }] }
     sourceSchema: Object.create(null),
-    // Provenance for every SMT symbol minted during the walk:
-    //
-    //   { [symName]: { name, label, delivery, discriminator,
-    //                  typeName, prop, scope, parent, fnId,
-    //                  handlerContext, location } }
-    //
-    // A Z3 witness is a flat symbol → value map, and a path
-    // condition can name symbols that the flow's own sources do
-    // not cover — cross-handler guards put another handler's
-    // input into the formula (see domain.gatherStates). This
-    // table is how a consumer turns such a symbol back into
-    // "deliver this value via postMessage to the message
-    // handler registered at line N".
     symbolTable: Object.create(null),
   };
 
   // Extract inline <script> content from HTML files so the
-  // walker sees the JS. For each .html key in `files` we
-  // parse the HTML via src/html.js, walk the token stream,
-  // pull every inline <script>'s text into a synthetic
-  // `<page>.inline.N.js` file, and replace the HTML entry
-  // with the extracted JS sources. Non-HTML files pass through
-  // unchanged.
-  //
-  // Consumers (dom-convert, taint-report, csp-derive,
-  // fetch-trace) that take raw project files expect HTML
-  // inputs to be analyzed as if the <script> blocks were
-  // standalone JS — this is the same auto-extraction the
-  // legacy engine did inline inside its walker, lifted here
-  // to the public entry so every consumer benefits.
+  // walker sees the JS. Skip non-JS data/template scripts
+  // (e.g. type="text/template", "application/ld+json", "importmap").
+  // Group multiple inline scripts from the same HTML file so
+  // they share global scope in document order just as in a browser.
   const extracted = Object.create(null);
-  // `inlineOrigin[synth]` records the originating HTML file
-  // for each extracted inline script. The trace projection
-  // rewrites sink locations from synth → original so the
-  // UI can click through to example.html:N without a
-  // bridge-side filename remapping.
   const inlineOrigin = Object.create(null);
+  const htmlScriptGroups = Object.create(null);
   for (const filename of Object.keys(files)) {
     if (!/\.html?$/i.test(filename)) {
       extracted[filename] = files[filename];
@@ -221,11 +190,13 @@ async function analyze(input, options) {
     const toks = HTML.tokenize(htmlSource);
     let idx = 0;
     const base = filename.replace(/\.html?$/i, '');
+    const group = [];
     for (let i = 0; i < toks.length; i++) {
       const t = toks[i];
       if (t.type !== 'start' || t.tagName !== 'script') continue;
       const hasSrc = t.attrs && t.attrs.some(a => a.name === 'src');
       if (hasSrc) continue;
+      if (!isExecutableScriptAttrs(t.attrs)) continue;
       // Scan for the matching </script> and collect inner TEXT.
       let body = '';
       let bodyStart = -1;
@@ -238,28 +209,19 @@ async function analyze(input, options) {
         }
       }
       if (bodyStart >= 0 && body.length > 0) {
-        // Align line numbers: count the newlines in the HTML
-        // source before the first body character and prepend
-        // that many newlines to the extracted script. acorn
-        // then parses the script with line numbers that match
-        // the HTML verbatim, so sink locations emitted from
-        // inside the script point at the correct HTML line
-        // when displayed in the original file.
         const linesBeforeBody = countNewlines(htmlSource, 0, bodyStart);
         const aligned = '\n'.repeat(linesBeforeBody) + body;
         const synth = base + '.inline.' + idx + '.js';
         idx++;
         extracted[synth] = aligned;
         inlineOrigin[synth] = filename;
+        group.push(synth);
       }
       i = j;
     }
+    if (group.length > 0) htmlScriptGroups[filename] = group;
   }
 
-  // Replace the working set with the extracted map so the
-  // walker loop sees only JS entries (HTML files have been
-  // replaced by their inline JS; HTML files with no inline
-  // scripts simply disappear from the set).
   for (const k of Object.keys(files)) {
     if (/\.html?$/i.test(k)) delete extracted[k];
   }
@@ -267,8 +229,6 @@ async function analyze(input, options) {
 
   const assumptions = new AssumptionTracker();
 
-  // Wire the streaming watchers into the tracker so onAssumption
-  // fires as assumptions are raised, not only at snapshot time.
   if (watchers && typeof watchers.onAssumption === 'function') {
     const origRaise = assumptions.raise.bind(assumptions);
     assumptions.raise = function (...args) {
@@ -278,64 +238,58 @@ async function analyze(input, options) {
     };
   }
 
-  // D6 Layer 5: the worklist's BRANCH handler calls
-  // `ctx.solverCheckPathSat(formula)` when layers 1-4 leave
-  // both successors reachable. Bound only when the consumer
-  // has NOT accepted 'smt-skipped' (i.e. the default
-  // precise-mode path). Results are cached inside z3.js by
-  // the formula's expression text.
   const solverCheckPathSat = smtSkipped
     ? null
     : (formula) => Z3.checkPathSat(formula, smtTimeoutMs);
 
-  // Project-mode walk: when `options.project` is set, we
-  // build a SINGLE module whose top function body is the
-  // concatenation of the listed files' top-level statements
-  // in the given order. Declarations in earlier files are
-  // visible to later files (shared module-level scope),
-  // matching the way a browser evaluates multiple
-  // `<script src>` tags into the same global scope. This
-  // replaces the per-file-isolated walk below with one
-  // project-wide walk.
-  //
-  // The file iteration (for loop below) is skipped when
-  // project mode is active; instead we synthesize a single
-  // iteration over the virtual "project module" whose name
-  // is the first file's name (for display / trace
-  // attribution). Per-instruction source locations already
-  // carry their originating file via the sourceMap — see
-  // buildProjectModule — so trace projection attributes
-  // each observation to the right file.
-  const projectOrder = Array.isArray(options.project) ? options.project : null;
-  const iterFiles = projectOrder ? [projectOrder[0]] : Object.keys(workingFiles);
-  // Verbose-logging diagnostic: print the per-file walk
-  for (const filename of iterFiles) {
+  // Assemble the list of walk units. Each unit is either a single
+  // file (`order: null`) or an ordered shared-scope bundle
+  // (`order: string[]`) lowered via `buildProjectModule`.
+  const walkUnits = [];
+  if (Array.isArray(options.project)) {
+    const expandedOrder = [];
+    for (const entry of options.project) {
+      if (htmlScriptGroups[entry]) {
+        for (const s of htmlScriptGroups[entry]) expandedOrder.push(s);
+      } else if (workingFiles[entry] != null) {
+        expandedOrder.push(entry);
+      }
+    }
+    if (expandedOrder.length > 0) {
+      walkUnits.push({ name: expandedOrder[0], order: expandedOrder });
+    }
+  } else {
+    const groupedSynths = new Set();
+    for (const htmlFile of Object.keys(htmlScriptGroups)) {
+      const grp = htmlScriptGroups[htmlFile];
+      if (grp.length > 1) {
+        for (const s of grp) groupedSynths.add(s);
+        walkUnits.push({ name: grp[0], order: grp });
+      }
+    }
+    for (const fn of Object.keys(workingFiles)) {
+      if (groupedSynths.has(fn)) continue;
+      walkUnits.push({ name: fn, order: null });
+    }
+  }
+
+  let globalNextFlowId = 1;
+  let globalNextSymId = 0;
+
+  for (const unit of walkUnits) {
+    const filename = unit.name;
     let module;
-    // Boundary: parse/IR errors. We catch here — and ONLY here —
-    // so one bad file doesn't tank the whole multi-file analysis.
-    // Every caught error raises an explicit `unimplemented`
-    // soundness assumption so consumers that only inspect
-    // `trace.assumptions` still see the floor, AND a
-    // human-readable entry in `trace.warnings`. The underlying
-    // exception's message is recorded on both.
     try {
-      if (projectOrder) {
-        // Build the shared-scope module from the ordered file list.
+      if (unit.order) {
         const projectFiles = Object.create(null);
-        for (const p of projectOrder) {
+        for (const p of unit.order) {
           if (workingFiles[p] != null) projectFiles[p] = workingFiles[p];
         }
-        module = buildProjectModule(projectFiles, projectOrder, filename);
+        module = buildProjectModule(projectFiles, unit.order, filename);
       } else {
         module = buildModule(workingFiles[filename], filename);
       }
     } catch (e) {
-      // Verbose-logging diagnostic (no behavior change): log
-      // the actual parse error to the browser console so the
-      // user can see WHY the engine couldn't build the IR for
-      // this file. Without this the error vanished into a
-      // partial-trace warning and the UI looked silently
-      // broken.
       console.error('[jsanalyze] parse/IR error in', filename, e && (e.stack || e.message), e);
       trace.partial = true;
       trace.warnings.push({
@@ -353,17 +307,6 @@ async function analyze(input, options) {
       continue;
     }
 
-    // When the consumer has rejected 'summary-reused' (no
-    // longer the permissive default), clear every function's
-    // summary cache before this file's walk. Different call
-    // sites will then walk the callee independently, getting
-    // full context sensitivity at the cost of redoing work.
-    // The per-call gate inside transfer.applyCall stops this
-    // walk from WRITING or reading summaries; clearing here is
-    // what discards entries a PREVIOUS permissive analyse()
-    // left on the shared module objects. Both are needed: the
-    // gate alone would leave stale entries in place for the
-    // next permissive run to pick up.
     if (!accept.has(REASONS.SUMMARY_REUSED)) {
       for (const fn of module.functions) {
         if (fn._summaryCache) fn._summaryCache = new Map();
@@ -375,55 +318,19 @@ async function analyze(input, options) {
       assumptions,
       typeDB: options.typeDB || DEFAULT_TYPEDB,
       nextObjId: 0,
+      nextSymId: globalNextSymId,
+      taintEnabled: options.taint !== false,
       onCall: (watchers && typeof watchers.onCall === 'function') ? watchers.onCall : null,
       onFinding: (watchers && typeof watchers.onFinding === 'function') ? watchers.onFinding : null,
-      // Taint flows emitted by sink classification in
-      // transfer.js. The trace projection below copies these
-      // into trace.taintFlows after the walk completes.
       taintFlows: [],
-      // Wave 12: innerHTML / outerHTML / insertAdjacentHTML
-      // assignments recorded during the walk. The DOM-
-      // conversion consumer (consumers/dom-convert.js) iterates
-      // these to rewrite unsafe sinks into createElement trees.
       innerHtmlAssignments: [],
-      // Every syntactic innerHTML / outerHTML SetProp the
-      // walker executed, DOM or plain-object. Used by the
-      // dom-convert consumer to distinguish walked-plain-
-      // object writes (skip) from dead-branch DOM writes
-      // (rewrite anyway per the completeness principle).
       walkedHtmlSites: [],
-      // Wave 12b: generic call-site recording. Populated by
-      // applyCall for every CALL instruction. fetch-trace and
-      // csp-derive are the primary consumers; dom-convert reads
-      // it for addEventListener / appendChild / setAttribute
-      // call resolution.
       calls: [],
-      // Wave 12b: concrete string-literal arguments passed to
-      // any call, plus concrete string property writes. csp-
-      // derive reads this to find script-src / img-src / etc.
-      // allow-list origins; fetch-trace reads it to find
-      // hardcoded endpoint URLs.
       stringLiterals: [],
-      // Wave 12b: DOM mutations (method calls + property writes)
-      // on DOM-typed receivers. dom-convert's primary input
-      // alongside innerHtmlAssignments; csp-derive checks it
-      // for createElement('script') patterns; any consumer
-      // that rewrites DOM code reads from here.
       domMutations: [],
-      // Flow id counter — assigned at emission time so flows
-      // have stable identity within a trace.
-      nextFlowId: 1,
-      // Z3 hookup. When the consumer has accepted
-      // 'smt-skipped', solverCheckPathSat is null and the
-      // worklist's branch cascade stops at Layer 4.
+      nextFlowId: globalNextFlowId,
       smtTimeoutMs,
       solverCheckPathSat,
-      // Accept set. The worklist and transfer functions
-      // consult this to decide whether to take performance
-      // shortcuts (loop widening, summary-cache reuse) and
-      // whether to call Z3 at all. Every engine decision
-      // reads from the same set so there's no parallel
-      // precision axis.
       accept,
     };
 
@@ -499,6 +406,7 @@ async function analyze(input, options) {
             try {
               cbResult = await walkRegisteredCallback(ctx, cb, persistedState);
             } catch (cbErr) {
+              trace.partial = true;
               trace.warnings.push({
                 severity: 'error',
                 message: 'callback fixpoint walk error: ' + cbErr.message,
@@ -531,11 +439,6 @@ async function analyze(input, options) {
           if (!iterChanged) break;
         }
         if (fixpointWidened) {
-          // One assumption per fixpoint run. Consumers in exact
-          // mode (accept set excluding 'loop-widening') will see
-          // this as a rejected assumption and know the whole-
-          // program cross-handler analysis traded precision for
-          // termination.
           assumptions.raise(
             REASONS.LOOP_WIDENING,
             'whole-program fixpoint over registered callbacks widened ' +
@@ -564,15 +467,9 @@ async function analyze(input, options) {
       continue;
     }
 
-    // Project final top-level bindings into trace.bindings keyed by
-    // source-level name. The AST→IR lowering stores the last SSA
-    // register each name maps to in the top function's scope; we
-    // walk the exit state and surface those.
-    //
-    // The minimal slice doesn't track name → register mappings past
-    // analysis, so for now we expose register-indexed bindings.
-    // A future refinement will record a Name→Register map at IR
-    // build time and project through it here.
+    globalNextFlowId = ctx.nextFlowId;
+    if (ctx.nextSymId > globalNextSymId) globalNextSymId = ctx.nextSymId;
+
     if (result.exitState && result.exitState.regs) {
       for (const [reg, value] of overlayEntries(result.exitState.regs)) {
         trace.bindings[reg] = projectValue(value);
@@ -592,31 +489,13 @@ async function analyze(input, options) {
     }
 
     // Copy taint flows emitted during the walk into the trace.
-    // Each flow already has its source labels, sink info,
-    // assumption ids, and location attached. Also fire the
-    // onFinding watcher for streaming consumers.
-    //
-    // The location-remap pass rewrites every sink / source
-    // location's `file` from the synthetic
-    // `<page>.inline.N.js` name back to the originating
-    // HTML file, and it propagates the line number as-is
-    // (which is already HTML-aligned thanks to the
-    // prepended-newlines step in the inline extractor).
-    // Consumers then see `example.html:12` instead of
-    // `example.inline.0.js:12`, matching the file the user
-    // opened in the editor.
+    // `watchers.onFinding` is fired after Z3 post-pass refutation
+    // so streaming consumers never receive refuted dead-branch flows.
     for (const flow of ctx.taintFlows) {
       remapFlowLocations(flow, inlineOrigin);
       trace.taintFlows.push(flow);
-      if (watchers && typeof watchers.onFinding === 'function') {
-        watchers.onFinding(flow);
-      }
     }
 
-    // Merge this file's symbol provenance into the trace-level
-    // table. Symbol names are unique per analysis (allocated
-    // from ctx.nextSymId), so entries never collide across
-    // files; first writer wins if one ever did.
     if (ctx._symbolTable) {
       for (const name in ctx._symbolTable) {
         if (trace.symbolTable[name]) continue;
@@ -626,9 +505,6 @@ async function analyze(input, options) {
       }
     }
 
-    // Merge this file's symbolic-object schema into the
-    // trace-level map so consumers can reconstruct objects
-    // from witnesses across the whole analysis.
     if (ctx._symChildren) {
       for (const parent in ctx._symChildren) {
         if (!trace.sourceSchema[parent]) {
@@ -644,40 +520,13 @@ async function analyze(input, options) {
       }
     }
 
-    // Wave 12 / Phase E: copy innerHTML-family assignments
-    // recorded during the walk into the trace. These records
-    // drive the DOM-conversion consumer (and any consumer
-    // that wants to inventory unsafe HTML sink sites).
-    //
-    // Per D11.1 the engine attaches EVERY piece of structured
-    // knowledge consumers might need to each record:
-    //
-    //   * concrete / parsedHtml / htmlTokens — when the
-    //     assigned Value is a compile-time string, the
-    //     engine parses it via src/html.js (tree + flat
-    //     token stream) so consumers can operate on a
-    //     structured view without re-parsing.
-    //
-    //   * template — a structured HtmlTemplate (from
-    //     src/html-templates.js) that covers patterns the
-    //     value lattice can't fold to a concrete string.
-    //     Right now:
-    //       - { kind: 'concrete', html, nodes } — same as
-    //         the concrete case above, also surfaced here
-    //         for uniform consumer reads
-    //       - { kind: 'loop', ... } — accumulator loops
-    //         (`var H='<tag>'; for (...){H+=...} ...`)
-    //       - { kind: 'opaque', reason } — recognised site,
-    //         engine couldn't match a pattern
-    //     Consumers read `ih.template` first and fall back
-    //     to `ih.parsedHtml` only when template is null
-    //     (engine couldn't find the site).
-    //
-    // The template extractor caches its parsed AST per
-    // source file so multiple assignments in the same file
-    // share a single parse.
     const astCache = Object.create(null);
+    const seenIhKeys = new Set();
     for (const ih of ctx.innerHtmlAssignments) {
+      const ihKey = (ih.location ? ih.location.file + ':' + ih.location.pos : '?') +
+        '|' + (ih.prop || '') + '|' + (ih.value && ih.value.kind === D.V.CONCRETE ? String(ih.value.value) : '');
+      if (seenIhKeys.has(ihKey)) continue;
+      seenIhKeys.add(ihKey);
       const v = ih.value;
       if (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') {
         ih.parsedHtml = HTML.parse(v.value);
@@ -688,33 +537,6 @@ async function analyze(input, options) {
         ih.htmlTokens = null;
         ih.concrete = null;
       }
-      // Attach the structured template. Ordering:
-      //
-      //   1. Run the AST-level template extractor FIRST. It
-      //      recognises dynamic shapes (accumulator loops,
-      //      branches, etc.) that preserve runtime iteration
-      //      semantics — consumers that rewrite the source
-      //      need these to generate code that still works
-      //      when a runtime caller mutates the underlying
-      //      data (e.g. items.push from a later event).
-      //      If the value-lattice analysis has folded the
-      //      accumulator to a specific compile-time value,
-      //      we'd be tempted to call it concrete — but that
-      //      answer IGNORES the runtime mutability and would
-      //      produce an unsound rewrite.
-      //
-      //   2. Fall back to the value-lattice concrete view
-      //      only when the extractor returns null or an
-      //      `opaque` verdict. This covers the common
-      //      `elem.innerHTML = "<p>" + x + "</p>"` shape
-      //      where x is a plain concat hole and the lattice
-      //      has resolved the final value but the AST
-      //      extractor doesn't currently match concat
-      //      chains without a surrounding loop.
-      //
-      //   3. If neither step produced a template, ih.template
-      //      is null so consumers know the site exists but
-      //      isn't rewritable.
       const srcFile = ih.location && ih.location.file;
       let astTemplate = null;
       if (srcFile && workingFiles[srcFile] != null) {
@@ -734,39 +556,56 @@ async function analyze(input, options) {
           nodes: ih.parsedHtml,
         };
       } else {
-        ih.template = astTemplate;  // opaque with reason, or null
+        ih.template = astTemplate;
       }
-      // Remap the location back to the originating HTML
-      // file now that we're done using the synth name for
-      // the template-extractor lookup.
       remapLocationField(ih, inlineOrigin);
       trace.innerHtmlAssignments.push(ih);
     }
+
+    const seenCallKeys = new Set();
+    const dedupCalls = [];
     for (const c of ctx.calls) {
       if (c.site) c.site = remapLocation(c.site, inlineOrigin);
+      const ck = (c.site ? c.site.file + ':' + c.site.pos : '?') +
+        '|' + ((c.callee && c.callee.typeName) || '') +
+        '|' + ((c.callee && (c.callee.methodName || c.callee.calleeName)) || '');
+      if (seenCallKeys.has(ck)) continue;
+      seenCallKeys.add(ck);
+      dedupCalls.push(c);
       trace.calls.push(c);
     }
+
+    const seenStrKeys = new Set();
     for (const s of ctx.stringLiterals) {
+      if (s.site) s.site = remapLocation(s.site, inlineOrigin);
       remapLocationField(s, inlineOrigin);
+      const sk = (s.site ? s.site.file + ':' + s.site.pos : '?') + '|' + (s.context || '') + '|' + s.value;
+      if (seenStrKeys.has(sk)) continue;
+      seenStrKeys.add(sk);
       trace.stringLiterals.push(s);
     }
+
+    const seenDomKeys = new Set();
     for (const d of ctx.domMutations) {
       if (d.site) d.site = remapLocation(d.site, inlineOrigin);
+      const dk = (d.site ? d.site.file + ':' + d.site.pos : '?') + '|' + (d.kind || '') + '|' + (d.prop || d.method || '');
+      if (seenDomKeys.has(dk)) continue;
+      seenDomKeys.add(dk);
       trace.domMutations.push(d);
     }
+
+    const seenWalkedKeys = new Set();
     for (const w of ctx.walkedHtmlSites) {
       if (w.file && inlineOrigin[w.file]) {
         w.file = inlineOrigin[w.file];
       }
+      const wk = (w.file || '') + ':' + (w.pos != null ? w.pos : -1);
+      if (seenWalkedKeys.has(wk)) continue;
+      seenWalkedKeys.add(wk);
       trace.walkedHtmlSites.push(w);
     }
 
-    // Projection: trace.callGraph is derived from ctx.calls.
-    // Nodes are unique callee identities (by calleeName +
-    // typeName), edges connect caller-file to callee-target.
-    // The call graph is intentionally coarse — consumers that
-    // need finer-grained edges read trace.calls directly.
-    for (const c of ctx.calls) {
+    for (const c of dedupCalls) {
       const calleeId = (c.callee.typeName ? c.callee.typeName + '.' : '') +
         (c.callee.methodName || c.callee.calleeName || '<anonymous>');
       if (!trace.callGraph.nodes.some(n => n.id === calleeId)) {
@@ -784,14 +623,6 @@ async function analyze(input, options) {
     }
   }
 
-  // Wave 11 / Phase D: Z3 post-pass refutation. The branch
-  // cascade (Layer 5) already kills infeasible paths at the
-  // block level; this pass catches residual flows whose
-  // pathFormula reached its final disjunctive form only after
-  // the flow was emitted. Skipped when the consumer has
-  // accepted 'smt-skipped'. Every SMT skip raises a
-  // SMT_SKIPPED assumption so the consumer can audit where
-  // the engine would have refuted if precision mattered.
   if (!smtSkipped) {
     await Z3.refuteTrace(trace, smtTimeoutMs, assumptions);
   } else {
@@ -802,11 +633,13 @@ async function analyze(input, options) {
     );
   }
 
+  if (watchers && typeof watchers.onFinding === 'function') {
+    for (const flow of trace.taintFlows) {
+      watchers.onFinding(flow);
+    }
+  }
+
   trace.assumptions = assumptions.snapshot();
-  // Remap assumption locations back to their originating
-  // HTML files. Assumptions are frozen records, so we build
-  // a new array of unfrozen copies with remapped locations
-  // and reassign.
   if (Object.keys(inlineOrigin).length > 0) {
     trace.assumptions = trace.assumptions.map((a) => {
       if (!a || !a.location || !inlineOrigin[a.location.file]) return a;
@@ -816,14 +649,6 @@ async function analyze(input, options) {
     });
   }
 
-  // Assumption rejection pass. The accept set is
-  // prescriptive — every assumption with a reason NOT in the
-  // set is flagged as rejected and sets `partial = true` on
-  // the trace. Because the default accept set (when the
-  // consumer doesn't pass one) already covers every reason
-  // code, default analyse() calls never produce rejections.
-  // Consumers that pass a narrower explicit set get
-  // fine-grained strict-mode reporting.
   {
     for (const a of trace.assumptions) {
       if (!accept.has(a.reason)) {
@@ -835,10 +660,6 @@ async function analyze(input, options) {
     }
   }
 
-  // Surface every contained failure on the console too. A
-  // partial trace is easy to miss in a consumer that only reads
-  // `taintFlows`, and "no findings because the walk died" must
-  // not look like "no findings".
   if (trace.warnings.length > 0) {
     for (const w of trace.warnings) {
       console.error('[jsanalyze] trace warning:', w.severity, w.message,
@@ -848,9 +669,32 @@ async function analyze(input, options) {
   return trace;
 }
 
-// Project an internal Value (the immutable lattice record) into
-// the public API shape. For now this is mostly a pass-through
-// with a few field normalisations.
+const JS_SCRIPT_MIME_TYPES = new Set([
+  '',
+  'module',
+  'text/javascript',
+  'application/javascript',
+  'application/x-javascript',
+  'text/ecmascript',
+  'application/ecmascript',
+  'text/jscript',
+  'text/livescript',
+  'text/javascript1.0',
+  'text/javascript1.1',
+  'text/javascript1.2',
+  'text/javascript1.3',
+  'text/javascript1.4',
+  'text/javascript1.5',
+]);
+
+function isExecutableScriptAttrs(attrs) {
+  if (!attrs || attrs.length === 0) return true;
+  const typeAttr = attrs.find(a => a.name === 'type');
+  if (!typeAttr || typeAttr.value == null) return true;
+  const mime = String(typeAttr.value).split(';')[0].trim().toLowerCase();
+  return JS_SCRIPT_MIME_TYPES.has(mime);
+}
+
 function projectValue(v) {
   if (!v) return { kind: 'opaque', assumptionIds: [], provenance: [] };
   if (v.kind === 'bottom') return { kind: 'opaque', assumptionIds: [], provenance: [] };

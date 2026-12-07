@@ -193,7 +193,13 @@ function withFormula(value, formula) {
   if (!formula) return value;
   if (value.kind === V.DISJUNCT) {
     const newVariants = value.variants.map(v => withFormula(v, formula));
-    return disjunct(newVariants, value.provenance);
+    const d = disjunct(newVariants, value.provenance);
+    if (d.kind === V.DISJUNCT) {
+      const base = Object.assign({}, d);
+      base.formula = formula;
+      return Object.freeze(base);
+    }
+    return d;
   }
   const base = Object.assign({}, value);
   base.formula = formula;
@@ -715,7 +721,9 @@ function oneOf(values, typeName, provenance, labels) {
 }
 
 function interval(lo, hi, provenance, labels) {
-  if (lo > hi) throw new Error('domain: interval lo > hi');
+  if (Number.isNaN(lo) || Number.isNaN(hi) || lo > hi) {
+    throw new Error('domain: invalid interval [' + lo + ', ' + hi + ']');
+  }
   return Object.freeze({
     kind: V.INTERVAL,
     lo, hi,
@@ -769,21 +777,76 @@ function opaque(assumptionIds, typeName, provenance, labels) {
   });
 }
 
+// Helper: join two Closure capture lists pointwise by innerReg.
+function joinClosureCaptures(capsA, capsB) {
+  if (!capsA || capsA.length === 0) return capsB ? capsB.slice() : [];
+  if (!capsB || capsB.length === 0) return capsA.slice();
+  const byReg = new Map();
+  const order = [];
+  for (const c of capsA) {
+    if (!c) continue;
+    byReg.set(c.innerReg, c);
+    order.push(c.innerReg);
+  }
+  for (const c of capsB) {
+    if (!c) continue;
+    if (!byReg.has(c.innerReg)) {
+      byReg.set(c.innerReg, c);
+      order.push(c.innerReg);
+    } else {
+      const prev = byReg.get(c.innerReg);
+      const valA = prev.value || bottom();
+      const valB = c.value || bottom();
+      const joinedVal = (valA === valB) ? valA : join(valA, valB);
+      byReg.set(c.innerReg, {
+        innerReg: prev.innerReg,
+        outerReg: prev.outerReg != null ? prev.outerReg : c.outerReg,
+        value: joinedVal,
+      });
+    }
+  }
+  return order.map(r => byReg.get(r));
+}
+
+// Helper: merge two variants with identical `variantKey` so dedup
+// inside `disjunct()` never discards labels, assumptionIds,
+// closure captures, or matching domCell / formula metadata.
+function mergeDuplicateVariant(a, b) {
+  if (a === b) return a;
+  const mergedLabels = unionLabels(a, b);
+  const mergedIds = unionAssumptionIds(a, b);
+  const prov = mergeProvenance(a, b);
+  let out = a;
+  if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
+    out = closure(a.functionId, joinClosureCaptures(a.captures, b.captures), prov, mergedLabels);
+  } else {
+    const base = Object.assign({}, a);
+    base.provenance = prov;
+    base.labels = mergedLabels;
+    if (a.domCell !== b.domCell) delete base.domCell;
+    if (a.formula && b.formula && a.formula.expr === b.formula.expr) {
+      base.formula = a.formula;
+    } else {
+      delete base.formula;
+    }
+    out = Object.freeze(base);
+  }
+  if (mergedIds && mergedIds.length > 0) {
+    out = withAssumptionIds(out, mergedIds);
+  }
+  return out;
+}
+
 // Disjunct factory. Variants must be Values. The factory:
 //   * flattens any nested Disjuncts (a disjunct of disjuncts is a
 //     flat disjunct).
 //   * filters out Bottom variants (Bottom contributes nothing).
-//   * dedupes by `variantKey` (structural key over kind+typeName+
-//     value/values/objId/assumptionIds — captures the shape that
-//     matters for downstream operations).
+//   * dedupes by `variantKey`, merging labels, assumptionIds, and
+//     closure captures across duplicate variants rather than
+//     dropping the second variant's metadata.
 //   * collapses single-variant disjuncts back to that variant.
-//   * absorbs Top: a disjunct containing Top IS Top.
-//
-// The result's `labels` is the union of all variant labels — this
-// keeps taint-propagation correct without having to walk variants
-// at every label union site.
-//
-// `provenance` is the union of all variant provenance entries.
+//   * absorbs Top: a disjunct containing Top IS Top (preserving
+//     union of all labels and assumptionIds).
 function disjunct(variants, provenance) {
   // Flatten + filter Bottom.
   const flat = [];
@@ -791,13 +854,18 @@ function disjunct(variants, provenance) {
     if (!v) continue;
     if (v.kind === V.BOTTOM) continue;
     if (v.kind === V.TOP) {
-      // Absorbing element.
+      // Absorbing element — union both labels and assumptionIds.
       const labelsAcc = new Set();
+      const idsAcc = new Set();
       for (const w of variants) {
         if (w && w.labels) for (const l of w.labels) labelsAcc.add(l);
+        if (w && w.assumptionIds) for (const id of w.assumptionIds) idsAcc.add(id);
       }
-      return top(provenance || (v.provenance || []),
-        labelsAcc.size > 0 ? Object.freeze(labelsAcc) : EMPTY_LABELS);
+      return top(
+        provenance || (v.provenance || []),
+        labelsAcc.size > 0 ? Object.freeze(labelsAcc) : EMPTY_LABELS,
+        idsAcc.size > 0 ? Array.from(idsAcc) : null
+      );
     }
     if (v.kind === V.DISJUNCT) {
       for (const inner of v.variants) flat.push(inner);
@@ -807,14 +875,17 @@ function disjunct(variants, provenance) {
   }
   if (flat.length === 0) return bottom();
 
-  // Dedupe.
-  const seen = new Map();
+  // Dedupe by variantKey, merging duplicate variants' metadata.
+  const seenIdx = new Map();
   const unique = [];
   for (const v of flat) {
     const k = variantKey(v);
-    if (!seen.has(k)) {
-      seen.set(k, true);
+    if (!seenIdx.has(k)) {
+      seenIdx.set(k, unique.length);
       unique.push(v);
+    } else {
+      const idx = seenIdx.get(k);
+      unique[idx] = mergeDuplicateVariant(unique[idx], v);
     }
   }
 
@@ -830,11 +901,7 @@ function disjunct(variants, provenance) {
   }
   const labelsOut = unionLabelsSet ? Object.freeze(unionLabelsSet) : EMPTY_LABELS;
 
-  // Assumption ids: union of variant ids onto the envelope,
-  // mirroring the label union. emitTaintFlow reads
-  // `value.assumptionIds` on the outer value, so variants that
-  // carry ids (e.g. the `imprecise-index` over-approximation
-  // raised in applyGetIndex) must surface at the envelope too.
+  // Assumption ids: union of variant ids onto the envelope.
   let unionIds = null;
   for (const v of unique) {
     if (v.assumptionIds && v.assumptionIds.length > 0) {
@@ -874,11 +941,7 @@ function disjunct(variants, provenance) {
 }
 
 // Structural key for a Value variant. Two variants with the same
-// key are considered duplicates within a Disjunct. We include the
-// minimal fields that affect downstream operations (kind, typeName,
-// concrete value, OneOf values, ObjectRef objId, assumption chain).
-// Provenance and exact label set are NOT included — variants that
-// differ only in where they came from are merged.
+// key are merged within a Disjunct.
 function variantKey(v) {
   if (!v) return 'null';
   switch (v.kind) {
@@ -932,37 +995,43 @@ function canonKey(v) {
 }
 
 // valueFingerprint — produce a stable, hashable string summary
-// of a Value. Used by the C3 summary cache (transfer.applyCall)
-// to key analysed-function results on the shape of their input
-// state: two calls with the same argument fingerprints share a
-// summary, and on a hit we replay the cached exit state without
-// re-walking the callee.
-//
-// The fingerprint is deliberately coarse: it encodes enough to
-// guarantee two fingerprint-equal values are LATTICE-EQUAL under
-// `equals`, but doesn't try to capture every microdetail. Labels
-// and assumption chains ARE part of the fingerprint because
-// they affect the callee's behaviour (a tainted string arg
-// propagates through differently from a clean one).
+// of a Value for the C3 summary cache and D7 recursion guard.
 function valueFingerprint(v) {
   if (!v) return 'none';
   const k = v.kind;
   const labelPart = (v.labels && v.labels.size > 0)
     ? ':L[' + Array.from(v.labels).sort().join(',') + ']'
     : '';
+  const formPart = (v.formula && v.formula.expr)
+    ? ':F[' + v.formula.expr + ']'
+    : '';
   switch (k) {
     case V.BOTTOM:   return '_';
-    case V.TOP:      return 'T' + labelPart;
-    case V.CONCRETE: return 'c:' + (typeof v.value) + ':' + String(v.value) + labelPart;
-    case V.ONE_OF:   return 'o:' + (v.values || []).map(x => String(x)).sort().join(',') + labelPart;
-    case V.INTERVAL: return 'i:' + v.lo + ':' + v.hi + labelPart;
-    case V.STR_PATTERN: return 's:' + (v.prefix || '') + ':' + (v.suffix || '') + labelPart;
-    case V.OPAQUE:   return 'O:' + (v.typeName || '?') + labelPart;
-    case V.OBJECT:   return 'R:' + v.objectId + ':' + (v.typeName || '?') + labelPart;
-    case V.CLOSURE:  return 'f:' + v.functionId + labelPart;
+    case V.TOP:      return 'T' + labelPart + formPart;
+    case V.CONCRETE: return 'c:' + canonKey(v.value) + labelPart;
+    case V.ONE_OF:   return 'o:' + (v.values || []).map(canonKey).sort().join(',') + labelPart + formPart;
+    case V.INTERVAL: return 'i:' + v.lo + ':' + v.hi + labelPart + formPart;
+    case V.STR_PATTERN: {
+      const p = v.pattern || {};
+      return 's:' + JSON.stringify(p.prefix || '') + ':' + JSON.stringify(p.suffix || '') + labelPart + formPart;
+    }
+    case V.OPAQUE: {
+      const cellPart = v.domCell ? ':D[' + v.domCell + ']' : '';
+      const idsPart = (v.assumptionIds && v.assumptionIds.length > 0)
+        ? ':A[' + v.assumptionIds.join(',') + ']'
+        : '';
+      return 'O:' + (v.typeName || '?') + cellPart + idsPart + labelPart + formPart;
+    }
+    case V.OBJECT:   return 'R:' + v.objId + ':' + (v.typeName || '?') + labelPart;
+    case V.CLOSURE: {
+      const capPart = (v.captures && v.captures.length > 0)
+        ? ':C[' + v.captures.map(c => (c ? (c.innerReg + '=' + valueFingerprint(c.value)) : '_')).join(',') + ']'
+        : '';
+      return 'f:' + v.functionId + capPart + labelPart;
+    }
     case V.DISJUNCT: {
       const parts = v.variants.map(valueFingerprint).sort();
-      return 'D[' + parts.join('|') + ']' + labelPart;
+      return 'D[' + parts.join('|') + ']' + labelPart + formPart;
     }
     default: return String(k) + labelPart;
   }
@@ -974,134 +1043,149 @@ function freezeProvenance(p) {
   return Object.freeze([p]);
 }
 
-// --- Lattice operations -------------------------------------------------
-//
-// join(a, b): least upper bound of two values. Commutative, associative,
-// idempotent. Always returns a valid Value.
-//
-// leq(a, b): true iff a ⊑ b (a is no larger than b).
+// Helper: attach merged assumptionIds to a constructed Value.
+function attachMergedIds(val, ids) {
+  if (!ids || ids.length === 0) return val;
+  return withAssumptionIds(val, ids);
+}
 
-// widen(old, new) — the widening operator ⊽, distinct from
-// join. Called on back-edge arrivals at loop headers so
-// the fixpoint terminates in finite steps regardless of
-// how many times the loop iterates.
-//
-// Classical abstract-interpretation widening: compare the
-// old and new lattice elements; on any dimension where
-// `new` grew past `old`, extrapolate that side to its
-// outer limit (±Infinity for numeric intervals). Dimensions
-// that didn't grow are preserved. The result has bounded
-// height in the number of back-edge steps — at most one
-// step to reach an extrapolated bound, one more to notice
-// it didn't grow again, fixpoint.
-//
-// Rules (α ⊽ β, where α is the "old" variant and β is
-// the incoming "new" variant):
-//
-//   Bottom ⊽ x   = x
-//   x ⊽ Bottom   = x  (idempotence)
-//   Top ⊽ _      = Top
-//   x ⊽ x        = x
-//
-//   Concrete(c)  ⊽ Concrete(c)  = Concrete(c)            (stable)
-//   Concrete(c1) ⊽ Concrete(c2) = join (lift into OneOf)
-//
-//   OneOf(Vs)    ⊽ OneOf(Ws)   — if Ws ⊆ Vs: OneOf(Vs)    (stable)
-//                                  else:       widen-promote to Interval
-//
-//   Interval(lo, hi) ⊽ Interval(lo', hi'):
-//     low  = lo' < lo ? -Infinity : lo
-//     high = hi' > hi ? +Infinity : hi
-//
-//   Mixed Concrete-number / OneOf-number / Interval on
-//   one side: lift both to Interval then widen.
-//
-//   Opaque, Object, Closure, Disjunct: fall through to
-//   join — these don't grow along a numeric axis, so
-//   ordinary join is already convergent on them.
-//
-// The widening operator is structural and parameterless.
-// No thresholds, no iteration caps, no cartesian-product
-// limits. Finiteness is a property of the lattice:
-// Interval has at most 2 "has ∞" bits × whatever
-// refinement pins at the next branch, OneOf promotes
-// monotonically, Top is an absorbing fixpoint.
+// Helper: true iff all labels in `a` are present in `b`.
+function labelsLeq(a, b) {
+  const la = a && a.labels;
+  if (!la || la.size === 0) return true;
+  const lb = b && b.labels;
+  if (!lb || lb.size === 0) return false;
+  if (la === lb) return true;
+  if (la.size > lb.size) return false;
+  for (const l of la) {
+    if (!lb.has(l)) return false;
+  }
+  return true;
+}
+
+// --- Lattice operations -------------------------------------------------
+
+// widen(old, new) — the widening operator ⊽, distinct from join.
+// Extrapolates growing numeric bounds to ±Infinity and growing
+// non-numeric OneOf sets (including inside Disjuncts) to Top,
+// guaranteeing finite ascending chain height without arbitrary caps.
 function widen(a, b) {
   if (!a || a.kind === V.BOTTOM) return b;
   if (!b || b.kind === V.BOTTOM) return a;
-  if (a.kind === V.TOP) return a;
-  if (b.kind === V.TOP) return b;
+  const mergedLabels = unionLabels(a, b);
+  const mergedIds = unionAssumptionIds(a, b);
+  if (a.kind === V.TOP || b.kind === V.TOP) {
+    return top(mergeProvenance(a, b), mergedLabels, mergedIds);
+  }
 
-  // Numeric widening path: look at both sides as
-  // "possibly-number-shaped". When both are number-shaped
-  // (Concrete number, OneOf of numbers, Interval), compute
-  // the classical interval widening. Otherwise fall
-  // through to join.
+  // Disjunct widening: group numeric and same-typed primitive
+  // variants across both sides so growing counters or strings
+  // mixed with e.g. `undefined` still widen instead of growing
+  // an unbounded variant list.
+  if (a.kind === V.DISJUNCT || b.kind === V.DISJUNCT) {
+    const aVars = a.kind === V.DISJUNCT ? a.variants : [a];
+    const bVars = b.kind === V.DISJUNCT ? b.variants : [b];
+    const aNums = [];
+    const bNums = [];
+    const aPrimByType = new Map();
+    const bPrimByType = new Map();
+    const other = [];
+    for (const v of aVars) {
+      if (numericRange(v)) {
+        aNums.push(v);
+      } else if ((v.kind === V.CONCRETE || v.kind === V.ONE_OF) && v.typeName === 'string') {
+        const arr = aPrimByType.get('string') || [];
+        arr.push(v);
+        aPrimByType.set('string', arr);
+      } else {
+        other.push(v);
+      }
+    }
+    for (const v of bVars) {
+      if (numericRange(v)) {
+        bNums.push(v);
+      } else if ((v.kind === V.CONCRETE || v.kind === V.ONE_OF) && v.typeName === 'string') {
+        const arr = bPrimByType.get('string') || [];
+        arr.push(v);
+        bPrimByType.set('string', arr);
+      } else {
+        other.push(v);
+      }
+    }
+    if (aNums.length > 0 && bNums.length > 0) {
+      let an = aNums[0];
+      for (let i = 1; i < aNums.length; i++) an = join(an, aNums[i]);
+      let bn = bNums[0];
+      for (let i = 1; i < bNums.length; i++) bn = join(bn, bNums[i]);
+      other.push(widen(an, bn));
+    } else {
+      for (const v of aNums) other.push(v);
+      for (const v of bNums) other.push(v);
+    }
+    const aStrs = aPrimByType.get('string') || [];
+    const bStrs = bPrimByType.get('string') || [];
+    if (aStrs.length > 0 && bStrs.length > 0) {
+      let as = aStrs[0];
+      for (let i = 1; i < aStrs.length; i++) as = join(as, aStrs[i]);
+      let bs = bStrs[0];
+      for (let i = 1; i < bStrs.length; i++) bs = join(bs, bStrs[i]);
+      other.push(widen(as, bs));
+    } else {
+      for (const v of aStrs) other.push(v);
+      for (const v of bStrs) other.push(v);
+    }
+    return attachMergedIds(disjunct(other, mergeProvenance(a, b)), mergedIds);
+  }
+
+  // Numeric widening path.
   const aRange = numericRange(a);
   const bRange = numericRange(b);
   if (aRange && bRange) {
-    const mergedLabels = unionLabels(a, b);
-    const mergedIds = unionAssumptionIds(a, b);
     const prov = mergeProvenance(a, b);
-    // Same bounds → stable, no widening needed.
     if (aRange.lo === bRange.lo && aRange.hi === bRange.hi) {
-      // Preserve the richer value when both represent the
-      // same bounds (e.g. a OneOf is more precise than an
-      // Interval of the same span).
       return join(a, b);
     }
-    // Extrapolate any growing side to its outer limit.
     const widenedLo = bRange.lo < aRange.lo
       ? Number.NEGATIVE_INFINITY
       : aRange.lo;
     const widenedHi = bRange.hi > aRange.hi
       ? Number.POSITIVE_INFINITY
       : aRange.hi;
-    // Tight stable case — both bounds grew but to the same
-    // values the old already covered. Fall back to join.
     if (widenedLo === aRange.lo && widenedHi === aRange.hi) {
       return join(a, b);
     }
-    // ±Infinity intervals escape the finite lattice for
-    // refinement's benefit; refineNumericRange can shrink
-    // `Interval(0, +Infinity)` back to `Interval(0, N-1)`
-    // at the next `i < N` branch, recovering precision
-    // when the bound is concrete. When the bound is
-    // opaque, the interval stays ±Infinity and
-    // applyGetIndex's fallback path (imprecise-index)
-    // kicks in — which is correct: an unbounded index
-    // read IS imprecise and deserves the assumption.
-    const i = makeNumericRange(widenedLo, widenedHi, prov, mergedLabels);
-    if (mergedIds) {
-      const base = Object.assign({}, i);
-      base.assumptionIds = Object.freeze(mergedIds.slice());
-      return Object.freeze(base);
-    }
-    return i;
+    return attachMergedIds(makeNumericRange(widenedLo, widenedHi, prov, mergedLabels), mergedIds);
   }
 
-  // OneOf widening (non-numeric or mixed): if β ⊆ α, stable.
-  // Otherwise promote to Top — we have no axis to extrapolate
-  // along, and join would keep growing the value set.
-  if (a.kind === V.ONE_OF && b.kind === V.ONE_OF &&
+  // Non-numeric OneOf widening: if β ⊆ α, keep α (with merged
+  // labels & assumptionIds); otherwise promote to Top so string
+  // accumulation loops (`s = s + "a"`) converge in finite steps.
+  if (a.kind === V.ONE_OF && (b.kind === V.ONE_OF || b.kind === V.CONCRETE) &&
       a.typeName === b.typeName) {
     const aSet = new Set(a.values.map(canonKey));
+    const bVals = b.kind === V.ONE_OF ? b.values : [b.value];
     let subsumed = true;
-    for (const v of b.values) {
+    for (const v of bVals) {
       if (!aSet.has(canonKey(v))) { subsumed = false; break; }
     }
-    if (subsumed) return a;
-    // Non-number mixed growth: fall back to top with the
-    // combined label/provenance/id bookkeeping.
-    return top(mergeProvenance(a, b), unionLabels(a, b),
-               unionAssumptionIds(a, b));
+    if (subsumed) {
+      if (mergedLabels === (a.labels || EMPTY_LABELS) &&
+          (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
+        return a;
+      }
+      return attachMergedIds(oneOf(a.values, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
+    }
+    return top(mergeProvenance(a, b), mergedLabels, mergedIds);
+  }
+  if (a.kind === V.CONCRETE && b.kind === V.ONE_OF && a.typeName === b.typeName) {
+    const aKey = canonKey(a.value);
+    const allInA = b.values.every(v => canonKey(v) === aKey);
+    if (allInA) {
+      return attachMergedIds(concrete(a.value, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
+    }
+    return top(mergeProvenance(a, b), mergedLabels, mergedIds);
   }
 
-  // Every other case reduces to join. Non-numeric,
-  // non-OneOf kinds (Opaque, Object, Closure, Disjunct,
-  // StrPattern) do not have a monotone-unbounded growth
-  // path at back-edges: join is already idempotent on
-  // them after the first iteration.
   return join(a, b);
 }
 
@@ -1128,11 +1212,6 @@ function numericRange(v) {
   return null;
 }
 
-// Construct a numeric range value from (lo, hi). If the
-// bounds are both finite integers the result is an
-// Interval; if either is infinite the result is still an
-// Interval — the interval factory accepts ±Infinity
-// explicitly.
 function makeNumericRange(lo, hi, provenance, labels) {
   if (lo === hi && Number.isFinite(lo)) {
     return concrete(lo, 'number', provenance, labels);
@@ -1150,23 +1229,15 @@ function join(a, b) {
   }
 
   // --- Disjunct fan-out ---
-  //
-  // If either side is already a Disjunct, fan the other side out
-  // across the variants. The result is the union of variants
-  // (possibly merging with existing variants of the same shape).
   if (a.kind === V.DISJUNCT || b.kind === V.DISJUNCT) {
     const aVariants = a.kind === V.DISJUNCT ? a.variants : [a];
     const bVariants = b.kind === V.DISJUNCT ? b.variants : [b];
-    return disjunct(aVariants.concat(bVariants), mergeProvenance(a, b));
+    return attachMergedIds(disjunct(aVariants.concat(bVariants), mergeProvenance(a, b)), mergedIds);
   }
 
-  // Opaque + Opaque: if same typeName, merge into a single Opaque.
-  // If different typeNames AND both are non-null, build a Disjunct
-  // — this is the per-path type tracking the user asked for. The
-  // motivating case: `el = cond ? createElement('a') : createElement('iframe')`
-  // joins HTMLAnchorElement and HTMLIFrameElement opaques, and
-  // downstream `el.src = ...` / `el.href = ...` sink lookups need
-  // to see BOTH types so the right sink fires.
+  // Opaque + Opaque: preserve monotonicity — if one side has
+  // unknown typeName (null), the join's typeName MUST be null
+  // (not narrowed to the other side's typeName!).
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
     const aIds = a.assumptionIds;
     const bIds = b.assumptionIds;
@@ -1176,104 +1247,134 @@ function join(a, b) {
     const seen = new Set(aIds);
     const ids = aIds.slice();
     for (const i of bIds) if (!seen.has(i)) { seen.add(i); ids.push(i); }
-    const tn = a.typeName || b.typeName || null;
+    const tn = (a.typeName && b.typeName && a.typeName === b.typeName) ? a.typeName : null;
     const merged = opaque(ids, tn, mergeProvenance(a, b), mergedLabels);
-    // Two values reached through the SAME access path denote the
-    // same element, so the merge keeps the DOM cell. Different
-    // paths join to an untracked element — sound, just less
-    // precise.
     return (a.domCell && a.domCell === b.domCell)
       ? withDomCell(merged, a.domCell)
       : merged;
   }
-  // Mixed Opaque + non-Opaque: this is also a per-path-type
-  // situation if the non-Opaque side has a known shape. Wrap as
-  // a Disjunct rather than collapsing the type information.
   if (a.kind === V.OPAQUE || b.kind === V.OPAQUE) {
     return disjunct([a, b], mergeProvenance(a, b));
   }
-  // Same kind, same value → return as is (but propagate labels if
-  // they differ).
+  // Same concrete value → propagate labels & assumptionIds.
   if (a.kind === V.CONCRETE && b.kind === V.CONCRETE && canonKey(a.value) === canonKey(b.value)) {
-    if (mergedLabels === (a.labels || EMPTY_LABELS)) return a;
-    return concrete(a.value, a.typeName, mergeProvenance(a, b), mergedLabels);
+    if (mergedLabels === (a.labels || EMPTY_LABELS) &&
+        (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
+      return a;
+    }
+    return attachMergedIds(concrete(a.value, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
   }
-  // Concrete + concrete with different values → if same JS type,
-  // a OneOf is precise; if different JS types, a Disjunct preserves
-  // per-path type info (the SMT layer can use the variant whose
-  // formula matches the path it's reasoning about).
   if (a.kind === V.CONCRETE && b.kind === V.CONCRETE) {
     if (typeof a.value === typeof b.value) {
-      return oneOf([a.value, b.value], a.typeName, mergeProvenance(a, b), mergedLabels);
+      return attachMergedIds(oneOf([a.value, b.value], a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
-  // Concrete + oneOf → extended oneOf if same type, else Disjunct.
   if (a.kind === V.ONE_OF && b.kind === V.CONCRETE) {
     if (a.typeName && a.typeName === b.typeName) {
-      return oneOf(a.values.concat([b.value]), a.typeName, mergeProvenance(a, b), mergedLabels);
+      return attachMergedIds(oneOf(a.values.concat([b.value]), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
   if (a.kind === V.CONCRETE && b.kind === V.ONE_OF) {
     if (b.typeName && a.typeName === b.typeName) {
-      return oneOf(b.values.concat([a.value]), b.typeName, mergeProvenance(a, b), mergedLabels);
+      return attachMergedIds(oneOf(b.values.concat([a.value]), b.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
   if (a.kind === V.ONE_OF && b.kind === V.ONE_OF) {
     if (a.typeName && a.typeName === b.typeName) {
-      return oneOf(a.values.concat(b.values), a.typeName, mergeProvenance(a, b), mergedLabels);
+      return attachMergedIds(oneOf(a.values.concat(b.values), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
-  // Interval merges.
+  // Interval merges (guard NaN; handle OneOf-of-numbers + Interval).
   if (a.kind === V.INTERVAL && b.kind === V.INTERVAL) {
-    return interval(Math.min(a.lo, b.lo), Math.max(a.hi, b.hi), mergeProvenance(a, b), mergedLabels);
+    return attachMergedIds(
+      interval(Math.min(a.lo, b.lo), Math.max(a.hi, b.hi), mergeProvenance(a, b), mergedLabels),
+      mergedIds
+    );
   }
-  if (a.kind === V.CONCRETE && typeof a.value === 'number' && b.kind === V.INTERVAL) {
-    return interval(Math.min(a.value, b.lo), Math.max(a.value, b.hi), mergeProvenance(a, b), mergedLabels);
+  if (a.kind === V.CONCRETE && typeof a.value === 'number' && !Number.isNaN(a.value) && b.kind === V.INTERVAL) {
+    return attachMergedIds(
+      interval(Math.min(a.value, b.lo), Math.max(a.value, b.hi), mergeProvenance(a, b), mergedLabels),
+      mergedIds
+    );
   }
-  if (b.kind === V.CONCRETE && typeof b.value === 'number' && a.kind === V.INTERVAL) {
-    return interval(Math.min(b.value, a.lo), Math.max(b.value, a.hi), mergeProvenance(a, b), mergedLabels);
+  if (b.kind === V.CONCRETE && typeof b.value === 'number' && !Number.isNaN(b.value) && a.kind === V.INTERVAL) {
+    return attachMergedIds(
+      interval(Math.min(b.value, a.lo), Math.max(b.value, a.hi), mergeProvenance(a, b), mergedLabels),
+      mergedIds
+    );
   }
-  // Object refs — same id means alias, different means we keep
-  // both as a Disjunct so per-path heap-cell lookups still work.
+  if (a.kind === V.ONE_OF && b.kind === V.INTERVAL) {
+    const ar = numericRange(a);
+    if (ar) {
+      return attachMergedIds(
+        interval(Math.min(ar.lo, b.lo), Math.max(ar.hi, b.hi), mergeProvenance(a, b), mergedLabels),
+        mergedIds
+      );
+    }
+  }
+  if (b.kind === V.ONE_OF && a.kind === V.INTERVAL) {
+    const br = numericRange(b);
+    if (br) {
+      return attachMergedIds(
+        interval(Math.min(br.lo, a.lo), Math.max(br.hi, a.hi), mergeProvenance(a, b), mergedLabels),
+        mergedIds
+      );
+    }
+  }
+  // Object refs.
   if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
     if (a.objId === b.objId) {
-      if (mergedLabels === (a.labels || EMPTY_LABELS)) return a;
-      return objectRef(a.objId, a.typeName, mergeProvenance(a, b), mergedLabels);
+      if (mergedLabels === (a.labels || EMPTY_LABELS) &&
+          (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
+        return a;
+      }
+      return attachMergedIds(objectRef(a.objId, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
-  // Same closure → same; different closures → Disjunct so call
-  // resolution can fan out to both function bodies.
+  // Same closure: join captures pointwise so neither branch's captured values are dropped.
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
     if (a.functionId === b.functionId) {
-      if (mergedLabels === (a.labels || EMPTY_LABELS)) return a;
-      return closure(a.functionId, a.captures, mergeProvenance(a, b), mergedLabels);
+      const joinedCaps = joinClosureCaptures(a.captures, b.captures);
+      return attachMergedIds(
+        closure(a.functionId, joinedCaps, mergeProvenance(a, b), mergedLabels),
+        mergedIds
+      );
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
-  // Anything else with mixed shapes (e.g. Concrete + Object,
-  // Closure + Concrete, StrPattern + Number) — keep them
-  // disjunctively so per-path type-aware operations remain
-  // precise. The Disjunct factory will normalize.
   return disjunct([a, b], mergeProvenance(a, b));
+}
+
+function closureCapturesLeq(capsA, capsB) {
+  if (!capsA || capsA.length === 0) return true;
+  if (!capsB || capsB.length === 0) return false;
+  const bMap = new Map();
+  for (const c of capsB) if (c) bMap.set(c.innerReg, c.value || bottom());
+  for (const c of capsA) {
+    if (!c) continue;
+    const va = c.value || bottom();
+    const vb = bMap.has(c.innerReg) ? bMap.get(c.innerReg) : bottom();
+    if (!leq(va, vb)) return false;
+  }
+  return true;
 }
 
 function leq(a, b) {
   if (!a || a.kind === V.BOTTOM) return true;
   if (!b || b.kind === V.BOTTOM) return a.kind === V.BOTTOM;
+  if (!labelsLeq(a, b)) return false;
   if (b.kind === V.TOP) return true;
   if (a.kind === V.TOP) return false;
 
   // --- Disjunct handling ---
-  // a ⊑ b iff every variant of a has an b-variant ⊒ it.
   if (a.kind === V.DISJUNCT) {
     return a.variants.every(va => leq(va, b));
   }
-  // a (non-disjunct) ⊑ b (disjunct) iff some variant of b ⊒ a.
   if (b.kind === V.DISJUNCT) {
     return b.variants.some(vb => leq(a, vb));
   }
@@ -1292,21 +1393,26 @@ function leq(a, b) {
   if (a.kind === V.INTERVAL && b.kind === V.INTERVAL) {
     return a.lo >= b.lo && a.hi <= b.hi;
   }
-  if (a.kind === V.CONCRETE && typeof a.value === 'number' && b.kind === V.INTERVAL) {
+  if (a.kind === V.CONCRETE && typeof a.value === 'number' && !Number.isNaN(a.value) && b.kind === V.INTERVAL) {
     return a.value >= b.lo && a.value <= b.hi;
+  }
+  if (a.kind === V.ONE_OF && b.kind === V.INTERVAL) {
+    return a.values.length > 0 && a.values.every(v => typeof v === 'number' && !Number.isNaN(v) && v >= b.lo && v <= b.hi);
+  }
+  if (a.kind === V.STR_PATTERN && b.kind === V.STR_PATTERN) {
+    return JSON.stringify(a.pattern) === JSON.stringify(b.pattern);
   }
   if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
     return a.objId === b.objId;
   }
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
-    return a.functionId === b.functionId;
+    return a.functionId === b.functionId && closureCapturesLeq(a.captures, b.captures);
   }
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
-    // Opaque ⊑ opaque if b's chain is a superset of a's AND the
-    // typeNames are compatible (b's is null or matches a's).
     const bids = new Set(b.assumptionIds);
     if (!a.assumptionIds.every(i => bids.has(i))) return false;
     if (b.typeName && a.typeName !== b.typeName) return false;
+    if (b.domCell && a.domCell !== b.domCell) return false;
     return true;
   }
   return false;
@@ -1786,6 +1892,7 @@ const GATHER_OPTS = Object.freeze({ preferSymbolic: true });
 // values are combined; heap-cell and bookkeeping logic is
 // identical.
 function joinStatesCore(a, b, combine, opts) {
+  const isWidening = combine === widen;
 
   // Fast path: find the nearest common ancestor overlay for regs
   // and heap. Only keys that were written above the shared base
@@ -1817,7 +1924,7 @@ function joinStatesCore(a, b, combine, opts) {
     let joined;
     if (!oa) joined = ob;
     else if (!ob) joined = oa;
-    else joined = joinObject(oa, ob, a.path, b.path, opts);
+    else joined = joinObject(oa, ob, a.path, b.path, opts, combine);
     newHeapOwn.set(id, joined);
   }
   const newHeap = newHeapOwn.size > 0
@@ -1827,22 +1934,13 @@ function joinStatesCore(a, b, combine, opts) {
   const seen = new Set(a.assumptionIds);
   const ids = a.assumptionIds.slice();
   for (const i of b.assumptionIds) if (!seen.has(i)) { seen.add(i); ids.push(i); }
-  // Merge effects as ordered concatenation of deduped events.
-  // Effects represent writes that happened on each path; the
-  // joined state covers both paths so it accumulates every
-  // write from either side. Duplicate events (identity-equal
-  // objects) are dropped.
   const effSeen = new Set(a.effects);
   const effMerged = a.effects.slice();
   for (const e of b.effects) if (!effSeen.has(e)) { effSeen.add(e); effMerged.push(e); }
-  // joinStates is used by the worklist when two equivalent
-  // variants merge (same regs+heap shape, different arrival
-  // paths). We OR the paths so the surviving variant covers
-  // both predecessors. If either side is `null` (top /
-  // unconditionally reachable) the result is `null`. A lazy
-  // require for smt.js keeps this file's load-time dependency
-  // graph simple.
-  const joinedPath = joinPaths(a.path, b.path);
+
+  const joinedPath = isWidening
+    ? widenPaths(a.path, b.path)
+    : joinPaths(a.path, b.path);
   return Object.freeze({
     regs: newRegs,
     heap: newHeap,
@@ -1855,55 +1953,165 @@ function joinStatesCore(a, b, combine, opts) {
 }
 
 let _smtModule = null;
+
+// Iteratively decompose a Bool SMT s-expression into its top-level
+// conjuncts (flattening `(and A B)`). Respects string literals and
+// pipe-quoted symbols.
+function splitTopConjuncts(expr) {
+  const result = [];
+  const stack = [expr];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || !cur.startsWith('(and ') || cur[cur.length - 1] !== ')') {
+      result.push(cur);
+      continue;
+    }
+    const parts = [];
+    let i = 5;
+    const end = cur.length - 1;
+    while (i < end) {
+      while (i < end && cur[i] === ' ') i++;
+      if (i >= end) break;
+      const start = i;
+      if (cur[i] === '(') {
+        let depth = 0;
+        let inStr = false;
+        let inPipe = false;
+        while (i < end) {
+          const ch = cur[i];
+          if (inStr) {
+            if (ch === '"') {
+              if (i + 1 < end && cur[i + 1] === '"') { i += 2; continue; }
+              inStr = false;
+            }
+          } else if (inPipe) {
+            if (ch === '|') inPipe = false;
+          } else if (ch === '"') {
+            inStr = true;
+          } else if (ch === '|') {
+            inPipe = true;
+          } else if (ch === '(') {
+            depth++;
+          } else if (ch === ')') {
+            depth--;
+            if (depth === 0) { i++; break; }
+          }
+          i++;
+        }
+      } else {
+        while (i < end && cur[i] !== ' ') i++;
+      }
+      parts.push(cur.slice(start, i));
+    }
+    if (parts.length < 2) {
+      result.push(cur);
+    } else {
+      for (let p = parts.length - 1; p >= 0; p--) stack.push(parts[p]);
+    }
+  }
+  return result;
+}
+
+function filterSortsForExpr(sourceSorts, expr) {
+  if (!_smtModule) _smtModule = require('./smt.js');
+  const out = Object.create(null);
+  if (!sourceSorts) return out;
+  for (const k in sourceSorts) {
+    if (k === '__conflict') continue;
+    if (expr.indexOf(_smtModule._internals.quoteName(k)) !== -1) {
+      out[k] = sourceSorts[k];
+    }
+  }
+  return out;
+}
+
+function buildConjunction(conjuncts, sourceSorts) {
+  if (conjuncts.length === 0) return null;
+  let expr = conjuncts[0];
+  for (let i = 1; i < conjuncts.length; i++) {
+    expr = '(and ' + expr + ' ' + conjuncts[i] + ')';
+  }
+  return {
+    expr,
+    sorts: filterSortsForExpr(sourceSorts, expr),
+    isBool: true,
+  };
+}
+
 function joinPaths(a, b) {
   if (a == null || b == null) return null;
   if (a === b || a.expr === b.expr) return a;
   if (!_smtModule) _smtModule = require('./smt.js');
+  // Boolean absorption & common-conjunct factoring:
+  //   * a ∨ (a ∧ c) ≡ a
+  //   * (C ∧ A) ∨ (C ∧ B) ≡ C ∧ (A ∨ B)
+  if (!a.incompatible && !b.incompatible) {
+    const ca = splitTopConjuncts(a.expr);
+    const cb = splitTopConjuncts(b.expr);
+    const cbSet = new Set(cb);
+    if (ca.every(c => cbSet.has(c))) return a;
+    const caSet = new Set(ca);
+    if (cb.every(c => caSet.has(c))) return b;
+
+    // Factor common conjuncts so enclosing outer guards stay at
+    // the top level across inner if-else merges and loop widening.
+    const common = [];
+    const seenCommon = new Set();
+    for (let i = 0; i < ca.length; i++) {
+      if (cbSet.has(ca[i]) && !seenCommon.has(ca[i])) {
+        seenCommon.add(ca[i]);
+        common.push(ca[i]);
+      }
+    }
+    if (common.length > 0) {
+      const remA = ca.filter(c => !seenCommon.has(c));
+      const remB = cb.filter(c => !seenCommon.has(c));
+      const commonF = buildConjunction(common, a.sorts);
+      if (remA.length === 0 || remB.length === 0) return commonF;
+      const fa = buildConjunction(remA, a.sorts);
+      const fb = buildConjunction(remB, b.sorts);
+      return _smtModule.mkAnd(commonF, _smtModule.mkOr(fa, fb));
+    }
+  }
   return _smtModule.mkOr(a, b);
 }
 
+// Structural path-condition widening for loop back-edges: intersect
+// the top-level conjuncts of `a` and `b`. Because `(C ∧ A) ∨ (C ∧ B) ⇒ C`,
+// this is a sound over-approximation with strictly decreasing conjunct
+// count (guaranteed finite height, no arbitrary size cap) that still
+// preserves enclosing outer `if` guards around the loop.
+function widenPaths(a, b) {
+  if (a == null || b == null) return null;
+  if (a === b || a.expr === b.expr) return a;
+  if (a.incompatible || b.incompatible) return null;
+  const ca = splitTopConjuncts(a.expr);
+  const cb = splitTopConjuncts(b.expr);
+  const cbSet = new Set(cb);
+  const seen = new Set();
+  const common = [];
+  for (let i = 0; i < ca.length; i++) {
+    const c = ca[i];
+    if (cbSet.has(c) && !seen.has(c)) {
+      seen.add(c);
+      common.push(c);
+    }
+  }
+  if (common.length === 0) return null;
+  let expr = common[0];
+  for (let i = 1; i < common.length; i++) {
+    expr = '(and ' + expr + ' ' + common[i] + ')';
+  }
+  if (expr === a.expr) return a;
+  if (expr === b.expr) return b;
+  return {
+    expr,
+    sorts: filterSortsForExpr(a.sorts, expr),
+    isBool: true,
+  };
+}
+
 // --- Symbolic heap values -------------------------------------------------
-//
-// Registers are SSA and the worklist keeps one variant per
-// distinct (regs, heap) shape, so cross-register correlation
-// survives inside a function. The heap is the part that does
-// NOT: when two states merge, a cell written on only one of
-// them joins to a value-set (`{false, true}`) and the causal
-// link to the branch that performed the write is gone.
-//
-// That loss is what made cross-handler state machines
-// unexploitable in practice. Given
-//
-//   var g = {ready:false};
-//   onmessage = a => { if (a.data === "flip") g.ready = true; };
-//   onmessage = b => { if (g.ready) eval(b.data.code); };
-//
-// the fixpoint correctly makes the sink REACHABLE (g.ready
-// joins to {false,true}), but the second handler's guard adds
-// nothing to the path condition, so the synthesised PoC
-// delivers only `b.data.code` and silently omits the `"flip"`
-// message the exploit actually needs.
-//
-// The fix is to keep the merged cell's VALUE symbolic even
-// though its lattice element is imprecise: the joined cell
-// carries the formula `ite(pathOfA, valueOnA, valueOnB)`.
-// Reading it back yields a value whose formula still mentions
-// `a.data`, so the guard in the second handler contributes
-// `(= a.data "flip")` to the path condition and Z3 solves both
-// messages at once.
-//
-// This is purely a precision gain: the lattice element is
-// unchanged (still the sound join), only a formula is attached.
-// `leq` / `equals` ignore formulas, so fixpoint convergence is
-// unaffected.
-//
-// The guard is only built when it can carry information —
-// the two paths must differ and the chosen guard must mention
-// at least one symbol. GUARD_EXPR_LIMIT caps the s-expression
-// size so a long chain of merges can't grow formulas without
-// bound; past the cap the cell keeps the plain join, which is
-// exactly the old behaviour.
-const GUARD_EXPR_LIMIT = 8192;
 
 // The SMT formula denoting a value: its attached formula, or
 // the literal for a concrete primitive. Objects, closures and
@@ -1915,25 +2123,32 @@ function symbolicDenotation(v) {
     const t = typeof v.value;
     if (t === 'string' || t === 'number' || t === 'boolean') {
       if (!_smtModule) _smtModule = require('./smt.js');
-      return _smtModule.mkConst(v.value);
+      const c = _smtModule.mkConst(v.value);
+      return c && !c.incompatible ? c : null;
     }
   }
   return null;
 }
 
 // Build the `ite` formula for a heap field that two merging
-// states disagree on. Returns null when no useful guard exists.
+// states disagree on. Handles both `(pathA != null)` and the
+// symmetric `(pathA == null && pathB != null)` case. Skipped
+// during widening merges so `ite` chains stay structurally
+// bounded by acyclic merge depth without any arbitrary size cap.
 function guardedFieldFormula(fa, fb, pathA, pathB) {
-  if (!pathA || pathA === pathB || pathA.expr === pathB.expr) return null;
+  if (!pathA || !pathB || pathA === pathB || pathA.expr === pathB.expr) return null;
   if (!_smtModule) _smtModule = require('./smt.js');
   const SMT = _smtModule;
-  if (!SMT.hasSym(pathA) || pathA.incompatible) return null;
   const da = symbolicDenotation(fa);
   const db = symbolicDenotation(fb);
   if (!da || !db) return null;
-  const ite = SMT.mkIte(pathA, da, db);
+  let ite = null;
+  if (SMT.hasSym(pathA) && !pathA.incompatible) {
+    ite = SMT.mkIte(pathA, da, db);
+  } else if (SMT.hasSym(pathB) && !pathB.incompatible) {
+    ite = SMT.mkIte(pathB, db, da);
+  }
   if (!ite || ite.incompatible) return null;
-  if (ite.expr.length > GUARD_EXPR_LIMIT) return null;
   return ite;
 }
 
@@ -1948,21 +2163,16 @@ function preferSymbolicDenotation(fa, fb) {
   const db = symbolicDenotation(fb);
   const aSym = !!(da && SMT.hasSym(da) && !da.incompatible);
   const bSym = !!(db && SMT.hasSym(db) && !db.incompatible);
-  if (aSym === bSym) return null;   // neither, or both — no clear pick
+  if (aSym === bSym) return null;
   return aSym ? da : db;
 }
 
-// joinObject(a, b, pathA, pathB, opts) — merge two heap cells.
-// When the merging states carry distinct path conditions, fields
-// the two cells disagree on get a guarded formula (see above).
-// The paths are optional: callers that have no path context (or
-// whose states are unconditionally reachable) get the plain
-// pointwise join. `opts.preferSymbolic` additionally enables the
-// fixpoint gather rule documented on `gatherStates`.
-function joinObject(a, b, pathA, pathB, opts) {
-  // Object cells keep fields in plain objects for simplicity —
-  // field names are known at parse time and the fan-out is
-  // typically small.
+// joinObject(a, b, pathA, pathB, opts, combine) — merge two heap cells.
+// Uses `combine` (`join` or `widen`) pointwise across fields so heap
+// counters widen alongside register counters.
+function joinObject(a, b, pathA, pathB, opts, combine) {
+  const comb = combine || join;
+  const isWidening = comb === widen;
   const fields = new Set();
   for (const k in a.fields) fields.add(k);
   for (const k in b.fields) fields.add(k);
@@ -1970,14 +2180,21 @@ function joinObject(a, b, pathA, pathB, opts) {
   for (const k of fields) {
     const fa = a.fields[k] || bottom();
     const fb = b.fields[k] || bottom();
-    let merged = join(fa, fb);
-    if (!merged.formula && !equals(fa, fb)) {
-      const guard = pathA ? guardedFieldFormula(fa, fb, pathA, pathB) : null;
-      if (guard) {
-        merged = withFormula(merged, guard);
-      } else if (opts && opts.preferSymbolic) {
-        const pick = preferSymbolicDenotation(fa, fb);
-        if (pick) merged = withFormula(merged, pick);
+    let merged = comb(fa, fb);
+    if (!merged.formula) {
+      if (equals(fa, fb)) {
+        // Preserve matching symbolic formula when a sibling field changed.
+        if (fa.formula && fb.formula && fa.formula.expr === fb.formula.expr) {
+          merged = withFormula(merged, fa.formula);
+        }
+      } else {
+        const guard = !isWidening ? guardedFieldFormula(fa, fb, pathA, pathB) : null;
+        if (guard) {
+          merged = withFormula(merged, guard);
+        } else if (opts && opts.preferSymbolic) {
+          const pick = preferSymbolicDenotation(fa, fb);
+          if (pick) merged = withFormula(merged, pick);
+        }
       }
     }
     newFields[k] = merged;
@@ -1990,12 +2207,24 @@ function joinObject(a, b, pathA, pathB, opts) {
   });
 }
 
+function objectCellLeq(ca, cb) {
+  if (ca === cb) return true;
+  if (!ca) return true;
+  if (!cb) return false;
+  const fa = ca.fields;
+  const fb = cb.fields;
+  if (fa === fb) return true;
+  for (const f in fa) {
+    const va = fa[f] || bottom();
+    const vb = (fb && fb[f]) || bottom();
+    if (!leq(va, vb)) return false;
+  }
+  return true;
+}
+
 function stateLeq(a, b) {
-  // a ⊑ b iff every register and heap cell in a is ⊑ the
-  // corresponding cell in b. Fast path: find the shared base of
-  // the two overlays and only compare keys written above it.
-  // Everything below the shared base is bit-identical on both
-  // sides.
+  // a ⊑ b iff every register and every field of every heap cell
+  // in a is ⊑ the corresponding entry in b.
   if (a.regs === b.regs && a.heap === b.heap) return true;
   const regsDelta = overlaysDelta(a.regs, b.regs);
   for (const k of regsDelta.keys) {
@@ -2005,7 +2234,10 @@ function stateLeq(a, b) {
   }
   const heapDelta = overlaysDelta(a.heap, b.heap);
   for (const k of heapDelta.keys) {
-    if (!overlayHas(b.heap, k)) return false;
+    const ca = overlayGet(a.heap, k);
+    if (!ca) continue;
+    const cb = overlayGet(b.heap, k);
+    if (!cb || !objectCellLeq(ca, cb)) return false;
   }
   return true;
 }
@@ -2025,7 +2257,7 @@ module.exports = {
   refineInstanceof, refineNotInstanceof, typeChainIncludes,
   createState, createStateSharingHeap, withHeap, withPath, pushCallStack, callStackContains,
   setReg, getReg, joinStates, widenStates, gatherStates, gatherWidenStates,
-  joinPaths, stateLeq, stateEquals,
+  joinObject, joinPaths, widenPaths, stateLeq, stateEquals,
   unfreezeState, freezeState,
   overlayGet, overlayHas, overlayEntries, overlaySize, overlayFlatten,
   inferTypeName, canonKey, valueFingerprint,

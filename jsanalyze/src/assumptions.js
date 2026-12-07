@@ -347,11 +347,11 @@ class AssumptionTracker {
     if (severity !== SEVERITIES.SOUNDNESS && severity !== SEVERITIES.PRECISION) {
       throw new Error('AssumptionTracker: invalid severity ' + severity);
     }
-    // Look up the cache. Use a compact string key.
     const affectsKey = o.affects || '';
     const posKey = (location.pos != null ? location.pos : -1);
     const fileKey = location.file || '';
-    const cacheKey = reason + '|' + fileKey + '|' + posKey + '|' + affectsKey;
+    const chainKey = Array.isArray(o.chain) && o.chain.length > 0 ? o.chain.join(',') : '';
+    const cacheKey = reason + '|' + severity + '|' + fileKey + '|' + posKey + '|' + affectsKey + '|' + chainKey;
     const cached = this._raisedCache.get(cacheKey);
     if (cached) return cached;
 

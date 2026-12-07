@@ -32,8 +32,12 @@ function taintFlows(trace, filter) {
 
 function matchFlowFilter(f, filter) {
   if (filter.severity && f.severity !== filter.severity) return false;
-  if (filter.source && !f.source || (filter.source && f.source.label !== filter.source)) return false;
-  if (filter.sinkKind && f.sink.kind !== filter.sinkKind) return false;
+  if (filter.source) {
+    if (!Array.isArray(f.source) || !f.source.some(s => s && s.label === filter.source)) {
+      return false;
+    }
+  }
+  if (filter.sinkKind && (!f.sink || f.sink.kind !== filter.sinkKind)) return false;
   return true;
 }
 

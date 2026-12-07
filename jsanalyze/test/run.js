@@ -53,6 +53,7 @@ const testFiles = [
   'writes.test.js',
   'legacy-replay.test.js',
   'smt-z3-hardening.test.js',
+  'termination-soundness.test.js',
 ];
 
 async function main() {

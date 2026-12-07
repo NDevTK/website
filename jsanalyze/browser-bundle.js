@@ -409,11 +409,11 @@ class AssumptionTracker {
     if (severity !== SEVERITIES.SOUNDNESS && severity !== SEVERITIES.PRECISION) {
       throw new Error('AssumptionTracker: invalid severity ' + severity);
     }
-    // Look up the cache. Use a compact string key.
     const affectsKey = o.affects || '';
     const posKey = (location.pos != null ? location.pos : -1);
     const fileKey = location.file || '';
-    const cacheKey = reason + '|' + fileKey + '|' + posKey + '|' + affectsKey;
+    const chainKey = Array.isArray(o.chain) && o.chain.length > 0 ? o.chain.join(',') : '';
+    const cacheKey = reason + '|' + severity + '|' + fileKey + '|' + posKey + '|' + affectsKey + '|' + chainKey;
     const cached = this._raisedCache.get(cacheKey);
     if (cached) return cached;
 
@@ -1660,7 +1660,13 @@ function withFormula(value, formula) {
   if (!formula) return value;
   if (value.kind === V.DISJUNCT) {
     const newVariants = value.variants.map(v => withFormula(v, formula));
-    return disjunct(newVariants, value.provenance);
+    const d = disjunct(newVariants, value.provenance);
+    if (d.kind === V.DISJUNCT) {
+      const base = Object.assign({}, d);
+      base.formula = formula;
+      return Object.freeze(base);
+    }
+    return d;
   }
   const base = Object.assign({}, value);
   base.formula = formula;
@@ -2182,7 +2188,9 @@ function oneOf(values, typeName, provenance, labels) {
 }
 
 function interval(lo, hi, provenance, labels) {
-  if (lo > hi) throw new Error('domain: interval lo > hi');
+  if (Number.isNaN(lo) || Number.isNaN(hi) || lo > hi) {
+    throw new Error('domain: invalid interval [' + lo + ', ' + hi + ']');
+  }
   return Object.freeze({
     kind: V.INTERVAL,
     lo, hi,
@@ -2236,21 +2244,76 @@ function opaque(assumptionIds, typeName, provenance, labels) {
   });
 }
 
+// Helper: join two Closure capture lists pointwise by innerReg.
+function joinClosureCaptures(capsA, capsB) {
+  if (!capsA || capsA.length === 0) return capsB ? capsB.slice() : [];
+  if (!capsB || capsB.length === 0) return capsA.slice();
+  const byReg = new Map();
+  const order = [];
+  for (const c of capsA) {
+    if (!c) continue;
+    byReg.set(c.innerReg, c);
+    order.push(c.innerReg);
+  }
+  for (const c of capsB) {
+    if (!c) continue;
+    if (!byReg.has(c.innerReg)) {
+      byReg.set(c.innerReg, c);
+      order.push(c.innerReg);
+    } else {
+      const prev = byReg.get(c.innerReg);
+      const valA = prev.value || bottom();
+      const valB = c.value || bottom();
+      const joinedVal = (valA === valB) ? valA : join(valA, valB);
+      byReg.set(c.innerReg, {
+        innerReg: prev.innerReg,
+        outerReg: prev.outerReg != null ? prev.outerReg : c.outerReg,
+        value: joinedVal,
+      });
+    }
+  }
+  return order.map(r => byReg.get(r));
+}
+
+// Helper: merge two variants with identical `variantKey` so dedup
+// inside `disjunct()` never discards labels, assumptionIds,
+// closure captures, or matching domCell / formula metadata.
+function mergeDuplicateVariant(a, b) {
+  if (a === b) return a;
+  const mergedLabels = unionLabels(a, b);
+  const mergedIds = unionAssumptionIds(a, b);
+  const prov = mergeProvenance(a, b);
+  let out = a;
+  if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
+    out = closure(a.functionId, joinClosureCaptures(a.captures, b.captures), prov, mergedLabels);
+  } else {
+    const base = Object.assign({}, a);
+    base.provenance = prov;
+    base.labels = mergedLabels;
+    if (a.domCell !== b.domCell) delete base.domCell;
+    if (a.formula && b.formula && a.formula.expr === b.formula.expr) {
+      base.formula = a.formula;
+    } else {
+      delete base.formula;
+    }
+    out = Object.freeze(base);
+  }
+  if (mergedIds && mergedIds.length > 0) {
+    out = withAssumptionIds(out, mergedIds);
+  }
+  return out;
+}
+
 // Disjunct factory. Variants must be Values. The factory:
 //   * flattens any nested Disjuncts (a disjunct of disjuncts is a
 //     flat disjunct).
 //   * filters out Bottom variants (Bottom contributes nothing).
-//   * dedupes by `variantKey` (structural key over kind+typeName+
-//     value/values/objId/assumptionIds — captures the shape that
-//     matters for downstream operations).
+//   * dedupes by `variantKey`, merging labels, assumptionIds, and
+//     closure captures across duplicate variants rather than
+//     dropping the second variant's metadata.
 //   * collapses single-variant disjuncts back to that variant.
-//   * absorbs Top: a disjunct containing Top IS Top.
-//
-// The result's `labels` is the union of all variant labels — this
-// keeps taint-propagation correct without having to walk variants
-// at every label union site.
-//
-// `provenance` is the union of all variant provenance entries.
+//   * absorbs Top: a disjunct containing Top IS Top (preserving
+//     union of all labels and assumptionIds).
 function disjunct(variants, provenance) {
   // Flatten + filter Bottom.
   const flat = [];
@@ -2258,13 +2321,18 @@ function disjunct(variants, provenance) {
     if (!v) continue;
     if (v.kind === V.BOTTOM) continue;
     if (v.kind === V.TOP) {
-      // Absorbing element.
+      // Absorbing element — union both labels and assumptionIds.
       const labelsAcc = new Set();
+      const idsAcc = new Set();
       for (const w of variants) {
         if (w && w.labels) for (const l of w.labels) labelsAcc.add(l);
+        if (w && w.assumptionIds) for (const id of w.assumptionIds) idsAcc.add(id);
       }
-      return top(provenance || (v.provenance || []),
-        labelsAcc.size > 0 ? Object.freeze(labelsAcc) : EMPTY_LABELS);
+      return top(
+        provenance || (v.provenance || []),
+        labelsAcc.size > 0 ? Object.freeze(labelsAcc) : EMPTY_LABELS,
+        idsAcc.size > 0 ? Array.from(idsAcc) : null
+      );
     }
     if (v.kind === V.DISJUNCT) {
       for (const inner of v.variants) flat.push(inner);
@@ -2274,14 +2342,17 @@ function disjunct(variants, provenance) {
   }
   if (flat.length === 0) return bottom();
 
-  // Dedupe.
-  const seen = new Map();
+  // Dedupe by variantKey, merging duplicate variants' metadata.
+  const seenIdx = new Map();
   const unique = [];
   for (const v of flat) {
     const k = variantKey(v);
-    if (!seen.has(k)) {
-      seen.set(k, true);
+    if (!seenIdx.has(k)) {
+      seenIdx.set(k, unique.length);
       unique.push(v);
+    } else {
+      const idx = seenIdx.get(k);
+      unique[idx] = mergeDuplicateVariant(unique[idx], v);
     }
   }
 
@@ -2297,11 +2368,7 @@ function disjunct(variants, provenance) {
   }
   const labelsOut = unionLabelsSet ? Object.freeze(unionLabelsSet) : EMPTY_LABELS;
 
-  // Assumption ids: union of variant ids onto the envelope,
-  // mirroring the label union. emitTaintFlow reads
-  // `value.assumptionIds` on the outer value, so variants that
-  // carry ids (e.g. the `imprecise-index` over-approximation
-  // raised in applyGetIndex) must surface at the envelope too.
+  // Assumption ids: union of variant ids onto the envelope.
   let unionIds = null;
   for (const v of unique) {
     if (v.assumptionIds && v.assumptionIds.length > 0) {
@@ -2341,11 +2408,7 @@ function disjunct(variants, provenance) {
 }
 
 // Structural key for a Value variant. Two variants with the same
-// key are considered duplicates within a Disjunct. We include the
-// minimal fields that affect downstream operations (kind, typeName,
-// concrete value, OneOf values, ObjectRef objId, assumption chain).
-// Provenance and exact label set are NOT included — variants that
-// differ only in where they came from are merged.
+// key are merged within a Disjunct.
 function variantKey(v) {
   if (!v) return 'null';
   switch (v.kind) {
@@ -2399,37 +2462,43 @@ function canonKey(v) {
 }
 
 // valueFingerprint — produce a stable, hashable string summary
-// of a Value. Used by the C3 summary cache (transfer.applyCall)
-// to key analysed-function results on the shape of their input
-// state: two calls with the same argument fingerprints share a
-// summary, and on a hit we replay the cached exit state without
-// re-walking the callee.
-//
-// The fingerprint is deliberately coarse: it encodes enough to
-// guarantee two fingerprint-equal values are LATTICE-EQUAL under
-// `equals`, but doesn't try to capture every microdetail. Labels
-// and assumption chains ARE part of the fingerprint because
-// they affect the callee's behaviour (a tainted string arg
-// propagates through differently from a clean one).
+// of a Value for the C3 summary cache and D7 recursion guard.
 function valueFingerprint(v) {
   if (!v) return 'none';
   const k = v.kind;
   const labelPart = (v.labels && v.labels.size > 0)
     ? ':L[' + Array.from(v.labels).sort().join(',') + ']'
     : '';
+  const formPart = (v.formula && v.formula.expr)
+    ? ':F[' + v.formula.expr + ']'
+    : '';
   switch (k) {
     case V.BOTTOM:   return '_';
-    case V.TOP:      return 'T' + labelPart;
-    case V.CONCRETE: return 'c:' + (typeof v.value) + ':' + String(v.value) + labelPart;
-    case V.ONE_OF:   return 'o:' + (v.values || []).map(x => String(x)).sort().join(',') + labelPart;
-    case V.INTERVAL: return 'i:' + v.lo + ':' + v.hi + labelPart;
-    case V.STR_PATTERN: return 's:' + (v.prefix || '') + ':' + (v.suffix || '') + labelPart;
-    case V.OPAQUE:   return 'O:' + (v.typeName || '?') + labelPart;
-    case V.OBJECT:   return 'R:' + v.objectId + ':' + (v.typeName || '?') + labelPart;
-    case V.CLOSURE:  return 'f:' + v.functionId + labelPart;
+    case V.TOP:      return 'T' + labelPart + formPart;
+    case V.CONCRETE: return 'c:' + canonKey(v.value) + labelPart;
+    case V.ONE_OF:   return 'o:' + (v.values || []).map(canonKey).sort().join(',') + labelPart + formPart;
+    case V.INTERVAL: return 'i:' + v.lo + ':' + v.hi + labelPart + formPart;
+    case V.STR_PATTERN: {
+      const p = v.pattern || {};
+      return 's:' + JSON.stringify(p.prefix || '') + ':' + JSON.stringify(p.suffix || '') + labelPart + formPart;
+    }
+    case V.OPAQUE: {
+      const cellPart = v.domCell ? ':D[' + v.domCell + ']' : '';
+      const idsPart = (v.assumptionIds && v.assumptionIds.length > 0)
+        ? ':A[' + v.assumptionIds.join(',') + ']'
+        : '';
+      return 'O:' + (v.typeName || '?') + cellPart + idsPart + labelPart + formPart;
+    }
+    case V.OBJECT:   return 'R:' + v.objId + ':' + (v.typeName || '?') + labelPart;
+    case V.CLOSURE: {
+      const capPart = (v.captures && v.captures.length > 0)
+        ? ':C[' + v.captures.map(c => (c ? (c.innerReg + '=' + valueFingerprint(c.value)) : '_')).join(',') + ']'
+        : '';
+      return 'f:' + v.functionId + capPart + labelPart;
+    }
     case V.DISJUNCT: {
       const parts = v.variants.map(valueFingerprint).sort();
-      return 'D[' + parts.join('|') + ']' + labelPart;
+      return 'D[' + parts.join('|') + ']' + labelPart + formPart;
     }
     default: return String(k) + labelPart;
   }
@@ -2441,134 +2510,149 @@ function freezeProvenance(p) {
   return Object.freeze([p]);
 }
 
-// --- Lattice operations -------------------------------------------------
-//
-// join(a, b): least upper bound of two values. Commutative, associative,
-// idempotent. Always returns a valid Value.
-//
-// leq(a, b): true iff a ⊑ b (a is no larger than b).
+// Helper: attach merged assumptionIds to a constructed Value.
+function attachMergedIds(val, ids) {
+  if (!ids || ids.length === 0) return val;
+  return withAssumptionIds(val, ids);
+}
 
-// widen(old, new) — the widening operator ⊽, distinct from
-// join. Called on back-edge arrivals at loop headers so
-// the fixpoint terminates in finite steps regardless of
-// how many times the loop iterates.
-//
-// Classical abstract-interpretation widening: compare the
-// old and new lattice elements; on any dimension where
-// `new` grew past `old`, extrapolate that side to its
-// outer limit (±Infinity for numeric intervals). Dimensions
-// that didn't grow are preserved. The result has bounded
-// height in the number of back-edge steps — at most one
-// step to reach an extrapolated bound, one more to notice
-// it didn't grow again, fixpoint.
-//
-// Rules (α ⊽ β, where α is the "old" variant and β is
-// the incoming "new" variant):
-//
-//   Bottom ⊽ x   = x
-//   x ⊽ Bottom   = x  (idempotence)
-//   Top ⊽ _      = Top
-//   x ⊽ x        = x
-//
-//   Concrete(c)  ⊽ Concrete(c)  = Concrete(c)            (stable)
-//   Concrete(c1) ⊽ Concrete(c2) = join (lift into OneOf)
-//
-//   OneOf(Vs)    ⊽ OneOf(Ws)   — if Ws ⊆ Vs: OneOf(Vs)    (stable)
-//                                  else:       widen-promote to Interval
-//
-//   Interval(lo, hi) ⊽ Interval(lo', hi'):
-//     low  = lo' < lo ? -Infinity : lo
-//     high = hi' > hi ? +Infinity : hi
-//
-//   Mixed Concrete-number / OneOf-number / Interval on
-//   one side: lift both to Interval then widen.
-//
-//   Opaque, Object, Closure, Disjunct: fall through to
-//   join — these don't grow along a numeric axis, so
-//   ordinary join is already convergent on them.
-//
-// The widening operator is structural and parameterless.
-// No thresholds, no iteration caps, no cartesian-product
-// limits. Finiteness is a property of the lattice:
-// Interval has at most 2 "has ∞" bits × whatever
-// refinement pins at the next branch, OneOf promotes
-// monotonically, Top is an absorbing fixpoint.
+// Helper: true iff all labels in `a` are present in `b`.
+function labelsLeq(a, b) {
+  const la = a && a.labels;
+  if (!la || la.size === 0) return true;
+  const lb = b && b.labels;
+  if (!lb || lb.size === 0) return false;
+  if (la === lb) return true;
+  if (la.size > lb.size) return false;
+  for (const l of la) {
+    if (!lb.has(l)) return false;
+  }
+  return true;
+}
+
+// --- Lattice operations -------------------------------------------------
+
+// widen(old, new) — the widening operator ⊽, distinct from join.
+// Extrapolates growing numeric bounds to ±Infinity and growing
+// non-numeric OneOf sets (including inside Disjuncts) to Top,
+// guaranteeing finite ascending chain height without arbitrary caps.
 function widen(a, b) {
   if (!a || a.kind === V.BOTTOM) return b;
   if (!b || b.kind === V.BOTTOM) return a;
-  if (a.kind === V.TOP) return a;
-  if (b.kind === V.TOP) return b;
+  const mergedLabels = unionLabels(a, b);
+  const mergedIds = unionAssumptionIds(a, b);
+  if (a.kind === V.TOP || b.kind === V.TOP) {
+    return top(mergeProvenance(a, b), mergedLabels, mergedIds);
+  }
 
-  // Numeric widening path: look at both sides as
-  // "possibly-number-shaped". When both are number-shaped
-  // (Concrete number, OneOf of numbers, Interval), compute
-  // the classical interval widening. Otherwise fall
-  // through to join.
+  // Disjunct widening: group numeric and same-typed primitive
+  // variants across both sides so growing counters or strings
+  // mixed with e.g. `undefined` still widen instead of growing
+  // an unbounded variant list.
+  if (a.kind === V.DISJUNCT || b.kind === V.DISJUNCT) {
+    const aVars = a.kind === V.DISJUNCT ? a.variants : [a];
+    const bVars = b.kind === V.DISJUNCT ? b.variants : [b];
+    const aNums = [];
+    const bNums = [];
+    const aPrimByType = new Map();
+    const bPrimByType = new Map();
+    const other = [];
+    for (const v of aVars) {
+      if (numericRange(v)) {
+        aNums.push(v);
+      } else if ((v.kind === V.CONCRETE || v.kind === V.ONE_OF) && v.typeName === 'string') {
+        const arr = aPrimByType.get('string') || [];
+        arr.push(v);
+        aPrimByType.set('string', arr);
+      } else {
+        other.push(v);
+      }
+    }
+    for (const v of bVars) {
+      if (numericRange(v)) {
+        bNums.push(v);
+      } else if ((v.kind === V.CONCRETE || v.kind === V.ONE_OF) && v.typeName === 'string') {
+        const arr = bPrimByType.get('string') || [];
+        arr.push(v);
+        bPrimByType.set('string', arr);
+      } else {
+        other.push(v);
+      }
+    }
+    if (aNums.length > 0 && bNums.length > 0) {
+      let an = aNums[0];
+      for (let i = 1; i < aNums.length; i++) an = join(an, aNums[i]);
+      let bn = bNums[0];
+      for (let i = 1; i < bNums.length; i++) bn = join(bn, bNums[i]);
+      other.push(widen(an, bn));
+    } else {
+      for (const v of aNums) other.push(v);
+      for (const v of bNums) other.push(v);
+    }
+    const aStrs = aPrimByType.get('string') || [];
+    const bStrs = bPrimByType.get('string') || [];
+    if (aStrs.length > 0 && bStrs.length > 0) {
+      let as = aStrs[0];
+      for (let i = 1; i < aStrs.length; i++) as = join(as, aStrs[i]);
+      let bs = bStrs[0];
+      for (let i = 1; i < bStrs.length; i++) bs = join(bs, bStrs[i]);
+      other.push(widen(as, bs));
+    } else {
+      for (const v of aStrs) other.push(v);
+      for (const v of bStrs) other.push(v);
+    }
+    return attachMergedIds(disjunct(other, mergeProvenance(a, b)), mergedIds);
+  }
+
+  // Numeric widening path.
   const aRange = numericRange(a);
   const bRange = numericRange(b);
   if (aRange && bRange) {
-    const mergedLabels = unionLabels(a, b);
-    const mergedIds = unionAssumptionIds(a, b);
     const prov = mergeProvenance(a, b);
-    // Same bounds → stable, no widening needed.
     if (aRange.lo === bRange.lo && aRange.hi === bRange.hi) {
-      // Preserve the richer value when both represent the
-      // same bounds (e.g. a OneOf is more precise than an
-      // Interval of the same span).
       return join(a, b);
     }
-    // Extrapolate any growing side to its outer limit.
     const widenedLo = bRange.lo < aRange.lo
       ? Number.NEGATIVE_INFINITY
       : aRange.lo;
     const widenedHi = bRange.hi > aRange.hi
       ? Number.POSITIVE_INFINITY
       : aRange.hi;
-    // Tight stable case — both bounds grew but to the same
-    // values the old already covered. Fall back to join.
     if (widenedLo === aRange.lo && widenedHi === aRange.hi) {
       return join(a, b);
     }
-    // ±Infinity intervals escape the finite lattice for
-    // refinement's benefit; refineNumericRange can shrink
-    // `Interval(0, +Infinity)` back to `Interval(0, N-1)`
-    // at the next `i < N` branch, recovering precision
-    // when the bound is concrete. When the bound is
-    // opaque, the interval stays ±Infinity and
-    // applyGetIndex's fallback path (imprecise-index)
-    // kicks in — which is correct: an unbounded index
-    // read IS imprecise and deserves the assumption.
-    const i = makeNumericRange(widenedLo, widenedHi, prov, mergedLabels);
-    if (mergedIds) {
-      const base = Object.assign({}, i);
-      base.assumptionIds = Object.freeze(mergedIds.slice());
-      return Object.freeze(base);
-    }
-    return i;
+    return attachMergedIds(makeNumericRange(widenedLo, widenedHi, prov, mergedLabels), mergedIds);
   }
 
-  // OneOf widening (non-numeric or mixed): if β ⊆ α, stable.
-  // Otherwise promote to Top — we have no axis to extrapolate
-  // along, and join would keep growing the value set.
-  if (a.kind === V.ONE_OF && b.kind === V.ONE_OF &&
+  // Non-numeric OneOf widening: if β ⊆ α, keep α (with merged
+  // labels & assumptionIds); otherwise promote to Top so string
+  // accumulation loops (`s = s + "a"`) converge in finite steps.
+  if (a.kind === V.ONE_OF && (b.kind === V.ONE_OF || b.kind === V.CONCRETE) &&
       a.typeName === b.typeName) {
     const aSet = new Set(a.values.map(canonKey));
+    const bVals = b.kind === V.ONE_OF ? b.values : [b.value];
     let subsumed = true;
-    for (const v of b.values) {
+    for (const v of bVals) {
       if (!aSet.has(canonKey(v))) { subsumed = false; break; }
     }
-    if (subsumed) return a;
-    // Non-number mixed growth: fall back to top with the
-    // combined label/provenance/id bookkeeping.
-    return top(mergeProvenance(a, b), unionLabels(a, b),
-               unionAssumptionIds(a, b));
+    if (subsumed) {
+      if (mergedLabels === (a.labels || EMPTY_LABELS) &&
+          (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
+        return a;
+      }
+      return attachMergedIds(oneOf(a.values, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
+    }
+    return top(mergeProvenance(a, b), mergedLabels, mergedIds);
+  }
+  if (a.kind === V.CONCRETE && b.kind === V.ONE_OF && a.typeName === b.typeName) {
+    const aKey = canonKey(a.value);
+    const allInA = b.values.every(v => canonKey(v) === aKey);
+    if (allInA) {
+      return attachMergedIds(concrete(a.value, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
+    }
+    return top(mergeProvenance(a, b), mergedLabels, mergedIds);
   }
 
-  // Every other case reduces to join. Non-numeric,
-  // non-OneOf kinds (Opaque, Object, Closure, Disjunct,
-  // StrPattern) do not have a monotone-unbounded growth
-  // path at back-edges: join is already idempotent on
-  // them after the first iteration.
   return join(a, b);
 }
 
@@ -2595,11 +2679,6 @@ function numericRange(v) {
   return null;
 }
 
-// Construct a numeric range value from (lo, hi). If the
-// bounds are both finite integers the result is an
-// Interval; if either is infinite the result is still an
-// Interval — the interval factory accepts ±Infinity
-// explicitly.
 function makeNumericRange(lo, hi, provenance, labels) {
   if (lo === hi && Number.isFinite(lo)) {
     return concrete(lo, 'number', provenance, labels);
@@ -2617,23 +2696,15 @@ function join(a, b) {
   }
 
   // --- Disjunct fan-out ---
-  //
-  // If either side is already a Disjunct, fan the other side out
-  // across the variants. The result is the union of variants
-  // (possibly merging with existing variants of the same shape).
   if (a.kind === V.DISJUNCT || b.kind === V.DISJUNCT) {
     const aVariants = a.kind === V.DISJUNCT ? a.variants : [a];
     const bVariants = b.kind === V.DISJUNCT ? b.variants : [b];
-    return disjunct(aVariants.concat(bVariants), mergeProvenance(a, b));
+    return attachMergedIds(disjunct(aVariants.concat(bVariants), mergeProvenance(a, b)), mergedIds);
   }
 
-  // Opaque + Opaque: if same typeName, merge into a single Opaque.
-  // If different typeNames AND both are non-null, build a Disjunct
-  // — this is the per-path type tracking the user asked for. The
-  // motivating case: `el = cond ? createElement('a') : createElement('iframe')`
-  // joins HTMLAnchorElement and HTMLIFrameElement opaques, and
-  // downstream `el.src = ...` / `el.href = ...` sink lookups need
-  // to see BOTH types so the right sink fires.
+  // Opaque + Opaque: preserve monotonicity — if one side has
+  // unknown typeName (null), the join's typeName MUST be null
+  // (not narrowed to the other side's typeName!).
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
     const aIds = a.assumptionIds;
     const bIds = b.assumptionIds;
@@ -2643,104 +2714,134 @@ function join(a, b) {
     const seen = new Set(aIds);
     const ids = aIds.slice();
     for (const i of bIds) if (!seen.has(i)) { seen.add(i); ids.push(i); }
-    const tn = a.typeName || b.typeName || null;
+    const tn = (a.typeName && b.typeName && a.typeName === b.typeName) ? a.typeName : null;
     const merged = opaque(ids, tn, mergeProvenance(a, b), mergedLabels);
-    // Two values reached through the SAME access path denote the
-    // same element, so the merge keeps the DOM cell. Different
-    // paths join to an untracked element — sound, just less
-    // precise.
     return (a.domCell && a.domCell === b.domCell)
       ? withDomCell(merged, a.domCell)
       : merged;
   }
-  // Mixed Opaque + non-Opaque: this is also a per-path-type
-  // situation if the non-Opaque side has a known shape. Wrap as
-  // a Disjunct rather than collapsing the type information.
   if (a.kind === V.OPAQUE || b.kind === V.OPAQUE) {
     return disjunct([a, b], mergeProvenance(a, b));
   }
-  // Same kind, same value → return as is (but propagate labels if
-  // they differ).
+  // Same concrete value → propagate labels & assumptionIds.
   if (a.kind === V.CONCRETE && b.kind === V.CONCRETE && canonKey(a.value) === canonKey(b.value)) {
-    if (mergedLabels === (a.labels || EMPTY_LABELS)) return a;
-    return concrete(a.value, a.typeName, mergeProvenance(a, b), mergedLabels);
+    if (mergedLabels === (a.labels || EMPTY_LABELS) &&
+        (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
+      return a;
+    }
+    return attachMergedIds(concrete(a.value, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
   }
-  // Concrete + concrete with different values → if same JS type,
-  // a OneOf is precise; if different JS types, a Disjunct preserves
-  // per-path type info (the SMT layer can use the variant whose
-  // formula matches the path it's reasoning about).
   if (a.kind === V.CONCRETE && b.kind === V.CONCRETE) {
     if (typeof a.value === typeof b.value) {
-      return oneOf([a.value, b.value], a.typeName, mergeProvenance(a, b), mergedLabels);
+      return attachMergedIds(oneOf([a.value, b.value], a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
-  // Concrete + oneOf → extended oneOf if same type, else Disjunct.
   if (a.kind === V.ONE_OF && b.kind === V.CONCRETE) {
     if (a.typeName && a.typeName === b.typeName) {
-      return oneOf(a.values.concat([b.value]), a.typeName, mergeProvenance(a, b), mergedLabels);
+      return attachMergedIds(oneOf(a.values.concat([b.value]), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
   if (a.kind === V.CONCRETE && b.kind === V.ONE_OF) {
     if (b.typeName && a.typeName === b.typeName) {
-      return oneOf(b.values.concat([a.value]), b.typeName, mergeProvenance(a, b), mergedLabels);
+      return attachMergedIds(oneOf(b.values.concat([a.value]), b.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
   if (a.kind === V.ONE_OF && b.kind === V.ONE_OF) {
     if (a.typeName && a.typeName === b.typeName) {
-      return oneOf(a.values.concat(b.values), a.typeName, mergeProvenance(a, b), mergedLabels);
+      return attachMergedIds(oneOf(a.values.concat(b.values), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
-  // Interval merges.
+  // Interval merges (guard NaN; handle OneOf-of-numbers + Interval).
   if (a.kind === V.INTERVAL && b.kind === V.INTERVAL) {
-    return interval(Math.min(a.lo, b.lo), Math.max(a.hi, b.hi), mergeProvenance(a, b), mergedLabels);
+    return attachMergedIds(
+      interval(Math.min(a.lo, b.lo), Math.max(a.hi, b.hi), mergeProvenance(a, b), mergedLabels),
+      mergedIds
+    );
   }
-  if (a.kind === V.CONCRETE && typeof a.value === 'number' && b.kind === V.INTERVAL) {
-    return interval(Math.min(a.value, b.lo), Math.max(a.value, b.hi), mergeProvenance(a, b), mergedLabels);
+  if (a.kind === V.CONCRETE && typeof a.value === 'number' && !Number.isNaN(a.value) && b.kind === V.INTERVAL) {
+    return attachMergedIds(
+      interval(Math.min(a.value, b.lo), Math.max(a.value, b.hi), mergeProvenance(a, b), mergedLabels),
+      mergedIds
+    );
   }
-  if (b.kind === V.CONCRETE && typeof b.value === 'number' && a.kind === V.INTERVAL) {
-    return interval(Math.min(b.value, a.lo), Math.max(b.value, a.hi), mergeProvenance(a, b), mergedLabels);
+  if (b.kind === V.CONCRETE && typeof b.value === 'number' && !Number.isNaN(b.value) && a.kind === V.INTERVAL) {
+    return attachMergedIds(
+      interval(Math.min(b.value, a.lo), Math.max(b.value, a.hi), mergeProvenance(a, b), mergedLabels),
+      mergedIds
+    );
   }
-  // Object refs — same id means alias, different means we keep
-  // both as a Disjunct so per-path heap-cell lookups still work.
+  if (a.kind === V.ONE_OF && b.kind === V.INTERVAL) {
+    const ar = numericRange(a);
+    if (ar) {
+      return attachMergedIds(
+        interval(Math.min(ar.lo, b.lo), Math.max(ar.hi, b.hi), mergeProvenance(a, b), mergedLabels),
+        mergedIds
+      );
+    }
+  }
+  if (b.kind === V.ONE_OF && a.kind === V.INTERVAL) {
+    const br = numericRange(b);
+    if (br) {
+      return attachMergedIds(
+        interval(Math.min(br.lo, a.lo), Math.max(br.hi, a.hi), mergeProvenance(a, b), mergedLabels),
+        mergedIds
+      );
+    }
+  }
+  // Object refs.
   if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
     if (a.objId === b.objId) {
-      if (mergedLabels === (a.labels || EMPTY_LABELS)) return a;
-      return objectRef(a.objId, a.typeName, mergeProvenance(a, b), mergedLabels);
+      if (mergedLabels === (a.labels || EMPTY_LABELS) &&
+          (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
+        return a;
+      }
+      return attachMergedIds(objectRef(a.objId, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
-  // Same closure → same; different closures → Disjunct so call
-  // resolution can fan out to both function bodies.
+  // Same closure: join captures pointwise so neither branch's captured values are dropped.
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
     if (a.functionId === b.functionId) {
-      if (mergedLabels === (a.labels || EMPTY_LABELS)) return a;
-      return closure(a.functionId, a.captures, mergeProvenance(a, b), mergedLabels);
+      const joinedCaps = joinClosureCaptures(a.captures, b.captures);
+      return attachMergedIds(
+        closure(a.functionId, joinedCaps, mergeProvenance(a, b), mergedLabels),
+        mergedIds
+      );
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
-  // Anything else with mixed shapes (e.g. Concrete + Object,
-  // Closure + Concrete, StrPattern + Number) — keep them
-  // disjunctively so per-path type-aware operations remain
-  // precise. The Disjunct factory will normalize.
   return disjunct([a, b], mergeProvenance(a, b));
+}
+
+function closureCapturesLeq(capsA, capsB) {
+  if (!capsA || capsA.length === 0) return true;
+  if (!capsB || capsB.length === 0) return false;
+  const bMap = new Map();
+  for (const c of capsB) if (c) bMap.set(c.innerReg, c.value || bottom());
+  for (const c of capsA) {
+    if (!c) continue;
+    const va = c.value || bottom();
+    const vb = bMap.has(c.innerReg) ? bMap.get(c.innerReg) : bottom();
+    if (!leq(va, vb)) return false;
+  }
+  return true;
 }
 
 function leq(a, b) {
   if (!a || a.kind === V.BOTTOM) return true;
   if (!b || b.kind === V.BOTTOM) return a.kind === V.BOTTOM;
+  if (!labelsLeq(a, b)) return false;
   if (b.kind === V.TOP) return true;
   if (a.kind === V.TOP) return false;
 
   // --- Disjunct handling ---
-  // a ⊑ b iff every variant of a has an b-variant ⊒ it.
   if (a.kind === V.DISJUNCT) {
     return a.variants.every(va => leq(va, b));
   }
-  // a (non-disjunct) ⊑ b (disjunct) iff some variant of b ⊒ a.
   if (b.kind === V.DISJUNCT) {
     return b.variants.some(vb => leq(a, vb));
   }
@@ -2759,21 +2860,26 @@ function leq(a, b) {
   if (a.kind === V.INTERVAL && b.kind === V.INTERVAL) {
     return a.lo >= b.lo && a.hi <= b.hi;
   }
-  if (a.kind === V.CONCRETE && typeof a.value === 'number' && b.kind === V.INTERVAL) {
+  if (a.kind === V.CONCRETE && typeof a.value === 'number' && !Number.isNaN(a.value) && b.kind === V.INTERVAL) {
     return a.value >= b.lo && a.value <= b.hi;
+  }
+  if (a.kind === V.ONE_OF && b.kind === V.INTERVAL) {
+    return a.values.length > 0 && a.values.every(v => typeof v === 'number' && !Number.isNaN(v) && v >= b.lo && v <= b.hi);
+  }
+  if (a.kind === V.STR_PATTERN && b.kind === V.STR_PATTERN) {
+    return JSON.stringify(a.pattern) === JSON.stringify(b.pattern);
   }
   if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
     return a.objId === b.objId;
   }
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
-    return a.functionId === b.functionId;
+    return a.functionId === b.functionId && closureCapturesLeq(a.captures, b.captures);
   }
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
-    // Opaque ⊑ opaque if b's chain is a superset of a's AND the
-    // typeNames are compatible (b's is null or matches a's).
     const bids = new Set(b.assumptionIds);
     if (!a.assumptionIds.every(i => bids.has(i))) return false;
     if (b.typeName && a.typeName !== b.typeName) return false;
+    if (b.domCell && a.domCell !== b.domCell) return false;
     return true;
   }
   return false;
@@ -3253,6 +3359,7 @@ const GATHER_OPTS = Object.freeze({ preferSymbolic: true });
 // values are combined; heap-cell and bookkeeping logic is
 // identical.
 function joinStatesCore(a, b, combine, opts) {
+  const isWidening = combine === widen;
 
   // Fast path: find the nearest common ancestor overlay for regs
   // and heap. Only keys that were written above the shared base
@@ -3284,7 +3391,7 @@ function joinStatesCore(a, b, combine, opts) {
     let joined;
     if (!oa) joined = ob;
     else if (!ob) joined = oa;
-    else joined = joinObject(oa, ob, a.path, b.path, opts);
+    else joined = joinObject(oa, ob, a.path, b.path, opts, combine);
     newHeapOwn.set(id, joined);
   }
   const newHeap = newHeapOwn.size > 0
@@ -3294,22 +3401,13 @@ function joinStatesCore(a, b, combine, opts) {
   const seen = new Set(a.assumptionIds);
   const ids = a.assumptionIds.slice();
   for (const i of b.assumptionIds) if (!seen.has(i)) { seen.add(i); ids.push(i); }
-  // Merge effects as ordered concatenation of deduped events.
-  // Effects represent writes that happened on each path; the
-  // joined state covers both paths so it accumulates every
-  // write from either side. Duplicate events (identity-equal
-  // objects) are dropped.
   const effSeen = new Set(a.effects);
   const effMerged = a.effects.slice();
   for (const e of b.effects) if (!effSeen.has(e)) { effSeen.add(e); effMerged.push(e); }
-  // joinStates is used by the worklist when two equivalent
-  // variants merge (same regs+heap shape, different arrival
-  // paths). We OR the paths so the surviving variant covers
-  // both predecessors. If either side is `null` (top /
-  // unconditionally reachable) the result is `null`. A lazy
-  // require for smt.js keeps this file's load-time dependency
-  // graph simple.
-  const joinedPath = joinPaths(a.path, b.path);
+
+  const joinedPath = isWidening
+    ? widenPaths(a.path, b.path)
+    : joinPaths(a.path, b.path);
   return Object.freeze({
     regs: newRegs,
     heap: newHeap,
@@ -3322,55 +3420,165 @@ function joinStatesCore(a, b, combine, opts) {
 }
 
 let _smtModule = null;
+
+// Iteratively decompose a Bool SMT s-expression into its top-level
+// conjuncts (flattening `(and A B)`). Respects string literals and
+// pipe-quoted symbols.
+function splitTopConjuncts(expr) {
+  const result = [];
+  const stack = [expr];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || !cur.startsWith('(and ') || cur[cur.length - 1] !== ')') {
+      result.push(cur);
+      continue;
+    }
+    const parts = [];
+    let i = 5;
+    const end = cur.length - 1;
+    while (i < end) {
+      while (i < end && cur[i] === ' ') i++;
+      if (i >= end) break;
+      const start = i;
+      if (cur[i] === '(') {
+        let depth = 0;
+        let inStr = false;
+        let inPipe = false;
+        while (i < end) {
+          const ch = cur[i];
+          if (inStr) {
+            if (ch === '"') {
+              if (i + 1 < end && cur[i + 1] === '"') { i += 2; continue; }
+              inStr = false;
+            }
+          } else if (inPipe) {
+            if (ch === '|') inPipe = false;
+          } else if (ch === '"') {
+            inStr = true;
+          } else if (ch === '|') {
+            inPipe = true;
+          } else if (ch === '(') {
+            depth++;
+          } else if (ch === ')') {
+            depth--;
+            if (depth === 0) { i++; break; }
+          }
+          i++;
+        }
+      } else {
+        while (i < end && cur[i] !== ' ') i++;
+      }
+      parts.push(cur.slice(start, i));
+    }
+    if (parts.length < 2) {
+      result.push(cur);
+    } else {
+      for (let p = parts.length - 1; p >= 0; p--) stack.push(parts[p]);
+    }
+  }
+  return result;
+}
+
+function filterSortsForExpr(sourceSorts, expr) {
+  if (!_smtModule) _smtModule = require('./smt.js');
+  const out = Object.create(null);
+  if (!sourceSorts) return out;
+  for (const k in sourceSorts) {
+    if (k === '__conflict') continue;
+    if (expr.indexOf(_smtModule._internals.quoteName(k)) !== -1) {
+      out[k] = sourceSorts[k];
+    }
+  }
+  return out;
+}
+
+function buildConjunction(conjuncts, sourceSorts) {
+  if (conjuncts.length === 0) return null;
+  let expr = conjuncts[0];
+  for (let i = 1; i < conjuncts.length; i++) {
+    expr = '(and ' + expr + ' ' + conjuncts[i] + ')';
+  }
+  return {
+    expr,
+    sorts: filterSortsForExpr(sourceSorts, expr),
+    isBool: true,
+  };
+}
+
 function joinPaths(a, b) {
   if (a == null || b == null) return null;
   if (a === b || a.expr === b.expr) return a;
   if (!_smtModule) _smtModule = require('./smt.js');
+  // Boolean absorption & common-conjunct factoring:
+  //   * a ∨ (a ∧ c) ≡ a
+  //   * (C ∧ A) ∨ (C ∧ B) ≡ C ∧ (A ∨ B)
+  if (!a.incompatible && !b.incompatible) {
+    const ca = splitTopConjuncts(a.expr);
+    const cb = splitTopConjuncts(b.expr);
+    const cbSet = new Set(cb);
+    if (ca.every(c => cbSet.has(c))) return a;
+    const caSet = new Set(ca);
+    if (cb.every(c => caSet.has(c))) return b;
+
+    // Factor common conjuncts so enclosing outer guards stay at
+    // the top level across inner if-else merges and loop widening.
+    const common = [];
+    const seenCommon = new Set();
+    for (let i = 0; i < ca.length; i++) {
+      if (cbSet.has(ca[i]) && !seenCommon.has(ca[i])) {
+        seenCommon.add(ca[i]);
+        common.push(ca[i]);
+      }
+    }
+    if (common.length > 0) {
+      const remA = ca.filter(c => !seenCommon.has(c));
+      const remB = cb.filter(c => !seenCommon.has(c));
+      const commonF = buildConjunction(common, a.sorts);
+      if (remA.length === 0 || remB.length === 0) return commonF;
+      const fa = buildConjunction(remA, a.sorts);
+      const fb = buildConjunction(remB, b.sorts);
+      return _smtModule.mkAnd(commonF, _smtModule.mkOr(fa, fb));
+    }
+  }
   return _smtModule.mkOr(a, b);
 }
 
+// Structural path-condition widening for loop back-edges: intersect
+// the top-level conjuncts of `a` and `b`. Because `(C ∧ A) ∨ (C ∧ B) ⇒ C`,
+// this is a sound over-approximation with strictly decreasing conjunct
+// count (guaranteed finite height, no arbitrary size cap) that still
+// preserves enclosing outer `if` guards around the loop.
+function widenPaths(a, b) {
+  if (a == null || b == null) return null;
+  if (a === b || a.expr === b.expr) return a;
+  if (a.incompatible || b.incompatible) return null;
+  const ca = splitTopConjuncts(a.expr);
+  const cb = splitTopConjuncts(b.expr);
+  const cbSet = new Set(cb);
+  const seen = new Set();
+  const common = [];
+  for (let i = 0; i < ca.length; i++) {
+    const c = ca[i];
+    if (cbSet.has(c) && !seen.has(c)) {
+      seen.add(c);
+      common.push(c);
+    }
+  }
+  if (common.length === 0) return null;
+  let expr = common[0];
+  for (let i = 1; i < common.length; i++) {
+    expr = '(and ' + expr + ' ' + common[i] + ')';
+  }
+  if (expr === a.expr) return a;
+  if (expr === b.expr) return b;
+  return {
+    expr,
+    sorts: filterSortsForExpr(a.sorts, expr),
+    isBool: true,
+  };
+}
+
 // --- Symbolic heap values -------------------------------------------------
-//
-// Registers are SSA and the worklist keeps one variant per
-// distinct (regs, heap) shape, so cross-register correlation
-// survives inside a function. The heap is the part that does
-// NOT: when two states merge, a cell written on only one of
-// them joins to a value-set (`{false, true}`) and the causal
-// link to the branch that performed the write is gone.
-//
-// That loss is what made cross-handler state machines
-// unexploitable in practice. Given
-//
-//   var g = {ready:false};
-//   onmessage = a => { if (a.data === "flip") g.ready = true; };
-//   onmessage = b => { if (g.ready) eval(b.data.code); };
-//
-// the fixpoint correctly makes the sink REACHABLE (g.ready
-// joins to {false,true}), but the second handler's guard adds
-// nothing to the path condition, so the synthesised PoC
-// delivers only `b.data.code` and silently omits the `"flip"`
-// message the exploit actually needs.
-//
-// The fix is to keep the merged cell's VALUE symbolic even
-// though its lattice element is imprecise: the joined cell
-// carries the formula `ite(pathOfA, valueOnA, valueOnB)`.
-// Reading it back yields a value whose formula still mentions
-// `a.data`, so the guard in the second handler contributes
-// `(= a.data "flip")` to the path condition and Z3 solves both
-// messages at once.
-//
-// This is purely a precision gain: the lattice element is
-// unchanged (still the sound join), only a formula is attached.
-// `leq` / `equals` ignore formulas, so fixpoint convergence is
-// unaffected.
-//
-// The guard is only built when it can carry information —
-// the two paths must differ and the chosen guard must mention
-// at least one symbol. GUARD_EXPR_LIMIT caps the s-expression
-// size so a long chain of merges can't grow formulas without
-// bound; past the cap the cell keeps the plain join, which is
-// exactly the old behaviour.
-const GUARD_EXPR_LIMIT = 8192;
 
 // The SMT formula denoting a value: its attached formula, or
 // the literal for a concrete primitive. Objects, closures and
@@ -3382,25 +3590,32 @@ function symbolicDenotation(v) {
     const t = typeof v.value;
     if (t === 'string' || t === 'number' || t === 'boolean') {
       if (!_smtModule) _smtModule = require('./smt.js');
-      return _smtModule.mkConst(v.value);
+      const c = _smtModule.mkConst(v.value);
+      return c && !c.incompatible ? c : null;
     }
   }
   return null;
 }
 
 // Build the `ite` formula for a heap field that two merging
-// states disagree on. Returns null when no useful guard exists.
+// states disagree on. Handles both `(pathA != null)` and the
+// symmetric `(pathA == null && pathB != null)` case. Skipped
+// during widening merges so `ite` chains stay structurally
+// bounded by acyclic merge depth without any arbitrary size cap.
 function guardedFieldFormula(fa, fb, pathA, pathB) {
-  if (!pathA || pathA === pathB || pathA.expr === pathB.expr) return null;
+  if (!pathA || !pathB || pathA === pathB || pathA.expr === pathB.expr) return null;
   if (!_smtModule) _smtModule = require('./smt.js');
   const SMT = _smtModule;
-  if (!SMT.hasSym(pathA) || pathA.incompatible) return null;
   const da = symbolicDenotation(fa);
   const db = symbolicDenotation(fb);
   if (!da || !db) return null;
-  const ite = SMT.mkIte(pathA, da, db);
+  let ite = null;
+  if (SMT.hasSym(pathA) && !pathA.incompatible) {
+    ite = SMT.mkIte(pathA, da, db);
+  } else if (SMT.hasSym(pathB) && !pathB.incompatible) {
+    ite = SMT.mkIte(pathB, db, da);
+  }
   if (!ite || ite.incompatible) return null;
-  if (ite.expr.length > GUARD_EXPR_LIMIT) return null;
   return ite;
 }
 
@@ -3415,21 +3630,16 @@ function preferSymbolicDenotation(fa, fb) {
   const db = symbolicDenotation(fb);
   const aSym = !!(da && SMT.hasSym(da) && !da.incompatible);
   const bSym = !!(db && SMT.hasSym(db) && !db.incompatible);
-  if (aSym === bSym) return null;   // neither, or both — no clear pick
+  if (aSym === bSym) return null;
   return aSym ? da : db;
 }
 
-// joinObject(a, b, pathA, pathB, opts) — merge two heap cells.
-// When the merging states carry distinct path conditions, fields
-// the two cells disagree on get a guarded formula (see above).
-// The paths are optional: callers that have no path context (or
-// whose states are unconditionally reachable) get the plain
-// pointwise join. `opts.preferSymbolic` additionally enables the
-// fixpoint gather rule documented on `gatherStates`.
-function joinObject(a, b, pathA, pathB, opts) {
-  // Object cells keep fields in plain objects for simplicity —
-  // field names are known at parse time and the fan-out is
-  // typically small.
+// joinObject(a, b, pathA, pathB, opts, combine) — merge two heap cells.
+// Uses `combine` (`join` or `widen`) pointwise across fields so heap
+// counters widen alongside register counters.
+function joinObject(a, b, pathA, pathB, opts, combine) {
+  const comb = combine || join;
+  const isWidening = comb === widen;
   const fields = new Set();
   for (const k in a.fields) fields.add(k);
   for (const k in b.fields) fields.add(k);
@@ -3437,14 +3647,21 @@ function joinObject(a, b, pathA, pathB, opts) {
   for (const k of fields) {
     const fa = a.fields[k] || bottom();
     const fb = b.fields[k] || bottom();
-    let merged = join(fa, fb);
-    if (!merged.formula && !equals(fa, fb)) {
-      const guard = pathA ? guardedFieldFormula(fa, fb, pathA, pathB) : null;
-      if (guard) {
-        merged = withFormula(merged, guard);
-      } else if (opts && opts.preferSymbolic) {
-        const pick = preferSymbolicDenotation(fa, fb);
-        if (pick) merged = withFormula(merged, pick);
+    let merged = comb(fa, fb);
+    if (!merged.formula) {
+      if (equals(fa, fb)) {
+        // Preserve matching symbolic formula when a sibling field changed.
+        if (fa.formula && fb.formula && fa.formula.expr === fb.formula.expr) {
+          merged = withFormula(merged, fa.formula);
+        }
+      } else {
+        const guard = !isWidening ? guardedFieldFormula(fa, fb, pathA, pathB) : null;
+        if (guard) {
+          merged = withFormula(merged, guard);
+        } else if (opts && opts.preferSymbolic) {
+          const pick = preferSymbolicDenotation(fa, fb);
+          if (pick) merged = withFormula(merged, pick);
+        }
       }
     }
     newFields[k] = merged;
@@ -3457,12 +3674,24 @@ function joinObject(a, b, pathA, pathB, opts) {
   });
 }
 
+function objectCellLeq(ca, cb) {
+  if (ca === cb) return true;
+  if (!ca) return true;
+  if (!cb) return false;
+  const fa = ca.fields;
+  const fb = cb.fields;
+  if (fa === fb) return true;
+  for (const f in fa) {
+    const va = fa[f] || bottom();
+    const vb = (fb && fb[f]) || bottom();
+    if (!leq(va, vb)) return false;
+  }
+  return true;
+}
+
 function stateLeq(a, b) {
-  // a ⊑ b iff every register and heap cell in a is ⊑ the
-  // corresponding cell in b. Fast path: find the shared base of
-  // the two overlays and only compare keys written above it.
-  // Everything below the shared base is bit-identical on both
-  // sides.
+  // a ⊑ b iff every register and every field of every heap cell
+  // in a is ⊑ the corresponding entry in b.
   if (a.regs === b.regs && a.heap === b.heap) return true;
   const regsDelta = overlaysDelta(a.regs, b.regs);
   for (const k of regsDelta.keys) {
@@ -3472,7 +3701,10 @@ function stateLeq(a, b) {
   }
   const heapDelta = overlaysDelta(a.heap, b.heap);
   for (const k of heapDelta.keys) {
-    if (!overlayHas(b.heap, k)) return false;
+    const ca = overlayGet(a.heap, k);
+    if (!ca) continue;
+    const cb = overlayGet(b.heap, k);
+    if (!cb || !objectCellLeq(ca, cb)) return false;
   }
   return true;
 }
@@ -3492,7 +3724,7 @@ module.exports = {
   refineInstanceof, refineNotInstanceof, typeChainIncludes,
   createState, createStateSharingHeap, withHeap, withPath, pushCallStack, callStackContains,
   setReg, getReg, joinStates, widenStates, gatherStates, gatherWidenStates,
-  joinPaths, stateLeq, stateEquals,
+  joinObject, joinPaths, widenPaths, stateLeq, stateEquals,
   unfreezeState, freezeState,
   overlayGet, overlayHas, overlayEntries, overlaySize, overlayFlatten,
   inferTypeName, canonKey, valueFingerprint,
@@ -5676,7 +5908,11 @@ async function analyze(input, options) {
   // one, we use the default set which accepts every reason
   // except 'smt-skipped' (Z3 runs by default).
   const accept = options.accept != null
-    ? new Set(Array.isArray(options.accept) ? options.accept : [])
+    ? (options.accept instanceof Set
+        ? new Set(options.accept)
+        : new Set(Array.isArray(options.accept)
+          ? options.accept
+          : (typeof options.accept[Symbol.iterator] === 'function' ? options.accept : [])))
     : DEFAULT_ACCEPT;
   // Derived shortcut gates — read directly from `accept` so
   // the same Set controls every engine decision uniformly.
@@ -5710,53 +5946,18 @@ async function analyze(input, options) {
     rejectedAssumptions: [],
     warnings: [],
     partial: false,
-    // Symbolic-object schema: for every SMT source symbol that
-    // had property reads during the walk, we record its child
-    // symbols keyed by the parent symbol's name. This lets the
-    // taint-report consumer reconstruct object shapes from a
-    // Z3 witness — a flat witness of
-    //   { 'ev.data_1.action' = 'run', 'ev.data_1.payload' = 'alert(1)' }
-    // rebuilds as the object {action: 'run', payload: 'alert(1)'}
-    // that the reproducer passes to postMessage. Structure:
-    //   { [parentSymName]: [{ name: childSymName, prop: string }] }
     sourceSchema: Object.create(null),
-    // Provenance for every SMT symbol minted during the walk:
-    //
-    //   { [symName]: { name, label, delivery, discriminator,
-    //                  typeName, prop, scope, parent, fnId,
-    //                  handlerContext, location } }
-    //
-    // A Z3 witness is a flat symbol → value map, and a path
-    // condition can name symbols that the flow's own sources do
-    // not cover — cross-handler guards put another handler's
-    // input into the formula (see domain.gatherStates). This
-    // table is how a consumer turns such a symbol back into
-    // "deliver this value via postMessage to the message
-    // handler registered at line N".
     symbolTable: Object.create(null),
   };
 
   // Extract inline <script> content from HTML files so the
-  // walker sees the JS. For each .html key in `files` we
-  // parse the HTML via src/html.js, walk the token stream,
-  // pull every inline <script>'s text into a synthetic
-  // `<page>.inline.N.js` file, and replace the HTML entry
-  // with the extracted JS sources. Non-HTML files pass through
-  // unchanged.
-  //
-  // Consumers (dom-convert, taint-report, csp-derive,
-  // fetch-trace) that take raw project files expect HTML
-  // inputs to be analyzed as if the <script> blocks were
-  // standalone JS — this is the same auto-extraction the
-  // legacy engine did inline inside its walker, lifted here
-  // to the public entry so every consumer benefits.
+  // walker sees the JS. Skip non-JS data/template scripts
+  // (e.g. type="text/template", "application/ld+json", "importmap").
+  // Group multiple inline scripts from the same HTML file so
+  // they share global scope in document order just as in a browser.
   const extracted = Object.create(null);
-  // `inlineOrigin[synth]` records the originating HTML file
-  // for each extracted inline script. The trace projection
-  // rewrites sink locations from synth → original so the
-  // UI can click through to example.html:N without a
-  // bridge-side filename remapping.
   const inlineOrigin = Object.create(null);
+  const htmlScriptGroups = Object.create(null);
   for (const filename of Object.keys(files)) {
     if (!/\.html?$/i.test(filename)) {
       extracted[filename] = files[filename];
@@ -5766,11 +5967,13 @@ async function analyze(input, options) {
     const toks = HTML.tokenize(htmlSource);
     let idx = 0;
     const base = filename.replace(/\.html?$/i, '');
+    const group = [];
     for (let i = 0; i < toks.length; i++) {
       const t = toks[i];
       if (t.type !== 'start' || t.tagName !== 'script') continue;
       const hasSrc = t.attrs && t.attrs.some(a => a.name === 'src');
       if (hasSrc) continue;
+      if (!isExecutableScriptAttrs(t.attrs)) continue;
       // Scan for the matching </script> and collect inner TEXT.
       let body = '';
       let bodyStart = -1;
@@ -5783,28 +5986,19 @@ async function analyze(input, options) {
         }
       }
       if (bodyStart >= 0 && body.length > 0) {
-        // Align line numbers: count the newlines in the HTML
-        // source before the first body character and prepend
-        // that many newlines to the extracted script. acorn
-        // then parses the script with line numbers that match
-        // the HTML verbatim, so sink locations emitted from
-        // inside the script point at the correct HTML line
-        // when displayed in the original file.
         const linesBeforeBody = countNewlines(htmlSource, 0, bodyStart);
         const aligned = '\n'.repeat(linesBeforeBody) + body;
         const synth = base + '.inline.' + idx + '.js';
         idx++;
         extracted[synth] = aligned;
         inlineOrigin[synth] = filename;
+        group.push(synth);
       }
       i = j;
     }
+    if (group.length > 0) htmlScriptGroups[filename] = group;
   }
 
-  // Replace the working set with the extracted map so the
-  // walker loop sees only JS entries (HTML files have been
-  // replaced by their inline JS; HTML files with no inline
-  // scripts simply disappear from the set).
   for (const k of Object.keys(files)) {
     if (/\.html?$/i.test(k)) delete extracted[k];
   }
@@ -5812,8 +6006,6 @@ async function analyze(input, options) {
 
   const assumptions = new AssumptionTracker();
 
-  // Wire the streaming watchers into the tracker so onAssumption
-  // fires as assumptions are raised, not only at snapshot time.
   if (watchers && typeof watchers.onAssumption === 'function') {
     const origRaise = assumptions.raise.bind(assumptions);
     assumptions.raise = function (...args) {
@@ -5823,64 +6015,58 @@ async function analyze(input, options) {
     };
   }
 
-  // D6 Layer 5: the worklist's BRANCH handler calls
-  // `ctx.solverCheckPathSat(formula)` when layers 1-4 leave
-  // both successors reachable. Bound only when the consumer
-  // has NOT accepted 'smt-skipped' (i.e. the default
-  // precise-mode path). Results are cached inside z3.js by
-  // the formula's expression text.
   const solverCheckPathSat = smtSkipped
     ? null
     : (formula) => Z3.checkPathSat(formula, smtTimeoutMs);
 
-  // Project-mode walk: when `options.project` is set, we
-  // build a SINGLE module whose top function body is the
-  // concatenation of the listed files' top-level statements
-  // in the given order. Declarations in earlier files are
-  // visible to later files (shared module-level scope),
-  // matching the way a browser evaluates multiple
-  // `<script src>` tags into the same global scope. This
-  // replaces the per-file-isolated walk below with one
-  // project-wide walk.
-  //
-  // The file iteration (for loop below) is skipped when
-  // project mode is active; instead we synthesize a single
-  // iteration over the virtual "project module" whose name
-  // is the first file's name (for display / trace
-  // attribution). Per-instruction source locations already
-  // carry their originating file via the sourceMap — see
-  // buildProjectModule — so trace projection attributes
-  // each observation to the right file.
-  const projectOrder = Array.isArray(options.project) ? options.project : null;
-  const iterFiles = projectOrder ? [projectOrder[0]] : Object.keys(workingFiles);
-  // Verbose-logging diagnostic: print the per-file walk
-  for (const filename of iterFiles) {
+  // Assemble the list of walk units. Each unit is either a single
+  // file (`order: null`) or an ordered shared-scope bundle
+  // (`order: string[]`) lowered via `buildProjectModule`.
+  const walkUnits = [];
+  if (Array.isArray(options.project)) {
+    const expandedOrder = [];
+    for (const entry of options.project) {
+      if (htmlScriptGroups[entry]) {
+        for (const s of htmlScriptGroups[entry]) expandedOrder.push(s);
+      } else if (workingFiles[entry] != null) {
+        expandedOrder.push(entry);
+      }
+    }
+    if (expandedOrder.length > 0) {
+      walkUnits.push({ name: expandedOrder[0], order: expandedOrder });
+    }
+  } else {
+    const groupedSynths = new Set();
+    for (const htmlFile of Object.keys(htmlScriptGroups)) {
+      const grp = htmlScriptGroups[htmlFile];
+      if (grp.length > 1) {
+        for (const s of grp) groupedSynths.add(s);
+        walkUnits.push({ name: grp[0], order: grp });
+      }
+    }
+    for (const fn of Object.keys(workingFiles)) {
+      if (groupedSynths.has(fn)) continue;
+      walkUnits.push({ name: fn, order: null });
+    }
+  }
+
+  let globalNextFlowId = 1;
+  let globalNextSymId = 0;
+
+  for (const unit of walkUnits) {
+    const filename = unit.name;
     let module;
-    // Boundary: parse/IR errors. We catch here — and ONLY here —
-    // so one bad file doesn't tank the whole multi-file analysis.
-    // Every caught error raises an explicit `unimplemented`
-    // soundness assumption so consumers that only inspect
-    // `trace.assumptions` still see the floor, AND a
-    // human-readable entry in `trace.warnings`. The underlying
-    // exception's message is recorded on both.
     try {
-      if (projectOrder) {
-        // Build the shared-scope module from the ordered file list.
+      if (unit.order) {
         const projectFiles = Object.create(null);
-        for (const p of projectOrder) {
+        for (const p of unit.order) {
           if (workingFiles[p] != null) projectFiles[p] = workingFiles[p];
         }
-        module = buildProjectModule(projectFiles, projectOrder, filename);
+        module = buildProjectModule(projectFiles, unit.order, filename);
       } else {
         module = buildModule(workingFiles[filename], filename);
       }
     } catch (e) {
-      // Verbose-logging diagnostic (no behavior change): log
-      // the actual parse error to the browser console so the
-      // user can see WHY the engine couldn't build the IR for
-      // this file. Without this the error vanished into a
-      // partial-trace warning and the UI looked silently
-      // broken.
       console.error('[jsanalyze] parse/IR error in', filename, e && (e.stack || e.message), e);
       trace.partial = true;
       trace.warnings.push({
@@ -5898,17 +6084,6 @@ async function analyze(input, options) {
       continue;
     }
 
-    // When the consumer has rejected 'summary-reused' (no
-    // longer the permissive default), clear every function's
-    // summary cache before this file's walk. Different call
-    // sites will then walk the callee independently, getting
-    // full context sensitivity at the cost of redoing work.
-    // The per-call gate inside transfer.applyCall stops this
-    // walk from WRITING or reading summaries; clearing here is
-    // what discards entries a PREVIOUS permissive analyse()
-    // left on the shared module objects. Both are needed: the
-    // gate alone would leave stale entries in place for the
-    // next permissive run to pick up.
     if (!accept.has(REASONS.SUMMARY_REUSED)) {
       for (const fn of module.functions) {
         if (fn._summaryCache) fn._summaryCache = new Map();
@@ -5920,55 +6095,19 @@ async function analyze(input, options) {
       assumptions,
       typeDB: options.typeDB || DEFAULT_TYPEDB,
       nextObjId: 0,
+      nextSymId: globalNextSymId,
+      taintEnabled: options.taint !== false,
       onCall: (watchers && typeof watchers.onCall === 'function') ? watchers.onCall : null,
       onFinding: (watchers && typeof watchers.onFinding === 'function') ? watchers.onFinding : null,
-      // Taint flows emitted by sink classification in
-      // transfer.js. The trace projection below copies these
-      // into trace.taintFlows after the walk completes.
       taintFlows: [],
-      // Wave 12: innerHTML / outerHTML / insertAdjacentHTML
-      // assignments recorded during the walk. The DOM-
-      // conversion consumer (consumers/dom-convert.js) iterates
-      // these to rewrite unsafe sinks into createElement trees.
       innerHtmlAssignments: [],
-      // Every syntactic innerHTML / outerHTML SetProp the
-      // walker executed, DOM or plain-object. Used by the
-      // dom-convert consumer to distinguish walked-plain-
-      // object writes (skip) from dead-branch DOM writes
-      // (rewrite anyway per the completeness principle).
       walkedHtmlSites: [],
-      // Wave 12b: generic call-site recording. Populated by
-      // applyCall for every CALL instruction. fetch-trace and
-      // csp-derive are the primary consumers; dom-convert reads
-      // it for addEventListener / appendChild / setAttribute
-      // call resolution.
       calls: [],
-      // Wave 12b: concrete string-literal arguments passed to
-      // any call, plus concrete string property writes. csp-
-      // derive reads this to find script-src / img-src / etc.
-      // allow-list origins; fetch-trace reads it to find
-      // hardcoded endpoint URLs.
       stringLiterals: [],
-      // Wave 12b: DOM mutations (method calls + property writes)
-      // on DOM-typed receivers. dom-convert's primary input
-      // alongside innerHtmlAssignments; csp-derive checks it
-      // for createElement('script') patterns; any consumer
-      // that rewrites DOM code reads from here.
       domMutations: [],
-      // Flow id counter — assigned at emission time so flows
-      // have stable identity within a trace.
-      nextFlowId: 1,
-      // Z3 hookup. When the consumer has accepted
-      // 'smt-skipped', solverCheckPathSat is null and the
-      // worklist's branch cascade stops at Layer 4.
+      nextFlowId: globalNextFlowId,
       smtTimeoutMs,
       solverCheckPathSat,
-      // Accept set. The worklist and transfer functions
-      // consult this to decide whether to take performance
-      // shortcuts (loop widening, summary-cache reuse) and
-      // whether to call Z3 at all. Every engine decision
-      // reads from the same set so there's no parallel
-      // precision axis.
       accept,
     };
 
@@ -6044,6 +6183,7 @@ async function analyze(input, options) {
             try {
               cbResult = await walkRegisteredCallback(ctx, cb, persistedState);
             } catch (cbErr) {
+              trace.partial = true;
               trace.warnings.push({
                 severity: 'error',
                 message: 'callback fixpoint walk error: ' + cbErr.message,
@@ -6076,11 +6216,6 @@ async function analyze(input, options) {
           if (!iterChanged) break;
         }
         if (fixpointWidened) {
-          // One assumption per fixpoint run. Consumers in exact
-          // mode (accept set excluding 'loop-widening') will see
-          // this as a rejected assumption and know the whole-
-          // program cross-handler analysis traded precision for
-          // termination.
           assumptions.raise(
             REASONS.LOOP_WIDENING,
             'whole-program fixpoint over registered callbacks widened ' +
@@ -6109,15 +6244,9 @@ async function analyze(input, options) {
       continue;
     }
 
-    // Project final top-level bindings into trace.bindings keyed by
-    // source-level name. The AST→IR lowering stores the last SSA
-    // register each name maps to in the top function's scope; we
-    // walk the exit state and surface those.
-    //
-    // The minimal slice doesn't track name → register mappings past
-    // analysis, so for now we expose register-indexed bindings.
-    // A future refinement will record a Name→Register map at IR
-    // build time and project through it here.
+    globalNextFlowId = ctx.nextFlowId;
+    if (ctx.nextSymId > globalNextSymId) globalNextSymId = ctx.nextSymId;
+
     if (result.exitState && result.exitState.regs) {
       for (const [reg, value] of overlayEntries(result.exitState.regs)) {
         trace.bindings[reg] = projectValue(value);
@@ -6137,31 +6266,13 @@ async function analyze(input, options) {
     }
 
     // Copy taint flows emitted during the walk into the trace.
-    // Each flow already has its source labels, sink info,
-    // assumption ids, and location attached. Also fire the
-    // onFinding watcher for streaming consumers.
-    //
-    // The location-remap pass rewrites every sink / source
-    // location's `file` from the synthetic
-    // `<page>.inline.N.js` name back to the originating
-    // HTML file, and it propagates the line number as-is
-    // (which is already HTML-aligned thanks to the
-    // prepended-newlines step in the inline extractor).
-    // Consumers then see `example.html:12` instead of
-    // `example.inline.0.js:12`, matching the file the user
-    // opened in the editor.
+    // `watchers.onFinding` is fired after Z3 post-pass refutation
+    // so streaming consumers never receive refuted dead-branch flows.
     for (const flow of ctx.taintFlows) {
       remapFlowLocations(flow, inlineOrigin);
       trace.taintFlows.push(flow);
-      if (watchers && typeof watchers.onFinding === 'function') {
-        watchers.onFinding(flow);
-      }
     }
 
-    // Merge this file's symbol provenance into the trace-level
-    // table. Symbol names are unique per analysis (allocated
-    // from ctx.nextSymId), so entries never collide across
-    // files; first writer wins if one ever did.
     if (ctx._symbolTable) {
       for (const name in ctx._symbolTable) {
         if (trace.symbolTable[name]) continue;
@@ -6171,9 +6282,6 @@ async function analyze(input, options) {
       }
     }
 
-    // Merge this file's symbolic-object schema into the
-    // trace-level map so consumers can reconstruct objects
-    // from witnesses across the whole analysis.
     if (ctx._symChildren) {
       for (const parent in ctx._symChildren) {
         if (!trace.sourceSchema[parent]) {
@@ -6189,40 +6297,13 @@ async function analyze(input, options) {
       }
     }
 
-    // Wave 12 / Phase E: copy innerHTML-family assignments
-    // recorded during the walk into the trace. These records
-    // drive the DOM-conversion consumer (and any consumer
-    // that wants to inventory unsafe HTML sink sites).
-    //
-    // Per D11.1 the engine attaches EVERY piece of structured
-    // knowledge consumers might need to each record:
-    //
-    //   * concrete / parsedHtml / htmlTokens — when the
-    //     assigned Value is a compile-time string, the
-    //     engine parses it via src/html.js (tree + flat
-    //     token stream) so consumers can operate on a
-    //     structured view without re-parsing.
-    //
-    //   * template — a structured HtmlTemplate (from
-    //     src/html-templates.js) that covers patterns the
-    //     value lattice can't fold to a concrete string.
-    //     Right now:
-    //       - { kind: 'concrete', html, nodes } — same as
-    //         the concrete case above, also surfaced here
-    //         for uniform consumer reads
-    //       - { kind: 'loop', ... } — accumulator loops
-    //         (`var H='<tag>'; for (...){H+=...} ...`)
-    //       - { kind: 'opaque', reason } — recognised site,
-    //         engine couldn't match a pattern
-    //     Consumers read `ih.template` first and fall back
-    //     to `ih.parsedHtml` only when template is null
-    //     (engine couldn't find the site).
-    //
-    // The template extractor caches its parsed AST per
-    // source file so multiple assignments in the same file
-    // share a single parse.
     const astCache = Object.create(null);
+    const seenIhKeys = new Set();
     for (const ih of ctx.innerHtmlAssignments) {
+      const ihKey = (ih.location ? ih.location.file + ':' + ih.location.pos : '?') +
+        '|' + (ih.prop || '') + '|' + (ih.value && ih.value.kind === D.V.CONCRETE ? String(ih.value.value) : '');
+      if (seenIhKeys.has(ihKey)) continue;
+      seenIhKeys.add(ihKey);
       const v = ih.value;
       if (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') {
         ih.parsedHtml = HTML.parse(v.value);
@@ -6233,33 +6314,6 @@ async function analyze(input, options) {
         ih.htmlTokens = null;
         ih.concrete = null;
       }
-      // Attach the structured template. Ordering:
-      //
-      //   1. Run the AST-level template extractor FIRST. It
-      //      recognises dynamic shapes (accumulator loops,
-      //      branches, etc.) that preserve runtime iteration
-      //      semantics — consumers that rewrite the source
-      //      need these to generate code that still works
-      //      when a runtime caller mutates the underlying
-      //      data (e.g. items.push from a later event).
-      //      If the value-lattice analysis has folded the
-      //      accumulator to a specific compile-time value,
-      //      we'd be tempted to call it concrete — but that
-      //      answer IGNORES the runtime mutability and would
-      //      produce an unsound rewrite.
-      //
-      //   2. Fall back to the value-lattice concrete view
-      //      only when the extractor returns null or an
-      //      `opaque` verdict. This covers the common
-      //      `elem.innerHTML = "<p>" + x + "</p>"` shape
-      //      where x is a plain concat hole and the lattice
-      //      has resolved the final value but the AST
-      //      extractor doesn't currently match concat
-      //      chains without a surrounding loop.
-      //
-      //   3. If neither step produced a template, ih.template
-      //      is null so consumers know the site exists but
-      //      isn't rewritable.
       const srcFile = ih.location && ih.location.file;
       let astTemplate = null;
       if (srcFile && workingFiles[srcFile] != null) {
@@ -6279,39 +6333,56 @@ async function analyze(input, options) {
           nodes: ih.parsedHtml,
         };
       } else {
-        ih.template = astTemplate;  // opaque with reason, or null
+        ih.template = astTemplate;
       }
-      // Remap the location back to the originating HTML
-      // file now that we're done using the synth name for
-      // the template-extractor lookup.
       remapLocationField(ih, inlineOrigin);
       trace.innerHtmlAssignments.push(ih);
     }
+
+    const seenCallKeys = new Set();
+    const dedupCalls = [];
     for (const c of ctx.calls) {
       if (c.site) c.site = remapLocation(c.site, inlineOrigin);
+      const ck = (c.site ? c.site.file + ':' + c.site.pos : '?') +
+        '|' + ((c.callee && c.callee.typeName) || '') +
+        '|' + ((c.callee && (c.callee.methodName || c.callee.calleeName)) || '');
+      if (seenCallKeys.has(ck)) continue;
+      seenCallKeys.add(ck);
+      dedupCalls.push(c);
       trace.calls.push(c);
     }
+
+    const seenStrKeys = new Set();
     for (const s of ctx.stringLiterals) {
+      if (s.site) s.site = remapLocation(s.site, inlineOrigin);
       remapLocationField(s, inlineOrigin);
+      const sk = (s.site ? s.site.file + ':' + s.site.pos : '?') + '|' + (s.context || '') + '|' + s.value;
+      if (seenStrKeys.has(sk)) continue;
+      seenStrKeys.add(sk);
       trace.stringLiterals.push(s);
     }
+
+    const seenDomKeys = new Set();
     for (const d of ctx.domMutations) {
       if (d.site) d.site = remapLocation(d.site, inlineOrigin);
+      const dk = (d.site ? d.site.file + ':' + d.site.pos : '?') + '|' + (d.kind || '') + '|' + (d.prop || d.method || '');
+      if (seenDomKeys.has(dk)) continue;
+      seenDomKeys.add(dk);
       trace.domMutations.push(d);
     }
+
+    const seenWalkedKeys = new Set();
     for (const w of ctx.walkedHtmlSites) {
       if (w.file && inlineOrigin[w.file]) {
         w.file = inlineOrigin[w.file];
       }
+      const wk = (w.file || '') + ':' + (w.pos != null ? w.pos : -1);
+      if (seenWalkedKeys.has(wk)) continue;
+      seenWalkedKeys.add(wk);
       trace.walkedHtmlSites.push(w);
     }
 
-    // Projection: trace.callGraph is derived from ctx.calls.
-    // Nodes are unique callee identities (by calleeName +
-    // typeName), edges connect caller-file to callee-target.
-    // The call graph is intentionally coarse — consumers that
-    // need finer-grained edges read trace.calls directly.
-    for (const c of ctx.calls) {
+    for (const c of dedupCalls) {
       const calleeId = (c.callee.typeName ? c.callee.typeName + '.' : '') +
         (c.callee.methodName || c.callee.calleeName || '<anonymous>');
       if (!trace.callGraph.nodes.some(n => n.id === calleeId)) {
@@ -6329,14 +6400,6 @@ async function analyze(input, options) {
     }
   }
 
-  // Wave 11 / Phase D: Z3 post-pass refutation. The branch
-  // cascade (Layer 5) already kills infeasible paths at the
-  // block level; this pass catches residual flows whose
-  // pathFormula reached its final disjunctive form only after
-  // the flow was emitted. Skipped when the consumer has
-  // accepted 'smt-skipped'. Every SMT skip raises a
-  // SMT_SKIPPED assumption so the consumer can audit where
-  // the engine would have refuted if precision mattered.
   if (!smtSkipped) {
     await Z3.refuteTrace(trace, smtTimeoutMs, assumptions);
   } else {
@@ -6347,11 +6410,13 @@ async function analyze(input, options) {
     );
   }
 
+  if (watchers && typeof watchers.onFinding === 'function') {
+    for (const flow of trace.taintFlows) {
+      watchers.onFinding(flow);
+    }
+  }
+
   trace.assumptions = assumptions.snapshot();
-  // Remap assumption locations back to their originating
-  // HTML files. Assumptions are frozen records, so we build
-  // a new array of unfrozen copies with remapped locations
-  // and reassign.
   if (Object.keys(inlineOrigin).length > 0) {
     trace.assumptions = trace.assumptions.map((a) => {
       if (!a || !a.location || !inlineOrigin[a.location.file]) return a;
@@ -6361,14 +6426,6 @@ async function analyze(input, options) {
     });
   }
 
-  // Assumption rejection pass. The accept set is
-  // prescriptive — every assumption with a reason NOT in the
-  // set is flagged as rejected and sets `partial = true` on
-  // the trace. Because the default accept set (when the
-  // consumer doesn't pass one) already covers every reason
-  // code, default analyse() calls never produce rejections.
-  // Consumers that pass a narrower explicit set get
-  // fine-grained strict-mode reporting.
   {
     for (const a of trace.assumptions) {
       if (!accept.has(a.reason)) {
@@ -6380,10 +6437,6 @@ async function analyze(input, options) {
     }
   }
 
-  // Surface every contained failure on the console too. A
-  // partial trace is easy to miss in a consumer that only reads
-  // `taintFlows`, and "no findings because the walk died" must
-  // not look like "no findings".
   if (trace.warnings.length > 0) {
     for (const w of trace.warnings) {
       console.error('[jsanalyze] trace warning:', w.severity, w.message,
@@ -6393,9 +6446,32 @@ async function analyze(input, options) {
   return trace;
 }
 
-// Project an internal Value (the immutable lattice record) into
-// the public API shape. For now this is mostly a pass-through
-// with a few field normalisations.
+const JS_SCRIPT_MIME_TYPES = new Set([
+  '',
+  'module',
+  'text/javascript',
+  'application/javascript',
+  'application/x-javascript',
+  'text/ecmascript',
+  'application/ecmascript',
+  'text/jscript',
+  'text/livescript',
+  'text/javascript1.0',
+  'text/javascript1.1',
+  'text/javascript1.2',
+  'text/javascript1.3',
+  'text/javascript1.4',
+  'text/javascript1.5',
+]);
+
+function isExecutableScriptAttrs(attrs) {
+  if (!attrs || attrs.length === 0) return true;
+  const typeAttr = attrs.find(a => a.name === 'type');
+  if (!typeAttr || typeAttr.value == null) return true;
+  const mime = String(typeAttr.value).split(';')[0].trim().toLowerCase();
+  return JS_SCRIPT_MIME_TYPES.has(mime);
+}
+
 function projectValue(v) {
   if (!v) return { kind: 'opaque', assumptionIds: [], provenance: [] };
   if (v.kind === 'bottom') return { kind: 'opaque', assumptionIds: [], provenance: [] };
@@ -14165,8 +14241,12 @@ function taintFlows(trace, filter) {
 
 function matchFlowFilter(f, filter) {
   if (filter.severity && f.severity !== filter.severity) return false;
-  if (filter.source && !f.source || (filter.source && f.source.label !== filter.source)) return false;
-  if (filter.sinkKind && f.sink.kind !== filter.sinkKind) return false;
+  if (filter.source) {
+    if (!Array.isArray(f.source) || !f.source.some(s => s && s.label === filter.source)) {
+      return false;
+    }
+  }
+  if (filter.sinkKind && (!f.sink || f.sink.kind !== filter.sinkKind)) return false;
   return true;
 }
 
@@ -15572,30 +15652,51 @@ function sourceLabelToReason(label) {
 // block) and `valueFormula` (the value at the sink).
 function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
   if (!ctx.taintFlows) return;
+  if (ctx.taintEnabled === false) return;
   if (!value || !value.labels || value.labels.size === 0) return;
 
-  // Dedup key: a single flow is identified by its sink location,
-  // sink kind+prop, and the set of source labels at the source
-  // location. The worklist re-processes a block every time its
-  // in-state grows (a normal consequence of loop fixpoint
-  // iteration), so a SetProp / Call instruction inside a loop
-  // body fires multiple times. Without dedup the trace gets N
-  // copies of the same flow. The key is stable across re-fires
-  // because the sink location is fixed by the instruction and
-  // the label set stabilises once the lattice reaches fixpoint.
-  if (!ctx._emittedFlowKeys) ctx._emittedFlowKeys = new Set();
+  // Dedup/merge key: one flow per (sinkLoc, sinkType, sinkProp,
+  // targetType, labels). If the same sink is reached again under
+  // a different path condition (e.g. first under a restricted/
+  // refuted guard and later unconditionally), disjoin the new
+  // pathFormula into the existing flow so an earlier restricted
+  // call can never lock out a later reachable flow.
+  if (!ctx._emittedFlowsByKey) ctx._emittedFlowsByKey = new Map();
   const labelsList = [];
   for (const l of value.labels) labelsList.push(l);
   labelsList.sort();
   const sinkKey = (sinkLoc ? sinkLoc.file + ':' + sinkLoc.pos : '?') +
     '|' + (sinkInfo.type || '') + '|' + (sinkInfo.prop || '') +
-    '|' + labelsList.join(',');
-  if (ctx._emittedFlowKeys.has(sinkKey)) return;
-  ctx._emittedFlowKeys.add(sinkKey);
+    '|' + (targetType || '') + '|' + labelsList.join(',');
+  const existingFlow = ctx._emittedFlowsByKey.get(sinkKey);
+  if (existingFlow) {
+    const newPath = ctx.currentPath || null;
+    existingFlow.pathFormula = D.joinPaths(existingFlow.pathFormula, newPath);
+    if (!existingFlow.valueFormula && value.formula) {
+      existingFlow.valueFormula = value.formula;
+    }
+    const idSet = new Set(existingFlow.assumptionIds || []);
+    if (value.assumptionIds) for (const id of value.assumptionIds) idSet.add(id);
+    if (ctx._stateAssumptionIds) for (const id of ctx._stateAssumptionIds) idSet.add(id);
+    existingFlow.assumptionIds = Array.from(idSet);
+    return;
+  }
 
-  // Extract sources from the value's labels. Each label gets a
-  // location from the value's provenance (the deepest provenance
-  // entry is the most recent — use it as the source location).
+  // Extract sources from the value's labels. Prefer the exact
+  // delivery recorded in ctx._symbolTable for symbols referenced
+  // in `value.formula` so reading `location.hash` later in the
+  // file doesn't clobber an earlier `location.search` flow's
+  // delivery mechanism.
+  const formulaDeliveryByLabel = Object.create(null);
+  if (value.formula && value.formula.sorts && ctx._symbolTable) {
+    for (const symName in value.formula.sorts) {
+      if (symName === '__conflict') continue;
+      const meta = ctx._symbolTable[symName];
+      if (meta && meta.label && meta.delivery && !formulaDeliveryByLabel[meta.label]) {
+        formulaDeliveryByLabel[meta.label] = meta.delivery;
+      }
+    }
+  }
   const prov = (value.provenance && value.provenance.length > 0)
     ? value.provenance
     : [sinkLoc];
@@ -15604,37 +15705,10 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
     sources.push({
       label,
       location: prov[prov.length - 1] || sinkLoc,
-      // `delivery` names the mechanism an attacker uses to
-      // supply a value for this source. Looked up from the
-      // TypeDB by label; used by PoC consumers to emit a
-      // runnable reproducer. Null when no delivery is
-      // declared — the reproducer will fall back to a generic
-      // comment placeholder.
-      delivery: sourceDeliveryForLabel(ctx, label),
-      // `handlerContext` is { event, registrationSite,
-      // calleeName } when this source was read inside a
-      // callback registered via an API with callbackArgs
-      // (addEventListener, setTimeout+string, etc.). Null for
-      // top-level reads. The PoC consumer uses this to
-      // sequence deliveries across handlers.
+      delivery: formulaDeliveryByLabel[label] || sourceDeliveryForLabel(ctx, label),
       handlerContext: ctx._currentHandlerContext || null,
     });
   }
-  // Flow assumption ids are the union of:
-  //
-  //   * `value.assumptionIds` — assumptions attached to the
-  //     specific value that reached the sink (imprecise-index
-  //     over-approximations, Opaque source chains, widened
-  //     Top envelopes).
-  //
-  //   * The current state's `_stateAssumptionIds` — per-block
-  //     assumptions (loop-widening fired on back-edges, summary-
-  //     reused flagged on summary cache hits) that apply to
-  //     everything reaching the sink in this block.
-  //
-  // Keeping both sources prevents the "I saw widening happen
-  // but the flow's audit trail is empty" problem. The UI
-  // dedups by reason when rendering chips.
   const valueIds = value.assumptionIds ? value.assumptionIds.slice() : [];
   const blockIds = (ctx._stateAssumptionIds &&
                     ctx._stateAssumptionIds.length)
@@ -15647,14 +15721,6 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
       if (!seen.has(id)) { seen.add(id); flowIds.push(id); }
     }
   }
-  // Resolve the element tag name from the receiver's
-  // typeName via the TypeDB's tagMap. `HTMLIFrameElement`
-  // → `iframe`, `HTMLScriptElement` → `script`, etc. The
-  // UI renders this as "src on <iframe>" so reviewers can
-  // tell iframe.src (an XSS sink) from video.src (a
-  // network-fetch, not a sink) at a glance. The targetType
-  // field stays too so consumers that want the raw IDL
-  // interface name get both.
   const tagName = resolveTagFromType(ctx, targetType);
   const flow = {
     id: ctx.nextFlowId++,
@@ -15665,16 +15731,7 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
       targetType: targetType || null,
       elementTag: tagName,
       location: sinkLoc,
-      // `exploit` names the attempt library in
-      // `typeDB.exploits[...]` for this sink. Consumers use it
-      // to run sink-appropriate exploit solving without any
-      // hardcoded knowledge about sink kinds.
       exploit: sinkInfo.exploit || null,
-      // IR function the sink sits in. Paired with
-      // `trace.symbolTable[sym].fnId`, this is how a consumer
-      // tells the flow's OWN inputs from inputs another handler
-      // must receive first for the guard on shared state to
-      // hold (see domain.gatherStates).
       fnId: ctx._currentFnId != null ? ctx._currentFnId : null,
     },
     severity: sinkInfo.severity,
@@ -15683,6 +15740,7 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
     valueFormula: (value.formula) || null,     // SMT formula for the value at the sink
     assumptionIds: flowIds,
   };
+  ctx._emittedFlowsByKey.set(sinkKey, flow);
   ctx.taintFlows.push(flow);
 }
 
@@ -17388,7 +17446,7 @@ async function walkRegisteredCallback(ctx, cb, persistedState) {
   if (!cb.fn || !cb.fn.cfg) return null;
   let init = buildCallbackInitState(ctx, cb, persistedState);
   const fp = buildArgsFingerprint(cb.fn, init, cb.fn.captures || [], null);
-  const frame = { funcId: cb.fn.id, argsFp: fp };
+  const frame = { funcId: cb.fn.id, argsFp: fp, callSiteId: 'cb:' + cb.fn.id };
   if (D.callStackContains(init, frame)) return null;
   init = D.pushCallStack(init, frame);
 
@@ -17396,7 +17454,8 @@ async function walkRegisteredCallback(ctx, cb, persistedState) {
   const savedBlockId = ctx.currentBlockId;
   const savedThis = ctx._currentThisValue;
   const savedHandlerCtx = ctx._currentHandlerContext;
-  if (cb.handlerContext) ctx._currentHandlerContext = cb.handlerContext;
+  ctx._currentThisValue = null;
+  ctx._currentHandlerContext = cb.handlerContext || null;
   try {
     const analyse = getAnalyseFunction();
     const result = await analyse(ctx.module, cb.fn, init, ctx);
@@ -17484,6 +17543,7 @@ function writeHeapField(state, objId, field, value) {
   });
   if (!state._frozen) {
     state.heap.own.set(objId, newCell);
+    state.heap._ver = (state.heap._ver || 0) + 1;
     return state;
   }
   const newHeap = { own: new Map([[objId, newCell]]), parent: state.heap };
@@ -17502,7 +17562,7 @@ function writeHeapField(state, objId, field, value) {
 
 function applyAlloc(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
-  const objId = nextObjId(ctx);
+  const objId = siteObjId(ctx, state, instr, 'a');
   const fields = Object.create(null);
   if (instr.fields) {
     for (const [key, reg] of instr.fields) {
@@ -17645,17 +17705,16 @@ function applyAlloc(ctx, state, instr) {
     typeName: cellTypeName,
     origin: loc,
   });
-  // The ObjectRef's typeName mirrors the cell's typeName (for
-  // class objects) or the IR kind (for plain objects/arrays).
-  // For plain objects we keep the legacy behaviour of passing
-  // instr.kind through.
+  const existingCell = D.overlayGet(state.heap, objId);
+  const finalCell = existingCell ? D.joinObject(existingCell, cell, null, null, null, D.join) : cell;
   const refTypeName = instr.kind === 'Class' ? 'class:' + (instr.className || 'anon')
     : (instr.kind || null);
   if (!state._frozen) {
-    state.heap.own.set(objId, cell);
+    state.heap.own.set(objId, finalCell);
+    state.heap._ver = (state.heap._ver || 0) + 1;
     return D.setReg(state, instr.dest, D.objectRef(objId, refTypeName, loc));
   }
-  const newHeap = { own: new Map([[objId, cell]]), parent: state.heap };
+  const newHeap = { own: new Map([[objId, finalCell]]), parent: state.heap };
   const newState = Object.freeze({
     regs: state.regs,
     heap: newHeap,
@@ -17670,18 +17729,6 @@ function applyAlloc(ctx, state, instr) {
 
 function applyFunc(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
-  // Closure captures: snapshot each captured outer register's
-  // CURRENT value from the state at Func-instr time. The IR
-  // builder places the Func instruction at the source-order
-  // declaration point (not at hoist time), so by the time
-  // the worklist reaches it all preceding var initializers
-  // in the enclosing function have already run — captures
-  // see the correct values.
-  //
-  // The snapshotted values are bundled with the closure so
-  // the closure can escape its defining function (e.g. via
-  // return) and still be called from a different function
-  // whose state lacks the defining function's registers.
   const captureEntries = [];
   if (instr.captures && instr.captures.length > 0) {
     for (const c of instr.captures) {
@@ -17697,22 +17744,6 @@ function applyFunc(ctx, state, instr) {
     D.closure(instr.functionId, captureEntries, loc));
 }
 
-// buildArgsFingerprint — stable string summary of a callee's
-// input state, per D7. Two calls that hash to the same
-// fingerprint share a summary. Components:
-//
-//   * Each parameter's value fingerprint (in param order).
-//   * Each closure-captured value's fingerprint (in capture
-//     order). A call into the same body with different
-//     captures is a different context and gets its own entry.
-//   * `this` fingerprint.
-//   * A stable heap-identity tag: D.callStackContains handles
-//     recursion, but the cache still needs to know when the
-//     heap differs — two calls with the same args but
-//     different heap shapes can produce different exit
-//     states, so they can't share a summary.
-//
-// Returns a deterministic string.
 function buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, thisValue) {
   const parts = [];
   if (calleeFn.params) {
@@ -17736,28 +17767,19 @@ function buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, thisValue) 
     parts.push('|t=');
     parts.push(D.valueFingerprint(thisValue));
   }
-  // Heap identity: reuse the caller's heap-overlay identity
-  // tag so a function that doesn't touch the heap shares a
-  // single cache entry across repeated calls.
   parts.push('|h=');
   parts.push(heapIdentityTag(calleeInit.heap));
   return parts.join('');
 }
 
-// Assign a stable, process-unique id to each heap overlay
-// object. Two calls with the same overlay REFERENCE get the
-// same id; any other overlay gets a fresh id. Because overlays
-// are frozen once built, reference-equality implies content-
-// equality: a cache hit under this key is always sound.
+// Assign a stable, process-unique id + in-place mutation epoch to
+// each heap overlay object. Unfrozen intra-block mutations bump
+// `o._ver`, so a heap write between two calls in the same basic
+// block always invalidates the summary cache key.
 const _heapIdMap = new WeakMap();
 let _nextHeapId = 1;
 function heapIdentityTag(heap) {
   if (!heap) return '0';
-  // Walk through empty overlays: an overlay with no local
-  // writes is observationally equivalent to its parent, so
-  // they should share a cache-key identity. Without this, a
-  // function called repeatedly would miss the cache even when
-  // no heap state has actually changed between calls.
   let o = heap;
   while (o && o.own && o.own.size === 0 && o.parent) o = o.parent;
   if (!o) return '0';
@@ -17766,7 +17788,7 @@ function heapIdentityTag(heap) {
     id = _nextHeapId++;
     _heapIdMap.set(o, id);
   }
-  return String(id);
+  return id + ':' + (o._ver || 0);
 }
 
 // True iff `candidate` is an empty overlay chain over `base` —
@@ -18019,27 +18041,14 @@ async function applyCall(ctx, state, instr) {
       // Collect the remaining args into a fresh Array object.
       const restParamReg = calleeFn.params[restIdx];
       const tailArgs = effectiveArgs.slice(restIdx);
-      const restObj = allocRestArray(ctx, tailArgs, loc);
+      const restObj = allocRestArray(ctx, state, instr, tailArgs, loc);
       calleeInit = writeHeapCell(calleeInit, restObj.objId, restObj.cell);
       calleeInit = D.setReg(calleeInit, restParamReg, restObj.ref);
     }
 
-    // --- D7: k-CFA summary cache + (body, args) recursion guard ---
-    //
-    // Recursion detection: per D7, a call with the same body
-    // AND same arg fingerprint already on the callStack returns
-    // opaque. Different arg fingerprints for the same body
-    // proceed — they represent distinct call contexts. The
-    // callStack is threaded through every state (not a ctx-
-    // level side channel), so the check is local to the
-    // caller's variant and two variants with different
-    // callStacks decide independently.
     const argsFingerprint = buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, thisValue);
-    const recursionFrame = { funcId: calleeFn.id, argsFp: argsFingerprint };
+    const recursionFrame = { funcId: calleeFn.id, argsFp: argsFingerprint, callSiteId: instr._id };
     if (D.callStackContains(state, recursionFrame)) {
-      // Recursion fallback. Raise an unimplemented assumption
-      // so the precision floor is auditable and conservatively
-      // union the argument labels into the return value.
       const a = ctx.assumptions.raise(
         REASONS.UNIMPLEMENTED,
         'recursive call to `' + (calleeFn.name || calleeFn.id) +
@@ -18067,30 +18076,17 @@ async function applyCall(ctx, state, instr) {
     }
 
     // --- C3 (D7): state-correlated function summary cache ---
-    //
-    // Key shape per D7: `(body range, argument fingerprint,
-    // this fingerprint)`. Two calls with the same (body, argsFp,
-    // thisFp) share a summary regardless of where they're
-    // called from; the entry value is { exitState }. The
-    // callerPath seeding is NOT part of the key — the callee
-    // analyses the same way structurally regardless of caller
-    // context, and per-caller pathFormula propagation is
-    // handled by the worklist's Layer 5 cascade running during
-    // this walk, not by re-walking per caller.
-    //
-    // Cache lives on calleeFn (body-local) so repeated calls
-    // across analyze() invocations on the same module share
-    // summaries without ctx-level bookkeeping.
-    // Summary cache: the `accept` set decides whether we use
-    // it. A consumer that rejects `summary-reused` gets full
-    // context sensitivity — every call walks the callee body
-    // fresh regardless of argument fingerprint. Otherwise the
-    // cache is consulted; a hit raises SUMMARY_REUSED so the
-    // consumer can audit where shortcuts fired.
+    // Key includes body id, argument/capture/this/heap-version
+    // fingerprint, callerPath (so a call under a refuting branch
+    // cannot suppress an unconditional call), and handler context.
+    // Only side-effect-free (heap-preserving) summaries are cached
+    // so allocating factories keep distinct site-keyed ObjIds.
     const cacheAllowed = ctx.accept == null ||
       ctx.accept.has(REASONS.SUMMARY_REUSED);
     if (!calleeFn._summaryCache) calleeFn._summaryCache = new Map();
-    const cacheKey = 'b=' + calleeFn.id + '|a=' + argsFingerprint;
+    const pathKey = ctx.currentPath ? ctx.currentPath.expr : '';
+    const handlerKey = ctx._currentHandlerContext ? (ctx._currentHandlerContext.event || '') : '';
+    const cacheKey = 'b=' + calleeFn.id + '|a=' + argsFingerprint + '|p=' + pathKey + '|e=' + handlerKey;
     let calleeResult = cacheAllowed
       ? (calleeFn._summaryCache.get(cacheKey) || null)
       : null;
@@ -18103,17 +18099,15 @@ async function applyCall(ctx, state, instr) {
       );
     }
 
-    // Push the current frame onto the callee's callStack so
-    // nested recursive calls see it.
     calleeInit = D.pushCallStack(calleeInit, recursionFrame);
 
-    // Save and restore worklist-level ctx fields so the
-    // callee's analysis runs in its own scope.
     const savedPath = ctx.currentPath;
     const savedBlockId = ctx.currentBlockId;
     const savedThis = ctx._currentThisValue;
     if (!cacheHit) {
-      if (thisValue) ctx._currentThisValue = thisValue;
+      ctx._currentThisValue = thisValue || null;
+      const flowsBefore = ctx.taintFlows ? ctx.taintFlows.length : 0;
+      const cbsBefore = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
       try {
         const analyse = getAnalyseFunction();
         calleeResult = await analyse(ctx.module, calleeFn, calleeInit, ctx);
@@ -18122,7 +18116,11 @@ async function applyCall(ctx, state, instr) {
         ctx.currentBlockId = savedBlockId;
         ctx._currentThisValue = savedThis;
       }
-      if (cacheAllowed && calleeResult && calleeResult.exitState) {
+      const flowsAfter = ctx.taintFlows ? ctx.taintFlows.length : 0;
+      const cbsAfter = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
+      if (cacheAllowed && calleeResult && calleeResult.exitState &&
+          isEmptyOverlayOver(calleeResult.exitState.heap, state.heap) &&
+          flowsAfter === flowsBefore && cbsAfter === cbsBefore) {
         calleeFn._summaryCache.set(cacheKey, {
           exitState: calleeResult.exitState,
         });
@@ -18884,7 +18882,7 @@ async function applyNew(ctx, state, instr) {
   // classification can use the TypeDB to walk the prototype
   // chain.
   const typeName = classTypeName || ctorTypeName(ctx, ctorValue, instr);
-  const objId = nextObjId(ctx);
+  const objId = siteObjId(ctx, state, instr, 'n');
   const thisRef = D.objectRef(objId, typeName, loc);
   // Initialise an empty heap cell for the new object so
   // constructor-body SetProps land somewhere.
@@ -18916,23 +18914,8 @@ async function applyNew(ctx, state, instr) {
     }
     if (calleeFn && calleeFn.cfg) chainFns.push(calleeFn);
   }
-  // Walk every ctor in the chain, root first. Each ctor sees
-  // the same `this` and (for simplicity) the same args — real
-  // JS would forward only what the child explicitly passes to
-  // super(args), but our Super support is coarse so we pass
-  // all args to every ctor. Overrides: a child ctor's SetProp
-  // on the same field replaces the parent's value.
   for (const fn of chainFns) {
-    // D7 recursion guard at the state-level: skip ctor walks
-    // already on this state's callStack with the same argsFp.
-    const ctorArgsFp = buildArgsFingerprint(fn, newState, fn.captures || [], thisRef);
-    const ctorFrame = { funcId: fn.id, argsFp: ctorArgsFp };
-    if (D.callStackContains(newState, ctorFrame)) continue;
     let calleeInit = D.createStateSharingHeap(newState);
-    // Closure captures: bind each captured register in the
-    // callee's state to the outer register's current value in
-    // the caller's state (which is `state` here — the outer
-    // function invoking `new`).
     if (fn.captures && fn.captures.length > 0) {
       for (const cap of fn.captures) {
         const outerVal = D.getReg(state, cap.outerReg);
@@ -18946,13 +18929,12 @@ async function applyNew(ctx, state, instr) {
       const argValue = argValues[i] || D.concrete(undefined, undefined, loc);
       calleeInit = D.setReg(calleeInit, paramReg, argValue);
     }
-    // Seed the ctor's initial path from the caller's current
-    // path so interprocedural refutations apply inside
-    // constructors too.
+    // Compute fingerprint AFTER binding params and captures into calleeInit!
+    const ctorArgsFp = buildArgsFingerprint(fn, calleeInit, fn.captures || [], thisRef);
+    const ctorFrame = { funcId: fn.id, argsFp: ctorArgsFp, callSiteId: instr._id };
+    if (D.callStackContains(newState, ctorFrame)) continue;
     const ctorCallerPath = ctx.currentPath || null;
     if (ctorCallerPath) calleeInit = D.withPath(calleeInit, ctorCallerPath);
-    // Push this ctor's frame onto the callStack so any nested
-    // `new` or user call inside the body can see the chain.
     calleeInit = D.pushCallStack(calleeInit, ctorFrame);
 
     const savedPath = ctx.currentPath;
@@ -18968,9 +18950,6 @@ async function applyNew(ctx, state, instr) {
       ctx.currentBlockId = savedBlockId;
       ctx._currentThisValue = savedThis;
     }
-    // Adopt the callee's heap so the caller sees each ctor's
-    // SetProps on `this`. Subsequent ctors in the chain run
-    // against this updated state.
     if (calleeResult && calleeResult.exitState) {
       newState = D.withHeap(newState, calleeResult.exitState.heap);
     }
@@ -18979,17 +18958,7 @@ async function applyNew(ctx, state, instr) {
 }
 
 // expandSpreadArgs — expand SpreadElement positions in a call's
-// argument list into positional arguments. `spreadAt` is a
-// (possibly undefined) array of indices whose corresponding
-// entries in `argValues` should be spread. The spread source
-// is read as an array-shaped ObjectRef: we pull out the
-// integer-keyed fields up to the length, and any missing ones
-// fall through as undefined.
-//
-// When the spread source isn't a known ObjectRef (it's an
-// opaque, a disjunct, or not an array shape), we append a
-// single "opaque remainder" value marked with the source's
-// labels — sound but imprecise about the arity.
+// argument list into positional arguments.
 function expandSpreadArgs(state, argValues, spreadAt, loc) {
   if (!spreadAt || spreadAt.length === 0) return argValues;
   const out = [];
@@ -19009,7 +18978,6 @@ function expandSpreadArgs(state, argValues, spreadAt, loc) {
             typeof lengthVal.value === 'number') {
           length = lengthVal.value;
         } else {
-          // Unknown length — enumerate integer-keyed fields.
           for (const k of Object.keys(cell.fields)) {
             if (/^\d+$/.test(k)) {
               const n = parseInt(k, 10) + 1;
@@ -19024,22 +18992,15 @@ function expandSpreadArgs(state, argValues, spreadAt, loc) {
         continue;
       }
     }
-    // Unknown spread source — conservatively propagate its
-    // labels into the return via a single remainder Opaque.
-    // The callee may or may not reference the spread portion;
-    // we attach the source's labels so taint flows through.
     const lbls = (src && src.labels) || D.EMPTY_LABELS;
     out.push(D.opaque([], null, loc, lbls));
   }
   return out;
 }
 
-// allocRestArray — create a fresh Array-shaped heap cell holding
-// `values` as its integer-keyed fields and a Concrete `length`.
-// Returns { objId, cell, ref } so the caller can both write the
-// cell and bind the ObjectRef to the rest param register.
-function allocRestArray(ctx, values, loc) {
-  const objId = nextObjId(ctx);
+// allocRestArray — create an Array-shaped heap cell keyed by call site.
+function allocRestArray(ctx, state, instr, values, loc) {
+  const objId = siteObjId(ctx, state, instr, 'r');
   const fields = Object.create(null);
   for (let i = 0; i < values.length; i++) {
     fields[String(i)] = values[i];
@@ -19055,15 +19016,15 @@ function allocRestArray(ctx, values, loc) {
   return { objId, cell, ref };
 }
 
-// writeHeapCell — write a complete cell for `objId` into the
-// state's heap overlay. Used by applyCall / applyNew to install
-// fresh alloc cells during pre-call state setup.
 function writeHeapCell(state, objId, cell) {
+  const existing = D.overlayGet(state.heap, objId);
+  const finalCell = existing ? D.joinObject(existing, cell, null, null, null, D.join) : cell;
   if (!state._frozen) {
-    state.heap.own.set(objId, cell);
+    state.heap.own.set(objId, finalCell);
+    state.heap._ver = (state.heap._ver || 0) + 1;
     return state;
   }
-  const newHeap = { own: new Map([[objId, cell]]), parent: state.heap };
+  const newHeap = { own: new Map([[objId, finalCell]]), parent: state.heap };
   return Object.freeze({
     regs: state.regs,
     heap: newHeap,
@@ -19075,10 +19036,9 @@ function writeHeapCell(state, objId, cell) {
   });
 }
 
-// initHeapCell — create an empty heap cell for a freshly
-// allocated object. Used by applyNew before walking the
-// constructor body so SetProp writes land in the cell.
 function initHeapCell(state, objId, typeName) {
+  const existing = D.overlayGet(state.heap, objId);
+  if (existing) return state;
   const emptyCell = Object.freeze({
     kind: 'object',
     fields: Object.freeze(Object.create(null)),
@@ -19087,6 +19047,7 @@ function initHeapCell(state, objId, typeName) {
   });
   if (!state._frozen) {
     state.heap.own.set(objId, emptyCell);
+    state.heap._ver = (state.heap._ver || 0) + 1;
     return state;
   }
   const newHeap = { own: new Map([[objId, emptyCell]]), parent: state.heap };
@@ -19111,9 +19072,6 @@ function ctorTypeName(ctx, ctorValue, instr) {
 }
 
 function applyCast(ctx, state, instr) {
-  // Cast just re-tags the source register's value with a new type
-  // for branch refinement purposes. In the minimal slice it's a
-  // no-op; the refiner will fill this in.
   const src = D.getReg(state, instr.source);
   return D.setReg(state, instr.dest, src);
 }
@@ -19129,7 +19087,29 @@ function applyOpaqueInstr(ctx, state, instr) {
   return D.setReg(state, instr.dest, D.opaque([a.id], null, loc));
 }
 
-// --- Object id allocator ------------------------------------------------
+// --- Site-keyed object id allocator -------------------------------------
+//
+// Per ABSTRACT-DOMAIN.md, ObjIds are stable per allocation site +
+// finite call-site chain rather than monotonically incremented per
+// execution. Repeated iterations of a loop or whole-program callback
+// fixpoint reuse the same ObjId so the heap domain has finite height
+// while distinct call sites to a factory function still get distinct
+// ObjIds.
+function siteObjId(ctx, state, instr, tag) {
+  const site = (instr && instr._id != null)
+    ? ('i' + instr._id)
+    : ('u' + (++ctx.nextObjId));
+  let cs = '';
+  if (state && state.callStack && state.callStack.length > 0) {
+    const parts = [];
+    for (let i = 0; i < state.callStack.length; i++) {
+      const fr = state.callStack[i];
+      parts.push(fr.callSiteId != null ? ('c' + fr.callSiteId) : fr.funcId);
+    }
+    cs = '@' + parts.join('/');
+  }
+  return 'O:' + (tag || 'a') + ':' + site + cs;
+}
 
 function nextObjId(ctx) {
   ctx.nextObjId = (ctx.nextObjId || 0) + 1;
@@ -20072,20 +20052,25 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin) {
       if (existing._fromBlock !== newState._fromBlock) continue;
       const joined = D.widenStates(existing, newState);
       if (D.stateEquals(joined, existing)) {
-        // Widening is a no-op: the existing variant already
-        // subsumes the newcomer. Still merge path and
-        // assumption ids in case those are the only things
-        // that grew.
-        const mergedPath = D.joinPaths(existing.path, newState.path);
+        // Widening is a no-op on (regs, heap): widen the path
+        // condition structurally (conjunct intersection) and
+        // merge assumption ids so back-edges always converge.
+        const mergedPath = D.widenPaths(existing.path, newState.path);
         const pcChanged = (existing.path ? existing.path.expr : '') !==
           (mergedPath ? mergedPath.expr : '');
-        if (!pcChanged) return { added: false, variantIdx: i };
+        const seen = new Set(existing.assumptionIds);
+        const mergedIds = existing.assumptionIds.slice();
+        let idsChanged = false;
+        for (const id of newState.assumptionIds) {
+          if (!seen.has(id)) { seen.add(id); mergedIds.push(id); idsChanged = true; }
+        }
+        if (!pcChanged && !idsChanged) return { added: false, variantIdx: i };
         list[i] = Object.freeze({
           regs: existing.regs,
           heap: existing.heap,
           path: mergedPath,
           effects: existing.effects,
-          assumptionIds: existing.assumptionIds,
+          assumptionIds: Object.freeze(mergedIds),
           callStack: existing.callStack,
           _fromBlock: existing._fromBlock,
           _frozen: true,
@@ -20382,40 +20367,24 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     // functions must not mutate it.
     const currentPath = state.path;
     const prevPath = ctx.currentPath;
+    const prevBlockId = ctx.currentBlockId;
+    const prevStateIds = ctx._stateAssumptionIds;
     ctx.currentPath = currentPath;
     ctx.currentBlockId = blockId;
-
-    // Per-variant assumption ids: every assumption attached to
-    // the variant's state (e.g. loop-widening raised when this
-    // variant entered a loop header) surfaces on any taint
-    // flow emitted while walking this block. emitTaintFlow
-    // reads `ctx._stateAssumptionIds` and unions it with the
-    // flowing value's own ids.
-    const prevStateIds = ctx._stateAssumptionIds;
     ctx._stateAssumptionIds = state.assumptionIds || [];
 
-    // Intra-block fast path: unfreeze, write in place, refreeze.
-    // PHI instructions are already resolved by bakePhis at
-    // enqueue time, so we skip them in the block body. Running
-    // applyInstruction on a PHI would re-join across all
-    // predecessors and clobber the per-variant values that
-    // bakePhis just installed.
-    //
-    // applyInstruction is async — CALL / NEW walk user
-    // functions via this same analyseFunction, which is async
-    // for Z3 Layer 5. Every op returns Promise<State>; the
-    // `await` here is the cost of proper async discipline
-    // (one resolved-promise microtask per sync op), not an
-    // optimisation knob to hack around.
-    state = D.unfreezeState(state);
-    for (const instr of block.instructions) {
-      if (instr.op === OP.PHI) continue;
-      state = await applyInstruction(ctx, state, instr);
+    try {
+      state = D.unfreezeState(state);
+      for (const instr of block.instructions) {
+        if (instr.op === OP.PHI) continue;
+        state = await applyInstruction(ctx, state, instr);
+      }
+      state = D.freezeState(state);
+    } finally {
+      ctx.currentPath = prevPath;
+      ctx.currentBlockId = prevBlockId;
+      ctx._stateAssumptionIds = prevStateIds;
     }
-    state = D.freezeState(state);
-
-    ctx.currentPath = prevPath;
-    ctx._stateAssumptionIds = prevStateIds;
 
     // Stash the per-variant out-state for phi resolution in
     // successors and for exit collection.
