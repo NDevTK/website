@@ -192,7 +192,7 @@ const DEFAULT_TYPE_DB = {
         hostname: { source: 'url', readType: 'String', delivery: 'location-href'     },
         origin:   { source: 'url', readType: 'String', delivery: 'location-href'     },
         port:     { source: 'url', readType: 'String', delivery: 'location-href'     },
-        protocol: { source: 'url', readType: 'String', delivery: 'location-href'     },
+        protocol: { source: 'url', readType: 'String', sink: 'navigation', exploit: 'url-javascript-scheme', delivery: 'location-href' },
       },
       methods: {
         assign:   { args: [{ sink: 'navigation', exploit: 'url-javascript-scheme' }] },
@@ -262,6 +262,11 @@ const DEFAULT_TYPE_DB = {
         writeln: { args: [{ sink: 'html', exploit: 'html-document-write' }], restSink: { sink: 'html', exploit: 'html-document-write' } },
       },
     },
+    GlobalDocumentCtor: {
+      methods: {
+        parseHTMLUnsafe: { args: [{ sink: 'html', exploit: 'html-innerHTML' }], returnType: 'Document' },
+      },
+    },
     Range: {
       methods: {
         createContextualFragment: { args: [{ sink: 'html', exploit: 'html-innerHTML' }], returnType: 'DocumentFragment' },
@@ -275,12 +280,20 @@ const DEFAULT_TYPE_DB = {
     GlobalDOMParserCtor: {
       construct: { returnType: 'DOMParser' },
     },
+    Clipboard: {
+      methods: {
+        readText: { returnType: 'Promise', innerType: 'String', source: 'clipboard', delivery: 'clipboard-paste' },
+        read:     { returnType: 'Promise', source: 'clipboard', delivery: 'clipboard-paste' },
+        writeText: { args: [{}], returnType: 'Promise' },
+      },
+    },
     Navigator: {
       props: {
         userAgent:     { readType: 'String' },
         language:      { readType: 'String' },
         platform:      { readType: 'String' },
         serviceWorker: { readType: 'ServiceWorkerContainer' },
+        clipboard:     { readType: 'Clipboard' },
       },
       methods: {
         sendBeacon: { args: [{}, {}] },
@@ -308,6 +321,7 @@ const DEFAULT_TYPE_DB = {
         opener:         { readType: 'Window' },
         self:           { readType: 'Window' },
         frames:         { readType: 'Window' },
+        globalThis:     { readType: 'Window' },
       },
       methods: {
         eval: { args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }] },
@@ -317,6 +331,10 @@ const DEFAULT_TYPE_DB = {
         },
         open: { args: [{ sink: 'navigation', severity: 'medium', exploit: 'url-javascript-scheme' }] },
         postMessage: {},
+        importScripts: {
+          args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }],
+          restSink: { sink: 'url', severity: 'high', exploit: 'url-script' },
+        },
         // setTimeout / setInterval: arg 0 is either a string
         // (code sink — unsafe-eval path) OR a callback
         // function. The callback variant needs interprocedural
@@ -351,6 +369,26 @@ const DEFAULT_TYPE_DB = {
     DocumentFragment: {
       extends: 'Node',
     },
+    ShadowRoot: {
+      extends: 'DocumentFragment',
+      props: {
+        innerHTML: { sink: 'html', exploit: 'html-innerHTML' },
+      },
+      methods: {
+        setHTMLUnsafe:    { args: [{ sink: 'html', exploit: 'html-innerHTML' }] },
+        getElementById:   { returnType: 'HTMLElement', domIdentity: 'arg:0' },
+        querySelector:    { returnType: 'HTMLElement', domIdentity: 'arg:0' },
+        querySelectorAll: { returnType: 'NodeList' },
+      },
+    },
+    CSSStyleDeclaration: {
+      props: {
+        cssText: { sink: 'css', severity: 'medium' },
+      },
+      methods: {
+        setProperty: { args: [{}, { sink: 'css', severity: 'low' }] },
+      },
+    },
     Element: {
       extends: 'Node',
       props: {
@@ -365,11 +403,14 @@ const DEFAULT_TYPE_DB = {
         // it back in another. Its identity is derived from the
         // element's, so `getElementById("o").dataset` denotes the
         // same map on every evaluation.
-        dataset: { readType: 'DOMStringMap', domIdentity: 'derived' },
+        dataset:    { readType: 'DOMStringMap', domIdentity: 'derived' },
+        shadowRoot: { readType: 'ShadowRoot' },
+        style:      { readType: 'CSSStyleDeclaration' },
       },
       methods: {
         insertAdjacentHTML: { args: [{}, { sink: 'html', exploit: 'html-innerHTML' }] },
         setHTMLUnsafe:      { args: [{ sink: 'html', exploit: 'html-innerHTML' }] },
+        attachShadow:       { args: [{}], returnType: 'ShadowRoot' },
         setAttribute: {
           // arg[0] is the attribute name, arg[1] is its value. The
           // per-attr sink classification lives on db.attrSinks so
@@ -380,6 +421,10 @@ const DEFAULT_TYPE_DB = {
           // so there's one source of truth.
           args: [{ sinkIfArgEquals: { arg: 1, values: null } }, {}],
           domStateWrite: { nameArg: 0, valueArg: 1, prefix: 'attr:' },
+        },
+        setAttributeNS: {
+          args: [{}, { sinkIfArgEquals: { arg: 2, values: null } }, {}],
+          domStateWrite: { nameArg: 1, valueArg: 2, prefix: 'attr:' },
         },
         removeAttribute: { args: [{}] },
         getAttribute:    {
@@ -438,7 +483,10 @@ const DEFAULT_TYPE_DB = {
     },
     HTMLAnchorElement: {
       extends: 'HTMLElement',
-      props: { href: { sink: 'url', exploit: 'url-javascript-scheme' } },
+      props: {
+        href:     { sink: 'url', exploit: 'url-javascript-scheme' },
+        protocol: { sink: 'navigation', exploit: 'url-javascript-scheme' },
+      },
     },
     HTMLAreaElement: {
       extends: 'HTMLElement',
@@ -677,6 +725,25 @@ const DEFAULT_TYPE_DB = {
     },
     GlobalURLCtor: {
       construct: { returnType: 'URL' },
+      methods: {
+        createObjectURL: { args: [{}], returnType: 'String', preservesLabelsFromArg: 0 },
+        revokeObjectURL: { args: [{}] },
+      },
+    },
+    GlobalBlobCtor: {
+      construct: { returnType: 'Blob', preservesLabelsFromArg: 0 },
+    },
+    GlobalImportScripts: {
+      call: {
+        args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }],
+        restSink: { sink: 'url', severity: 'high', exploit: 'url-script' },
+      },
+    },
+    GlobalImport: {
+      call: {
+        args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }],
+        returnType: 'Promise',
+      },
     },
     GlobalURLSearchParamsCtor: {
       construct: { returnType: 'URLSearchParams' },
@@ -879,15 +946,20 @@ const DEFAULT_TYPE_DB = {
     opener:         'Window',
     self:           'Window',
     frames:         'Window',
+    globalThis:     'Window',
 
     // Global callables modeled as singletons
     eval:        'GlobalEval',
     Function:    'GlobalFunctionCtor',
     setTimeout:  'GlobalSetTimeout',
     setInterval: 'GlobalSetInterval',
+    importScripts: 'GlobalImportScripts',
+    import:        'GlobalImport',
     fetch:          'GlobalFetch',
     Request:        'GlobalRequestCtor',
     Image:          'GlobalImageCtor',
+    Blob:           'GlobalBlobCtor',
+    Document:       'GlobalDocumentCtor',
     XMLHttpRequest: 'GlobalXMLHttpRequestCtor',
     FileReader:     'GlobalFileReaderCtor',
     WebSocket:      'GlobalWebSocketCtor',
@@ -1063,6 +1135,7 @@ const DEFAULT_TYPE_DB = {
   // call-site sinkIfArgEquals evaluator AND the direct
   // setAttribute(attr, v) sink checker.
   DEFAULT_TYPE_DB.types.Element.methods.setAttribute.args[0].sinkIfArgEquals.values = DEFAULT_TYPE_DB.attrSinks;
+  DEFAULT_TYPE_DB.types.Element.methods.setAttributeNS.args[1].sinkIfArgEquals.values = DEFAULT_TYPE_DB.attrSinks;
 })();
 
 module.exports = DEFAULT_TYPE_DB;

@@ -58,6 +58,7 @@ const testFiles = [
   'parse-ir-hardening.test.js',
   'html-consumers-hardening.test.js',
   'browser-bridge-e2e.test.js',
+  'modern-web-collections.test.js',
 ];
 
 async function main() {

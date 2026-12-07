@@ -191,6 +191,7 @@ async function analyze(input, options) {
   const extracted = Object.create(null);
   const inlineOrigin = Object.create(null);
   const htmlScriptGroups = Object.create(null);
+  const JS_URL_ATTRS = new Set(['href', 'action', 'formaction', 'src', 'data', 'xlink:href']);
   for (const filename of Object.keys(files)) {
     if (!/\.html?$/i.test(filename)) {
       extracted[filename] = files[filename];
@@ -199,36 +200,80 @@ async function analyze(input, options) {
     const htmlSource = files[filename];
     const toks = HTML.tokenize(htmlSource);
     let idx = 0;
+    let hIdx = 0;
     const base = filename.replace(/\.html?$/i, '');
     const group = [];
+    const handlerSynths = [];
     for (let i = 0; i < toks.length; i++) {
       const t = toks[i];
-      if (t.type !== 'start' || t.tagName !== 'script') continue;
-      const hasSrc = t.attrs && t.attrs.some(a => a.name === 'src');
-      if (hasSrc) continue;
-      if (!isExecutableScriptAttrs(t.attrs)) continue;
-      // Scan for the matching </script> and collect inner TEXT.
-      let body = '';
-      let bodyStart = -1;
-      let j = i + 1;
-      for (; j < toks.length; j++) {
-        if (toks[j].type === 'end' && toks[j].tagName === 'script') break;
-        if (toks[j].type === 'text') {
-          if (bodyStart < 0) bodyStart = toks[j].start;
-          body += toks[j].value;
+      if (t.type !== 'start') continue;
+      if (t.tagName === 'script') {
+        const hasSrc = t.attrs && t.attrs.some(a => a.name === 'src');
+        if (hasSrc) continue;
+        if (!isExecutableScriptAttrs(t.attrs)) continue;
+        // Scan for the matching </script> and collect inner TEXT.
+        let body = '';
+        let bodyStart = -1;
+        let j = i + 1;
+        for (; j < toks.length; j++) {
+          if (toks[j].type === 'end' && toks[j].tagName === 'script') break;
+          if (toks[j].type === 'text') {
+            if (bodyStart < 0) bodyStart = toks[j].start;
+            body += toks[j].value;
+          }
+        }
+        if (bodyStart >= 0 && body.length > 0) {
+          const linesBeforeBody = countNewlines(htmlSource, 0, bodyStart);
+          const aligned = '\n'.repeat(linesBeforeBody) + body;
+          const synth = base + '.inline.' + idx + '.js';
+          idx++;
+          extracted[synth] = aligned;
+          inlineOrigin[synth] = filename;
+          group.push(synth);
+        }
+        i = j;
+        continue;
+      }
+      // Extract inline `on*` event handlers and `javascript:` URLs on HTML elements
+      // so XSS in HTML attributes is traced alongside `<script>` blocks.
+      if (t.attrs && t.attrs.length > 0) {
+        const linesBeforeTag = countNewlines(htmlSource, 0, t.start || 0);
+        for (const attr of t.attrs) {
+          if (!attr || !attr.name || !attr.value) continue;
+          const aname = attr.name.toLowerCase();
+          if (/^on[a-z0-9_]+$/.test(aname)) {
+            const code = attr.value.trim();
+            if (!code) continue;
+            const evName = aname.slice(2);
+            const wrapped = '\n'.repeat(linesBeforeTag) +
+              'document.addEventListener(' + JSON.stringify(evName) +
+              ', function(event) { ' + code + '\n});';
+            const synth = base + '.inline.handler.' + hIdx + '.js';
+            hIdx++;
+            extracted[synth] = wrapped;
+            inlineOrigin[synth] = filename;
+            handlerSynths.push(synth);
+          } else if (JS_URL_ATTRS.has(aname)) {
+            const raw = attr.value;
+            const stripped = raw.replace(/^[\x00-\x20]+/, '');
+            if (/^javascript:/i.test(stripped)) {
+              const code = stripped.slice('javascript:'.length).trim();
+              if (!code) continue;
+              const wrapped = '\n'.repeat(linesBeforeTag) +
+                '(function() { ' + code + '\n})();';
+              const synth = base + '.inline.handler.' + hIdx + '.js';
+              hIdx++;
+              extracted[synth] = wrapped;
+              inlineOrigin[synth] = filename;
+              handlerSynths.push(synth);
+            }
+          }
         }
       }
-      if (bodyStart >= 0 && body.length > 0) {
-        const linesBeforeBody = countNewlines(htmlSource, 0, bodyStart);
-        const aligned = '\n'.repeat(linesBeforeBody) + body;
-        const synth = base + '.inline.' + idx + '.js';
-        idx++;
-        extracted[synth] = aligned;
-        inlineOrigin[synth] = filename;
-        group.push(synth);
-      }
-      i = j;
     }
+    // Append inline handlers AFTER `<script>` tags so handlers can invoke
+    // functions declared later in the same HTML document.
+    for (const hs of handlerSynths) group.push(hs);
     if (group.length > 0) htmlScriptGroups[filename] = group;
   }
 
