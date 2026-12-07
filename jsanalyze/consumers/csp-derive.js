@@ -515,6 +515,18 @@ function addOrigins(value, set, sources, site) {
     sources.push({ origin: '*', site, source: 'opaque', labels: Array.from(value.labels || []) });
     return;
   }
+  if (value.kind === 'object') {
+    const props = value.props || value.fields || null;
+    if (value.typeName === 'URL' && props && props.href) {
+      addOrigins(props.href, set, sources, site);
+      return;
+    }
+    if (value.typeName === 'Request' && props && props.url) {
+      addOrigins(props.url, set, sources, site);
+      return;
+    }
+    return;
+  }
   if (value.kind === 'disjunct' && Array.isArray(value.variants)) {
     for (const v of value.variants) addOrigins(v, set, sources, site);
     return;

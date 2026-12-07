@@ -121,9 +121,12 @@ async function trace(input, options) {
 
     const rawUrlArg = c.args[desc.urlArgIdx] || null;
     const isReqObj = !!(rawUrlArg && rawUrlArg.kind === 'object' && rawUrlArg.typeName === 'Request');
-    const urlValue = isReqObj
+    let urlValue = isReqObj
       ? (readInitFieldRaw(rawUrlArg, 'url') || rawUrlArg)
       : rawUrlArg;
+    if (urlValue && urlValue.kind === 'object' && urlValue.typeName === 'URL') {
+      urlValue = readInitFieldRaw(urlValue, 'href') || urlValue;
+    }
     const url = concreteString(urlValue);
     const queryKeys = extractQueryKeys(url);
     const urlLabels = valueLabels(urlValue);

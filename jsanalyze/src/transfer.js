@@ -2455,6 +2455,37 @@ async function indexLookupForVariant(ctx, state, obj, instr, loc) {
         }
         return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
       }
+      if (cell.kind === 'URLSearchParams') {
+        let joinedK = null;
+        let joinedV = null;
+        for (const k in cell.fields) {
+          if (k === '__ownerUrl__' || k === '__tainted__') continue;
+          if (k === '__any__') {
+            const fv = cell.fields[k];
+            joinedK = joinedK ? D.join(joinedK, D.opaque([], 'String', loc)) : D.opaque([], 'String', loc);
+            joinedV = joinedV ? D.join(joinedV, fv) : fv;
+          } else if (k.startsWith('p:')) {
+            const kv = D.concrete(k.slice(2), 'string', loc);
+            const fv = cell.fields[k];
+            joinedK = joinedK ? D.join(joinedK, kv) : kv;
+            joinedV = joinedV ? D.join(joinedV, fv) : fv;
+          }
+        }
+        if (cell.fields && cell.fields.__tainted__) {
+          const urlVal = D.opaque(obj.assumptionIds || [], 'String', loc,
+            mergeLabelSets(obj.labels, Object.freeze(new Set(['url']))));
+          joinedK = joinedK ? D.join(joinedK, urlVal) : urlVal;
+          joinedV = joinedV ? D.join(joinedV, urlVal) : urlVal;
+        }
+        if (joinedV) {
+          const pair = allocArrayFromValues(
+            ctx, state, instr, 'uspe',
+            [joinedK || D.opaque([], 'String', loc), joinedV], 2, loc
+          );
+          return D.setReg(pair.state, instr.dest, pair.ref);
+        }
+        return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+      }
       const isArrayCell = cell.kind === 'Array' || obj.typeName === 'Array';
       let joined = null;
       for (const k in cell.fields) {
@@ -2517,6 +2548,29 @@ async function indexLookupForVariant(ctx, state, obj, instr, loc) {
         }
       }
       if (joined) return D.setReg(state, instr.dest, joined);
+    }
+    // Pair-iterable Web APIs (`for (const [k, v] of params/fd/headers)`):
+    // synthesize a 2-element `[key, val]` array carrying the collection's
+    // source labels so array destructuring receives tainted keys & values.
+    if (obj.typeName === 'URLSearchParams' || obj.typeName === 'FormData' || obj.typeName === 'Headers') {
+      const srcLabel = obj.typeName === 'URLSearchParams' ? 'url'
+        : (obj.typeName === 'FormData' ? 'postMessage' : 'network');
+      const pairLabels = mergeLabelSets(obj.labels, Object.freeze(new Set([srcLabel])));
+      const chainIds = obj.assumptionIds ? obj.assumptionIds.slice() : [];
+      if (obj.typeName === 'URLSearchParams') {
+        const a = ctx.assumptions.raise(
+          sourceLabelToReason('url'),
+          'iterating URLSearchParams yields attacker-controlled query entries',
+          loc,
+          { chain: chainIds.length > 0 ? chainIds : undefined }
+        );
+        chainIds.push(a.id);
+        recordSourceDelivery(ctx, 'url', 'location-search', a.id);
+      }
+      const kVal = D.opaque(chainIds, 'String', loc, pairLabels);
+      const vVal = D.opaque(chainIds, 'String', loc, pairLabels);
+      const pair = allocArrayFromValues(ctx, state, instr, 'pe', [kVal, vVal], 2, loc);
+      return D.setReg(pair.state, instr.dest, pair.ref);
     }
     // Opaque receiver with non-concrete key: preserve its label set
     // and consult `iteratesType` for typed iterables (NodeList,
@@ -2998,11 +3052,45 @@ async function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, ca
       }
     }
 
-    // Headers.forEach((value, key) => ...): network-tainted value.
-    if (!firstParamValue && tv && tv.typeName === 'Headers') {
+    // Headers / URLSearchParams / FormData `.forEach((value, key) => ...)`:
+    // supply the collection's tainted (or stored heap) value parameter.
+    if (!firstParamValue && tv &&
+        (tv.typeName === 'Headers' || tv.typeName === 'URLSearchParams' || tv.typeName === 'FormData')) {
       firstParamType = 'String';
-      firstParamValue = D.opaque(tv.assumptionIds || [], 'String', loc,
-        mergeLabelSets(tv.labels, Object.freeze(new Set(['network']))));
+      if (tv.typeName === 'URLSearchParams' && tv.kind === D.V.OBJECT && tv.objId) {
+        const spCell = D.overlayGet(state.heap, tv.objId);
+        let joinedV = null;
+        if (spCell && spCell.fields) {
+          for (const k in spCell.fields) {
+            if (k === '__ownerUrl__' || k === '__tainted__') continue;
+            const fv = spCell.fields[k];
+            if (fv) joinedV = joinedV ? D.join(joinedV, fv) : fv;
+          }
+          if (spCell.fields.__tainted__) {
+            const uv = D.opaque(tv.assumptionIds || [], 'String', loc,
+              mergeLabelSets(tv.labels, Object.freeze(new Set(['url']))));
+            joinedV = joinedV ? D.join(joinedV, uv) : uv;
+          }
+        }
+        if (joinedV) firstParamValue = joinedV;
+      }
+      if (!firstParamValue) {
+        const srcLabel = tv.typeName === 'URLSearchParams' ? 'url'
+          : (tv.typeName === 'FormData' ? 'postMessage' : 'network');
+        const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+        if (tv.typeName === 'URLSearchParams') {
+          const a = ctx.assumptions.raise(
+            sourceLabelToReason('url'),
+            'URLSearchParams.forEach yields attacker-controlled query values',
+            loc,
+            { chain: chainIds.length > 0 ? chainIds : undefined }
+          );
+          chainIds.push(a.id);
+          recordSourceDelivery(ctx, 'url', 'location-search', a.id);
+        }
+        firstParamValue = D.opaque(chainIds, 'String', loc,
+          mergeLabelSets(tv.labels, Object.freeze(new Set([srcLabel]))));
+      }
     }
 
     const extraCbArgs = (typeof desc.callbackExtraArgsFrom === 'number' &&
@@ -7314,7 +7402,27 @@ async function applyConstructCore(ctx, state, instr, ctorValue, effectiveArgs, l
     const urlFields = Object.create(null);
     urlFields.searchParams = spRef;
     if (isConcreteUrl) {
-      urlFields.href = D.concrete(urlArg.value, 'string', loc);
+      let resolvedHref = urlArg.value;
+      let parsedUrl = null;
+      if (typeof URL === 'function' && typeof URL.canParse === 'function') {
+        const baseStr = baseArg ? baseArg.value : undefined;
+        if (URL.canParse(urlArg.value, baseStr)) {
+          parsedUrl = baseStr !== undefined
+            ? new URL(urlArg.value, baseStr)
+            : new URL(urlArg.value);
+          resolvedHref = parsedUrl.href;
+        }
+      }
+      urlFields.href = D.concrete(resolvedHref, 'string', loc);
+      if (parsedUrl) {
+        urlFields.origin = D.concrete(parsedUrl.origin, 'string', loc);
+        urlFields.protocol = D.concrete(parsedUrl.protocol, 'string', loc);
+        urlFields.host = D.concrete(parsedUrl.host, 'string', loc);
+        urlFields.hostname = D.concrete(parsedUrl.hostname, 'string', loc);
+        urlFields.pathname = D.concrete(parsedUrl.pathname, 'string', loc);
+        urlFields.search = D.concrete(parsedUrl.search, 'string', loc);
+        urlFields.hash = D.concrete(parsedUrl.hash, 'string', loc);
+      }
     } else {
       const urlLabels = isInputTainted
         ? reached.labels

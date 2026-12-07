@@ -129,6 +129,54 @@ header .hint { color: #888; font-size: 0.78rem; }
   justify-content: space-between;
 }
 .sidebar .section-header .count { color: #888; font-weight: normal; text-transform: none; letter-spacing: 0; }
+.sidebar .section-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.sidebar .mini-btn {
+  background: #2a2e33;
+  color: #ccc;
+  border: 1px solid #3a3e44;
+  border-radius: 2px;
+  padding: 0.05rem 0.35rem;
+  font-size: 0.68rem;
+  cursor: pointer;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.sidebar .mini-btn:hover { background: #317EFB; color: #fff; border-color: #317EFB; }
+.sidebar .new-file-row {
+  padding: 0.3rem 0.6rem;
+  border-bottom: 1px solid #2a2e33;
+  background: #1a1d21;
+  display: none;
+}
+.sidebar .new-file-row.visible { display: flex; gap: 0.3rem; }
+.sidebar .new-file-row input {
+  flex: 1;
+  min-width: 0;
+  background: #25292e;
+  color: #eee;
+  border: 1px solid #317EFB;
+  border-radius: 2px;
+  padding: 0.2rem 0.4rem;
+  font-size: 0.76rem;
+  outline: none;
+}
+.sidebar .file-item .del-file {
+  display: none;
+  background: transparent;
+  border: 0;
+  color: #777;
+  cursor: pointer;
+  font-size: 0.85rem;
+  line-height: 1;
+  padding: 0 0.2rem;
+  flex-shrink: 0;
+}
+.sidebar .file-item:hover .del-file { display: inline-block; }
+.sidebar .file-item .del-file:hover { color: #e74c3c; }
 .sidebar .file-list {
   flex: 1;
   overflow-y: auto;
@@ -685,11 +733,18 @@ body.drag-over::after {
   <!-- Left: input files + output files -->
   <div class="sidebar">
     <div class="sidebar-search">
-      <input id="fileFilter" type="search" placeholder="Filter files…" aria-label="Filter files" />
+      <input id="fileFilter" type="search" placeholder="Filter files… (Ctrl+K)" aria-label="Filter files" />
     </div>
     <div class="section-header">
       <span>Input Files</span>
-      <span id="fileCount" class="count"></span>
+      <span class="section-actions">
+        <span id="fileCount" class="count"></span>
+        <button id="addFileBtn" class="mini-btn" title="Create a new file in this project">+ New</button>
+      </span>
+    </div>
+    <div class="new-file-row" id="newFileRow">
+      <input id="newFileName" type="text" placeholder="e.g. utils.js or page.html" aria-label="New file path" />
+      <button id="newFileConfirm" class="mini-btn">Add</button>
     </div>
     <div class="file-list" id="fileList">
       <div class="empty-hint">Open a folder to load files</div>

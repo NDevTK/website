@@ -277,6 +277,72 @@ async function analyze(input, options) {
               inlineOrigin[synth] = filename;
               handlerSynths.push(synth);
             }
+          } else if (aname === 'srcdoc' && t.tagName && t.tagName.toLowerCase() === 'iframe') {
+            // Recursively scan static `<iframe srcdoc="...">` HTML for embedded
+            // `<script>` blocks, `on*` handlers, and `javascript:` URLs.
+            const docQueue = [attr.value];
+            const seenDocs = new Set([attr.value]);
+            for (let di = 0; di < docQueue.length; di++) {
+              const innerToks = HTML.tokenize(docQueue[di]);
+              for (let k = 0; k < innerToks.length; k++) {
+                const it = innerToks[k];
+                if (it.type !== 'start') continue;
+                const itag = it.tagName.toLowerCase();
+                if (itag === 'script') {
+                  if (!isExecutableScriptAttrs(it.attrs)) continue;
+                  let ibody = '';
+                  let m = k + 1;
+                  for (; m < innerToks.length; m++) {
+                    if (innerToks[m].type === 'end' &&
+                        innerToks[m].tagName.toLowerCase() === 'script') {
+                      break;
+                    }
+                    if (innerToks[m].type === 'text') ibody += innerToks[m].value;
+                  }
+                  if (ibody.trim().length > 0) {
+                    const synth = base + '.inline.srcdoc.' + idx + '.js';
+                    idx++;
+                    extracted[synth] = '\n'.repeat(linesBeforeTag) + ibody;
+                    inlineOrigin[synth] = filename;
+                    group.push(synth);
+                  }
+                  k = m;
+                  continue;
+                }
+                if (it.attrs && it.attrs.length > 0) {
+                  for (const ia of it.attrs) {
+                    if (!ia || !ia.name || !ia.value) continue;
+                    const ianame = ia.name.toLowerCase();
+                    if (/^on[a-z0-9_]+$/.test(ianame)) {
+                      const code = ia.value.trim();
+                      if (!code) continue;
+                      const synth = base + '.inline.handler.' + hIdx + '.js';
+                      hIdx++;
+                      extracted[synth] = '\n'.repeat(linesBeforeTag) +
+                        'document.addEventListener(' + JSON.stringify(ianame.slice(2)) +
+                        ', function(event) { ' + code + '\n});';
+                      inlineOrigin[synth] = filename;
+                      handlerSynths.push(synth);
+                    } else if (JS_URL_ATTRS.has(ianame)) {
+                      const stripped = ia.value.replace(/^[\x00-\x20]+/, '');
+                      if (/^javascript:/i.test(stripped)) {
+                        const code = stripped.slice('javascript:'.length).trim();
+                        if (!code) continue;
+                        const synth = base + '.inline.handler.' + hIdx + '.js';
+                        hIdx++;
+                        extracted[synth] = '\n'.repeat(linesBeforeTag) +
+                          '(function() { ' + code + '\n})();';
+                        inlineOrigin[synth] = filename;
+                        handlerSynths.push(synth);
+                      }
+                    } else if (ianame === 'srcdoc' && itag === 'iframe' && !seenDocs.has(ia.value)) {
+                      seenDocs.add(ia.value);
+                      docQueue.push(ia.value);
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }

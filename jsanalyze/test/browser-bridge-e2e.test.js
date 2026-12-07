@@ -781,6 +781,43 @@ const tests = [
       }
     },
   },
+
+  {
+    name: 'M16: analyzer UI includes + New file prototyping, keyboard shortcuts, and shell-safe Copy cURL builder',
+    async fn() {
+      const htmlSrc = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
+      const monacoSrc = fs.readFileSync(MONACO_INIT_PATH, 'utf8');
+      acorn.parse(monacoSrc, { ecmaVersion: 'latest' });
+
+      assert(htmlSrc.includes('id="addFileBtn"') &&
+             htmlSrc.includes('id="newFileRow"') &&
+             htmlSrc.includes('id="newFileName"'),
+        'M16 inline New File controls present in analyzer/index.html');
+      assert(monacoSrc.includes('commitNewFile') &&
+             monacoSrc.includes('Copy cURL') &&
+             monacoSrc.includes('buildCurlCommand'),
+        'M16 New File and Copy cURL logic present in analyzer/monaco-init.js');
+
+      const cStart = monacoSrc.indexOf('function shellSingleQuote(');
+      const cEnd = monacoSrc.indexOf('\n    function renderFetch()', cStart);
+      assert(cStart > 0 && cEnd > cStart, 'buildCurlCommand extracted cleanly');
+      const buildCurl = vm.runInNewContext(monacoSrc.slice(cStart, cEnd) + '\nbuildCurlCommand;');
+
+      const cmd = buildCurl({
+        api: 'fetch',
+        method: 'POST',
+        url: "https://api.example.com/v1?q=a'b",
+        headers: { 'Content-Type': 'application/json' },
+        body: '{"k":"v"}',
+      });
+      assert(cmd.startsWith('curl -X POST '), 'POST flag emitted: ' + cmd);
+      assert(cmd.includes("-H 'Content-Type: application/json'"), 'header quoted: ' + cmd);
+      assert(cmd.includes("--data-raw '{\"k\":\"v\"}'"), 'body quoted: ' + cmd);
+      assert(cmd.includes("'https://api.example.com/v1?q=a'\\''b'"), 'single quotes safely shell-escaped: ' + cmd);
+      assertEqual(buildCurl({ api: 'WebSocket', url: 'wss://example.com/' }), null, 'WebSocket omitted from cURL');
+      assertEqual(buildCurl({ api: 'fetch', url: null }), null, 'dynamic null URL omitted from cURL');
+    },
+  },
 ];
 
 module.exports = { tests };
