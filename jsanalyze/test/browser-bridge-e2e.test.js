@@ -816,6 +816,18 @@ const tests = [
       assert(cmd.includes("'https://api.example.com/v1?q=a'\\''b'"), 'single quotes safely shell-escaped: ' + cmd);
       assertEqual(buildCurl({ api: 'WebSocket', url: 'wss://example.com/' }), null, 'WebSocket omitted from cURL');
       assertEqual(buildCurl({ api: 'fetch', url: null }), null, 'dynamic null URL omitted from cURL');
+
+      const fdCmd = buildCurl({
+        api: 'fetch',
+        method: 'POST',
+        url: 'https://upload.example.com/form',
+        body: null,
+        bodyFields: { role: 'viewer', note: "it's ok" },
+      });
+      assert(fdCmd.includes("-F 'role=viewer'") && fdCmd.includes("-F 'note=it'\\''s ok'"),
+        'FormData bodyFields emitted as shell-escaped -F flags: ' + fdCmd);
+      assert(monacoSrc.includes('activeFileOnly') && monacoSrc.includes('s.urlPattern'),
+        'M17 per-file finding filter and urlPattern rendering present in analyzer/monaco-init.js');
     },
   },
 ];

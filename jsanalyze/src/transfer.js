@@ -2455,7 +2455,11 @@ async function indexLookupForVariant(ctx, state, obj, instr, loc) {
         }
         return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
       }
-      if (cell.kind === 'URLSearchParams') {
+      if (cell.kind === 'URLSearchParams' || cell.kind === 'FormData' || cell.kind === 'Headers') {
+        const keyPrefix = cell.kind === 'URLSearchParams' ? 'p:'
+          : (cell.kind === 'FormData' ? 'f:' : 'h:');
+        const fallbackLabel = cell.kind === 'URLSearchParams' ? 'url'
+          : (cell.kind === 'FormData' ? 'postMessage' : 'network');
         let joinedK = null;
         let joinedV = null;
         for (const k in cell.fields) {
@@ -2464,22 +2468,22 @@ async function indexLookupForVariant(ctx, state, obj, instr, loc) {
             const fv = cell.fields[k];
             joinedK = joinedK ? D.join(joinedK, D.opaque([], 'String', loc)) : D.opaque([], 'String', loc);
             joinedV = joinedV ? D.join(joinedV, fv) : fv;
-          } else if (k.startsWith('p:')) {
-            const kv = D.concrete(k.slice(2), 'string', loc);
+          } else if (k.startsWith(keyPrefix)) {
+            const kv = D.concrete(k.slice(keyPrefix.length), 'string', loc);
             const fv = cell.fields[k];
             joinedK = joinedK ? D.join(joinedK, kv) : kv;
             joinedV = joinedV ? D.join(joinedV, fv) : fv;
           }
         }
         if (cell.fields && cell.fields.__tainted__) {
-          const urlVal = D.opaque(obj.assumptionIds || [], 'String', loc,
-            mergeLabelSets(obj.labels, Object.freeze(new Set(['url']))));
-          joinedK = joinedK ? D.join(joinedK, urlVal) : urlVal;
-          joinedV = joinedV ? D.join(joinedV, urlVal) : urlVal;
+          const taintedVal = D.opaque(obj.assumptionIds || [], 'String', loc,
+            mergeLabelSets(obj.labels, Object.freeze(new Set([fallbackLabel]))));
+          joinedK = joinedK ? D.join(joinedK, taintedVal) : taintedVal;
+          joinedV = joinedV ? D.join(joinedV, taintedVal) : taintedVal;
         }
         if (joinedV) {
           const pair = allocArrayFromValues(
-            ctx, state, instr, 'uspe',
+            ctx, state, instr, 'pe',
             [joinedK || D.opaque([], 'String', loc), joinedV], 2, loc
           );
           return D.setReg(pair.state, instr.dest, pair.ref);
@@ -2597,10 +2601,56 @@ async function indexLookupForVariant(ctx, state, obj, instr, loc) {
 
 // --- SetProp / SetIndex / SetGlobal -------------------------------------
 
+function channelKeyForTarget(state, targetVal) {
+  if (!state || !state.heap || !targetVal || targetVal.kind !== D.V.OBJECT || !targetVal.objId) {
+    return null;
+  }
+  const cell = D.overlayGet(state.heap, targetVal.objId);
+  if (!cell) return null;
+  if (cell.kind === 'MessagePort') {
+    return { key: 'port:' + targetVal.objId, isBroadcast: false, ownerObjId: targetVal.objId };
+  }
+  if (cell.kind === 'BroadcastChannel' && cell.fields && cell.fields.__channelName__) {
+    const cn = cell.fields.__channelName__;
+    if (cn && cn.kind === D.V.CONCRETE && typeof cn.value === 'string') {
+      return { key: 'bc:' + cn.value, isBroadcast: true, ownerObjId: targetVal.objId };
+    }
+  }
+  return null;
+}
+
+async function registerChannelListener(ctx, state, chanInfo, cb, loc, instr, thisValue) {
+  if (!chanInfo || !cb || cb.kind !== D.V.CLOSURE || !cb.functionId) return state;
+  if (!ctx._channelListeners) ctx._channelListeners = new Map();
+  let list = ctx._channelListeners.get(chanInfo.key);
+  if (!list) { list = []; ctx._channelListeners.set(chanInfo.key, list); }
+  if (!list.some(item => item.cb.functionId === cb.functionId && item.ownerObjId === chanInfo.ownerObjId)) {
+    list.push({ cb, loc, instr: instr || null, thisValue: thisValue || null, ownerObjId: chanInfo.ownerObjId });
+  }
+  if (ctx._channelMessages && ctx._channelMessages.has(chanInfo.key)) {
+    if (!ctx._channelFired) ctx._channelFired = new Set();
+    const msgs = ctx._channelMessages.get(chanInfo.key);
+    for (let mi = 0; mi < msgs.length; mi++) {
+      const msg = msgs[mi];
+      if (chanInfo.isBroadcast && msg.senderObjId === chanInfo.ownerObjId) continue;
+      const fireKey = chanInfo.key + ':' + cb.functionId + ':' + msg.fp;
+      if (ctx._channelFired.has(fireKey)) continue;
+      ctx._channelFired.add(fireKey);
+      const r = await invokeCalleeValue(
+        ctx, state, instr || { _id: 'ch_ev' }, cb,
+        thisValue || D.concrete(undefined, undefined, loc),
+        [msg.evRef], loc
+      );
+      state = r.state;
+    }
+  }
+  return state;
+}
+
 // Register `on*` event handler assignments (e.g. `window.onmessage = fn`,
 // `el.onclick = fn`, `onmessage = fn`) on the callback fixpoint queue.
 // Returns true if at least one closure handler was registered.
-async function maybeRegisterOnEventHandler(ctx, state, targetTypeName, propName, val, loc) {
+async function maybeRegisterOnEventHandler(ctx, state, targetTypeName, propName, val, loc, targetVal) {
   if (typeof propName !== 'string' || propName.length <= 2 || !propName.startsWith('on')) {
     return false;
   }
@@ -2618,7 +2668,11 @@ async function maybeRegisterOnEventHandler(ctx, state, targetTypeName, propName,
     registrationSite: loc,
     calleeName: (targetTypeName ? targetTypeName + '.' : '') + propName,
   };
+  const chanInfo = evName === 'message' ? channelKeyForTarget(state, targetVal) : null;
   for (const cl of closures) {
+    if (chanInfo) {
+      await registerChannelListener(ctx, state, chanInfo, cl, loc, null, targetVal);
+    }
     await walkCallback(ctx, state, cl, loc, firstParamType, handlerContext, null);
   }
   return true;
@@ -2672,7 +2726,7 @@ async function writePropCore(ctx, state, obj, propName, val, loc, forceWeak) {
     recordStringLiteralSetProp(ctx, variant, propName, val, loc);
     if (variant && (variant.kind === D.V.OPAQUE ||
         (variant.typeName && isDomMutationType(ctx, variant.typeName)))) {
-      if (await maybeRegisterOnEventHandler(ctx, state, variant.typeName, propName, val, loc)) {
+      if (await maybeRegisterOnEventHandler(ctx, state, variant.typeName, propName, val, loc, variant)) {
         registeredOnHandler = true;
       }
     }
@@ -2808,7 +2862,8 @@ function snapshotCallArg(state, val, seenObjIds) {
     const props = Object.create(null);
     for (const k in cell.fields) {
       if (k.startsWith('__proto_') || k === '__parent__' || k === '__ownerUrl__' ||
-          k === '__tainted__' || k === '__proxyTarget__' || k === '__proxyHandler__') continue;
+          k === '__tainted__' || k === '__proxyTarget__' || k === '__proxyHandler__' ||
+          k === '__any__' || k === '__keys__' || k === '__peerPort__' || k === '__channelName__') continue;
       props[k] = snapshotCallArg(state, cell.fields[k], seenObjIds);
     }
     seenObjIds.delete(val.objId);
@@ -3054,29 +3109,36 @@ async function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, ca
 
     // Headers / URLSearchParams / FormData `.forEach((value, key) => ...)`:
     // supply the collection's tainted (or stored heap) value parameter.
+    let skipEmptyLiveForEach = false;
     if (!firstParamValue && tv &&
         (tv.typeName === 'Headers' || tv.typeName === 'URLSearchParams' || tv.typeName === 'FormData')) {
       firstParamType = 'String';
-      if (tv.typeName === 'URLSearchParams' && tv.kind === D.V.OBJECT && tv.objId) {
+      const srcLabel = tv.typeName === 'URLSearchParams' ? 'url'
+        : (tv.typeName === 'FormData' ? 'postMessage' : 'network');
+      const keyPrefix = tv.typeName === 'URLSearchParams' ? 'p:'
+        : (tv.typeName === 'FormData' ? 'f:' : 'h:');
+      if (tv.kind === D.V.OBJECT && tv.objId) {
         const spCell = D.overlayGet(state.heap, tv.objId);
         let joinedV = null;
         if (spCell && spCell.fields) {
           for (const k in spCell.fields) {
-            if (k === '__ownerUrl__' || k === '__tainted__') continue;
+            if (k !== '__any__' && !k.startsWith(keyPrefix)) continue;
             const fv = spCell.fields[k];
             if (fv) joinedV = joinedV ? D.join(joinedV, fv) : fv;
           }
           if (spCell.fields.__tainted__) {
             const uv = D.opaque(tv.assumptionIds || [], 'String', loc,
-              mergeLabelSets(tv.labels, Object.freeze(new Set(['url']))));
+              mergeLabelSets(tv.labels, Object.freeze(new Set([srcLabel]))));
             joinedV = joinedV ? D.join(joinedV, uv) : uv;
           }
         }
-        if (joinedV) firstParamValue = joinedV;
+        if (joinedV) {
+          firstParamValue = joinedV;
+        } else if (spCell && spCell.fields && !spCell.fields.__tainted__) {
+          skipEmptyLiveForEach = true;
+        }
       }
-      if (!firstParamValue) {
-        const srcLabel = tv.typeName === 'URLSearchParams' ? 'url'
-          : (tv.typeName === 'FormData' ? 'postMessage' : 'network');
+      if (!firstParamValue && !skipEmptyLiveForEach) {
         const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
         if (tv.typeName === 'URLSearchParams') {
           const a = ctx.assumptions.raise(
@@ -3092,12 +3154,14 @@ async function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, ca
           mergeLabelSets(tv.labels, Object.freeze(new Set([srcLabel]))));
       }
     }
+    if (skipEmptyLiveForEach) continue;
 
     const extraCbArgs = (typeof desc.callbackExtraArgsFrom === 'number' &&
       argValues.length > desc.callbackExtraArgsFrom)
       ? argValues.slice(desc.callbackExtraArgsFrom)
       : null;
 
+    const msgChanInfo = eventName === 'message' ? channelKeyForTarget(state, tv) : null;
     for (const idx of desc.callbackArgs) {
       if (typeof idx !== 'number') continue;
       const cbValue = argValues[idx];
@@ -3118,6 +3182,9 @@ async function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, ca
       }
       for (const v of D.disjunctVariants(cbValue)) {
         if (v && v.kind === D.V.CLOSURE && v.functionId) {
+          if (msgChanInfo) {
+            await registerChannelListener(ctx, state, msgChanInfo, v, loc, instr, tv);
+          }
           if (eventName) {
             if (!ctx._customEventListeners) ctx._customEventListeners = new Map();
             let list = ctx._customEventListeners.get(eventName);
@@ -5527,6 +5594,70 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     return { state, value: D.opaque([], 'Bool', loc) };
   }
 
+  // --- 4b3. MessagePort / BroadcastChannel postMessage(payload) ---
+  if (m === 'postMessage' && effectiveArgs.length >= 1 && tv.kind === D.V.OBJECT && tv.objId) {
+    const chCell = D.overlayGet(state.heap, tv.objId);
+    let targetChanKey = null;
+    let isBroadcast = false;
+    if (chCell && chCell.kind === 'MessagePort' && chCell.fields && chCell.fields.__peerPort__) {
+      const peer = chCell.fields.__peerPort__;
+      if (peer.kind === D.V.CONCRETE && typeof peer.value === 'string') {
+        targetChanKey = 'port:' + peer.value;
+      }
+    } else if (chCell && chCell.kind === 'BroadcastChannel' && chCell.fields && chCell.fields.__channelName__) {
+      const cn = chCell.fields.__channelName__;
+      if (cn.kind === D.V.CONCRETE && typeof cn.value === 'string') {
+        targetChanKey = 'bc:' + cn.value;
+        isBroadcast = true;
+      }
+    }
+    if (targetChanKey) {
+      const payload = unwrapPromiseValue(effectiveArgs[0]) || D.concrete(undefined, undefined, loc);
+      const evId = siteObjId(ctx, state, instr, 'mev');
+      const evFields = Object.create(null);
+      evFields.type = D.concrete('message', 'string', loc);
+      evFields.data = payload;
+      const evCell = Object.freeze({
+        kind: 'Event',
+        fields: Object.freeze(evFields),
+        typeName: 'MessageEvent',
+        origin: loc,
+      });
+      state = writeHeapCell(state, evId, evCell);
+      let evRef = D.objectRef(evId, 'MessageEvent', loc);
+      const reached = collectReachableHeapTaint(state, [payload]);
+      if (reached.labels.size > 0) {
+        evRef = D.withLabels(evRef, reached.labels);
+        if (reached.chainIds.length > 0) evRef = D.withAssumptionIds(evRef, reached.chainIds);
+      }
+      const fp = D.valueFingerprint(payload);
+      if (!ctx._channelMessages) ctx._channelMessages = new Map();
+      let msgList = ctx._channelMessages.get(targetChanKey);
+      if (!msgList) { msgList = []; ctx._channelMessages.set(targetChanKey, msgList); }
+      if (!msgList.some(entry => entry.senderObjId === tv.objId && entry.fp === fp)) {
+        msgList.push({ evRef, senderObjId: tv.objId, fp });
+      }
+      if (ctx._channelListeners && ctx._channelListeners.has(targetChanKey)) {
+        if (!ctx._channelFired) ctx._channelFired = new Set();
+        const listeners = ctx._channelListeners.get(targetChanKey);
+        for (let li = 0; li < listeners.length; li++) {
+          const item = listeners[li];
+          if (isBroadcast && item.ownerObjId === tv.objId) continue;
+          const fireKey = targetChanKey + ':' + item.cb.functionId + ':' + fp;
+          if (ctx._channelFired.has(fireKey)) continue;
+          ctx._channelFired.add(fireKey);
+          const r = await invokeCalleeValue(
+            ctx, state, item.instr || instr, item.cb,
+            item.thisValue || D.concrete(undefined, undefined, loc),
+            [evRef], item.loc || loc
+          );
+          state = r.state;
+        }
+      }
+      return { state, value: D.concrete(undefined, undefined, loc) };
+    }
+  }
+
   // --- 4c. Map / WeakMap instance methods ---
   if (tv.kind === D.V.OBJECT && tv.objId) {
     const mCell = D.overlayGet(state.heap, tv.objId);
@@ -5770,6 +5901,136 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
           return { state, value: D.opaque(reached.chainIds, 'String', loc, labels) };
         }
         return { state, value: D.opaque(reached.chainIds, 'String', loc, reached.labels) };
+      }
+    }
+
+    // --- 4d5. Live Headers & FormData instance methods ---
+    if (mCell && (mCell.kind === 'Headers' || mCell.kind === 'FormData')) {
+      const isHeaders = mCell.kind === 'Headers';
+      const prefix = isHeaders ? 'h:' : 'f:';
+      const fallbackLabel = isHeaders ? 'network' : 'postMessage';
+      const fields = mCell.fields || Object.create(null);
+      const findSlot = (rawName) => {
+        const direct = prefix + rawName;
+        if (hasOwn(fields, direct)) return direct;
+        if (!isHeaders) return null;
+        const lower = rawName.toLowerCase();
+        for (const k in fields) {
+          if (k.startsWith('h:') && k.slice(2).toLowerCase() === lower) return k;
+        }
+        return null;
+      };
+      if (m === 'set' || m === 'append') {
+        const keyArg = unwrapPromiseValue(effectiveArgs[0]);
+        const valArg = effectiveArgs[1] || D.concrete('', 'string', loc);
+        const nf = Object.assign(Object.create(null), fields);
+        if (keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
+          const rawKey = String(keyArg.value);
+          const existing = findSlot(rawKey);
+          const slot = existing || (prefix + rawKey);
+          if (m === 'set' && !weak) {
+            if (existing && existing !== prefix + rawKey) delete nf[existing];
+            nf[prefix + rawKey] = valArg;
+          } else if (m === 'append' && isHeaders && !weak && existing &&
+              nf[existing] && nf[existing].kind === D.V.CONCRETE && typeof nf[existing].value === 'string' &&
+              valArg && valArg.kind === D.V.CONCRETE && typeof valArg.value === 'string') {
+            nf[existing] = D.concrete(nf[existing].value + ', ' + valArg.value, 'string', loc);
+          } else {
+            nf[slot] = nf[slot] ? D.join(nf[slot], valArg) : valArg;
+          }
+        } else {
+          nf.__any__ = nf.__any__ ? D.join(nf.__any__, valArg) : valArg;
+        }
+        const nc = Object.freeze(Object.assign({}, mCell, { fields: Object.freeze(nf) }));
+        state = replaceHeapCell(state, tv.objId, nc, weak);
+        return { state, value: D.concrete(undefined, undefined, loc) };
+      }
+      if (m === 'delete') {
+        const keyArg = unwrapPromiseValue(effectiveArgs[0]);
+        if (!weak && keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
+          const existing = findSlot(String(keyArg.value));
+          if (existing) {
+            const nf = Object.assign(Object.create(null), fields);
+            delete nf[existing];
+            const nc = Object.freeze(Object.assign({}, mCell, { fields: Object.freeze(nf) }));
+            state = replaceHeapCell(state, tv.objId, nc, false);
+          }
+        }
+        return { state, value: D.concrete(undefined, undefined, loc) };
+      }
+      if (m === 'has') {
+        const keyArg = unwrapPromiseValue(effectiveArgs[0]);
+        if (keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
+          const existing = findSlot(String(keyArg.value));
+          if (existing) return { state, value: D.concrete(true, 'boolean', loc) };
+          if (!fields.__tainted__ && !fields.__any__) {
+            return { state, value: D.concrete(false, 'boolean', loc) };
+          }
+        }
+        return { state, value: D.opaque([], 'Bool', loc) };
+      }
+      if (m === 'get' || (!isHeaders && m === 'getAll')) {
+        const keyArg = unwrapPromiseValue(effectiveArgs[0]);
+        let res = null;
+        if (keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
+          const existing = findSlot(String(keyArg.value));
+          if (existing) res = fields[existing];
+          if (fields.__any__) res = res ? D.join(res, fields.__any__) : fields.__any__;
+        } else {
+          for (const k in fields) {
+            if (k !== '__any__' && !k.startsWith(prefix)) continue;
+            res = res ? D.join(res, fields[k]) : fields[k];
+          }
+        }
+        if (fields.__tainted__) {
+          const fallback = D.opaque(tv.assumptionIds || [], 'String', loc,
+            mergeLabelSets(tv.labels, Object.freeze(new Set([fallbackLabel]))));
+          res = res ? D.join(res, fallback) : fallback;
+        }
+        if (m === 'getAll') {
+          const elems = res ? [res] : [];
+          const arr = allocArrayFromValues(ctx, state, instr, 'fdga', elems, elems.length, loc);
+          return { state: arr.state, value: arr.ref };
+        }
+        return { state, value: res || D.concrete(null, 'null', loc) };
+      }
+      if (m === 'keys' || m === 'values' || m === 'entries') {
+        const items = [];
+        for (const k in fields) {
+          if (!k.startsWith(prefix)) continue;
+          const kVal = D.concrete(k.slice(prefix.length), 'string', loc);
+          const vVal = fields[k];
+          if (m === 'keys') items.push(kVal);
+          else if (m === 'values') items.push(vVal);
+          else {
+            const pair = allocArrayFromValues(ctx, state, instr, 'hfe', [kVal, vVal], 2, loc);
+            state = pair.state;
+            items.push(pair.ref);
+          }
+        }
+        if (fields.__any__) {
+          const anyK = D.opaque([], 'String', loc);
+          const anyV = fields.__any__;
+          if (m === 'keys') items.push(anyK);
+          else if (m === 'values') items.push(anyV);
+          else {
+            const pair = allocArrayFromValues(ctx, state, instr, 'hfe', [anyK, anyV], 2, loc);
+            state = pair.state;
+            items.push(pair.ref);
+          }
+        }
+        if (fields.__tainted__) {
+          const tvVal = D.opaque(tv.assumptionIds || [], 'String', loc,
+            mergeLabelSets(tv.labels, Object.freeze(new Set([fallbackLabel]))));
+          if (m === 'keys' || m === 'values') items.push(tvVal);
+          else {
+            const pair = allocArrayFromValues(ctx, state, instr, 'hfe', [tvVal, tvVal], 2, loc);
+            state = pair.state;
+            items.push(pair.ref);
+          }
+        }
+        const arr = allocArrayFromValues(ctx, state, instr, 'hfi', items, items.length, loc);
+        return { state: arr.state, value: arr.ref };
       }
     }
   }
@@ -7586,6 +7847,170 @@ async function applyConstructCore(ctx, state, instr, ctorValue, effectiveArgs, l
       if (reached.chainIds.length > 0) evRef = D.withAssumptionIds(evRef, reached.chainIds);
     }
     return D.setReg(state, instr.dest, evRef);
+  }
+
+  // Builtin `new Headers(init?)` — live case-insensitive header store.
+  if (ctorValue && (ctorValue.typeName === 'GlobalHeadersCtor' || ctorValue.globalName === 'Headers')) {
+    const initArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+    const hId = siteObjId(ctx, state, instr, 'nhdr');
+    const hFields = Object.create(null);
+    let initTainted = false;
+    if (initArg && initArg.kind !== D.V.BOTTOM &&
+        !(initArg.kind === D.V.CONCRETE && (initArg.value === undefined || initArg.value === null))) {
+      for (const iv of D.disjunctVariants(initArg)) {
+        if (iv && iv.kind === D.V.OBJECT && iv.objId) {
+          const ic = D.overlayGet(state.heap, iv.objId);
+          if (ic && ic.kind === 'Headers' && ic.fields) {
+            for (const k in ic.fields) {
+              if (k === '__tainted__') { initTainted = true; continue; }
+              if (k === '__any__' || k.startsWith('h:')) {
+                hFields[k] = hFields[k] ? D.join(hFields[k], ic.fields[k]) : ic.fields[k];
+              }
+            }
+          } else if (ic && (ic.kind === 'Array' || iv.typeName === 'Array') && ic.fields) {
+            for (const idx in ic.fields) {
+              if (!/^\d+$/.test(idx)) continue;
+              const entry = ic.fields[idx];
+              if (entry && entry.kind === D.V.OBJECT && entry.objId) {
+                const ec = D.overlayGet(state.heap, entry.objId);
+                const kVal = ec && ec.fields && ec.fields['0'];
+                const vVal = (ec && ec.fields && ec.fields['1']) || D.concrete('', 'string', loc);
+                if (kVal && kVal.kind === D.V.CONCRETE && kVal.value != null) {
+                  const slot = 'h:' + String(kVal.value);
+                  hFields[slot] = hFields[slot] ? D.join(hFields[slot], vVal) : vVal;
+                } else {
+                  hFields.__any__ = hFields.__any__ ? D.join(hFields.__any__, vVal) : vVal;
+                }
+              }
+            }
+          } else if (ic && ic.fields) {
+            for (const k in ic.fields) {
+              if (k.startsWith('__')) continue;
+              const slot = 'h:' + k;
+              hFields[slot] = hFields[slot] ? D.join(hFields[slot], ic.fields[k]) : ic.fields[k];
+            }
+          } else {
+            initTainted = true;
+          }
+        } else {
+          initTainted = true;
+        }
+      }
+    }
+    if (initTainted) {
+      hFields.__tainted__ = D.concrete(true, 'boolean', loc);
+    }
+    const hCell = Object.freeze({
+      kind: 'Headers',
+      fields: Object.freeze(hFields),
+      typeName: 'Headers',
+      origin: loc,
+    });
+    state = writeHeapCell(state, hId, hCell);
+    let hRef = D.objectRef(hId, 'Headers', loc);
+    const reached = collectReachableHeapTaint(state, effectiveArgs);
+    if (reached.labels.size > 0) {
+      hRef = D.withLabels(hRef, reached.labels);
+      if (reached.chainIds.length > 0) hRef = D.withAssumptionIds(hRef, reached.chainIds);
+    }
+    return D.setReg(state, instr.dest, hRef);
+  }
+
+  // Builtin `new FormData(form?)` — empty safe store for 0-arg `new FormData()`,
+  // form-tainted store when initialized from a DOM `<form>` element.
+  if (ctorValue && (ctorValue.typeName === 'GlobalFormDataCtor' || ctorValue.globalName === 'FormData')) {
+    const formArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+    const fdId = siteObjId(ctx, state, instr, 'nfd');
+    const fdFields = Object.create(null);
+    const hasFormArg = !!(formArg && formArg.kind !== D.V.BOTTOM &&
+      !(formArg.kind === D.V.CONCRETE && (formArg.value === undefined || formArg.value === null)));
+    if (hasFormArg) {
+      fdFields.__tainted__ = D.concrete(true, 'boolean', loc);
+    }
+    const fdCell = Object.freeze({
+      kind: 'FormData',
+      fields: Object.freeze(fdFields),
+      typeName: 'FormData',
+      origin: loc,
+    });
+    state = writeHeapCell(state, fdId, fdCell);
+    let fdRef = D.objectRef(fdId, 'FormData', loc);
+    if (hasFormArg) {
+      const reached = collectReachableHeapTaint(state, [formArg]);
+      const labels = mergeLabelSets(reached.labels, Object.freeze(new Set(['postMessage'])));
+      fdRef = D.withLabels(fdRef, labels);
+      if (reached.chainIds.length > 0) fdRef = D.withAssumptionIds(fdRef, reached.chainIds);
+    }
+    return D.setReg(state, instr.dest, fdRef);
+  }
+
+  // Builtin `new XMLHttpRequest()` — unique live cell so `open`,
+  // `setRequestHeader`, and `send` correlate per-instance via `thisArg.objId`.
+  if (ctorValue && (ctorValue.typeName === 'GlobalXMLHttpRequestCtor' || ctorValue.globalName === 'XMLHttpRequest')) {
+    const xhrId = siteObjId(ctx, state, instr, 'nxhr');
+    const xhrCell = Object.freeze({
+      kind: 'XMLHttpRequest',
+      fields: Object.freeze(Object.create(null)),
+      typeName: 'XMLHttpRequest',
+      origin: loc,
+    });
+    state = writeHeapCell(state, xhrId, xhrCell);
+    const xhrRef = D.withLabels(
+      D.objectRef(xhrId, 'XMLHttpRequest', loc),
+      Object.freeze(new Set(['network']))
+    );
+    return D.setReg(state, instr.dest, xhrRef);
+  }
+
+  // Builtin `new MessageChannel()` — allocates linked `port1` and `port2` cells
+  // so `port1.postMessage(x)` delivers directly to `port2.onmessage` / listeners.
+  if (ctorValue && (ctorValue.typeName === 'GlobalMessageChannelCtor' || ctorValue.globalName === 'MessageChannel')) {
+    const mcId = siteObjId(ctx, state, instr, 'nmc');
+    const p1Id = siteObjId(ctx, state, instr, 'mp1');
+    const p2Id = siteObjId(ctx, state, instr, 'mp2');
+    const p1Cell = Object.freeze({
+      kind: 'MessagePort',
+      fields: Object.freeze({ __peerPort__: D.concrete(p2Id, 'string', loc) }),
+      typeName: 'MessagePort',
+      origin: loc,
+    });
+    const p2Cell = Object.freeze({
+      kind: 'MessagePort',
+      fields: Object.freeze({ __peerPort__: D.concrete(p1Id, 'string', loc) }),
+      typeName: 'MessagePort',
+      origin: loc,
+    });
+    state = writeHeapCell(state, p1Id, p1Cell);
+    state = writeHeapCell(state, p2Id, p2Cell);
+    const mcCell = Object.freeze({
+      kind: 'MessageChannel',
+      fields: Object.freeze({
+        port1: D.objectRef(p1Id, 'MessagePort', loc),
+        port2: D.objectRef(p2Id, 'MessagePort', loc),
+      }),
+      typeName: 'MessageChannel',
+      origin: loc,
+    });
+    state = writeHeapCell(state, mcId, mcCell);
+    return D.setReg(state, instr.dest, D.objectRef(mcId, 'MessageChannel', loc));
+  }
+
+  // Builtin `new BroadcastChannel(name)` — live cell keyed by channel name so
+  // `tx.postMessage(x)` delivers to peer `BroadcastChannel(name)` instances.
+  if (ctorValue && (ctorValue.typeName === 'GlobalBroadcastChannelCtor' || ctorValue.globalName === 'BroadcastChannel')) {
+    const nameArg = unwrapPromiseValue(effectiveArgs[0]) || D.concrete('', 'string', loc);
+    const bcId = siteObjId(ctx, state, instr, 'nbc');
+    const bcFields = Object.create(null);
+    bcFields.name = nameArg;
+    bcFields.__channelName__ = nameArg;
+    const bcCell = Object.freeze({
+      kind: 'BroadcastChannel',
+      fields: Object.freeze(bcFields),
+      typeName: 'BroadcastChannel',
+      origin: loc,
+    });
+    state = writeHeapCell(state, bcId, bcCell);
+    return D.setReg(state, instr.dest, D.objectRef(bcId, 'BroadcastChannel', loc));
   }
 
   // Class objects: when a class is lowered via ClassDeclaration,

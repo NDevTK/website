@@ -241,6 +241,7 @@
     var diffModels = null;
     var activeTab = 'taint';
     var activeSeverityFilter = 'all';
+    var activeFileOnly = false;
     var fileFilterQuery = '';
     var contextUrl = '';  // forwarded to the taint-report consumer's PoC builder
     var initTimer = null;
@@ -605,6 +606,7 @@
       updateConvertedToggle();
       renderFileList();
       updateEditorDecorations();
+      if (activeFileOnly && taintResults) renderTaint();
     }
 
     // --- Analysis pipeline ----------------------------------------------
@@ -1014,6 +1016,27 @@
           bar.appendChild(btn);
         });
       }
+      var uniqueFiles = Object.create(null);
+      var uniqueFileCount = 0;
+      for (var fi = 0; fi < allFindings.length; fi++) {
+        var fn = allFindings[fi].file || '';
+        if (fn && !uniqueFiles[fn]) {
+          uniqueFiles[fn] = true;
+          uniqueFileCount++;
+        }
+      }
+      if (uniqueFileCount <= 1) activeFileOnly = false;
+      if (uniqueFileCount > 1 && activeFile && activeFile.path) {
+        var fileBtn = document.createElement('button');
+        fileBtn.className = 'filter-pill' + (activeFileOnly ? ' active' : '');
+        fileBtn.textContent = 'This file';
+        fileBtn.title = 'Show only findings in ' + activeFile.path;
+        fileBtn.addEventListener('click', function () {
+          activeFileOnly = !activeFileOnly;
+          renderTaint();
+        });
+        bar.appendChild(fileBtn);
+      }
       var barSpacer = document.createElement('span');
       barSpacer.className = 'spacer';
       bar.appendChild(barSpacer);
@@ -1021,9 +1044,23 @@
       bar.appendChild(createExportSarifButton());
       container.appendChild(bar);
 
-      var f = activeSeverityFilter === 'all'
-        ? allFindings
-        : allFindings.filter(function (item) { return (item.severity || 'medium') === activeSeverityFilter; });
+      var f = allFindings.filter(function (item) {
+        if (activeSeverityFilter !== 'all' && (item.severity || 'medium') !== activeSeverityFilter) {
+          return false;
+        }
+        if (activeFileOnly && activeFile && activeFile.path && item.file !== activeFile.path) {
+          return false;
+        }
+        return true;
+      });
+      if (!f.length) {
+        var noMatch = document.createElement('div');
+        noMatch.className = 'empty-hint';
+        noMatch.style.cssText = 'padding: 0.8rem 0.9rem; color: #555; font-style: italic;';
+        noMatch.textContent = 'No findings match the current filter';
+        container.appendChild(noMatch);
+        return;
+      }
       for (var i = 0; i < f.length; i++) {
         var finding = f[i];
         var el = document.createElement('div');
@@ -1366,6 +1403,12 @@
       }
       if (req.body != null) {
         parts.push('--data-raw', shellSingleQuote(req.body));
+      } else if (req.bodyFields && typeof req.bodyFields === 'object') {
+        var fKeys = Object.keys(req.bodyFields);
+        for (var fi = 0; fi < fKeys.length; fi++) {
+          var fk = fKeys[fi];
+          parts.push('-F', shellSingleQuote(fk + '=' + req.bodyFields[fk]));
+        }
       }
       parts.push(shellSingleQuote(req.url));
       return parts.join(' ');
@@ -1402,7 +1445,7 @@
 
         var url = document.createElement('span');
         url.className = 'fetch-url' + (s.urlLabels && s.urlLabels.length ? ' tainted' : '');
-        url.textContent = s.url || '<dynamic url>';
+        url.textContent = s.url || s.urlPattern || '<dynamic url>';
         head.appendChild(url);
 
         var curlCmd = buildCurlCommand(s);
@@ -1454,6 +1497,14 @@
           bEl.className = 'fetch-meta';
           bEl.textContent = 'body: ' + s.body;
           el.appendChild(bEl);
+        } else if (s.bodyFields && Object.keys(s.bodyFields).length) {
+          var fEl = document.createElement('div');
+          fEl.className = 'fetch-meta';
+          var fPairs = Object.keys(s.bodyFields).map(function (fk) {
+            return fk + '=' + s.bodyFields[fk];
+          });
+          fEl.textContent = 'form: ' + fPairs.join(' | ');
+          el.appendChild(fEl);
         }
 
         if (loc && loc.file) {

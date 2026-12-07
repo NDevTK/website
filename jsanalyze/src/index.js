@@ -192,8 +192,10 @@ async function analyze(input, options) {
   const inlineOrigin = Object.create(null);
   const htmlScriptGroups = Object.create(null);
   const JS_URL_ATTRS = new Set(['href', 'action', 'formaction', 'src', 'data', 'xlink:href']);
+  const NON_JS_ASSET_RE = /\.(css|scss|less|sass|svg|json|txt|md|xml|map|wasm|png|jpe?g|gif|webp|ico|woff2?|ttf|otf|eot)$/i;
   for (const filename of Object.keys(files)) {
     if (!/\.html?$/i.test(filename)) {
+      if (NON_JS_ASSET_RE.test(filename)) continue;
       extracted[filename] = files[filename];
       continue;
     }

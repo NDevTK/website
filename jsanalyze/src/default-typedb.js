@@ -910,6 +910,7 @@ const DEFAULT_TYPE_DB = {
         values: { source: 'network' },
         entries:{ source: 'network' },
         forEach:{ args: [{}], callbackArgs: [0] },
+        append: {}, set: {}, delete: {},
       },
     },
     GlobalHeadersCtor: {
@@ -919,6 +920,9 @@ const DEFAULT_TYPE_DB = {
     // window.postMessage from a security standpoint.
     BroadcastChannel: {
       extends: 'EventTarget',
+      props: {
+        name: { readType: 'String' },
+      },
       methods: {
         postMessage: { args: [{}] },
         close: {},
@@ -1012,14 +1016,6 @@ const DEFAULT_TYPE_DB = {
       construct: {
         returnType: 'SharedWorker',
         args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }, {}],
-      },
-    },
-    MessagePort: {
-      extends: 'EventTarget',
-      methods: {
-        postMessage: { args: [{}] },
-        start: {},
-        close: {},
       },
     },
     MessageChannel: {

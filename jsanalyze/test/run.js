@@ -66,6 +66,7 @@ const testFiles = [
   'crossframe-svg-es2024.test.js',
   'exceptions-events-smt.test.js',
   'url-iterables-srcdoc.test.js',
+  'headers-formdata-channels.test.js',
 ];
 
 async function main() {

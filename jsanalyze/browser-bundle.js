@@ -1382,6 +1382,7 @@ const DEFAULT_TYPE_DB = {
         values: { source: 'network' },
         entries:{ source: 'network' },
         forEach:{ args: [{}], callbackArgs: [0] },
+        append: {}, set: {}, delete: {},
       },
     },
     GlobalHeadersCtor: {
@@ -1391,6 +1392,9 @@ const DEFAULT_TYPE_DB = {
     // window.postMessage from a security standpoint.
     BroadcastChannel: {
       extends: 'EventTarget',
+      props: {
+        name: { readType: 'String' },
+      },
       methods: {
         postMessage: { args: [{}] },
         close: {},
@@ -1484,14 +1488,6 @@ const DEFAULT_TYPE_DB = {
       construct: {
         returnType: 'SharedWorker',
         args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }, {}],
-      },
-    },
-    MessagePort: {
-      extends: 'EventTarget',
-      methods: {
-        postMessage: { args: [{}] },
-        start: {},
-        close: {},
       },
     },
     MessageChannel: {
@@ -7034,8 +7030,10 @@ async function analyze(input, options) {
   const inlineOrigin = Object.create(null);
   const htmlScriptGroups = Object.create(null);
   const JS_URL_ATTRS = new Set(['href', 'action', 'formaction', 'src', 'data', 'xlink:href']);
+  const NON_JS_ASSET_RE = /\.(css|scss|less|sass|svg|json|txt|md|xml|map|wasm|png|jpe?g|gif|webp|ico|woff2?|ttf|otf|eot)$/i;
   for (const filename of Object.keys(files)) {
     if (!/\.html?$/i.test(filename)) {
+      if (NON_JS_ASSET_RE.test(filename)) continue;
       extracted[filename] = files[filename];
       continue;
     }
@@ -21245,7 +21243,11 @@ async function indexLookupForVariant(ctx, state, obj, instr, loc) {
         }
         return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
       }
-      if (cell.kind === 'URLSearchParams') {
+      if (cell.kind === 'URLSearchParams' || cell.kind === 'FormData' || cell.kind === 'Headers') {
+        const keyPrefix = cell.kind === 'URLSearchParams' ? 'p:'
+          : (cell.kind === 'FormData' ? 'f:' : 'h:');
+        const fallbackLabel = cell.kind === 'URLSearchParams' ? 'url'
+          : (cell.kind === 'FormData' ? 'postMessage' : 'network');
         let joinedK = null;
         let joinedV = null;
         for (const k in cell.fields) {
@@ -21254,22 +21256,22 @@ async function indexLookupForVariant(ctx, state, obj, instr, loc) {
             const fv = cell.fields[k];
             joinedK = joinedK ? D.join(joinedK, D.opaque([], 'String', loc)) : D.opaque([], 'String', loc);
             joinedV = joinedV ? D.join(joinedV, fv) : fv;
-          } else if (k.startsWith('p:')) {
-            const kv = D.concrete(k.slice(2), 'string', loc);
+          } else if (k.startsWith(keyPrefix)) {
+            const kv = D.concrete(k.slice(keyPrefix.length), 'string', loc);
             const fv = cell.fields[k];
             joinedK = joinedK ? D.join(joinedK, kv) : kv;
             joinedV = joinedV ? D.join(joinedV, fv) : fv;
           }
         }
         if (cell.fields && cell.fields.__tainted__) {
-          const urlVal = D.opaque(obj.assumptionIds || [], 'String', loc,
-            mergeLabelSets(obj.labels, Object.freeze(new Set(['url']))));
-          joinedK = joinedK ? D.join(joinedK, urlVal) : urlVal;
-          joinedV = joinedV ? D.join(joinedV, urlVal) : urlVal;
+          const taintedVal = D.opaque(obj.assumptionIds || [], 'String', loc,
+            mergeLabelSets(obj.labels, Object.freeze(new Set([fallbackLabel]))));
+          joinedK = joinedK ? D.join(joinedK, taintedVal) : taintedVal;
+          joinedV = joinedV ? D.join(joinedV, taintedVal) : taintedVal;
         }
         if (joinedV) {
           const pair = allocArrayFromValues(
-            ctx, state, instr, 'uspe',
+            ctx, state, instr, 'pe',
             [joinedK || D.opaque([], 'String', loc), joinedV], 2, loc
           );
           return D.setReg(pair.state, instr.dest, pair.ref);
@@ -21387,10 +21389,56 @@ async function indexLookupForVariant(ctx, state, obj, instr, loc) {
 
 // --- SetProp / SetIndex / SetGlobal -------------------------------------
 
+function channelKeyForTarget(state, targetVal) {
+  if (!state || !state.heap || !targetVal || targetVal.kind !== D.V.OBJECT || !targetVal.objId) {
+    return null;
+  }
+  const cell = D.overlayGet(state.heap, targetVal.objId);
+  if (!cell) return null;
+  if (cell.kind === 'MessagePort') {
+    return { key: 'port:' + targetVal.objId, isBroadcast: false, ownerObjId: targetVal.objId };
+  }
+  if (cell.kind === 'BroadcastChannel' && cell.fields && cell.fields.__channelName__) {
+    const cn = cell.fields.__channelName__;
+    if (cn && cn.kind === D.V.CONCRETE && typeof cn.value === 'string') {
+      return { key: 'bc:' + cn.value, isBroadcast: true, ownerObjId: targetVal.objId };
+    }
+  }
+  return null;
+}
+
+async function registerChannelListener(ctx, state, chanInfo, cb, loc, instr, thisValue) {
+  if (!chanInfo || !cb || cb.kind !== D.V.CLOSURE || !cb.functionId) return state;
+  if (!ctx._channelListeners) ctx._channelListeners = new Map();
+  let list = ctx._channelListeners.get(chanInfo.key);
+  if (!list) { list = []; ctx._channelListeners.set(chanInfo.key, list); }
+  if (!list.some(item => item.cb.functionId === cb.functionId && item.ownerObjId === chanInfo.ownerObjId)) {
+    list.push({ cb, loc, instr: instr || null, thisValue: thisValue || null, ownerObjId: chanInfo.ownerObjId });
+  }
+  if (ctx._channelMessages && ctx._channelMessages.has(chanInfo.key)) {
+    if (!ctx._channelFired) ctx._channelFired = new Set();
+    const msgs = ctx._channelMessages.get(chanInfo.key);
+    for (let mi = 0; mi < msgs.length; mi++) {
+      const msg = msgs[mi];
+      if (chanInfo.isBroadcast && msg.senderObjId === chanInfo.ownerObjId) continue;
+      const fireKey = chanInfo.key + ':' + cb.functionId + ':' + msg.fp;
+      if (ctx._channelFired.has(fireKey)) continue;
+      ctx._channelFired.add(fireKey);
+      const r = await invokeCalleeValue(
+        ctx, state, instr || { _id: 'ch_ev' }, cb,
+        thisValue || D.concrete(undefined, undefined, loc),
+        [msg.evRef], loc
+      );
+      state = r.state;
+    }
+  }
+  return state;
+}
+
 // Register `on*` event handler assignments (e.g. `window.onmessage = fn`,
 // `el.onclick = fn`, `onmessage = fn`) on the callback fixpoint queue.
 // Returns true if at least one closure handler was registered.
-async function maybeRegisterOnEventHandler(ctx, state, targetTypeName, propName, val, loc) {
+async function maybeRegisterOnEventHandler(ctx, state, targetTypeName, propName, val, loc, targetVal) {
   if (typeof propName !== 'string' || propName.length <= 2 || !propName.startsWith('on')) {
     return false;
   }
@@ -21408,7 +21456,11 @@ async function maybeRegisterOnEventHandler(ctx, state, targetTypeName, propName,
     registrationSite: loc,
     calleeName: (targetTypeName ? targetTypeName + '.' : '') + propName,
   };
+  const chanInfo = evName === 'message' ? channelKeyForTarget(state, targetVal) : null;
   for (const cl of closures) {
+    if (chanInfo) {
+      await registerChannelListener(ctx, state, chanInfo, cl, loc, null, targetVal);
+    }
     await walkCallback(ctx, state, cl, loc, firstParamType, handlerContext, null);
   }
   return true;
@@ -21462,7 +21514,7 @@ async function writePropCore(ctx, state, obj, propName, val, loc, forceWeak) {
     recordStringLiteralSetProp(ctx, variant, propName, val, loc);
     if (variant && (variant.kind === D.V.OPAQUE ||
         (variant.typeName && isDomMutationType(ctx, variant.typeName)))) {
-      if (await maybeRegisterOnEventHandler(ctx, state, variant.typeName, propName, val, loc)) {
+      if (await maybeRegisterOnEventHandler(ctx, state, variant.typeName, propName, val, loc, variant)) {
         registeredOnHandler = true;
       }
     }
@@ -21598,7 +21650,8 @@ function snapshotCallArg(state, val, seenObjIds) {
     const props = Object.create(null);
     for (const k in cell.fields) {
       if (k.startsWith('__proto_') || k === '__parent__' || k === '__ownerUrl__' ||
-          k === '__tainted__' || k === '__proxyTarget__' || k === '__proxyHandler__') continue;
+          k === '__tainted__' || k === '__proxyTarget__' || k === '__proxyHandler__' ||
+          k === '__any__' || k === '__keys__' || k === '__peerPort__' || k === '__channelName__') continue;
       props[k] = snapshotCallArg(state, cell.fields[k], seenObjIds);
     }
     seenObjIds.delete(val.objId);
@@ -21844,29 +21897,36 @@ async function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, ca
 
     // Headers / URLSearchParams / FormData `.forEach((value, key) => ...)`:
     // supply the collection's tainted (or stored heap) value parameter.
+    let skipEmptyLiveForEach = false;
     if (!firstParamValue && tv &&
         (tv.typeName === 'Headers' || tv.typeName === 'URLSearchParams' || tv.typeName === 'FormData')) {
       firstParamType = 'String';
-      if (tv.typeName === 'URLSearchParams' && tv.kind === D.V.OBJECT && tv.objId) {
+      const srcLabel = tv.typeName === 'URLSearchParams' ? 'url'
+        : (tv.typeName === 'FormData' ? 'postMessage' : 'network');
+      const keyPrefix = tv.typeName === 'URLSearchParams' ? 'p:'
+        : (tv.typeName === 'FormData' ? 'f:' : 'h:');
+      if (tv.kind === D.V.OBJECT && tv.objId) {
         const spCell = D.overlayGet(state.heap, tv.objId);
         let joinedV = null;
         if (spCell && spCell.fields) {
           for (const k in spCell.fields) {
-            if (k === '__ownerUrl__' || k === '__tainted__') continue;
+            if (k !== '__any__' && !k.startsWith(keyPrefix)) continue;
             const fv = spCell.fields[k];
             if (fv) joinedV = joinedV ? D.join(joinedV, fv) : fv;
           }
           if (spCell.fields.__tainted__) {
             const uv = D.opaque(tv.assumptionIds || [], 'String', loc,
-              mergeLabelSets(tv.labels, Object.freeze(new Set(['url']))));
+              mergeLabelSets(tv.labels, Object.freeze(new Set([srcLabel]))));
             joinedV = joinedV ? D.join(joinedV, uv) : uv;
           }
         }
-        if (joinedV) firstParamValue = joinedV;
+        if (joinedV) {
+          firstParamValue = joinedV;
+        } else if (spCell && spCell.fields && !spCell.fields.__tainted__) {
+          skipEmptyLiveForEach = true;
+        }
       }
-      if (!firstParamValue) {
-        const srcLabel = tv.typeName === 'URLSearchParams' ? 'url'
-          : (tv.typeName === 'FormData' ? 'postMessage' : 'network');
+      if (!firstParamValue && !skipEmptyLiveForEach) {
         const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
         if (tv.typeName === 'URLSearchParams') {
           const a = ctx.assumptions.raise(
@@ -21882,12 +21942,14 @@ async function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, ca
           mergeLabelSets(tv.labels, Object.freeze(new Set([srcLabel]))));
       }
     }
+    if (skipEmptyLiveForEach) continue;
 
     const extraCbArgs = (typeof desc.callbackExtraArgsFrom === 'number' &&
       argValues.length > desc.callbackExtraArgsFrom)
       ? argValues.slice(desc.callbackExtraArgsFrom)
       : null;
 
+    const msgChanInfo = eventName === 'message' ? channelKeyForTarget(state, tv) : null;
     for (const idx of desc.callbackArgs) {
       if (typeof idx !== 'number') continue;
       const cbValue = argValues[idx];
@@ -21908,6 +21970,9 @@ async function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, ca
       }
       for (const v of D.disjunctVariants(cbValue)) {
         if (v && v.kind === D.V.CLOSURE && v.functionId) {
+          if (msgChanInfo) {
+            await registerChannelListener(ctx, state, msgChanInfo, v, loc, instr, tv);
+          }
           if (eventName) {
             if (!ctx._customEventListeners) ctx._customEventListeners = new Map();
             let list = ctx._customEventListeners.get(eventName);
@@ -24317,6 +24382,70 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     return { state, value: D.opaque([], 'Bool', loc) };
   }
 
+  // --- 4b3. MessagePort / BroadcastChannel postMessage(payload) ---
+  if (m === 'postMessage' && effectiveArgs.length >= 1 && tv.kind === D.V.OBJECT && tv.objId) {
+    const chCell = D.overlayGet(state.heap, tv.objId);
+    let targetChanKey = null;
+    let isBroadcast = false;
+    if (chCell && chCell.kind === 'MessagePort' && chCell.fields && chCell.fields.__peerPort__) {
+      const peer = chCell.fields.__peerPort__;
+      if (peer.kind === D.V.CONCRETE && typeof peer.value === 'string') {
+        targetChanKey = 'port:' + peer.value;
+      }
+    } else if (chCell && chCell.kind === 'BroadcastChannel' && chCell.fields && chCell.fields.__channelName__) {
+      const cn = chCell.fields.__channelName__;
+      if (cn.kind === D.V.CONCRETE && typeof cn.value === 'string') {
+        targetChanKey = 'bc:' + cn.value;
+        isBroadcast = true;
+      }
+    }
+    if (targetChanKey) {
+      const payload = unwrapPromiseValue(effectiveArgs[0]) || D.concrete(undefined, undefined, loc);
+      const evId = siteObjId(ctx, state, instr, 'mev');
+      const evFields = Object.create(null);
+      evFields.type = D.concrete('message', 'string', loc);
+      evFields.data = payload;
+      const evCell = Object.freeze({
+        kind: 'Event',
+        fields: Object.freeze(evFields),
+        typeName: 'MessageEvent',
+        origin: loc,
+      });
+      state = writeHeapCell(state, evId, evCell);
+      let evRef = D.objectRef(evId, 'MessageEvent', loc);
+      const reached = collectReachableHeapTaint(state, [payload]);
+      if (reached.labels.size > 0) {
+        evRef = D.withLabels(evRef, reached.labels);
+        if (reached.chainIds.length > 0) evRef = D.withAssumptionIds(evRef, reached.chainIds);
+      }
+      const fp = D.valueFingerprint(payload);
+      if (!ctx._channelMessages) ctx._channelMessages = new Map();
+      let msgList = ctx._channelMessages.get(targetChanKey);
+      if (!msgList) { msgList = []; ctx._channelMessages.set(targetChanKey, msgList); }
+      if (!msgList.some(entry => entry.senderObjId === tv.objId && entry.fp === fp)) {
+        msgList.push({ evRef, senderObjId: tv.objId, fp });
+      }
+      if (ctx._channelListeners && ctx._channelListeners.has(targetChanKey)) {
+        if (!ctx._channelFired) ctx._channelFired = new Set();
+        const listeners = ctx._channelListeners.get(targetChanKey);
+        for (let li = 0; li < listeners.length; li++) {
+          const item = listeners[li];
+          if (isBroadcast && item.ownerObjId === tv.objId) continue;
+          const fireKey = targetChanKey + ':' + item.cb.functionId + ':' + fp;
+          if (ctx._channelFired.has(fireKey)) continue;
+          ctx._channelFired.add(fireKey);
+          const r = await invokeCalleeValue(
+            ctx, state, item.instr || instr, item.cb,
+            item.thisValue || D.concrete(undefined, undefined, loc),
+            [evRef], item.loc || loc
+          );
+          state = r.state;
+        }
+      }
+      return { state, value: D.concrete(undefined, undefined, loc) };
+    }
+  }
+
   // --- 4c. Map / WeakMap instance methods ---
   if (tv.kind === D.V.OBJECT && tv.objId) {
     const mCell = D.overlayGet(state.heap, tv.objId);
@@ -24560,6 +24689,136 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
           return { state, value: D.opaque(reached.chainIds, 'String', loc, labels) };
         }
         return { state, value: D.opaque(reached.chainIds, 'String', loc, reached.labels) };
+      }
+    }
+
+    // --- 4d5. Live Headers & FormData instance methods ---
+    if (mCell && (mCell.kind === 'Headers' || mCell.kind === 'FormData')) {
+      const isHeaders = mCell.kind === 'Headers';
+      const prefix = isHeaders ? 'h:' : 'f:';
+      const fallbackLabel = isHeaders ? 'network' : 'postMessage';
+      const fields = mCell.fields || Object.create(null);
+      const findSlot = (rawName) => {
+        const direct = prefix + rawName;
+        if (hasOwn(fields, direct)) return direct;
+        if (!isHeaders) return null;
+        const lower = rawName.toLowerCase();
+        for (const k in fields) {
+          if (k.startsWith('h:') && k.slice(2).toLowerCase() === lower) return k;
+        }
+        return null;
+      };
+      if (m === 'set' || m === 'append') {
+        const keyArg = unwrapPromiseValue(effectiveArgs[0]);
+        const valArg = effectiveArgs[1] || D.concrete('', 'string', loc);
+        const nf = Object.assign(Object.create(null), fields);
+        if (keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
+          const rawKey = String(keyArg.value);
+          const existing = findSlot(rawKey);
+          const slot = existing || (prefix + rawKey);
+          if (m === 'set' && !weak) {
+            if (existing && existing !== prefix + rawKey) delete nf[existing];
+            nf[prefix + rawKey] = valArg;
+          } else if (m === 'append' && isHeaders && !weak && existing &&
+              nf[existing] && nf[existing].kind === D.V.CONCRETE && typeof nf[existing].value === 'string' &&
+              valArg && valArg.kind === D.V.CONCRETE && typeof valArg.value === 'string') {
+            nf[existing] = D.concrete(nf[existing].value + ', ' + valArg.value, 'string', loc);
+          } else {
+            nf[slot] = nf[slot] ? D.join(nf[slot], valArg) : valArg;
+          }
+        } else {
+          nf.__any__ = nf.__any__ ? D.join(nf.__any__, valArg) : valArg;
+        }
+        const nc = Object.freeze(Object.assign({}, mCell, { fields: Object.freeze(nf) }));
+        state = replaceHeapCell(state, tv.objId, nc, weak);
+        return { state, value: D.concrete(undefined, undefined, loc) };
+      }
+      if (m === 'delete') {
+        const keyArg = unwrapPromiseValue(effectiveArgs[0]);
+        if (!weak && keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
+          const existing = findSlot(String(keyArg.value));
+          if (existing) {
+            const nf = Object.assign(Object.create(null), fields);
+            delete nf[existing];
+            const nc = Object.freeze(Object.assign({}, mCell, { fields: Object.freeze(nf) }));
+            state = replaceHeapCell(state, tv.objId, nc, false);
+          }
+        }
+        return { state, value: D.concrete(undefined, undefined, loc) };
+      }
+      if (m === 'has') {
+        const keyArg = unwrapPromiseValue(effectiveArgs[0]);
+        if (keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
+          const existing = findSlot(String(keyArg.value));
+          if (existing) return { state, value: D.concrete(true, 'boolean', loc) };
+          if (!fields.__tainted__ && !fields.__any__) {
+            return { state, value: D.concrete(false, 'boolean', loc) };
+          }
+        }
+        return { state, value: D.opaque([], 'Bool', loc) };
+      }
+      if (m === 'get' || (!isHeaders && m === 'getAll')) {
+        const keyArg = unwrapPromiseValue(effectiveArgs[0]);
+        let res = null;
+        if (keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
+          const existing = findSlot(String(keyArg.value));
+          if (existing) res = fields[existing];
+          if (fields.__any__) res = res ? D.join(res, fields.__any__) : fields.__any__;
+        } else {
+          for (const k in fields) {
+            if (k !== '__any__' && !k.startsWith(prefix)) continue;
+            res = res ? D.join(res, fields[k]) : fields[k];
+          }
+        }
+        if (fields.__tainted__) {
+          const fallback = D.opaque(tv.assumptionIds || [], 'String', loc,
+            mergeLabelSets(tv.labels, Object.freeze(new Set([fallbackLabel]))));
+          res = res ? D.join(res, fallback) : fallback;
+        }
+        if (m === 'getAll') {
+          const elems = res ? [res] : [];
+          const arr = allocArrayFromValues(ctx, state, instr, 'fdga', elems, elems.length, loc);
+          return { state: arr.state, value: arr.ref };
+        }
+        return { state, value: res || D.concrete(null, 'null', loc) };
+      }
+      if (m === 'keys' || m === 'values' || m === 'entries') {
+        const items = [];
+        for (const k in fields) {
+          if (!k.startsWith(prefix)) continue;
+          const kVal = D.concrete(k.slice(prefix.length), 'string', loc);
+          const vVal = fields[k];
+          if (m === 'keys') items.push(kVal);
+          else if (m === 'values') items.push(vVal);
+          else {
+            const pair = allocArrayFromValues(ctx, state, instr, 'hfe', [kVal, vVal], 2, loc);
+            state = pair.state;
+            items.push(pair.ref);
+          }
+        }
+        if (fields.__any__) {
+          const anyK = D.opaque([], 'String', loc);
+          const anyV = fields.__any__;
+          if (m === 'keys') items.push(anyK);
+          else if (m === 'values') items.push(anyV);
+          else {
+            const pair = allocArrayFromValues(ctx, state, instr, 'hfe', [anyK, anyV], 2, loc);
+            state = pair.state;
+            items.push(pair.ref);
+          }
+        }
+        if (fields.__tainted__) {
+          const tvVal = D.opaque(tv.assumptionIds || [], 'String', loc,
+            mergeLabelSets(tv.labels, Object.freeze(new Set([fallbackLabel]))));
+          if (m === 'keys' || m === 'values') items.push(tvVal);
+          else {
+            const pair = allocArrayFromValues(ctx, state, instr, 'hfe', [tvVal, tvVal], 2, loc);
+            state = pair.state;
+            items.push(pair.ref);
+          }
+        }
+        const arr = allocArrayFromValues(ctx, state, instr, 'hfi', items, items.length, loc);
+        return { state: arr.state, value: arr.ref };
       }
     }
   }
@@ -26376,6 +26635,170 @@ async function applyConstructCore(ctx, state, instr, ctorValue, effectiveArgs, l
       if (reached.chainIds.length > 0) evRef = D.withAssumptionIds(evRef, reached.chainIds);
     }
     return D.setReg(state, instr.dest, evRef);
+  }
+
+  // Builtin `new Headers(init?)` — live case-insensitive header store.
+  if (ctorValue && (ctorValue.typeName === 'GlobalHeadersCtor' || ctorValue.globalName === 'Headers')) {
+    const initArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+    const hId = siteObjId(ctx, state, instr, 'nhdr');
+    const hFields = Object.create(null);
+    let initTainted = false;
+    if (initArg && initArg.kind !== D.V.BOTTOM &&
+        !(initArg.kind === D.V.CONCRETE && (initArg.value === undefined || initArg.value === null))) {
+      for (const iv of D.disjunctVariants(initArg)) {
+        if (iv && iv.kind === D.V.OBJECT && iv.objId) {
+          const ic = D.overlayGet(state.heap, iv.objId);
+          if (ic && ic.kind === 'Headers' && ic.fields) {
+            for (const k in ic.fields) {
+              if (k === '__tainted__') { initTainted = true; continue; }
+              if (k === '__any__' || k.startsWith('h:')) {
+                hFields[k] = hFields[k] ? D.join(hFields[k], ic.fields[k]) : ic.fields[k];
+              }
+            }
+          } else if (ic && (ic.kind === 'Array' || iv.typeName === 'Array') && ic.fields) {
+            for (const idx in ic.fields) {
+              if (!/^\d+$/.test(idx)) continue;
+              const entry = ic.fields[idx];
+              if (entry && entry.kind === D.V.OBJECT && entry.objId) {
+                const ec = D.overlayGet(state.heap, entry.objId);
+                const kVal = ec && ec.fields && ec.fields['0'];
+                const vVal = (ec && ec.fields && ec.fields['1']) || D.concrete('', 'string', loc);
+                if (kVal && kVal.kind === D.V.CONCRETE && kVal.value != null) {
+                  const slot = 'h:' + String(kVal.value);
+                  hFields[slot] = hFields[slot] ? D.join(hFields[slot], vVal) : vVal;
+                } else {
+                  hFields.__any__ = hFields.__any__ ? D.join(hFields.__any__, vVal) : vVal;
+                }
+              }
+            }
+          } else if (ic && ic.fields) {
+            for (const k in ic.fields) {
+              if (k.startsWith('__')) continue;
+              const slot = 'h:' + k;
+              hFields[slot] = hFields[slot] ? D.join(hFields[slot], ic.fields[k]) : ic.fields[k];
+            }
+          } else {
+            initTainted = true;
+          }
+        } else {
+          initTainted = true;
+        }
+      }
+    }
+    if (initTainted) {
+      hFields.__tainted__ = D.concrete(true, 'boolean', loc);
+    }
+    const hCell = Object.freeze({
+      kind: 'Headers',
+      fields: Object.freeze(hFields),
+      typeName: 'Headers',
+      origin: loc,
+    });
+    state = writeHeapCell(state, hId, hCell);
+    let hRef = D.objectRef(hId, 'Headers', loc);
+    const reached = collectReachableHeapTaint(state, effectiveArgs);
+    if (reached.labels.size > 0) {
+      hRef = D.withLabels(hRef, reached.labels);
+      if (reached.chainIds.length > 0) hRef = D.withAssumptionIds(hRef, reached.chainIds);
+    }
+    return D.setReg(state, instr.dest, hRef);
+  }
+
+  // Builtin `new FormData(form?)` — empty safe store for 0-arg `new FormData()`,
+  // form-tainted store when initialized from a DOM `<form>` element.
+  if (ctorValue && (ctorValue.typeName === 'GlobalFormDataCtor' || ctorValue.globalName === 'FormData')) {
+    const formArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+    const fdId = siteObjId(ctx, state, instr, 'nfd');
+    const fdFields = Object.create(null);
+    const hasFormArg = !!(formArg && formArg.kind !== D.V.BOTTOM &&
+      !(formArg.kind === D.V.CONCRETE && (formArg.value === undefined || formArg.value === null)));
+    if (hasFormArg) {
+      fdFields.__tainted__ = D.concrete(true, 'boolean', loc);
+    }
+    const fdCell = Object.freeze({
+      kind: 'FormData',
+      fields: Object.freeze(fdFields),
+      typeName: 'FormData',
+      origin: loc,
+    });
+    state = writeHeapCell(state, fdId, fdCell);
+    let fdRef = D.objectRef(fdId, 'FormData', loc);
+    if (hasFormArg) {
+      const reached = collectReachableHeapTaint(state, [formArg]);
+      const labels = mergeLabelSets(reached.labels, Object.freeze(new Set(['postMessage'])));
+      fdRef = D.withLabels(fdRef, labels);
+      if (reached.chainIds.length > 0) fdRef = D.withAssumptionIds(fdRef, reached.chainIds);
+    }
+    return D.setReg(state, instr.dest, fdRef);
+  }
+
+  // Builtin `new XMLHttpRequest()` — unique live cell so `open`,
+  // `setRequestHeader`, and `send` correlate per-instance via `thisArg.objId`.
+  if (ctorValue && (ctorValue.typeName === 'GlobalXMLHttpRequestCtor' || ctorValue.globalName === 'XMLHttpRequest')) {
+    const xhrId = siteObjId(ctx, state, instr, 'nxhr');
+    const xhrCell = Object.freeze({
+      kind: 'XMLHttpRequest',
+      fields: Object.freeze(Object.create(null)),
+      typeName: 'XMLHttpRequest',
+      origin: loc,
+    });
+    state = writeHeapCell(state, xhrId, xhrCell);
+    const xhrRef = D.withLabels(
+      D.objectRef(xhrId, 'XMLHttpRequest', loc),
+      Object.freeze(new Set(['network']))
+    );
+    return D.setReg(state, instr.dest, xhrRef);
+  }
+
+  // Builtin `new MessageChannel()` — allocates linked `port1` and `port2` cells
+  // so `port1.postMessage(x)` delivers directly to `port2.onmessage` / listeners.
+  if (ctorValue && (ctorValue.typeName === 'GlobalMessageChannelCtor' || ctorValue.globalName === 'MessageChannel')) {
+    const mcId = siteObjId(ctx, state, instr, 'nmc');
+    const p1Id = siteObjId(ctx, state, instr, 'mp1');
+    const p2Id = siteObjId(ctx, state, instr, 'mp2');
+    const p1Cell = Object.freeze({
+      kind: 'MessagePort',
+      fields: Object.freeze({ __peerPort__: D.concrete(p2Id, 'string', loc) }),
+      typeName: 'MessagePort',
+      origin: loc,
+    });
+    const p2Cell = Object.freeze({
+      kind: 'MessagePort',
+      fields: Object.freeze({ __peerPort__: D.concrete(p1Id, 'string', loc) }),
+      typeName: 'MessagePort',
+      origin: loc,
+    });
+    state = writeHeapCell(state, p1Id, p1Cell);
+    state = writeHeapCell(state, p2Id, p2Cell);
+    const mcCell = Object.freeze({
+      kind: 'MessageChannel',
+      fields: Object.freeze({
+        port1: D.objectRef(p1Id, 'MessagePort', loc),
+        port2: D.objectRef(p2Id, 'MessagePort', loc),
+      }),
+      typeName: 'MessageChannel',
+      origin: loc,
+    });
+    state = writeHeapCell(state, mcId, mcCell);
+    return D.setReg(state, instr.dest, D.objectRef(mcId, 'MessageChannel', loc));
+  }
+
+  // Builtin `new BroadcastChannel(name)` — live cell keyed by channel name so
+  // `tx.postMessage(x)` delivers to peer `BroadcastChannel(name)` instances.
+  if (ctorValue && (ctorValue.typeName === 'GlobalBroadcastChannelCtor' || ctorValue.globalName === 'BroadcastChannel')) {
+    const nameArg = unwrapPromiseValue(effectiveArgs[0]) || D.concrete('', 'string', loc);
+    const bcId = siteObjId(ctx, state, instr, 'nbc');
+    const bcFields = Object.create(null);
+    bcFields.name = nameArg;
+    bcFields.__channelName__ = nameArg;
+    const bcCell = Object.freeze({
+      kind: 'BroadcastChannel',
+      fields: Object.freeze(bcFields),
+      typeName: 'BroadcastChannel',
+      origin: loc,
+    });
+    state = writeHeapCell(state, bcId, bcCell);
+    return D.setReg(state, instr.dest, D.objectRef(bcId, 'BroadcastChannel', loc));
   }
 
   // Class objects: when a class is lowered via ClassDeclaration,
@@ -29327,11 +29750,40 @@ function collectHtmlInputFiles(input) {
   return out;
 }
 
+function collectCssInputFiles(input) {
+  const out = [];
+  if (input && typeof input === 'object') {
+    for (const name of Object.keys(input)) {
+      if (/\.css$/i.test(name) && typeof input[name] === 'string') {
+        out.push({ file: name, content: input[name] });
+      }
+    }
+  }
+  return out;
+}
+
+function extractCssImports(cssText) {
+  const imports = [];
+  // Strip CSS block comments before scanning @import / url().
+  const stripped = String(cssText || '').replace(/\/\*[\s\S]*?\*\//g, '');
+  const re = /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)|"([^"]*)"|'([^']*)')/gi;
+  let m;
+  while ((m = re.exec(stripped)) !== null) {
+    const u = m[1] || m[2] || m[3] || m[4] || m[5];
+    if (u) imports.push(u.trim());
+  }
+  return imports;
+}
+
 function extractCssUrls(cssText) {
   const urls = [];
+  // Strip CSS block comments and @import directives so @import url(...) isn't misclassified as img-src.
+  const stripped = String(cssText || '')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/@import\s+(?:url\([^)]*\)|"[^"]*"|'[^']*')[^;]*;?/gi, '');
   const re = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)/gi;
   let m;
-  while ((m = re.exec(cssText)) !== null) {
+  while ((m = re.exec(stripped)) !== null) {
     const u = m[1] || m[2] || m[3];
     if (u) urls.push(u.trim());
   }
@@ -29461,8 +29913,18 @@ async function derive(input, options) {
 
     if (text === 'Document.write' || text === 'Document.writeln' ||
         text === 'document.write' || text === 'document.writeln' ||
-        methodName === 'insertAdjacentHTML') {
+        methodName === 'insertAdjacentHTML' ||
+        methodName === 'setHTMLUnsafe') {
       needsUnsafeInline = true;
+    }
+
+    if (typeName === 'CSSStyleSheet' &&
+        (methodName === 'insertRule' || methodName === 'replace' || methodName === 'replaceSync')) {
+      needsUnsafeInline = true;
+      const cssArg = c.args && c.args[0];
+      if (cssArg && cssArg.kind === 'concrete' && typeof cssArg.value === 'string') {
+        addCssTextOrigins(cssArg.value, c.site, 'css-api');
+      }
     }
 
     // unsafe-eval detection: eval, window.eval, indirect (0, eval),
@@ -29498,7 +29960,29 @@ async function derive(input, options) {
     }
   }
 
-  // --- 2. DOM property writes & setAttribute calls via trace.domMutations
+  function addCssTextOrigins(cssText, site, sourceLabel) {
+    const srcTag = sourceLabel || 'css';
+    for (const imp of extractCssImports(cssText)) {
+      const origin = originOf(imp);
+      if (origin) {
+        styleSrc.add(origin);
+        sources['style-src'].push({ origin, site, source: srcTag });
+      }
+    }
+    for (const u of extractCssUrls(cssText)) {
+      const origin = originOf(u);
+      if (!origin) continue;
+      if (/\.(woff2?|ttf|otf|eot)(?:[?#]|$)/i.test(u)) {
+        fontSrc.add(origin);
+        sources['font-src'].push({ origin, site, source: srcTag });
+      } else {
+        imgSrc.add(origin);
+        sources['img-src'].push({ origin, site, source: srcTag });
+      }
+    }
+  }
+
+  // --- 2. DOM property writes & setAttribute/setAttributeNS calls via trace.domMutations
   for (const m of trace.domMutations || []) {
     const t = m.targetType || '';
     if (m.category === 'property-set') {
@@ -29515,9 +29999,9 @@ async function derive(input, options) {
       }
       continue;
     }
-    if (m.category === 'method' && m.kind === 'setAttribute') {
-      const attrArg = m.args && m.args[0];
-      const valArg = m.args && m.args[1];
+    if (m.category === 'method' && (m.kind === 'setAttribute' || m.kind === 'setAttributeNS')) {
+      const attrArg = m.kind === 'setAttributeNS' ? (m.args && m.args[1]) : (m.args && m.args[0]);
+      const valArg = m.kind === 'setAttributeNS' ? (m.args && m.args[2]) : (m.args && m.args[1]);
       if (attrArg && attrArg.kind === 'concrete' && typeof attrArg.value === 'string') {
         const attrName = attrArg.value.toLowerCase();
         if (attrName.length > 2 && attrName.slice(0, 2) === 'on') {
@@ -29531,8 +30015,10 @@ async function derive(input, options) {
     }
   }
 
-  // --- 3. Static HTML markup inspection (scripts, iframes, imgs, links, forms, handlers)
-  for (const hf of collectHtmlInputFiles(input)) {
+  // --- 3. Static HTML markup inspection (scripts, iframes, imgs, links, forms, handlers, srcdoc)
+  const htmlQueue = collectHtmlInputFiles(input).map(hf => ({ file: hf.file, content: hf.content, depth: 0 }));
+  for (let qi = 0; qi < htmlQueue.length; qi++) {
+    const hf = htmlQueue[qi];
     const tokens = HTML.tokenize(hf.content);
     for (let ti = 0; ti < tokens.length; ti++) {
       const tok = tokens[ti];
@@ -29574,13 +30060,7 @@ async function derive(input, options) {
         }
         if (body.trim().length > 0) {
           needsUnsafeInline = true;
-          for (const u of extractCssUrls(body)) {
-            if (/\.(woff2?|ttf|otf|eot)(?:[?#]|$)/i.test(u)) {
-              addStaticOrigin(u, fontSrc, sources['font-src'], site);
-            } else {
-              addStaticOrigin(u, imgSrc, sources['img-src'], site);
-            }
-          }
+          addCssTextOrigins(body, site, 'html-style');
         }
       } else if (tok.tagName === 'link' && attrs.href) {
         const rel = String(attrs.rel || '').toLowerCase();
@@ -29604,7 +30084,12 @@ async function derive(input, options) {
         }
       } else if (tok.tagName === 'iframe' || tok.tagName === 'frame') {
         if (attrs.src) addStaticOrigin(attrs.src, frameSrc, sources['frame-src'], site);
-        if ('srcdoc' in attrs) needsUnsafeInline = true;
+        if ('srcdoc' in attrs) {
+          needsUnsafeInline = true;
+          if (attrs.srcdoc && hf.depth < 3) {
+            htmlQueue.push({ file: hf.file, content: String(attrs.srcdoc), depth: hf.depth + 1 });
+          }
+        }
       } else if (tok.tagName === 'object' && attrs.data) {
         addStaticOrigin(attrs.data, objectSrc, sources['object-src'], site);
       } else if (tok.tagName === 'embed' && attrs.src) {
@@ -29620,6 +30105,12 @@ async function derive(input, options) {
         if (attrs.poster) addStaticOrigin(attrs.poster, imgSrc, sources['img-src'], site);
       }
     }
+  }
+
+  // --- 3b. External .css stylesheet files in multi-file project inputs ---
+  for (const cf of collectCssInputFiles(input)) {
+    const site = { file: cf.file, pos: 0, endPos: cf.content.length, line: 1, col: 0 };
+    addCssTextOrigins(cf.content, site, 'css-file');
   }
 
   // --- 4. Defaults ---------------------------------------------------
@@ -29684,6 +30175,16 @@ function addOrigins(value, set, sources, site) {
     return;
   }
   if (value.kind === 'opaque') {
+    if (value.formula && typeof value.formula.expr === 'string') {
+      const locked = extractLockedOriginFromFormula(value.formula.expr);
+      if (locked) {
+        if (locked !== "'self'") {
+          set.add(locked);
+          sources.push({ origin: locked, site, source: 'formula.prefix' });
+        }
+        return;
+      }
+    }
     set.add('*');
     sources.push({ origin: '*', site, source: 'opaque', labels: Array.from(value.labels || []) });
     return;
@@ -29704,6 +30205,92 @@ function addOrigins(value, set, sources, site) {
     for (const v of value.variants) addOrigins(v, set, sources, site);
     return;
   }
+}
+
+// Extract the leading concrete string prefix from an SMT-LIB `(str.++ ...)`
+// formula before the first symbolic operand. If that static prefix already
+// locks the URL's origin (complete authority followed by `/`, `?`, or `#`,
+// or a non-protocol-relative path starting with `/x` where `x` is neither
+// `/` nor `\`, or `data:`/`blob:`), return the locked origin (`'self'` for
+// same-origin paths); otherwise return null so the caller falls back to `*`.
+function extractLockedOriginFromFormula(expr) {
+  if (typeof expr !== 'string' || !expr) return null;
+  let pos = 0;
+  const n = expr.length;
+  function skipWs() {
+    while (pos < n && (expr[pos] === ' ' || expr[pos] === '\t' || expr[pos] === '\n' || expr[pos] === '\r')) pos++;
+  }
+  function parseNode() {
+    skipWs();
+    if (pos >= n) return null;
+    if (expr[pos] === '"') {
+      pos++;
+      let out = '';
+      while (pos < n) {
+        if (expr[pos] === '"') {
+          if (pos + 1 < n && expr[pos + 1] === '"') { out += '"'; pos += 2; }
+          else { pos++; break; }
+        } else {
+          out += expr[pos++];
+        }
+      }
+      return { kind: 'str', value: out };
+    }
+    if (expr[pos] === '|') {
+      pos++;
+      while (pos < n && expr[pos] !== '|') pos++;
+      if (pos < n) pos++;
+      return { kind: 'sym' };
+    }
+    if (expr[pos] === '(') {
+      pos++;
+      const items = [];
+      while (pos < n) {
+        skipWs();
+        if (pos >= n || expr[pos] === ')') { if (pos < n) pos++; break; }
+        const child = parseNode();
+        if (child) items.push(child);
+      }
+      return { kind: 'list', items };
+    }
+    const start = pos;
+    while (pos < n && expr[pos] !== ' ' && expr[pos] !== '\t' && expr[pos] !== '\n' &&
+           expr[pos] !== '\r' && expr[pos] !== '(' && expr[pos] !== ')') pos++;
+    return { kind: 'sym', value: expr.slice(start, pos) };
+  }
+  const ast = parseNode();
+  if (!ast) return null;
+  let prefix = '';
+  let stopped = false;
+  function collectPrefix(node) {
+    if (stopped || !node) return;
+    if (node.kind === 'str') {
+      prefix += node.value;
+      return;
+    }
+    if (node.kind === 'list' && node.items.length >= 2 &&
+        node.items[0].kind === 'sym' && node.items[0].value === 'str.++') {
+      for (let i = 1; i < node.items.length; i++) {
+        collectPrefix(node.items[i]);
+        if (stopped) return;
+      }
+      return;
+    }
+    stopped = true;
+  }
+  collectPrefix(ast);
+  const trimmed = prefix.replace(/[\t\n\r]+/g, '').trim();
+  if (!trimmed) return null;
+  if (/^(?:data|blob|filesystem|mediastream):/i.test(trimmed)) {
+    return originOf(trimmed);
+  }
+  if (/^(?:https?|wss?|ftp):\/\/[^/?#\\@]+[/?#]/i.test(trimmed)) {
+    return originOf(trimmed);
+  }
+  if (trimmed.length >= 2 && trimmed[0] === '/' && trimmed[1] !== '/' && trimmed[1] !== '\\') {
+    return "'self'";
+  }
+  return null;
 }
 
 // originOf(url) → 'https://example.com' | 'data:' | 'blob:' | ... | null.
@@ -31818,6 +32405,33 @@ async function trace(input, options) {
     smtTimeoutMs: options.smtTimeoutMs,
   });
 
+  // Correlate XMLHttpRequest.setRequestHeader and XMLHttpRequest.send calls
+  // to their owning XHR instance via `thisArg.objId`.
+  const xhrHeadersByObjId = new Map();
+  const xhrBodyByObjId = new Map();
+  for (const c of t.calls || []) {
+    const callee = c.callee || {};
+    const objId = c.thisArg && c.thisArg.kind === 'object' ? c.thisArg.objId : null;
+    if (!objId) continue;
+    const isXhr = callee.typeName === 'XMLHttpRequest' ||
+      (callee.text && callee.text.startsWith('XMLHttpRequest.'));
+    if (!isXhr) continue;
+    if (callee.methodName === 'setRequestHeader' || callee.text === 'XMLHttpRequest.setRequestHeader') {
+      const k = concreteString(c.args && c.args[0]);
+      const v = concreteString(c.args && c.args[1]);
+      if (k != null && v != null) {
+        let map = xhrHeadersByObjId.get(objId);
+        if (!map) { map = Object.create(null); xhrHeadersByObjId.set(objId, map); }
+        map[k] = v;
+      }
+    } else if (callee.methodName === 'send' || callee.text === 'XMLHttpRequest.send') {
+      if (c.args && c.args.length > 0 && c.args[0] &&
+          !(c.args[0].kind === 'concrete' && (c.args[0].value === null || c.args[0].value === undefined))) {
+        xhrBodyByObjId.set(objId, c.args[0]);
+      }
+    }
+  }
+
   const out = [];
   for (const c of t.calls || []) {
     const desc = matchFetchApi(c.callee);
@@ -31832,7 +32446,8 @@ async function trace(input, options) {
       urlValue = readInitFieldRaw(urlValue, 'href') || urlValue;
     }
     const url = concreteString(urlValue);
-    const queryKeys = extractQueryKeys(url);
+    const urlPattern = url != null ? null : extractUrlPattern(urlValue);
+    const queryKeys = extractQueryKeysForValue(url, urlValue);
     const urlLabels = valueLabels(urlValue);
 
     let method = 'GET';
@@ -31856,6 +32471,11 @@ async function trace(input, options) {
       const h = readInitFieldRaw(init, 'headers');
       const parsed = canonicalizeHeaders(h);
       if (parsed) headers = parsed;
+    } else if (desc.api === 'XMLHttpRequest' && c.thisArg && c.thisArg.kind === 'object' && c.thisArg.objId) {
+      const xhrHdrs = xhrHeadersByObjId.get(c.thisArg.objId);
+      if (xhrHdrs && Object.keys(xhrHdrs).length > 0) {
+        headers = Object.assign({}, xhrHdrs);
+      }
     }
 
     let bodyValue = isReqObj ? readInitFieldRaw(rawUrlArg, 'body') : null;
@@ -31865,16 +32485,22 @@ async function trace(input, options) {
       if (initBody != null) bodyValue = initBody;
     } else if (desc.bodyArgIdx != null) {
       bodyValue = c.args[desc.bodyArgIdx] || null;
+    } else if (desc.api === 'XMLHttpRequest' && c.thisArg && c.thisArg.kind === 'object' && c.thisArg.objId) {
+      const xhrBody = xhrBodyByObjId.get(c.thisArg.objId);
+      if (xhrBody != null) bodyValue = xhrBody;
     }
+    const bodyFields = canonicalizeFormData(bodyValue);
     const body = concreteString(bodyValue);
 
     out.push({
       api: desc.api,
       url,
+      urlPattern,
       urlValue,
       method,
       headers,
       body,
+      bodyFields,
       bodyValue,
       queryKeys,
       site: c.site,
@@ -31892,6 +32518,105 @@ function concreteString(v) {
   if (v.kind === 'oneOf' && Array.isArray(v.values) && v.values.length === 1 &&
       typeof v.values[0] === 'string') {
     return v.values[0];
+  }
+  return null;
+}
+
+function parseSmtStrConcatPattern(expr) {
+  if (typeof expr !== 'string' || !expr) return null;
+  let pos = 0;
+  const n = expr.length;
+  function skipWs() {
+    while (pos < n && (expr[pos] === ' ' || expr[pos] === '\t' || expr[pos] === '\n' || expr[pos] === '\r')) pos++;
+  }
+  function parseNode() {
+    skipWs();
+    if (pos >= n) return null;
+    if (expr[pos] === '"') {
+      pos++;
+      let out = '';
+      while (pos < n) {
+        if (expr[pos] === '"') {
+          if (pos + 1 < n && expr[pos + 1] === '"') {
+            out += '"';
+            pos += 2;
+          } else {
+            pos++;
+            break;
+          }
+        } else {
+          out += expr[pos++];
+        }
+      }
+      return { kind: 'str', value: out };
+    }
+    if (expr[pos] === '|') {
+      pos++;
+      const start = pos;
+      while (pos < n && expr[pos] !== '|') pos++;
+      const sym = expr.slice(start, pos);
+      if (pos < n) pos++;
+      return { kind: 'sym', value: sym };
+    }
+    if (expr[pos] === '(') {
+      pos++;
+      const items = [];
+      while (pos < n) {
+        skipWs();
+        if (pos >= n || expr[pos] === ')') {
+          if (pos < n) pos++;
+          break;
+        }
+        const child = parseNode();
+        if (child) items.push(child);
+      }
+      return { kind: 'list', items };
+    }
+    const start = pos;
+    while (pos < n && expr[pos] !== ' ' && expr[pos] !== '\t' && expr[pos] !== '\n' &&
+           expr[pos] !== '\r' && expr[pos] !== '(' && expr[pos] !== ')') {
+      pos++;
+    }
+    return { kind: 'sym', value: expr.slice(start, pos) };
+  }
+  const ast = parseNode();
+  if (!ast) return null;
+  const parts = [];
+  let hasLiteral = false;
+  function flatten(node) {
+    if (!node) return;
+    if (node.kind === 'str') {
+      if (node.value.length > 0) hasLiteral = true;
+      parts.push(node.value);
+      return;
+    }
+    if (node.kind === 'list' && node.items.length >= 2 &&
+        node.items[0].kind === 'sym' && node.items[0].value === 'str.++') {
+      for (let i = 1; i < node.items.length; i++) flatten(node.items[i]);
+      return;
+    }
+    if (parts.length === 0 || parts[parts.length - 1] !== '<*>') {
+      parts.push('<*>');
+    }
+  }
+  flatten(ast);
+  return hasLiteral ? parts.join('') : null;
+}
+
+function extractUrlPattern(v) {
+  if (!v) return null;
+  if (v.kind === 'strPattern') {
+    const pre = typeof v.prefix === 'string' ? v.prefix : '';
+    const suf = typeof v.suffix === 'string' ? v.suffix : '';
+    if (!pre && !suf) return null;
+    return pre + '<*>' + suf;
+  }
+  if (v.kind === 'oneOf' && Array.isArray(v.values)) {
+    const strs = v.values.filter(x => typeof x === 'string');
+    if (strs.length > 0) return strs.join(' | ');
+  }
+  if (v.formula && typeof v.formula.expr === 'string') {
+    return parseSmtStrConcatPattern(v.formula.expr);
   }
   return null;
 }
@@ -31920,9 +32645,32 @@ function extractQueryKeys(url) {
   for (const pair of query.split('&')) {
     const eq = pair.indexOf('=');
     const key = eq >= 0 ? pair.slice(0, eq) : pair;
-    if (key) keys.add(safeDecodeURIComponent(key));
+    if (key && key.indexOf('<*>') < 0) keys.add(safeDecodeURIComponent(key));
   }
   return Array.from(keys).sort();
+}
+
+function extractQueryKeysForValue(url, urlValue) {
+  if (url) return extractQueryKeys(url);
+  if (!urlValue) return [];
+  if (urlValue.kind === 'strPattern') {
+    const pat = (urlValue.prefix || '') + '<*>' + (urlValue.suffix || '');
+    return extractQueryKeys(pat);
+  }
+  if (urlValue.kind === 'oneOf' && Array.isArray(urlValue.values)) {
+    const all = new Set();
+    for (const s of urlValue.values) {
+      if (typeof s === 'string') {
+        for (const k of extractQueryKeys(s)) all.add(k);
+      }
+    }
+    return Array.from(all).sort();
+  }
+  if (urlValue.formula && typeof urlValue.formula.expr === 'string') {
+    const pat = parseSmtStrConcatPattern(urlValue.formula.expr);
+    if (pat) return extractQueryKeys(pat);
+  }
+  return [];
 }
 
 function readInitField(initValue, fieldName) {
@@ -31962,12 +32710,38 @@ function canonicalizeHeaders(headersValue) {
       const v = concreteString(ep['1']);
       if (k != null && v != null) out[k] = v;
     }
+  } else if (headersValue.typeName === 'Headers') {
+    for (const k in props) {
+      if (!k.startsWith('h:')) continue;
+      const concrete = concreteString(props[k]);
+      if (concrete != null) out[k.slice(2)] = concrete;
+    }
   } else {
     for (const k in props) {
-      if (k === 'length') continue;
+      if (k === 'length' || k.startsWith('__')) continue;
       const v = props[k];
       const concrete = concreteString(v);
       if (concrete != null) out[k] = concrete;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function canonicalizeFormData(bodyValue) {
+  if (!bodyValue || bodyValue.kind !== 'object' || bodyValue.typeName !== 'FormData') return null;
+  const props = bodyValue.props || bodyValue.fields || null;
+  if (!props) return null;
+  const out = {};
+  for (const k in props) {
+    if (!k.startsWith('f:')) continue;
+    const v = props[k];
+    const concrete = concreteString(v);
+    if (concrete != null) {
+      out[k.slice(2)] = concrete;
+    } else if (v && v.labels && (v.labels.size > 0 || (Array.isArray(v.labels) && v.labels.length > 0))) {
+      out[k.slice(2)] = '<tainted:' + valueLabels(v).join(',') + '>';
+    } else {
+      out[k.slice(2)] = '<dynamic>';
     }
   }
   return Object.keys(out).length > 0 ? out : null;

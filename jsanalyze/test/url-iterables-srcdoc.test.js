@@ -50,11 +50,10 @@ const tests = [
         'const u = new URL(location.href);',
         'for (const [k, v] of u.searchParams) { document.getElementById("c").innerHTML = v; }',
         'u.searchParams.forEach((v, k) => { document.getElementById("d").innerHTML = v; });',
-        'const fd = new FormData();',
+        'const fd = new FormData(document.querySelector("form"));',
         'for (const [k, v] of fd) { document.getElementById("e").innerHTML = v; }',
         'fd.forEach((v, k) => { document.getElementById("f").innerHTML = v; });',
-        'const hd = new Headers();',
-        'for (const [k, v] of hd) { document.getElementById("g").innerHTML = v; }',
+        'fetch("/api").then(r => { for (const [k, v] of r.headers) { document.getElementById("g").innerHTML = v; } });',
       ].join('\n');
       const trace = await analyze(code);
       assertEqual(trace.taintFlows.length, 7,

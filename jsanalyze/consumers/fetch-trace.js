@@ -114,6 +114,33 @@ async function trace(input, options) {
     smtTimeoutMs: options.smtTimeoutMs,
   });
 
+  // Correlate XMLHttpRequest.setRequestHeader and XMLHttpRequest.send calls
+  // to their owning XHR instance via `thisArg.objId`.
+  const xhrHeadersByObjId = new Map();
+  const xhrBodyByObjId = new Map();
+  for (const c of t.calls || []) {
+    const callee = c.callee || {};
+    const objId = c.thisArg && c.thisArg.kind === 'object' ? c.thisArg.objId : null;
+    if (!objId) continue;
+    const isXhr = callee.typeName === 'XMLHttpRequest' ||
+      (callee.text && callee.text.startsWith('XMLHttpRequest.'));
+    if (!isXhr) continue;
+    if (callee.methodName === 'setRequestHeader' || callee.text === 'XMLHttpRequest.setRequestHeader') {
+      const k = concreteString(c.args && c.args[0]);
+      const v = concreteString(c.args && c.args[1]);
+      if (k != null && v != null) {
+        let map = xhrHeadersByObjId.get(objId);
+        if (!map) { map = Object.create(null); xhrHeadersByObjId.set(objId, map); }
+        map[k] = v;
+      }
+    } else if (callee.methodName === 'send' || callee.text === 'XMLHttpRequest.send') {
+      if (c.args && c.args.length > 0 && c.args[0] &&
+          !(c.args[0].kind === 'concrete' && (c.args[0].value === null || c.args[0].value === undefined))) {
+        xhrBodyByObjId.set(objId, c.args[0]);
+      }
+    }
+  }
+
   const out = [];
   for (const c of t.calls || []) {
     const desc = matchFetchApi(c.callee);
@@ -128,7 +155,8 @@ async function trace(input, options) {
       urlValue = readInitFieldRaw(urlValue, 'href') || urlValue;
     }
     const url = concreteString(urlValue);
-    const queryKeys = extractQueryKeys(url);
+    const urlPattern = url != null ? null : extractUrlPattern(urlValue);
+    const queryKeys = extractQueryKeysForValue(url, urlValue);
     const urlLabels = valueLabels(urlValue);
 
     let method = 'GET';
@@ -152,6 +180,11 @@ async function trace(input, options) {
       const h = readInitFieldRaw(init, 'headers');
       const parsed = canonicalizeHeaders(h);
       if (parsed) headers = parsed;
+    } else if (desc.api === 'XMLHttpRequest' && c.thisArg && c.thisArg.kind === 'object' && c.thisArg.objId) {
+      const xhrHdrs = xhrHeadersByObjId.get(c.thisArg.objId);
+      if (xhrHdrs && Object.keys(xhrHdrs).length > 0) {
+        headers = Object.assign({}, xhrHdrs);
+      }
     }
 
     let bodyValue = isReqObj ? readInitFieldRaw(rawUrlArg, 'body') : null;
@@ -161,16 +194,22 @@ async function trace(input, options) {
       if (initBody != null) bodyValue = initBody;
     } else if (desc.bodyArgIdx != null) {
       bodyValue = c.args[desc.bodyArgIdx] || null;
+    } else if (desc.api === 'XMLHttpRequest' && c.thisArg && c.thisArg.kind === 'object' && c.thisArg.objId) {
+      const xhrBody = xhrBodyByObjId.get(c.thisArg.objId);
+      if (xhrBody != null) bodyValue = xhrBody;
     }
+    const bodyFields = canonicalizeFormData(bodyValue);
     const body = concreteString(bodyValue);
 
     out.push({
       api: desc.api,
       url,
+      urlPattern,
       urlValue,
       method,
       headers,
       body,
+      bodyFields,
       bodyValue,
       queryKeys,
       site: c.site,
@@ -188,6 +227,105 @@ function concreteString(v) {
   if (v.kind === 'oneOf' && Array.isArray(v.values) && v.values.length === 1 &&
       typeof v.values[0] === 'string') {
     return v.values[0];
+  }
+  return null;
+}
+
+function parseSmtStrConcatPattern(expr) {
+  if (typeof expr !== 'string' || !expr) return null;
+  let pos = 0;
+  const n = expr.length;
+  function skipWs() {
+    while (pos < n && (expr[pos] === ' ' || expr[pos] === '\t' || expr[pos] === '\n' || expr[pos] === '\r')) pos++;
+  }
+  function parseNode() {
+    skipWs();
+    if (pos >= n) return null;
+    if (expr[pos] === '"') {
+      pos++;
+      let out = '';
+      while (pos < n) {
+        if (expr[pos] === '"') {
+          if (pos + 1 < n && expr[pos + 1] === '"') {
+            out += '"';
+            pos += 2;
+          } else {
+            pos++;
+            break;
+          }
+        } else {
+          out += expr[pos++];
+        }
+      }
+      return { kind: 'str', value: out };
+    }
+    if (expr[pos] === '|') {
+      pos++;
+      const start = pos;
+      while (pos < n && expr[pos] !== '|') pos++;
+      const sym = expr.slice(start, pos);
+      if (pos < n) pos++;
+      return { kind: 'sym', value: sym };
+    }
+    if (expr[pos] === '(') {
+      pos++;
+      const items = [];
+      while (pos < n) {
+        skipWs();
+        if (pos >= n || expr[pos] === ')') {
+          if (pos < n) pos++;
+          break;
+        }
+        const child = parseNode();
+        if (child) items.push(child);
+      }
+      return { kind: 'list', items };
+    }
+    const start = pos;
+    while (pos < n && expr[pos] !== ' ' && expr[pos] !== '\t' && expr[pos] !== '\n' &&
+           expr[pos] !== '\r' && expr[pos] !== '(' && expr[pos] !== ')') {
+      pos++;
+    }
+    return { kind: 'sym', value: expr.slice(start, pos) };
+  }
+  const ast = parseNode();
+  if (!ast) return null;
+  const parts = [];
+  let hasLiteral = false;
+  function flatten(node) {
+    if (!node) return;
+    if (node.kind === 'str') {
+      if (node.value.length > 0) hasLiteral = true;
+      parts.push(node.value);
+      return;
+    }
+    if (node.kind === 'list' && node.items.length >= 2 &&
+        node.items[0].kind === 'sym' && node.items[0].value === 'str.++') {
+      for (let i = 1; i < node.items.length; i++) flatten(node.items[i]);
+      return;
+    }
+    if (parts.length === 0 || parts[parts.length - 1] !== '<*>') {
+      parts.push('<*>');
+    }
+  }
+  flatten(ast);
+  return hasLiteral ? parts.join('') : null;
+}
+
+function extractUrlPattern(v) {
+  if (!v) return null;
+  if (v.kind === 'strPattern') {
+    const pre = typeof v.prefix === 'string' ? v.prefix : '';
+    const suf = typeof v.suffix === 'string' ? v.suffix : '';
+    if (!pre && !suf) return null;
+    return pre + '<*>' + suf;
+  }
+  if (v.kind === 'oneOf' && Array.isArray(v.values)) {
+    const strs = v.values.filter(x => typeof x === 'string');
+    if (strs.length > 0) return strs.join(' | ');
+  }
+  if (v.formula && typeof v.formula.expr === 'string') {
+    return parseSmtStrConcatPattern(v.formula.expr);
   }
   return null;
 }
@@ -216,9 +354,32 @@ function extractQueryKeys(url) {
   for (const pair of query.split('&')) {
     const eq = pair.indexOf('=');
     const key = eq >= 0 ? pair.slice(0, eq) : pair;
-    if (key) keys.add(safeDecodeURIComponent(key));
+    if (key && key.indexOf('<*>') < 0) keys.add(safeDecodeURIComponent(key));
   }
   return Array.from(keys).sort();
+}
+
+function extractQueryKeysForValue(url, urlValue) {
+  if (url) return extractQueryKeys(url);
+  if (!urlValue) return [];
+  if (urlValue.kind === 'strPattern') {
+    const pat = (urlValue.prefix || '') + '<*>' + (urlValue.suffix || '');
+    return extractQueryKeys(pat);
+  }
+  if (urlValue.kind === 'oneOf' && Array.isArray(urlValue.values)) {
+    const all = new Set();
+    for (const s of urlValue.values) {
+      if (typeof s === 'string') {
+        for (const k of extractQueryKeys(s)) all.add(k);
+      }
+    }
+    return Array.from(all).sort();
+  }
+  if (urlValue.formula && typeof urlValue.formula.expr === 'string') {
+    const pat = parseSmtStrConcatPattern(urlValue.formula.expr);
+    if (pat) return extractQueryKeys(pat);
+  }
+  return [];
 }
 
 function readInitField(initValue, fieldName) {
@@ -258,12 +419,38 @@ function canonicalizeHeaders(headersValue) {
       const v = concreteString(ep['1']);
       if (k != null && v != null) out[k] = v;
     }
+  } else if (headersValue.typeName === 'Headers') {
+    for (const k in props) {
+      if (!k.startsWith('h:')) continue;
+      const concrete = concreteString(props[k]);
+      if (concrete != null) out[k.slice(2)] = concrete;
+    }
   } else {
     for (const k in props) {
-      if (k === 'length') continue;
+      if (k === 'length' || k.startsWith('__')) continue;
       const v = props[k];
       const concrete = concreteString(v);
       if (concrete != null) out[k] = concrete;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function canonicalizeFormData(bodyValue) {
+  if (!bodyValue || bodyValue.kind !== 'object' || bodyValue.typeName !== 'FormData') return null;
+  const props = bodyValue.props || bodyValue.fields || null;
+  if (!props) return null;
+  const out = {};
+  for (const k in props) {
+    if (!k.startsWith('f:')) continue;
+    const v = props[k];
+    const concrete = concreteString(v);
+    if (concrete != null) {
+      out[k.slice(2)] = concrete;
+    } else if (v && v.labels && (v.labels.size > 0 || (Array.isArray(v.labels) && v.labels.length > 0))) {
+      out[k.slice(2)] = '<tainted:' + valueLabels(v).join(',') + '>';
+    } else {
+      out[k.slice(2)] = '<dynamic>';
     }
   }
   return Object.keys(out).length > 0 ? out : null;
