@@ -585,19 +585,34 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         // when smt-skipped is NOT in the accept set).
         // Skipped also when the cond value has no symbolic
         // formula (no SMT representation, so Z3 can't help).
-        if (!trueDead && !falseDead &&
+        if ((!trueDead || !falseDead) &&
             condForm &&
             ctx.solverCheckPathSat) {
-          // Check trueEdge first: we need both to be checked
-          // independently because different refinements can
-          // land on different sides.
-          if (SMT.hasSym(trueEdge) && !trueEdge.incompatible) {
+          const termLoc = (module.sourceMap && term._id != null && module.sourceMap.get(term._id)) ||
+            { file: module.name, line: 0, col: 0, pos: 0 };
+          if (!trueDead && SMT.hasSym(trueEdge) && !trueEdge.incompatible) {
             const verdict = await ctx.solverCheckPathSat(trueEdge);
-            if (verdict === 'unsat') trueDead = true;
+            if (verdict === 'unsat') {
+              trueDead = true;
+            } else if (verdict === 'unknown' && ctx.assumptions) {
+              ctx.assumptions.raise(
+                REASONS.UNSOLVABLE_MATH,
+                'Z3 returned unknown on branch true-edge feasibility — kept edge conservatively',
+                termLoc
+              );
+            }
           }
-          if (SMT.hasSym(falseEdge) && !falseEdge.incompatible) {
+          if (!falseDead && SMT.hasSym(falseEdge) && !falseEdge.incompatible) {
             const verdict = await ctx.solverCheckPathSat(falseEdge);
-            if (verdict === 'unsat') falseDead = true;
+            if (verdict === 'unsat') {
+              falseDead = true;
+            } else if (verdict === 'unknown' && ctx.assumptions) {
+              ctx.assumptions.raise(
+                REASONS.UNSOLVABLE_MATH,
+                'Z3 returned unknown on branch false-edge feasibility — kept edge conservatively',
+                termLoc
+              );
+            }
           }
         }
 

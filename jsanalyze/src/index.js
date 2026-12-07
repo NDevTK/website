@@ -793,7 +793,7 @@ async function analyze(input, options) {
   // SMT_SKIPPED assumption so the consumer can audit where
   // the engine would have refuted if precision mattered.
   if (!smtSkipped) {
-    await Z3.refuteTrace(trace, smtTimeoutMs);
+    await Z3.refuteTrace(trace, smtTimeoutMs, assumptions);
   } else {
     assumptions.raise(
       REASONS.SMT_SKIPPED,

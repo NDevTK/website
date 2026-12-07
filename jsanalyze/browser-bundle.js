@@ -6338,7 +6338,7 @@ async function analyze(input, options) {
   // SMT_SKIPPED assumption so the consumer can audit where
   // the engine would have refuted if precision mattered.
   if (!smtSkipped) {
-    await Z3.refuteTrace(trace, smtTimeoutMs);
+    await Z3.refuteTrace(trace, smtTimeoutMs, assumptions);
   } else {
     assumptions.raise(
       REASONS.SMT_SKIPPED,
@@ -14300,26 +14300,56 @@ module.exports = {
 // --- Helpers -----------------------------------------------------------
 
 // SMT-LIB quoted symbol name. Z3 accepts pipe-quoted symbols
-// containing arbitrary characters except `|` itself; we replace
-// `|` with `_` to keep the encoding total.
+// containing arbitrary characters except `|` and `\`. Encode
+// `~`, `|`, and `\` injectively so ordinary names (like
+// `Location.hash_1`) pass through unchanged while arbitrary
+// names never collide or break SMT-LIB lexing.
 function quoteName(s) {
-  return '|' + String(s).replace(/\|/g, '_') + '|';
+  const escaped = String(s)
+    .replace(/~/g, '~t')
+    .replace(/\|/g, '~p')
+    .replace(/\\/g, '~b');
+  return '|' + escaped + '|';
 }
 
-// SMT-LIB string literal. Embedded `"` doubles per the SMT-LIB v2
-// spec; everything else passes through.
+function unquoteName(s) {
+  let str = String(s);
+  if (str.length >= 2 && str[0] === '|' && str[str.length - 1] === '|') {
+    str = str.slice(1, -1);
+  }
+  return str.replace(/~([tpb])/g, (_, c) => (c === 'p' ? '|' : c === 'b' ? '\\' : '~'));
+}
+
+// SMT-LIB v2.6 string literal.
+//   * `"` doubles to `""`.
+//   * Control chars (< 0x20) and non-ASCII (>= 0x7f) encode as
+//     `\u{hex}` per UTF-16 code unit (matching JS `.length` and
+//     avoiding embedded NULs or raw newlines).
+//   * Literal `\u` sequences escape the backslash as `\u{5c}` so
+//     Z3 does not interpret `\u{...}` or `\uHHHH` as escapes.
 function quoteString(s) {
-  return '"' + String(s).replace(/"/g, '""') + '"';
+  const str = String(s);
+  let out = '"';
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    if (ch === 0x22) {
+      out += '""';
+    } else if (ch === 0x5c && i + 1 < str.length && str.charCodeAt(i + 1) === 0x75) {
+      out += '\\u{5c}';
+    } else if (ch < 0x20 || ch >= 0x7f) {
+      out += '\\u{' + ch.toString(16) + '}';
+    } else {
+      out += str[i];
+    }
+  }
+  return out + '"';
 }
 
-// Merge two sort tables. If both declare the same symbol with
-// different sorts, the result is marked __conflict so callers can
-// treat the formula as incompatible. Otherwise String wins over
-// Int (string theory subsumes integer arithmetic for the
-// engine's purposes).
+// Merge two sort tables. Propagates `__conflict` even through
+// nested `mergeSorts` calls (since `__conflict` is non-enumerable).
 function mergeSorts(a, b) {
   const out = Object.create(null);
-  let conflict = false;
+  let conflict = !!((a && a.__conflict) || (b && b.__conflict));
   if (a) for (const k in a) out[k] = a[k];
   if (b) for (const k in b) {
     if (out[k] && out[k] !== b[k]) conflict = true;
@@ -14327,41 +14357,6 @@ function mergeSorts(a, b) {
   }
   if (conflict) Object.defineProperty(out, '__conflict', { value: true });
   return out;
-}
-
-// Coerce a Formula to a SMT-LIB Bool s-expression. Already-Bool
-// formulas pass through. Concrete primitives fold to literal
-// `true` / `false`. Symbols apply JavaScript truthiness rules:
-// non-empty / non-zero / non-null is truthy.
-function toBool(o) {
-  if (!o) return 'true';
-  if (o.isBool) return o.expr;
-  if (o.value) {
-    if (o.value.kind === 'bool') return o.value.val ? 'true' : 'false';
-    if (o.value.kind === 'int')  return o.value.val !== 0  ? 'true' : 'false';
-    if (o.value.kind === 'str') {
-      const s = o.value.val;
-      // JavaScript-falsy string forms.
-      if (s === '' || s === 'false' || s === 'null' || s === 'undefined' || s === 'NaN' || s === '0') return 'false';
-      return 'true';
-    }
-  }
-  if (o.symName) {
-    const sort = (o.sorts && o.sorts[o.symName]) || 'Int';
-    if (sort === 'String') {
-      // A string sym is JS-truthy iff it's not one of the
-      // falsy forms above. Z3 string theory handles each
-      // (= sym "...") check directly.
-      return '(and (not (= ' + o.expr + ' ""))' +
-             ' (not (= ' + o.expr + ' "false"))' +
-             ' (not (= ' + o.expr + ' "null"))' +
-             ' (not (= ' + o.expr + ' "undefined"))' +
-             ' (not (= ' + o.expr + ' "NaN"))' +
-             ' (not (= ' + o.expr + ' "0")))';
-    }
-    return '(not (= ' + o.expr + ' 0))';
-  }
-  return '(not (= ' + o.expr + ' 0))';
 }
 
 // True iff `o` denotes a String-sorted value: a string literal,
@@ -14373,6 +14368,102 @@ function isStringSide(o) {
   if (o.symName && o.sorts && o.sorts[o.symName] === 'String') return true;
   if (o.stringResult) return true;
   return false;
+}
+
+// Effective SMT sort of a Formula: 'Bool' | 'String' | 'Int'.
+function sortOf(o) {
+  if (!o) return null;
+  if (o.isBool) return 'Bool';
+  if (isStringSide(o)) return 'String';
+  return 'Int';
+}
+
+// True iff `o` is a bare symbol still at its default 'Int' sort
+// (not yet constrained to 'String' or 'Bool' and not a compound
+// expression), so it may be upgraded cleanly to 'String' or 'Bool'.
+function isUpgradableBareSym(o) {
+  if (!o || !o.symName || o.isBool || o.stringResult || o.incompatible) return false;
+  const s = o.sorts && o.sorts[o.symName];
+  return !s || s === 'Int';
+}
+
+// Build a merged sort map from a list of `{ formula, targetSort }`
+// specs, upgrading bare Int-default symbols to `targetSort` without
+// spuriously flagging a self-conflict (e.g. `x === x + "a"`).
+// Returns `{ sorts, incompatible }`.
+function resolveOperandSorts(specs) {
+  let sorts = Object.create(null);
+  let conflict = false;
+  let incompatible = false;
+
+  // Pass 1: merge sorts from non-upgraded operands first so we know
+  // every fixed sort constraint before checking upgrades.
+  const upgraded = [];
+  for (let i = 0; i < specs.length; i++) {
+    const { formula: f, targetSort } = specs[i];
+    if (!f) { incompatible = true; continue; }
+    if (f.incompatible) incompatible = true;
+    const cur = sortOf(f);
+    if (targetSort && cur !== targetSort) {
+      if (isUpgradableBareSym(f)) {
+        upgraded.push({ name: f.symName, sort: targetSort });
+        continue;
+      }
+      incompatible = true;
+    }
+    sorts = mergeSorts(sorts, f.sorts);
+    if (sorts.__conflict) conflict = true;
+  }
+
+  // Pass 2: install upgraded bare-sym sorts, flagging a conflict
+  // only if another operand already fixed that symbol to a
+  // different sort.
+  for (let i = 0; i < upgraded.length; i++) {
+    const { name, sort } = upgraded[i];
+    if (sorts[name] && sorts[name] !== sort) {
+      conflict = true;
+    } else {
+      sorts[name] = sort;
+    }
+  }
+
+  if (conflict) {
+    Object.defineProperty(sorts, '__conflict', { value: true });
+    incompatible = true;
+  }
+  return { sorts, incompatible };
+}
+
+// Exact JS truthiness of a concrete Formula value record.
+function concreteTruthiness(valRec) {
+  switch (valRec.kind) {
+    case 'bool':   return !!valRec.val;
+    case 'int':
+    case 'num':    return valRec.val !== 0 && !Number.isNaN(valRec.val);
+    case 'str':    return valRec.val !== '';
+    case 'null':
+    case 'undef':  return false;
+    case 'bigint': return valRec.val !== 0n;
+    default:       return true;
+  }
+}
+
+// Coerce a Formula to an SMT-LIB Bool s-expression. Already-Bool
+// formulas pass through. Concrete primitives fold to literal
+// `true` / `false` using exact JavaScript truthiness (only `""`
+// is falsy for strings; `"0"`, `"false"`, etc. are truthy).
+// Symbolic strings (both bare syms and composites like
+// `(str.substr ...)`) test `(not (= expr ""))`.
+function toBool(o) {
+  if (!o) return 'true';
+  if (o.isBool) return o.expr;
+  if (o.value) {
+    return concreteTruthiness(o.value) ? 'true' : 'false';
+  }
+  if (isStringSide(o)) {
+    return '(not (= ' + o.expr + ' ""))';
+  }
+  return '(not (= ' + o.expr + ' 0))';
 }
 
 // --- Public formula constructors ---------------------------------------
@@ -14401,8 +14492,13 @@ function mkSym(name, sort) {
   return out;
 }
 
-// mkConst(value) — constant primitive. Boolean / number / string
-// literals are folded to their SMT-LIB literal forms.
+// mkConst(value) — constant primitive. Boolean / integer / string
+// literals are folded to their SMT-LIB literal forms. Values with
+// no exact Int/String/Bool SMT representation (null, undefined,
+// non-integer or non-finite numbers, BigInt, RegExp/objects) are
+// tagged `incompatible: true` so concrete-to-concrete folds still
+// work while symbolic expressions safely bail out instead of
+// sending sort-mismatched or invalid SMT-LIB to Z3.
 function mkConst(value) {
   if (typeof value === 'boolean') {
     return {
@@ -14413,7 +14509,17 @@ function mkConst(value) {
     };
   }
   if (typeof value === 'number') {
-    const n = value < 0 ? '(- ' + (-value) + ')' : String(value);
+    if (!Number.isSafeInteger(value)) {
+      return {
+        expr: '0',
+        sorts: Object.create(null),
+        isBool: false,
+        value: { kind: 'num', val: value },
+        incompatible: true,
+      };
+    }
+    const abs = value < 0 ? -value : value;
+    const n = value < 0 ? '(- ' + String(abs) + ')' : String(abs);
     return {
       expr: n,
       sorts: Object.create(null),
@@ -14430,61 +14536,112 @@ function mkConst(value) {
       stringResult: true,
     };
   }
-  // null / undefined / object — encode as the boolean true so the
-  // formula stays satisfiable. The caller's lattice-side handling
-  // is what ensures soundness; this is a placeholder.
+  if (value === null) {
+    return {
+      expr: 'false',
+      sorts: Object.create(null),
+      isBool: true,
+      value: { kind: 'null', val: null },
+      incompatible: true,
+    };
+  }
+  if (value === undefined) {
+    return {
+      expr: 'false',
+      sorts: Object.create(null),
+      isBool: true,
+      value: { kind: 'undef', val: undefined },
+      incompatible: true,
+    };
+  }
+  if (typeof value === 'bigint') {
+    return {
+      expr: '0',
+      sorts: Object.create(null),
+      isBool: false,
+      value: { kind: 'bigint', val: value },
+      incompatible: true,
+    };
+  }
   return {
     expr: 'true',
     sorts: Object.create(null),
     isBool: true,
-    value: { kind: 'bool', val: true },
+    value: { kind: 'other', val: value },
+    incompatible: true,
   };
 }
 
 // mkNot(o) — boolean negation. Concrete fold short-circuits.
 function mkNot(o) {
   if (!o) return null;
-  if (o.value && o.value.kind === 'bool') return mkConst(!o.value.val);
+  if (o.value) return mkConst(!concreteTruthiness(o.value));
   const r = {
     expr: '(not ' + toBool(o) + ')',
     sorts: o.sorts,
     isBool: true,
   };
-  if (o.incompatible) r.incompatible = true;
+  if (o.incompatible || (o.sorts && o.sorts.__conflict)) r.incompatible = true;
   return r;
 }
 
 // mkAnd(a, b) — conjunction. Either operand being null returns
 // the other (so callers can chain `mkAnd(a, mkAnd(b, c))` without
-// null-checks). Concrete bool operands collapse the conjunction.
+// null-checks). Concrete operands collapse the conjunction and
+// identical syntactic clauses deduplicate (`P ∧ P = P`).
 function mkAnd(a, b) {
   if (!a) return b;
   if (!b) return a;
-  if (a.value && a.value.kind === 'bool') return a.value.val ? b : a;
-  if (b.value && b.value.kind === 'bool') return b.value.val ? a : b;
+  if (a.value) {
+    if (concreteTruthiness(a.value)) return b;
+    return a.value.kind === 'bool' ? a : mkConst(false);
+  }
+  if (b.value) {
+    if (concreteTruthiness(b.value)) return a;
+    return b.value.kind === 'bool' ? b : mkConst(false);
+  }
   const sorts = mergeSorts(a.sorts, b.sorts);
+  const ta = toBool(a);
+  const tb = toBool(b);
+  const incompat = !!(a.incompatible || b.incompatible || sorts.__conflict);
+  if (!incompat && ta === tb) {
+    return { expr: ta, sorts, isBool: true };
+  }
   const r = {
-    expr: '(and ' + toBool(a) + ' ' + toBool(b) + ')',
+    expr: '(and ' + ta + ' ' + tb + ')',
     sorts,
     isBool: true,
   };
-  if (a.incompatible || b.incompatible || sorts.__conflict) r.incompatible = true;
+  if (incompat) r.incompatible = true;
   return r;
 }
 
-// mkOr(a, b) — disjunction. Same null/concrete short-circuits.
+// mkOr(a, b) — disjunction. Same null/concrete short-circuits and
+// syntactic idempotence (`P ∨ P = P`).
 function mkOr(a, b) {
   if (!a) return b;
   if (!b) return a;
-  if (a.value && a.value.kind === 'bool') return a.value.val ? a : b;
-  if (b.value && b.value.kind === 'bool') return b.value.val ? b : a;
+  if (a.value) {
+    if (concreteTruthiness(a.value)) return a.value.kind === 'bool' ? a : mkConst(true);
+    return b;
+  }
+  if (b.value) {
+    if (concreteTruthiness(b.value)) return b.value.kind === 'bool' ? b : mkConst(true);
+    return a;
+  }
   const sorts = mergeSorts(a.sorts, b.sorts);
+  const ta = toBool(a);
+  const tb = toBool(b);
+  const incompat = !!(a.incompatible || b.incompatible || sorts.__conflict);
+  if (!incompat && ta === tb) {
+    return { expr: ta, sorts, isBool: true };
+  }
   const r = {
-    expr: '(or ' + toBool(a) + ' ' + toBool(b) + ')',
+    expr: '(or ' + ta + ' ' + tb + ')',
     sorts,
     isBool: true,
   };
-  if (a.incompatible || b.incompatible || sorts.__conflict) r.incompatible = true;
+  if (incompat) r.incompatible = true;
   return r;
 }
 
@@ -14495,10 +14652,9 @@ function mkOr(a, b) {
 // sort-mismatched SMT formula).
 function mkCmp(op, l, r) {
   if (!l || !r) return null;
-  if (l.value && r.value) {
+  if (l.value && r.value && l.value.kind !== 'other' && r.value.kind !== 'other') {
     const lv = l.value.val;
     const rv = r.value.val;
-    const sameKind = l.value.kind === r.value.kind;
     let ok;
     switch (op) {
       case '<':   ok = lv < rv; break;
@@ -14506,77 +14662,108 @@ function mkCmp(op, l, r) {
       case '<=':  ok = lv <= rv; break;
       case '>=':  ok = lv >= rv; break;
       case '==':  ok = lv == rv; break;       // eslint-disable-line eqeqeq
-      case '===': ok = sameKind && lv === rv; break;
+      case '===': ok = lv === rv; break;
       case '!=':  ok = lv != rv; break;       // eslint-disable-line eqeqeq
-      case '!==': ok = !sameKind || lv !== rv; break;
-      default:    ok = true;
+      case '!==': ok = lv !== rv; break;
+      default:    return null;
     }
     return mkConst(ok);
   }
-  // Sort upgrade: a sym compared with a String-sorted side
-  // becomes String. Without this, equating `|sym|` (Int) against
-  // `(str.++ ...)` left the sym Int while the assertion needed
-  // String, producing a Z3 sort-mismatch parse error.
-  const sorts = mergeSorts(l.sorts, r.sorts);
-  const lIsStr = isStringSide(l);
-  const rIsStr = isStringSide(r);
-  if (l.symName && rIsStr) sorts[l.symName] = 'String';
-  if (r.symName && lIsStr) sorts[r.symName] = 'String';
-  let smtOp;
-  if (op === '<')  smtOp = '<';
-  else if (op === '>')  smtOp = '>';
-  else if (op === '<=') smtOp = '<=';
-  else if (op === '>=') smtOp = '>=';
-  else if (op === '==' || op === '===') smtOp = '=';
-  else if (op === '!=' || op === '!==') {
+
+  const isOrder = (op === '<' || op === '>' || op === '<=' || op === '>=');
+  const isEq = (op === '==' || op === '===' || op === '!=' || op === '!==');
+  if (!isOrder && !isEq) return null;
+
+  let targetSort;
+  if (isOrder) {
+    // SMT-LIB `<`, `>`, `<=`, `>=` require Int operands. Comparing
+    // Strings or Bools with `<` is not Int-sorted -> incompatible.
+    targetSort = 'Int';
+  } else {
+    const ls = sortOf(l);
+    const rs = sortOf(r);
+    if (ls === rs) {
+      targetSort = ls;
+    } else if (isUpgradableBareSym(l) && !isUpgradableBareSym(r)) {
+      targetSort = rs;
+    } else if (isUpgradableBareSym(r) && !isUpgradableBareSym(l)) {
+      targetSort = ls;
+    } else {
+      // Two fixed incompatible sorts (e.g. String vs Int, String vs Bool).
+      targetSort = ls;
+    }
+  }
+
+  const { sorts, incompatible } = resolveOperandSorts([
+    { formula: l, targetSort },
+    { formula: r, targetSort },
+  ]);
+
+  if (op === '!=' || op === '!==') {
     const rne = {
       expr: '(not (= ' + l.expr + ' ' + r.expr + '))',
       sorts,
       isBool: true,
     };
-    if (l.incompatible || r.incompatible || sorts.__conflict) rne.incompatible = true;
+    if (incompatible) rne.incompatible = true;
     return rne;
-  } else {
-    return null;
   }
+  const smtOp = (op === '==' || op === '===') ? '=' : op;
   const re = {
     expr: '(' + smtOp + ' ' + l.expr + ' ' + r.expr + ')',
     sorts,
     isBool: true,
   };
-  if (l.incompatible || r.incompatible || sorts.__conflict) re.incompatible = true;
+  if (incompatible) re.incompatible = true;
   return re;
 }
 
+// Coerce a concrete primitive Formula to its JS string representation
+// for `str.++` when concatenated with a string (e.g. `h + 1` -> `h + "1"`).
+function coerceConcreteToString(f) {
+  if (!f || !f.value) return f;
+  if (f.value.kind === 'str') return f;
+  if (f.value.kind === 'other' || f.value.kind === 'bigint') return f;
+  return mkConst(String(f.value.val));
+}
+
 // mkConcat(l, r) — string concatenation via SMT-LIB `str.++`.
-// Both folded literal strings collapse to a const; otherwise
-// produces a String-sorted composite.
+// Both folded literal strings collapse to a const; concrete
+// primitive non-strings coerce to their JS string literal;
+// symbolic non-strings mark the result `incompatible`.
 function mkConcat(l, r) {
   if (!l || !r) return null;
-  if (l.value && l.value.kind === 'str' && r.value && r.value.kind === 'str') {
-    return mkConst(l.value.val + r.value.val);
+  const lc = coerceConcreteToString(l);
+  const rc = coerceConcreteToString(r);
+  if (lc.value && lc.value.kind === 'str' && rc.value && rc.value.kind === 'str') {
+    return mkConst(lc.value.val + rc.value.val);
   }
-  const sorts = mergeSorts(l.sorts, r.sorts);
-  if (l.symName) sorts[l.symName] = 'String';
-  if (r.symName) sorts[r.symName] = 'String';
+  const { sorts, incompatible } = resolveOperandSorts([
+    { formula: lc, targetSort: 'String' },
+    { formula: rc, targetSort: 'String' },
+  ]);
   const r2 = {
-    expr: '(str.++ ' + l.expr + ' ' + r.expr + ')',
+    expr: '(str.++ ' + lc.expr + ' ' + rc.expr + ')',
     sorts,
     isBool: false,
     stringResult: true,
   };
-  if (l.incompatible || r.incompatible || sorts.__conflict) r2.incompatible = true;
+  if (incompatible) r2.incompatible = true;
   return r2;
 }
 
-// mkLength(s) — string length via SMT-LIB `str.len`.
+// mkLength(s) — string length via SMT-LIB `str.len`. Accepts
+// bare String/upgradable syms as well as composite String formulas
+// like `(str.substr ...)` and `(str.++ ...)`.
 function mkLength(s) {
   if (!s) return null;
   if (s.value && s.value.kind === 'str') return mkConst(s.value.val.length);
-  if (!s.symName) return null;
-  const sorts = mergeSorts(s.sorts, null);
-  sorts[s.symName] = 'String';
-  return { expr: '(str.len ' + s.expr + ')', sorts, isBool: false };
+  const { sorts, incompatible } = resolveOperandSorts([
+    { formula: s, targetSort: 'String' },
+  ]);
+  const out = { expr: '(str.len ' + s.expr + ')', sorts, isBool: false };
+  if (incompatible) out.incompatible = true;
+  return out;
 }
 
 // mkContains(haystack, needle) — `str.contains` predicate.
@@ -14586,14 +14773,17 @@ function mkContains(haystack, needle) {
       needle.value && needle.value.kind === 'str') {
     return mkConst(haystack.value.val.indexOf(needle.value.val) >= 0);
   }
-  const sorts = mergeSorts(haystack.sorts, needle.sorts);
-  if (haystack.symName) sorts[haystack.symName] = 'String';
-  if (needle.symName) sorts[needle.symName] = 'String';
-  return {
+  const { sorts, incompatible } = resolveOperandSorts([
+    { formula: haystack, targetSort: 'String' },
+    { formula: needle, targetSort: 'String' },
+  ]);
+  const out = {
     expr: '(str.contains ' + haystack.expr + ' ' + needle.expr + ')',
     sorts,
     isBool: true,
   };
+  if (incompatible) out.incompatible = true;
+  return out;
 }
 
 // mkPrefixOf(prefix, full) — `str.prefixof` predicate.
@@ -14603,14 +14793,17 @@ function mkPrefixOf(prefix, full) {
       full.value && full.value.kind === 'str') {
     return mkConst(full.value.val.indexOf(prefix.value.val) === 0);
   }
-  const sorts = mergeSorts(prefix.sorts, full.sorts);
-  if (prefix.symName) sorts[prefix.symName] = 'String';
-  if (full.symName) sorts[full.symName] = 'String';
-  return {
+  const { sorts, incompatible } = resolveOperandSorts([
+    { formula: prefix, targetSort: 'String' },
+    { formula: full, targetSort: 'String' },
+  ]);
+  const out = {
     expr: '(str.prefixof ' + prefix.expr + ' ' + full.expr + ')',
     sorts,
     isBool: true,
   };
+  if (incompatible) out.incompatible = true;
+  return out;
 }
 
 // mkSuffixOf(suffix, full) — `str.suffixof` predicate.
@@ -14622,18 +14815,21 @@ function mkSuffixOf(suffix, full) {
     const fv = full.value.val;
     return mkConst(fv.length >= sv.length && fv.slice(fv.length - sv.length) === sv);
   }
-  const sorts = mergeSorts(suffix.sorts, full.sorts);
-  if (suffix.symName) sorts[suffix.symName] = 'String';
-  if (full.symName) sorts[full.symName] = 'String';
-  return {
+  const { sorts, incompatible } = resolveOperandSorts([
+    { formula: suffix, targetSort: 'String' },
+    { formula: full, targetSort: 'String' },
+  ]);
+  const out = {
     expr: '(str.suffixof ' + suffix.expr + ' ' + full.expr + ')',
     sorts,
     isBool: true,
   };
+  if (incompatible) out.incompatible = true;
+  return out;
 }
 
-// mkSubstr(s, start, length) — `str.substr`. JS substring(a,b)
-// callers should pre-compute length = b - a.
+// mkSubstr(s, start, length) — `str.substr`. Matches SMT-LIB v2.6
+// semantics (returns "" when start < 0 or length <= 0).
 function mkSubstr(s, start, length) {
   if (!s || !start || !length) return null;
   if (s.value && s.value.kind === 'str' &&
@@ -14641,17 +14837,23 @@ function mkSubstr(s, start, length) {
       length.value && length.value.kind === 'int') {
     const sv = s.value.val;
     const a = start.value.val;
-    const len = Math.max(0, length.value.val);
+    const len = length.value.val;
+    if (a < 0 || len <= 0 || a >= sv.length) return mkConst('');
     return mkConst(sv.slice(a, a + len));
   }
-  const sorts = mergeSorts(mergeSorts(s.sorts, start.sorts), length.sorts);
-  if (s.symName) sorts[s.symName] = 'String';
-  return {
+  const { sorts, incompatible } = resolveOperandSorts([
+    { formula: s, targetSort: 'String' },
+    { formula: start, targetSort: 'Int' },
+    { formula: length, targetSort: 'Int' },
+  ]);
+  const out = {
     expr: '(str.substr ' + s.expr + ' ' + start.expr + ' ' + length.expr + ')',
     sorts,
     isBool: false,
     stringResult: true,
   };
+  if (incompatible) out.incompatible = true;
+  return out;
 }
 
 // mkAt(s, i) — `str.at`, single-char substring. JS charAt(i)
@@ -14662,38 +14864,51 @@ function mkAt(s, i) {
       i.value && i.value.kind === 'int') {
     return mkConst(s.value.val.charAt(i.value.val));
   }
-  const sorts = mergeSorts(s.sorts, i.sorts);
-  if (s.symName) sorts[s.symName] = 'String';
-  return {
+  const { sorts, incompatible } = resolveOperandSorts([
+    { formula: s, targetSort: 'String' },
+    { formula: i, targetSort: 'Int' },
+  ]);
+  const out = {
     expr: '(str.at ' + s.expr + ' ' + i.expr + ')',
     sorts,
     isBool: false,
     stringResult: true,
   };
+  if (incompatible) out.incompatible = true;
+  return out;
 }
 
 // mkIndexOf(haystack, needle, offset) — `str.indexof`. JS
-// indexOf returns -1 when not found; Z3 str.indexof matches.
+// indexOf returns -1 when not found; Z3 str.indexof matches for
+// non-negative offsets.
 function mkIndexOf(haystack, needle, offset) {
   if (!haystack || !needle) return null;
-  const off = offset || mkConst(0);
+  let off = offset || mkConst(0);
+  if (off.value && off.value.kind === 'int' && off.value.val < 0) {
+    off = mkConst(0);
+  }
   if (haystack.value && haystack.value.kind === 'str' &&
       needle.value && needle.value.kind === 'str' &&
       off.value && off.value.kind === 'int') {
     return mkConst(haystack.value.val.indexOf(needle.value.val, off.value.val));
   }
-  const sorts = mergeSorts(mergeSorts(haystack.sorts, needle.sorts), off.sorts);
-  if (haystack.symName) sorts[haystack.symName] = 'String';
-  if (needle.symName) sorts[needle.symName] = 'String';
-  return {
+  const { sorts, incompatible } = resolveOperandSorts([
+    { formula: haystack, targetSort: 'String' },
+    { formula: needle, targetSort: 'String' },
+    { formula: off, targetSort: 'Int' },
+  ]);
+  const out = {
     expr: '(str.indexof ' + haystack.expr + ' ' + needle.expr + ' ' + off.expr + ')',
     sorts,
     isBool: false,
   };
+  if (incompatible) out.incompatible = true;
+  return out;
 }
 
 // mkReplace(s, from, to) — `str.replace`. Replaces FIRST match
-// only, matching JS's String.prototype.replace(string, string).
+// only, matching JS's String.prototype.replace(string, string)
+// when `to` has no `$` replacement patterns.
 function mkReplace(s, from, to) {
   if (!s || !from || !to) return null;
   if (s.value && s.value.kind === 'str' &&
@@ -14703,65 +14918,78 @@ function mkReplace(s, from, to) {
     const i = sv.indexOf(fv);
     return mkConst(i < 0 ? sv : sv.slice(0, i) + tv + sv.slice(i + fv.length));
   }
-  const sorts = mergeSorts(mergeSorts(s.sorts, from.sorts), to.sorts);
-  if (s.symName) sorts[s.symName] = 'String';
-  if (from.symName) sorts[from.symName] = 'String';
-  if (to.symName) sorts[to.symName] = 'String';
-  return {
+  const { sorts, incompatible } = resolveOperandSorts([
+    { formula: s, targetSort: 'String' },
+    { formula: from, targetSort: 'String' },
+    { formula: to, targetSort: 'String' },
+  ]);
+  const out = {
     expr: '(str.replace ' + s.expr + ' ' + from.expr + ' ' + to.expr + ')',
     sorts,
     isBool: false,
     stringResult: true,
   };
+  if (incompatible) out.incompatible = true;
+  return out;
 }
 
 // mkReplaceAll(s, from, to) — `str.replace_all` (Z3 extension).
-// Matches JS String.prototype.replaceAll(string, string).
+// Matches JS String.prototype.replaceAll(string, string) when
+// `from` is non-empty and `to` has no `$` patterns.
 function mkReplaceAll(s, from, to) {
   if (!s || !from || !to) return null;
   if (s.value && s.value.kind === 'str' &&
       from.value && from.value.kind === 'str' &&
       to.value && to.value.kind === 'str') {
     const fv = from.value.val;
-    if (fv === '') return mkConst(s.value.val);  // empty pattern: JS throws; treat as identity
+    if (fv === '') return mkConst(s.value.val);
     return mkConst(s.value.val.split(fv).join(to.value.val));
   }
-  const sorts = mergeSorts(mergeSorts(s.sorts, from.sorts), to.sorts);
-  if (s.symName) sorts[s.symName] = 'String';
-  if (from.symName) sorts[from.symName] = 'String';
-  if (to.symName) sorts[to.symName] = 'String';
-  return {
+  const { sorts, incompatible } = resolveOperandSorts([
+    { formula: s, targetSort: 'String' },
+    { formula: from, targetSort: 'String' },
+    { formula: to, targetSort: 'String' },
+  ]);
+  const out = {
     expr: '(str.replace_all ' + s.expr + ' ' + from.expr + ' ' + to.expr + ')',
     sorts,
     isBool: false,
     stringResult: true,
   };
+  if (incompatible) out.incompatible = true;
+  return out;
 }
 
 // mkToLower(s) / mkToUpper(s) — Z3 string-theory extensions.
 function mkToLower(s) {
   if (!s) return null;
   if (s.value && s.value.kind === 'str') return mkConst(s.value.val.toLowerCase());
-  const sorts = mergeSorts(s.sorts, null);
-  if (s.symName) sorts[s.symName] = 'String';
-  return {
+  const { sorts, incompatible } = resolveOperandSorts([
+    { formula: s, targetSort: 'String' },
+  ]);
+  const out = {
     expr: '(str.to_lower ' + s.expr + ')',
     sorts,
     isBool: false,
     stringResult: true,
   };
+  if (incompatible) out.incompatible = true;
+  return out;
 }
 function mkToUpper(s) {
   if (!s) return null;
   if (s.value && s.value.kind === 'str') return mkConst(s.value.val.toUpperCase());
-  const sorts = mergeSorts(s.sorts, null);
-  if (s.symName) sorts[s.symName] = 'String';
-  return {
+  const { sorts, incompatible } = resolveOperandSorts([
+    { formula: s, targetSort: 'String' },
+  ]);
+  const out = {
     expr: '(str.to_upper ' + s.expr + ')',
     sorts,
     isBool: false,
     stringResult: true,
   };
+  if (incompatible) out.incompatible = true;
+  return out;
 }
 
 // mkIte(cond, thenF, elseF) — SMT-LIB `ite`. This is the
@@ -14770,62 +14998,61 @@ function mkToUpper(s) {
 // `ite(pathOfA, valueOnA, valueOnB)`, which keeps the causal
 // link between the branch that performed the write and the
 // value a later read observes.
-//
-// Folding rules, in order:
-//
-//   * concrete condition        → the taken branch verbatim.
-//   * identical branches        → that branch (the condition is
-//                                 irrelevant).
-//   * (true, false) branches    → the condition itself. This is
-//                                 the boolean-flag case
-//                                 (`g.ready = true` under P) and
-//                                 it collapses the ite entirely.
-//   * (false, true) branches    → the negated condition.
-//
-// Sorts must agree across the branches: mixing a String branch
-// with an Int branch has no SMT-LIB typing, so the result is
-// flagged `incompatible` and the solver layer treats it as
-// satisfiable (sound: we lose precision, never soundness).
 function mkIte(cond, thenF, elseF) {
   if (!cond || !thenF || !elseF) return null;
-  if (cond.value && cond.value.kind === 'bool') {
-    return cond.value.val ? thenF : elseF;
+  if (cond.value) {
+    return concreteTruthiness(cond.value) ? thenF : elseF;
   }
-  if (thenF === elseF || thenF.expr === elseF.expr) return thenF;
+  if (thenF === elseF || (thenF.expr === elseF.expr && sortOf(thenF) === sortOf(elseF) &&
+      !thenF.incompatible && !elseF.incompatible)) {
+    return thenF;
+  }
   if (thenF.value && thenF.value.kind === 'bool' &&
       elseF.value && elseF.value.kind === 'bool') {
     if (thenF.value.val === true && elseF.value.val === false) {
-      return cond.isBool ? cond : { ...cond, expr: toBool(cond), isBool: true };
+      if (cond.isBool) return cond;
+      const out = { expr: toBool(cond), sorts: cond.sorts, isBool: true };
+      if (cond.incompatible || (cond.sorts && cond.sorts.__conflict)) out.incompatible = true;
+      return out;
     }
     if (thenF.value.val === false && elseF.value.val === true) {
       return mkNot(cond);
     }
   }
-  const bothBool   = !!(thenF.isBool && elseF.isBool);
-  const bothString = isStringSide(thenF) && isStringSide(elseF);
-  const sorts = mergeSorts(mergeSorts(cond.sorts, thenF.sorts), elseF.sorts);
-  // A branch that is a bare sym adopts the other branch's sort
-  // so `ite(P, |sym|, "lit")` declares |sym| as String rather
-  // than leaving it Int and tripping a Z3 sort mismatch.
-  if (thenF.symName && isStringSide(elseF)) sorts[thenF.symName] = 'String';
-  if (elseF.symName && isStringSide(thenF)) sorts[elseF.symName] = 'String';
+
+  // Determine the common branch sort, upgrading a bare Int-default
+  // sym on one branch to match the other branch's fixed sort.
+  const ts = sortOf(thenF);
+  const es = sortOf(elseF);
+  let branchSort;
+  if (ts === es) {
+    branchSort = ts;
+  } else if (isUpgradableBareSym(thenF) && !isUpgradableBareSym(elseF)) {
+    branchSort = es;
+  } else if (isUpgradableBareSym(elseF) && !isUpgradableBareSym(thenF)) {
+    branchSort = ts;
+  } else {
+    branchSort = ts;
+  }
+
+  const { sorts, incompatible } = resolveOperandSorts([
+    { formula: cond, targetSort: null },
+    { formula: thenF, targetSort: branchSort },
+    { formula: elseF, targetSort: branchSort },
+  ]);
+
   const out = {
     expr: '(ite ' + toBool(cond) + ' ' + thenF.expr + ' ' + elseF.expr + ')',
     sorts,
-    isBool: bothBool,
+    isBool: branchSort === 'Bool',
   };
-  if (bothString) out.stringResult = true;
-  const mixedSorts = (isStringSide(thenF) !== isStringSide(elseF)) ||
-    (thenF.isBool !== elseF.isBool);
-  if (cond.incompatible || thenF.incompatible || elseF.incompatible ||
-      sorts.__conflict || mixedSorts) {
-    out.incompatible = true;
-  }
+  if (branchSort === 'String') out.stringResult = true;
+  if (incompatible) out.incompatible = true;
   return out;
 }
 
 // mkArith(op, l, r) — integer arithmetic. Supports +, -, *, div, mod.
-// Operands must both be Int-sorted; sym×String → incompatible.
+// Operands must both be Int-sorted; String/Bool → incompatible.
 function mkArith(op, l, r) {
   if (!l || !r) return null;
   if (l.value && l.value.kind === 'int' && r.value && r.value.kind === 'int') {
@@ -14837,19 +15064,20 @@ function mkArith(op, l, r) {
       case '%': if (r.value.val !== 0) return mkConst(l.value.val % r.value.val); break;
     }
   }
-  let incompat = false;
-  if (l.symName && l.sorts && l.sorts[l.symName] === 'String') incompat = true;
-  if (r.symName && r.sorts && r.sorts[r.symName] === 'String') incompat = true;
-  if (l.incompatible || r.incompatible) incompat = true;
   const smtOp = op === '/' ? 'div' : op === '%' ? 'mod' : op;
-  const sorts = mergeSorts(l.sorts, r.sorts);
-  if (sorts.__conflict) incompat = true;
+  if (smtOp !== '+' && smtOp !== '-' && smtOp !== '*' && smtOp !== 'div' && smtOp !== 'mod') {
+    return null;
+  }
+  const { sorts, incompatible } = resolveOperandSorts([
+    { formula: l, targetSort: 'Int' },
+    { formula: r, targetSort: 'Int' },
+  ]);
   const r2 = {
     expr: '(' + smtOp + ' ' + l.expr + ' ' + r.expr + ')',
     sorts,
     isBool: false,
   };
-  if (incompat) r2.incompatible = true;
+  if (incompatible) r2.incompatible = true;
   return r2;
 }
 
@@ -14884,7 +15112,7 @@ module.exports = {
   mkArith, mkIte,
   hasSym, emitDeclarations,
   // Internals exposed for tests
-  _internals: { quoteName, quoteString, mergeSorts, toBool, isStringSide },
+  _internals: { quoteName, unquoteName, quoteString, mergeSorts, toBool, isStringSide, sortOf },
 };
 
   };
@@ -15872,15 +16100,41 @@ function buildBinOpFormula(op, a, b) {
     if (aStr || bStr) return SMT.mkConcat(fa, fb);
     return SMT.mkArith('+', fa, fb);
   }
-  if (op === '-' || op === '*' || op === '/' || op === '%') {
+  if (op === '-' || op === '*') {
     return SMT.mkArith(op, fa, fb);
+  }
+  // JS `/` is IEEE-754 float division (5/2 === 2.5 != div 5 2 === 2)
+  // and JS `%` is truncated remainder (-7%3 === -1 != mod -7 3 === 2).
+  // Omit symbolic translation rather than risk unsound refutations.
+  if (op === '/' || op === '%') {
+    return null;
   }
   if (op === '==' || op === '===' || op === '!=' || op === '!==' ||
       op === '<' || op === '<=' || op === '>' || op === '>=') {
     return SMT.mkCmp(op, fa, fb);
   }
-  if (op === '&&') return SMT.mkAnd(fa, fb);
-  if (op === '||') return SMT.mkOr(fa, fb);
+  // JS `&&` / `||` return one of their operands (not necessarily a
+  // Bool). When both operands share the same non-Bool SMT sort
+  // (e.g. `location.hash || "fallback"`), preserve exact value
+  // semantics with `ite`. When operand sorts differ (e.g.
+  // `if (state.active && b.data.code)` mixing Bool and String),
+  // fall back to boolean `mkAnd`/`mkOr` so branch guards remain
+  // compatible while downstream cross-sort comparisons still catch
+  // mismatches safely.
+  if (op === '&&') {
+    if (fa.isBool && fb.isBool) return SMT.mkAnd(fa, fb);
+    if (SMT._internals.sortOf(fa) === SMT._internals.sortOf(fb)) {
+      return SMT.mkIte(fa, fb, fa);
+    }
+    return SMT.mkAnd(fa, fb);
+  }
+  if (op === '||') {
+    if (fa.isBool && fb.isBool) return SMT.mkOr(fa, fb);
+    if (SMT._internals.sortOf(fa) === SMT._internals.sortOf(fb)) {
+      return SMT.mkIte(fa, fa, fb);
+    }
+    return SMT.mkOr(fa, fb);
+  }
   // Bitwise / shift / nullish — no SMT translation yet.
   return null;
 }
@@ -18062,6 +18316,21 @@ async function applyCall(ctx, state, instr) {
 // to raise an `unsolvable-math` assumption based on whether the
 // precision drop matters (i.e. whether the receiver or args
 // carried formulas that would have been composable).
+// Helper: resolve a JS `slice`/`substr` index against `lenF`.
+// Positive/zero concrete integers pass through; negative concrete
+// integers map to `max(0, len + bound)` via SMT `ite`. Symbolic or
+// non-integer bounds return null so we never mis-refute.
+function resolveJsSliceIndex(boundF, lenF, defaultF) {
+  if (!boundF) return defaultF;
+  if (boundF.value && boundF.value.kind === 'int') {
+    if (boundF.value.val >= 0) return boundF;
+    const shifted = SMT.mkArith('+', lenF, boundF);
+    const neg = SMT.mkCmp('<', shifted, SMT.mkConst(0));
+    return SMT.mkIte(neg, SMT.mkConst(0), shifted);
+  }
+  return null;
+}
+
 function applySmtCallOp(op, recv, args) {
   if (!op) return null;
   switch (op) {
@@ -18076,30 +18345,52 @@ function applySmtCallOp(op, recv, args) {
     case 'charAt':
       return SMT.mkAt(recv, args[0] || SMT.mkConst(0));
     case 'substr': {
-      // JS substr(start, len) — Z3 str.substr has identical args.
-      const start = args[0] || SMT.mkConst(0);
       if (!recv || !args[0]) return null;
-      const len = args[1] || SMT.mkArith('-', SMT.mkLength(recv), start);
-      return SMT.mkSubstr(recv, start, len);
+      const lenF = SMT.mkLength(recv);
+      if (!lenF || lenF.incompatible) return null;
+      const startF = resolveJsSliceIndex(args[0], lenF, SMT.mkConst(0));
+      if (!startF) return null;
+      let subLen;
+      if (!args[1]) {
+        subLen = SMT.mkArith('-', lenF, startF);
+      } else if (args[1].value && args[1].value.kind === 'int') {
+        subLen = args[1].value.val <= 0 ? SMT.mkConst(0) : args[1];
+      } else {
+        return null;
+      }
+      return SMT.mkSubstr(recv, startF, subLen);
     }
-    case 'slice':
-    case 'substring': {
-      // slice(a) / substring(a) strip a prefix; slice(a, b) and
-      // substring(a, b) take chars from a (inclusive) to b
-      // (exclusive). Z3 str.substr takes (s, start, len); compute
-      // len = (b || str.len s) - a. Negative-index semantics
-      // differ between slice and substring at the JS level; for
-      // the MVP we model the non-negative case exactly — which
-      // covers location.hash.slice(1) and similar — and leave
-      // negative-arg edge cases to future work.
+    case 'slice': {
       if (!recv) return null;
-      const a = args[0] || SMT.mkConst(0);
-      const b = args[1] || SMT.mkLength(recv);
-      const len = SMT.mkArith('-', b, a);
-      return SMT.mkSubstr(recv, a, len);
+      const lenF = SMT.mkLength(recv);
+      if (!lenF || lenF.incompatible) return null;
+      const startF = resolveJsSliceIndex(args[0], lenF, SMT.mkConst(0));
+      const endF = resolveJsSliceIndex(args[1], lenF, lenF);
+      if (!startF || !endF) return null;
+      const subLen = SMT.mkArith('-', endF, startF);
+      return SMT.mkSubstr(recv, startF, subLen);
+    }
+    case 'substring': {
+      // JS `substring(a, b)` clamps negatives to 0 and swaps a/b if a > b.
+      if (!recv) return null;
+      const lenF = SMT.mkLength(recv);
+      if (!lenF || lenF.incompatible) return null;
+      let aVal = 0;
+      if (args[0]) {
+        if (!args[0].value || args[0].value.kind !== 'int') return null;
+        aVal = Math.max(0, args[0].value.val);
+      }
+      if (!args[1]) {
+        const startF = SMT.mkConst(aVal);
+        return SMT.mkSubstr(recv, startF, SMT.mkArith('-', lenF, startF));
+      }
+      if (!args[1].value || args[1].value.kind !== 'int') return null;
+      const bVal = Math.max(0, args[1].value.val);
+      const lo = Math.min(aVal, bVal);
+      const hi = Math.max(aVal, bVal);
+      return SMT.mkSubstr(recv, SMT.mkConst(lo), SMT.mkConst(hi - lo));
     }
     case 'concat': {
-      // String.prototype.concat(...args) — chain mkConcat.
       let out = recv;
       for (let i = 0; i < args.length; i++) {
         if (!out || !args[i]) return null;
@@ -18108,17 +18399,66 @@ function applySmtCallOp(op, recv, args) {
       return out;
     }
     case 'replace':
-      return SMT.mkReplace(recv, args[0], args[1]);
-    case 'replaceAll':
-      return SMT.mkReplaceAll(recv, args[0], args[1]);
-    case 'indexOf':
+    case 'replaceAll': {
+      if (!recv || !args[0] || !args[1]) return null;
+      // RegExp first arg or `$` replacement patterns (`$&`, `$$`, `$1`, ...)
+      // differ from Z3 literal string replace.
+      if (args[0].incompatible || args[1].incompatible) return null;
+      if (!args[1].value || args[1].value.kind !== 'str' ||
+          args[1].value.val.indexOf('$') !== -1) {
+        return null;
+      }
+      if (op === 'replaceAll' && args[0].value && args[0].value.kind === 'str' &&
+          args[0].value.val === '') {
+        return null;
+      }
+      return op === 'replace'
+        ? SMT.mkReplace(recv, args[0], args[1])
+        : SMT.mkReplaceAll(recv, args[0], args[1]);
+    }
+    case 'indexOf': {
+      if (!recv || !args[0]) return null;
+      if (args.length > 1 && args[1]) {
+        if (!args[1].value || args[1].value.kind !== 'int') return null;
+      }
       return SMT.mkIndexOf(recv, args[0], args[1]);
-    case 'includes':
-      return SMT.mkContains(recv, args[0]);
-    case 'startsWith':
-      return SMT.mkPrefixOf(args[0], recv);
-    case 'endsWith':
-      return SMT.mkSuffixOf(args[0], recv);
+    }
+    case 'includes': {
+      if (!recv || !args[0]) return null;
+      if (args.length <= 1 || !args[1]) {
+        return SMT.mkContains(recv, args[0]);
+      }
+      if (!args[1].value || args[1].value.kind !== 'int') return null;
+      const p = Math.max(0, args[1].value.val);
+      if (p === 0) return SMT.mkContains(recv, args[0]);
+      const lenF = SMT.mkLength(recv);
+      if (!lenF || lenF.incompatible) return null;
+      const tail = SMT.mkSubstr(recv, SMT.mkConst(p), SMT.mkArith('-', lenF, SMT.mkConst(p)));
+      return SMT.mkContains(tail, args[0]);
+    }
+    case 'startsWith': {
+      if (!recv || !args[0]) return null;
+      if (args.length <= 1 || !args[1]) {
+        return SMT.mkPrefixOf(args[0], recv);
+      }
+      if (!args[1].value || args[1].value.kind !== 'int') return null;
+      const p = Math.max(0, args[1].value.val);
+      if (p === 0) return SMT.mkPrefixOf(args[0], recv);
+      const lenF = SMT.mkLength(recv);
+      if (!lenF || lenF.incompatible) return null;
+      const tail = SMT.mkSubstr(recv, SMT.mkConst(p), SMT.mkArith('-', lenF, SMT.mkConst(p)));
+      return SMT.mkPrefixOf(args[0], tail);
+    }
+    case 'endsWith': {
+      if (!recv || !args[0]) return null;
+      if (args.length <= 1 || !args[1]) {
+        return SMT.mkSuffixOf(args[0], recv);
+      }
+      if (!args[1].value || args[1].value.kind !== 'int') return null;
+      const p = Math.max(0, args[1].value.val);
+      const head = SMT.mkSubstr(recv, SMT.mkConst(0), SMT.mkConst(p));
+      return SMT.mkSuffixOf(args[0], head);
+    }
     default:
       // 'unmodelled:*' and unknown ops fall through.
       return null;
@@ -20145,19 +20485,34 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         // when smt-skipped is NOT in the accept set).
         // Skipped also when the cond value has no symbolic
         // formula (no SMT representation, so Z3 can't help).
-        if (!trueDead && !falseDead &&
+        if ((!trueDead || !falseDead) &&
             condForm &&
             ctx.solverCheckPathSat) {
-          // Check trueEdge first: we need both to be checked
-          // independently because different refinements can
-          // land on different sides.
-          if (SMT.hasSym(trueEdge) && !trueEdge.incompatible) {
+          const termLoc = (module.sourceMap && term._id != null && module.sourceMap.get(term._id)) ||
+            { file: module.name, line: 0, col: 0, pos: 0 };
+          if (!trueDead && SMT.hasSym(trueEdge) && !trueEdge.incompatible) {
             const verdict = await ctx.solverCheckPathSat(trueEdge);
-            if (verdict === 'unsat') trueDead = true;
+            if (verdict === 'unsat') {
+              trueDead = true;
+            } else if (verdict === 'unknown' && ctx.assumptions) {
+              ctx.assumptions.raise(
+                REASONS.UNSOLVABLE_MATH,
+                'Z3 returned unknown on branch true-edge feasibility — kept edge conservatively',
+                termLoc
+              );
+            }
           }
-          if (SMT.hasSym(falseEdge) && !falseEdge.incompatible) {
+          if (!falseDead && SMT.hasSym(falseEdge) && !falseEdge.incompatible) {
             const verdict = await ctx.solverCheckPathSat(falseEdge);
-            if (verdict === 'unsat') falseDead = true;
+            if (verdict === 'unsat') {
+              falseDead = true;
+            } else if (verdict === 'unknown' && ctx.assumptions) {
+              ctx.assumptions.raise(
+                REASONS.UNSOLVABLE_MATH,
+                'Z3 returned unknown on branch false-edge feasibility — kept edge conservatively',
+                termLoc
+              );
+            }
           }
         }
 
@@ -20533,6 +20888,7 @@ module.exports = {
 'use strict';
 
 const SMT = require('./smt.js');
+const { REASONS } = require('./assumptions.js');
 
 // --- Loader ---------------------------------------------------------------
 //
@@ -20553,7 +20909,7 @@ let _z3 = null;
 let _z3Promise = null;
 function _initZ3() {
   if (_z3Promise) return _z3Promise;
-  _z3Promise = (async function () {
+  const p = (async function () {
     let initFn = null;
     if (typeof globalThis !== 'undefined' && typeof globalThis.__htmldomZ3Init === 'function') {
       initFn = globalThis.__htmldomZ3Init;
@@ -20576,47 +20932,53 @@ function _initZ3() {
     _z3 = { api: api, Context: context, Solver: context.Solver };
     return _z3;
   })();
+  // Clear cached promise if init fails so a transient load error
+  // doesn't permanently poison the process.
+  _z3Promise = p.then(
+    (res) => res,
+    (err) => {
+      if (_z3Promise === p || _z3Promise === wrapped) _z3Promise = null;
+      throw err;
+    }
+  );
+  const wrapped = _z3Promise;
   return _z3Promise;
 }
 
-// --- Shared solver state --------------------------------------------------
+// --- Shared solver state & FIFO mutex ------------------------------------
 //
-// Mirror the legacy `smtSat` caching: one persistent Solver,
-// a declaration tracker, and a satisfiability memoisation map
-// keyed by the formula's (sorted) script text. push/pop
-// isolates individual checks.
-//
-// Multi-use: the solver state is module-level (intentional — Z3
-// init is 33 MB of WASM and costs seconds; we amortise it
-// across every `analyze()` call in the process). The SAT cache
-// is LRU-bounded so long-running hosts (browser UIs, analysis
-// servers) don't leak memory over hours of analysis.
-// `_declaredSorts` is small (bounded by the number of distinct
-// source syms in the program being analysed; each analyse()
-// call resets the solver if a sort conflict appears so
-// declarations are refreshed). `resetCache()` is exposed for
-// hosts that want a hard reset — e.g. a browser UI loading a
-// new file where the previous file's cached SAT results are
-// stale.
+// One persistent Solver, a declaration tracker, and a
+// satisfiability LRU cache keyed by (sorted declarations +
+// assertion text). All accesses to `_sharedSolver` are serialized
+// through `_withSolverLock` so concurrent `analyze()` calls never
+// interleave `push()`/`fromString()`/`check()`/`pop()`.
 let _sharedSolver = null;
 const _declaredSorts = new Map();   // symName → 'Int' | 'String' | 'Bool'
+let _solverQueue = Promise.resolve();
 
-// SAT-result LRU. We use a plain Map and rely on JavaScript
-// Map's insertion-order iteration to implement LRU-on-touch:
-// every read deletes + reinserts the entry so its iteration
-// position moves to the newest slot; evictions pop the oldest
-// entry when the size exceeds SAT_CACHE_LIMIT. The limit is a
-// property of the *solver cache implementation*, not an
-// analysis knob — it bounds memory growth and nothing else.
-// Cache hits preserve the same verdict they'd return
-// uncached; evictions just trigger a re-solve.
+async function _withSolverLock(fn) {
+  const prev = _solverQueue;
+  let release;
+  _solverQueue = new Promise((resolve) => { release = resolve; });
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+function _invalidateSharedSolver() {
+  _sharedSolver = null;
+  _declaredSorts.clear();
+}
+
 const SAT_CACHE_LIMIT = 10000;
-const _satCache = new Map();        // scriptText → verdict
+const _satCache = new Map();        // (declKey + '\n' + assertText) → 'sat' | 'unsat'
 
 function _satCacheGet(key) {
   if (!_satCache.has(key)) return undefined;
   const v = _satCache.get(key);
-  // Touch: move to most-recent by delete + reinsert.
   _satCache.delete(key);
   _satCache.set(key, v);
   return v;
@@ -20625,32 +20987,33 @@ function _satCacheGet(key) {
 function _satCachePut(key, verdict) {
   _satCache.set(key, verdict);
   if (_satCache.size > SAT_CACHE_LIMIT) {
-    // Evict the oldest entry. Map iterator yields in insertion
-    // order; the first key is the LRU victim.
     const oldest = _satCache.keys().next().value;
     if (oldest !== undefined) _satCache.delete(oldest);
   }
 }
 
-// resetCache() — hard reset of the per-process solver cache.
-// Hosts that reuse a single jsanalyze import across many
-// analyses (browser UI, analysis server) call this when they
-// want to guarantee no stale SAT results from a previous
-// analyse() leak into the next. The shared Solver is also
-// released so its declaration table is rebuilt from scratch
-// on the next `_initZ3()` use. Safe to call at any time.
+// resetCache() — hard reset of the per-process solver cache and
+// shared Solver instance. Safe to call at any time.
 function resetCache() {
   _satCache.clear();
-  _declaredSorts.clear();
-  _sharedSolver = null;
+  _invalidateSharedSolver();
+}
+
+function _buildDeclSignature(formula) {
+  if (!formula || !formula.sorts) return '';
+  const names = Object.keys(formula.sorts).sort();
+  let sig = '';
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    if (name === '__conflict') continue;
+    sig += name + ':' + (formula.sorts[name] || 'Int') + ';';
+  }
+  return sig;
 }
 
 // Emit declare-const lines for every sort in `formula.sorts`
-// that isn't already installed on the shared solver, AND
-// record the declarations in `_declaredSorts`. If any sym has
-// a conflicting prior sort, return null — the caller must
-// skip this formula (we don't reset the solver on sort
-// upgrades to keep things simple).
+// that isn't already installed on the shared solver. Returns null
+// if any sym has a conflicting prior sort (caller resets solver).
 function computePendingDecls(formula) {
   if (!formula || !formula.sorts) return '';
   let pending = '';
@@ -20659,14 +21022,10 @@ function computePendingDecls(formula) {
     const sort = formula.sorts[name] || 'Int';
     const prev = _declaredSorts.get(name);
     if (prev === sort) continue;
-    if (prev && prev !== sort) return null;  // sort upgrade: bail
-    pending += '(declare-const ' + _quoteSmtName(name) + ' ' + sort + ')\n';
+    if (prev && prev !== sort) return null;  // sort conflict: reset solver
+    pending += '(declare-const ' + SMT._internals.quoteName(name) + ' ' + sort + ')\n';
   }
   return pending;
-}
-
-function _quoteSmtName(s) {
-  return '|' + String(s).replace(/\|/g, '_') + '|';
 }
 
 function _recordDecls(formula) {
@@ -20676,6 +21035,26 @@ function _recordDecls(formula) {
     const sort = formula.sorts[name] || 'Int';
     _declaredSorts.set(name, sort);
   }
+}
+
+// Install missing declarations and per-check timeout on
+// `_sharedSolver`. Must be called inside `_withSolverLock`.
+function _prepareSharedSolver(z3, formula, timeoutMs) {
+  if (!_sharedSolver) _sharedSolver = new z3.Solver();
+  let pending = computePendingDecls(formula);
+  if (pending === null) {
+    _sharedSolver = new z3.Solver();
+    _declaredSorts.clear();
+    pending = computePendingDecls(formula);
+  }
+  if (pending) {
+    _sharedSolver.fromString(pending);
+    _recordDecls(formula);
+  }
+  const effectiveTimeout = (typeof timeoutMs === 'number' && timeoutMs > 0)
+    ? Math.floor(timeoutMs)
+    : 0;
+  _sharedSolver.set('timeout', effectiveTimeout);
 }
 
 // --- checkPathSat ---------------------------------------------------------
@@ -20688,173 +21067,170 @@ function _recordDecls(formula) {
 //
 // Callers treat 'unsat' as a refutation and 'sat'/'unknown'
 // as "keep the edge/flow". Soundness is one-sided.
-//
-// `timeoutMs` caps the solver's wall-clock budget. The legacy
-// engine uses 5000ms; API.md specifies this as the default
-// `options.smtTimeoutMs`.
 async function checkPathSat(formula, timeoutMs) {
   if (!formula) return 'sat';                    // null = top, trivially SAT
-  if (formula.value && formula.value.kind === 'bool') {
-    return formula.value.val ? 'sat' : 'unsat';
-  }
-  if (formula.incompatible) return 'unknown';
-  if (!SMT.hasSym(formula)) {
-    // Fully concrete formula — fold at the SMT level.
-    return 'sat';
+  if (formula.incompatible || (formula.sorts && formula.sorts.__conflict)) {
+    return 'unknown';
   }
 
-  // Build the script text used for caching.
   const asserted = formula.isBool
     ? formula.expr
     : SMT._internals.toBool(formula);
+
+  // Fully concrete boolean constants resolve without Z3.
+  if (asserted === 'true') return 'sat';
+  if (asserted === 'false') return 'unsat';
+
   const assertText = '(assert ' + asserted + ')\n';
-  const cacheKey = assertText;
+  const cacheKey = _buildDeclSignature(formula) + '\n' + assertText;
   const hit = _satCacheGet(cacheKey);
   if (hit !== undefined) return hit;
 
   const z3 = await _initZ3();
-  if (!_sharedSolver) _sharedSolver = new z3.Solver();
+  return _withSolverLock(async () => {
+    const hit2 = _satCacheGet(cacheKey);
+    if (hit2 !== undefined) return hit2;
 
-  // Compute the declarations this formula needs. If any sym
-  // has a conflicting prior sort, reset the solver (and
-  // _declaredSorts) and re-declare.
-  let pending = computePendingDecls(formula);
-  if (pending === null) {
-    // Sort conflict — fall back by resetting the solver.
-    _sharedSolver = new z3.Solver();
-    _declaredSorts.clear();
-    _satCache.clear();
-    pending = computePendingDecls(formula);
-  }
-  if (pending) {
-    _sharedSolver.fromString(pending);
-    _recordDecls(formula);
-  }
+    let pushed = false;
+    let completed = false;
+    let result;
+    try {
+      _prepareSharedSolver(z3, formula, timeoutMs);
+      _sharedSolver.push();
+      pushed = true;
+      _sharedSolver.fromString(assertText);
+      result = await _sharedSolver.check();
+      completed = true;
+    } finally {
+      if (!completed) {
+        // Any throw from `fromString` or `check` can leave Z3's
+        // push stack or parser decl table out of sync; discard
+        // the solver so subsequent calls start clean.
+        _invalidateSharedSolver();
+      } else if (pushed && _sharedSolver) {
+        _sharedSolver.pop();
+      }
+    }
 
-  // Configure per-check timeout. The Z3 Solver.set API
-  // accepts ('timeout', <ms>). Supported in current builds.
-  if (typeof timeoutMs === 'number' && timeoutMs > 0) {
-    _sharedSolver.set('timeout', timeoutMs);
-  }
+    let verdict;
+    if (result === 'unsat') verdict = 'unsat';
+    else if (result === 'sat') verdict = 'sat';
+    else verdict = 'unknown';
 
-  _sharedSolver.push();
-  _sharedSolver.fromString(assertText);
-  const result = await _sharedSolver.check();
-  _sharedSolver.pop();
-
-  let verdict;
-  if (result === 'unsat') verdict = 'unsat';
-  else if (result === 'sat') verdict = 'sat';
-  else verdict = 'unknown';
-  _satCachePut(cacheKey, verdict);
-  return verdict;
+    // Only cache definite verdicts — 'unknown' depends on
+    // timeoutMs and shouldn't poison future calls with a larger
+    // budget.
+    if (verdict === 'sat' || verdict === 'unsat') {
+      _satCachePut(cacheKey, verdict);
+    }
+    return verdict;
+  });
 }
 
 // --- getModel -------------------------------------------------------------
 //
 // Ask Z3 to produce a satisfying assignment for `formula`. On
 // SAT, returns { [symName]: string | number | boolean } keyed
-// by the original sym names (stripped of pipe quoting). On
-// UNSAT or UNKNOWN, returns null.
-//
-// This is the witness-extraction half of the solver interface:
-// `checkPathSat` decides feasibility, `getModel` turns a
-// feasible formula into a concrete attacker input. The
-// `taint-report` consumer conjoins a taint flow's pathFormula
-// with a sink-specific exploitability constraint and calls
-// this function to get a payload — exploit shapes don't live
-// in the engine (see docs/DESIGN-DECISIONS.md D11.1).
-//
-// Like `checkPathSat`, this function uses the shared solver
-// with push/pop so concurrent `refuteTrace` calls don't
-// corrupt each other. Unlike `checkPathSat` it does NOT cache
-// results — models can grow large and the SAT cache entry
-// size is the inverse of throughput.
+// by the original sym names. On UNSAT or UNKNOWN, returns null.
 async function getModel(formula, timeoutMs) {
   if (!formula) return Object.create(null);   // top — no constraints, empty witness
-  if (formula.value && formula.value.kind === 'bool') {
-    return formula.value.val ? Object.create(null) : null;
+  if (formula.incompatible || (formula.sorts && formula.sorts.__conflict)) {
+    return null;
   }
-  if (formula.incompatible) return null;
 
   const asserted = formula.isBool
     ? formula.expr
     : SMT._internals.toBool(formula);
+  if (asserted === 'true') return Object.create(null);
+  if (asserted === 'false') return null;
+
   const assertText = '(assert ' + asserted + ')\n';
-
   const z3 = await _initZ3();
-  if (!_sharedSolver) _sharedSolver = new z3.Solver();
 
-  let pending = computePendingDecls(formula);
-  if (pending === null) {
-    _sharedSolver = new z3.Solver();
-    _declaredSorts.clear();
-    _satCache.clear();
-    pending = computePendingDecls(formula);
-  }
-  if (pending) {
-    _sharedSolver.fromString(pending);
-    _recordDecls(formula);
-  }
-
-  if (typeof timeoutMs === 'number' && timeoutMs > 0) {
-    _sharedSolver.set('timeout', timeoutMs);
+  // Map Z3's unpiped encoded symbol names back to the original
+  // keys in `formula.sorts`.
+  const encodedToOrig = Object.create(null);
+  if (formula.sorts) {
+    for (const origName in formula.sorts) {
+      if (origName === '__conflict') continue;
+      const q = SMT._internals.quoteName(origName);
+      encodedToOrig[q.slice(1, -1)] = origName;
+      encodedToOrig[origName] = origName;
+    }
   }
 
-  _sharedSolver.push();
-  _sharedSolver.fromString(assertText);
-  const verdict = await _sharedSolver.check();
-  if (verdict !== 'sat') {
-    _sharedSolver.pop();
-    return null;
-  }
-  const model = _sharedSolver.model();
-
-  // Walk the model's declarations and pull out every sym that
-  // appears in `formula.sorts`. The vendored z3-solver exposes
-  // the model as an iterable of FuncDecl; each decl has a
-  // `.name()` (the symbol name) and a `.call()` that returns
-  // the corresponding application AST. `model.eval(app)`
-  // yields the value AST, whose `asString()` gives the
-  // textual form (unquoted for String sort, decimal for Int /
-  // Real, 'true'/'false' for Bool).
-  const out = Object.create(null);
-  for (const decl of model) {
-    const name = String(typeof decl.name === 'function' ? decl.name() : decl.name);
-    if (!(name in formula.sorts) || name === '__conflict') continue;
-    const ast = model.eval(decl.call());
-    out[name] = astToJs(ast, formula.sorts[name]);
-  }
-  _sharedSolver.pop();
-  return out;
+  return _withSolverLock(async () => {
+    let pushed = false;
+    let completed = false;
+    let out = null;
+    try {
+      _prepareSharedSolver(z3, formula, timeoutMs);
+      _sharedSolver.push();
+      pushed = true;
+      _sharedSolver.fromString(assertText);
+      const verdict = await _sharedSolver.check();
+      if (verdict === 'sat') {
+        const model = _sharedSolver.model();
+        out = Object.create(null);
+        for (const decl of model) {
+          const rawName = String(typeof decl.name === 'function' ? decl.name() : decl.name);
+          const origName = encodedToOrig[rawName] || SMT._internals.unquoteName(rawName);
+          if (!formula.sorts || !(origName in formula.sorts) || origName === '__conflict') continue;
+          const ast = model.eval(decl.call());
+          out[origName] = astToJs(ast, formula.sorts[origName]);
+        }
+      }
+      completed = true;
+    } finally {
+      if (!completed) {
+        _invalidateSharedSolver();
+      } else if (pushed && _sharedSolver) {
+        _sharedSolver.pop();
+      }
+    }
+    return out;
+  });
 }
 
-// astToJs — decode a Z3 model AST into a JS primitive. Uses
-// `asString()` when the vendored z3-solver exposes it
-// (preferred — it already handles String sort de-quoting and
-// Int / Real formatting); falls back to `toString()` for
-// older bindings.
+// Decode SMT-LIB v2.6 `\u{hex}` escapes emitted by Z3's String
+// AST printer into JS UTF-16 code units / code points.
+function decodeZ3StringEscapes(s) {
+  return s.replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (_, hex) => {
+    const cp = parseInt(hex, 16);
+    if (cp <= 0xffff) return String.fromCharCode(cp);
+    return String.fromCodePoint(cp);
+  });
+}
+
+// astToJs — decode a Z3 model AST into a JS primitive.
 function astToJs(ast, sort) {
   if (ast == null) return undefined;
-  const raw = typeof ast.asString === 'function'
-    ? ast.asString()
-    : String(ast);
+  const hasAsString = typeof ast.asString === 'function';
+  const raw = hasAsString ? ast.asString() : String(ast);
   if (raw == null) return undefined;
   if (sort === 'String') {
-    // `asString()` on the vendored build returns the raw
-    // characters (no outer quotes). Older bindings return
-    // `"…"`; strip quotes if present.
-    if (raw.length >= 2 && raw[0] === '"' && raw[raw.length - 1] === '"') {
-      return raw.slice(1, -1).replace(/""/g, '"');
+    let str = raw;
+    // `asString()` on the vendored build already returns the
+    // unquoted content; stripping outer quotes there would
+    // corrupt real string values like `"quoted"`. Only strip
+    // SMT-LIB outer quotes when falling back to `toString()`.
+    if (!hasAsString && str.length >= 2 && str[0] === '"' && str[str.length - 1] === '"') {
+      str = str.slice(1, -1).replace(/""/g, '"');
     }
-    return raw;
+    return decodeZ3StringEscapes(str);
   }
   if (sort === 'Bool') {
     return raw === 'true';
   }
-  // Int / Real: `(- 5)` style negatives need parsing.
-  const m = raw.match(/^\(- (\d+(?:\.\d+)?)\)$/);
-  if (m) return -Number(m[1]);
+  // Int / Real: handle `(- N)`, `a/b`, `-a/b`, `(/ a b)`, `(- (/ a b))`.
+  const negRat = raw.match(/^\(- \(\/ (\d+(?:\.\d+)?) (\d+(?:\.\d+)?)\)\)$/);
+  if (negRat) return -(Number(negRat[1]) / Number(negRat[2]));
+  const posRat = raw.match(/^\(\/ (\d+(?:\.\d+)?) (\d+(?:\.\d+)?)\)$/);
+  if (posRat) return Number(posRat[1]) / Number(posRat[2]);
+  const slashRat = raw.match(/^(-?\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)$/);
+  if (slashRat) return Number(slashRat[1]) / Number(slashRat[2]);
+  const negNum = raw.match(/^\(- (\d+(?:\.\d+)?)\)$/);
+  if (negNum) return -Number(negNum[1]);
   const n = Number(raw);
   return Number.isNaN(n) ? raw : n;
 }
@@ -20862,16 +21238,11 @@ function astToJs(ast, sort) {
 // --- refuteTrace ----------------------------------------------------------
 //
 // Post-pass refutation over a completed trace. For each flow
-// whose pathFormula is non-trivial, ask checkPathSat; drop
-// flows with 'unsat' verdicts into `trace.refutedFlows`. Flows
-// already killed during the Layer 5 cascade never reach this
-// pass (they weren't emitted in the first place).
-//
-// PoC witness synthesis is NOT performed here — that's a
-// consumer concern (see consumers/taint-report.js). The engine
-// stops once feasibility is decided; exploit shapes per sink
-// kind are third-party knowledge and live outside src/.
-async function refuteTrace(trace, timeoutMs) {
+// whose pathFormula is non-null, ask checkPathSat; drop flows
+// with 'unsat' verdicts into `trace.refutedFlows`. Raises an
+// `unsolvable-math` assumption when Z3 returns 'unknown' and an
+// AssumptionTracker is supplied.
+async function refuteTrace(trace, timeoutMs, assumptions) {
   if (!trace || !trace.taintFlows || trace.taintFlows.length === 0) {
     return trace;
   }
@@ -20879,7 +21250,7 @@ async function refuteTrace(trace, timeoutMs) {
   const refuted = trace.refutedFlows ? trace.refutedFlows.slice() : [];
   for (const flow of trace.taintFlows) {
     const f = flow.pathFormula;
-    if (!f || f.incompatible || !SMT.hasSym(f)) {
+    if (!f) {
       kept.push(flow);
       continue;
     }
@@ -20887,6 +21258,17 @@ async function refuteTrace(trace, timeoutMs) {
     if (verdict === 'unsat') {
       refuted.push(flow);
     } else {
+      if (verdict === 'unknown' && assumptions) {
+        const loc = (flow.sink && flow.sink.location) ||
+          { file: '<solver>', line: 0, col: 0, pos: 0 };
+        assumptions.raise(
+          REASONS.UNSOLVABLE_MATH,
+          f.incompatible
+            ? 'SMT formula incompatible with solver sorts — kept flow conservatively'
+            : 'Z3 returned unknown/timeout on path feasibility — kept flow conservatively',
+          loc
+        );
+      }
       kept.push(flow);
     }
   }
@@ -20901,6 +21283,7 @@ module.exports = {
   getModel,
   refuteTrace,
   resetCache,
+  _internals: { astToJs, decodeZ3StringEscapes },
 };
 
   };

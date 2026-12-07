@@ -980,15 +980,41 @@ function buildBinOpFormula(op, a, b) {
     if (aStr || bStr) return SMT.mkConcat(fa, fb);
     return SMT.mkArith('+', fa, fb);
   }
-  if (op === '-' || op === '*' || op === '/' || op === '%') {
+  if (op === '-' || op === '*') {
     return SMT.mkArith(op, fa, fb);
+  }
+  // JS `/` is IEEE-754 float division (5/2 === 2.5 != div 5 2 === 2)
+  // and JS `%` is truncated remainder (-7%3 === -1 != mod -7 3 === 2).
+  // Omit symbolic translation rather than risk unsound refutations.
+  if (op === '/' || op === '%') {
+    return null;
   }
   if (op === '==' || op === '===' || op === '!=' || op === '!==' ||
       op === '<' || op === '<=' || op === '>' || op === '>=') {
     return SMT.mkCmp(op, fa, fb);
   }
-  if (op === '&&') return SMT.mkAnd(fa, fb);
-  if (op === '||') return SMT.mkOr(fa, fb);
+  // JS `&&` / `||` return one of their operands (not necessarily a
+  // Bool). When both operands share the same non-Bool SMT sort
+  // (e.g. `location.hash || "fallback"`), preserve exact value
+  // semantics with `ite`. When operand sorts differ (e.g.
+  // `if (state.active && b.data.code)` mixing Bool and String),
+  // fall back to boolean `mkAnd`/`mkOr` so branch guards remain
+  // compatible while downstream cross-sort comparisons still catch
+  // mismatches safely.
+  if (op === '&&') {
+    if (fa.isBool && fb.isBool) return SMT.mkAnd(fa, fb);
+    if (SMT._internals.sortOf(fa) === SMT._internals.sortOf(fb)) {
+      return SMT.mkIte(fa, fb, fa);
+    }
+    return SMT.mkAnd(fa, fb);
+  }
+  if (op === '||') {
+    if (fa.isBool && fb.isBool) return SMT.mkOr(fa, fb);
+    if (SMT._internals.sortOf(fa) === SMT._internals.sortOf(fb)) {
+      return SMT.mkIte(fa, fa, fb);
+    }
+    return SMT.mkOr(fa, fb);
+  }
   // Bitwise / shift / nullish — no SMT translation yet.
   return null;
 }
@@ -3170,6 +3196,21 @@ async function applyCall(ctx, state, instr) {
 // to raise an `unsolvable-math` assumption based on whether the
 // precision drop matters (i.e. whether the receiver or args
 // carried formulas that would have been composable).
+// Helper: resolve a JS `slice`/`substr` index against `lenF`.
+// Positive/zero concrete integers pass through; negative concrete
+// integers map to `max(0, len + bound)` via SMT `ite`. Symbolic or
+// non-integer bounds return null so we never mis-refute.
+function resolveJsSliceIndex(boundF, lenF, defaultF) {
+  if (!boundF) return defaultF;
+  if (boundF.value && boundF.value.kind === 'int') {
+    if (boundF.value.val >= 0) return boundF;
+    const shifted = SMT.mkArith('+', lenF, boundF);
+    const neg = SMT.mkCmp('<', shifted, SMT.mkConst(0));
+    return SMT.mkIte(neg, SMT.mkConst(0), shifted);
+  }
+  return null;
+}
+
 function applySmtCallOp(op, recv, args) {
   if (!op) return null;
   switch (op) {
@@ -3184,30 +3225,52 @@ function applySmtCallOp(op, recv, args) {
     case 'charAt':
       return SMT.mkAt(recv, args[0] || SMT.mkConst(0));
     case 'substr': {
-      // JS substr(start, len) — Z3 str.substr has identical args.
-      const start = args[0] || SMT.mkConst(0);
       if (!recv || !args[0]) return null;
-      const len = args[1] || SMT.mkArith('-', SMT.mkLength(recv), start);
-      return SMT.mkSubstr(recv, start, len);
+      const lenF = SMT.mkLength(recv);
+      if (!lenF || lenF.incompatible) return null;
+      const startF = resolveJsSliceIndex(args[0], lenF, SMT.mkConst(0));
+      if (!startF) return null;
+      let subLen;
+      if (!args[1]) {
+        subLen = SMT.mkArith('-', lenF, startF);
+      } else if (args[1].value && args[1].value.kind === 'int') {
+        subLen = args[1].value.val <= 0 ? SMT.mkConst(0) : args[1];
+      } else {
+        return null;
+      }
+      return SMT.mkSubstr(recv, startF, subLen);
     }
-    case 'slice':
-    case 'substring': {
-      // slice(a) / substring(a) strip a prefix; slice(a, b) and
-      // substring(a, b) take chars from a (inclusive) to b
-      // (exclusive). Z3 str.substr takes (s, start, len); compute
-      // len = (b || str.len s) - a. Negative-index semantics
-      // differ between slice and substring at the JS level; for
-      // the MVP we model the non-negative case exactly — which
-      // covers location.hash.slice(1) and similar — and leave
-      // negative-arg edge cases to future work.
+    case 'slice': {
       if (!recv) return null;
-      const a = args[0] || SMT.mkConst(0);
-      const b = args[1] || SMT.mkLength(recv);
-      const len = SMT.mkArith('-', b, a);
-      return SMT.mkSubstr(recv, a, len);
+      const lenF = SMT.mkLength(recv);
+      if (!lenF || lenF.incompatible) return null;
+      const startF = resolveJsSliceIndex(args[0], lenF, SMT.mkConst(0));
+      const endF = resolveJsSliceIndex(args[1], lenF, lenF);
+      if (!startF || !endF) return null;
+      const subLen = SMT.mkArith('-', endF, startF);
+      return SMT.mkSubstr(recv, startF, subLen);
+    }
+    case 'substring': {
+      // JS `substring(a, b)` clamps negatives to 0 and swaps a/b if a > b.
+      if (!recv) return null;
+      const lenF = SMT.mkLength(recv);
+      if (!lenF || lenF.incompatible) return null;
+      let aVal = 0;
+      if (args[0]) {
+        if (!args[0].value || args[0].value.kind !== 'int') return null;
+        aVal = Math.max(0, args[0].value.val);
+      }
+      if (!args[1]) {
+        const startF = SMT.mkConst(aVal);
+        return SMT.mkSubstr(recv, startF, SMT.mkArith('-', lenF, startF));
+      }
+      if (!args[1].value || args[1].value.kind !== 'int') return null;
+      const bVal = Math.max(0, args[1].value.val);
+      const lo = Math.min(aVal, bVal);
+      const hi = Math.max(aVal, bVal);
+      return SMT.mkSubstr(recv, SMT.mkConst(lo), SMT.mkConst(hi - lo));
     }
     case 'concat': {
-      // String.prototype.concat(...args) — chain mkConcat.
       let out = recv;
       for (let i = 0; i < args.length; i++) {
         if (!out || !args[i]) return null;
@@ -3216,17 +3279,66 @@ function applySmtCallOp(op, recv, args) {
       return out;
     }
     case 'replace':
-      return SMT.mkReplace(recv, args[0], args[1]);
-    case 'replaceAll':
-      return SMT.mkReplaceAll(recv, args[0], args[1]);
-    case 'indexOf':
+    case 'replaceAll': {
+      if (!recv || !args[0] || !args[1]) return null;
+      // RegExp first arg or `$` replacement patterns (`$&`, `$$`, `$1`, ...)
+      // differ from Z3 literal string replace.
+      if (args[0].incompatible || args[1].incompatible) return null;
+      if (!args[1].value || args[1].value.kind !== 'str' ||
+          args[1].value.val.indexOf('$') !== -1) {
+        return null;
+      }
+      if (op === 'replaceAll' && args[0].value && args[0].value.kind === 'str' &&
+          args[0].value.val === '') {
+        return null;
+      }
+      return op === 'replace'
+        ? SMT.mkReplace(recv, args[0], args[1])
+        : SMT.mkReplaceAll(recv, args[0], args[1]);
+    }
+    case 'indexOf': {
+      if (!recv || !args[0]) return null;
+      if (args.length > 1 && args[1]) {
+        if (!args[1].value || args[1].value.kind !== 'int') return null;
+      }
       return SMT.mkIndexOf(recv, args[0], args[1]);
-    case 'includes':
-      return SMT.mkContains(recv, args[0]);
-    case 'startsWith':
-      return SMT.mkPrefixOf(args[0], recv);
-    case 'endsWith':
-      return SMT.mkSuffixOf(args[0], recv);
+    }
+    case 'includes': {
+      if (!recv || !args[0]) return null;
+      if (args.length <= 1 || !args[1]) {
+        return SMT.mkContains(recv, args[0]);
+      }
+      if (!args[1].value || args[1].value.kind !== 'int') return null;
+      const p = Math.max(0, args[1].value.val);
+      if (p === 0) return SMT.mkContains(recv, args[0]);
+      const lenF = SMT.mkLength(recv);
+      if (!lenF || lenF.incompatible) return null;
+      const tail = SMT.mkSubstr(recv, SMT.mkConst(p), SMT.mkArith('-', lenF, SMT.mkConst(p)));
+      return SMT.mkContains(tail, args[0]);
+    }
+    case 'startsWith': {
+      if (!recv || !args[0]) return null;
+      if (args.length <= 1 || !args[1]) {
+        return SMT.mkPrefixOf(args[0], recv);
+      }
+      if (!args[1].value || args[1].value.kind !== 'int') return null;
+      const p = Math.max(0, args[1].value.val);
+      if (p === 0) return SMT.mkPrefixOf(args[0], recv);
+      const lenF = SMT.mkLength(recv);
+      if (!lenF || lenF.incompatible) return null;
+      const tail = SMT.mkSubstr(recv, SMT.mkConst(p), SMT.mkArith('-', lenF, SMT.mkConst(p)));
+      return SMT.mkPrefixOf(args[0], tail);
+    }
+    case 'endsWith': {
+      if (!recv || !args[0]) return null;
+      if (args.length <= 1 || !args[1]) {
+        return SMT.mkSuffixOf(args[0], recv);
+      }
+      if (!args[1].value || args[1].value.kind !== 'int') return null;
+      const p = Math.max(0, args[1].value.val);
+      const head = SMT.mkSubstr(recv, SMT.mkConst(0), SMT.mkConst(p));
+      return SMT.mkSuffixOf(args[0], head);
+    }
     default:
       // 'unmodelled:*' and unknown ops fall through.
       return null;

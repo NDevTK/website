@@ -52,6 +52,7 @@ const testFiles = [
   'construct-coverage.test.js',
   'writes.test.js',
   'legacy-replay.test.js',
+  'smt-z3-hardening.test.js',
 ];
 
 async function main() {

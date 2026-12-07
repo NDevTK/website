@@ -43,6 +43,7 @@
 'use strict';
 
 const SMT = require('./smt.js');
+const { REASONS } = require('./assumptions.js');
 
 // --- Loader ---------------------------------------------------------------
 //
@@ -63,7 +64,7 @@ let _z3 = null;
 let _z3Promise = null;
 function _initZ3() {
   if (_z3Promise) return _z3Promise;
-  _z3Promise = (async function () {
+  const p = (async function () {
     let initFn = null;
     if (typeof globalThis !== 'undefined' && typeof globalThis.__htmldomZ3Init === 'function') {
       initFn = globalThis.__htmldomZ3Init;
@@ -86,47 +87,53 @@ function _initZ3() {
     _z3 = { api: api, Context: context, Solver: context.Solver };
     return _z3;
   })();
+  // Clear cached promise if init fails so a transient load error
+  // doesn't permanently poison the process.
+  _z3Promise = p.then(
+    (res) => res,
+    (err) => {
+      if (_z3Promise === p || _z3Promise === wrapped) _z3Promise = null;
+      throw err;
+    }
+  );
+  const wrapped = _z3Promise;
   return _z3Promise;
 }
 
-// --- Shared solver state --------------------------------------------------
+// --- Shared solver state & FIFO mutex ------------------------------------
 //
-// Mirror the legacy `smtSat` caching: one persistent Solver,
-// a declaration tracker, and a satisfiability memoisation map
-// keyed by the formula's (sorted) script text. push/pop
-// isolates individual checks.
-//
-// Multi-use: the solver state is module-level (intentional — Z3
-// init is 33 MB of WASM and costs seconds; we amortise it
-// across every `analyze()` call in the process). The SAT cache
-// is LRU-bounded so long-running hosts (browser UIs, analysis
-// servers) don't leak memory over hours of analysis.
-// `_declaredSorts` is small (bounded by the number of distinct
-// source syms in the program being analysed; each analyse()
-// call resets the solver if a sort conflict appears so
-// declarations are refreshed). `resetCache()` is exposed for
-// hosts that want a hard reset — e.g. a browser UI loading a
-// new file where the previous file's cached SAT results are
-// stale.
+// One persistent Solver, a declaration tracker, and a
+// satisfiability LRU cache keyed by (sorted declarations +
+// assertion text). All accesses to `_sharedSolver` are serialized
+// through `_withSolverLock` so concurrent `analyze()` calls never
+// interleave `push()`/`fromString()`/`check()`/`pop()`.
 let _sharedSolver = null;
 const _declaredSorts = new Map();   // symName → 'Int' | 'String' | 'Bool'
+let _solverQueue = Promise.resolve();
 
-// SAT-result LRU. We use a plain Map and rely on JavaScript
-// Map's insertion-order iteration to implement LRU-on-touch:
-// every read deletes + reinserts the entry so its iteration
-// position moves to the newest slot; evictions pop the oldest
-// entry when the size exceeds SAT_CACHE_LIMIT. The limit is a
-// property of the *solver cache implementation*, not an
-// analysis knob — it bounds memory growth and nothing else.
-// Cache hits preserve the same verdict they'd return
-// uncached; evictions just trigger a re-solve.
+async function _withSolverLock(fn) {
+  const prev = _solverQueue;
+  let release;
+  _solverQueue = new Promise((resolve) => { release = resolve; });
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+function _invalidateSharedSolver() {
+  _sharedSolver = null;
+  _declaredSorts.clear();
+}
+
 const SAT_CACHE_LIMIT = 10000;
-const _satCache = new Map();        // scriptText → verdict
+const _satCache = new Map();        // (declKey + '\n' + assertText) → 'sat' | 'unsat'
 
 function _satCacheGet(key) {
   if (!_satCache.has(key)) return undefined;
   const v = _satCache.get(key);
-  // Touch: move to most-recent by delete + reinsert.
   _satCache.delete(key);
   _satCache.set(key, v);
   return v;
@@ -135,32 +142,33 @@ function _satCacheGet(key) {
 function _satCachePut(key, verdict) {
   _satCache.set(key, verdict);
   if (_satCache.size > SAT_CACHE_LIMIT) {
-    // Evict the oldest entry. Map iterator yields in insertion
-    // order; the first key is the LRU victim.
     const oldest = _satCache.keys().next().value;
     if (oldest !== undefined) _satCache.delete(oldest);
   }
 }
 
-// resetCache() — hard reset of the per-process solver cache.
-// Hosts that reuse a single jsanalyze import across many
-// analyses (browser UI, analysis server) call this when they
-// want to guarantee no stale SAT results from a previous
-// analyse() leak into the next. The shared Solver is also
-// released so its declaration table is rebuilt from scratch
-// on the next `_initZ3()` use. Safe to call at any time.
+// resetCache() — hard reset of the per-process solver cache and
+// shared Solver instance. Safe to call at any time.
 function resetCache() {
   _satCache.clear();
-  _declaredSorts.clear();
-  _sharedSolver = null;
+  _invalidateSharedSolver();
+}
+
+function _buildDeclSignature(formula) {
+  if (!formula || !formula.sorts) return '';
+  const names = Object.keys(formula.sorts).sort();
+  let sig = '';
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    if (name === '__conflict') continue;
+    sig += name + ':' + (formula.sorts[name] || 'Int') + ';';
+  }
+  return sig;
 }
 
 // Emit declare-const lines for every sort in `formula.sorts`
-// that isn't already installed on the shared solver, AND
-// record the declarations in `_declaredSorts`. If any sym has
-// a conflicting prior sort, return null — the caller must
-// skip this formula (we don't reset the solver on sort
-// upgrades to keep things simple).
+// that isn't already installed on the shared solver. Returns null
+// if any sym has a conflicting prior sort (caller resets solver).
 function computePendingDecls(formula) {
   if (!formula || !formula.sorts) return '';
   let pending = '';
@@ -169,14 +177,10 @@ function computePendingDecls(formula) {
     const sort = formula.sorts[name] || 'Int';
     const prev = _declaredSorts.get(name);
     if (prev === sort) continue;
-    if (prev && prev !== sort) return null;  // sort upgrade: bail
-    pending += '(declare-const ' + _quoteSmtName(name) + ' ' + sort + ')\n';
+    if (prev && prev !== sort) return null;  // sort conflict: reset solver
+    pending += '(declare-const ' + SMT._internals.quoteName(name) + ' ' + sort + ')\n';
   }
   return pending;
-}
-
-function _quoteSmtName(s) {
-  return '|' + String(s).replace(/\|/g, '_') + '|';
 }
 
 function _recordDecls(formula) {
@@ -186,6 +190,26 @@ function _recordDecls(formula) {
     const sort = formula.sorts[name] || 'Int';
     _declaredSorts.set(name, sort);
   }
+}
+
+// Install missing declarations and per-check timeout on
+// `_sharedSolver`. Must be called inside `_withSolverLock`.
+function _prepareSharedSolver(z3, formula, timeoutMs) {
+  if (!_sharedSolver) _sharedSolver = new z3.Solver();
+  let pending = computePendingDecls(formula);
+  if (pending === null) {
+    _sharedSolver = new z3.Solver();
+    _declaredSorts.clear();
+    pending = computePendingDecls(formula);
+  }
+  if (pending) {
+    _sharedSolver.fromString(pending);
+    _recordDecls(formula);
+  }
+  const effectiveTimeout = (typeof timeoutMs === 'number' && timeoutMs > 0)
+    ? Math.floor(timeoutMs)
+    : 0;
+  _sharedSolver.set('timeout', effectiveTimeout);
 }
 
 // --- checkPathSat ---------------------------------------------------------
@@ -198,173 +222,170 @@ function _recordDecls(formula) {
 //
 // Callers treat 'unsat' as a refutation and 'sat'/'unknown'
 // as "keep the edge/flow". Soundness is one-sided.
-//
-// `timeoutMs` caps the solver's wall-clock budget. The legacy
-// engine uses 5000ms; API.md specifies this as the default
-// `options.smtTimeoutMs`.
 async function checkPathSat(formula, timeoutMs) {
   if (!formula) return 'sat';                    // null = top, trivially SAT
-  if (formula.value && formula.value.kind === 'bool') {
-    return formula.value.val ? 'sat' : 'unsat';
-  }
-  if (formula.incompatible) return 'unknown';
-  if (!SMT.hasSym(formula)) {
-    // Fully concrete formula — fold at the SMT level.
-    return 'sat';
+  if (formula.incompatible || (formula.sorts && formula.sorts.__conflict)) {
+    return 'unknown';
   }
 
-  // Build the script text used for caching.
   const asserted = formula.isBool
     ? formula.expr
     : SMT._internals.toBool(formula);
+
+  // Fully concrete boolean constants resolve without Z3.
+  if (asserted === 'true') return 'sat';
+  if (asserted === 'false') return 'unsat';
+
   const assertText = '(assert ' + asserted + ')\n';
-  const cacheKey = assertText;
+  const cacheKey = _buildDeclSignature(formula) + '\n' + assertText;
   const hit = _satCacheGet(cacheKey);
   if (hit !== undefined) return hit;
 
   const z3 = await _initZ3();
-  if (!_sharedSolver) _sharedSolver = new z3.Solver();
+  return _withSolverLock(async () => {
+    const hit2 = _satCacheGet(cacheKey);
+    if (hit2 !== undefined) return hit2;
 
-  // Compute the declarations this formula needs. If any sym
-  // has a conflicting prior sort, reset the solver (and
-  // _declaredSorts) and re-declare.
-  let pending = computePendingDecls(formula);
-  if (pending === null) {
-    // Sort conflict — fall back by resetting the solver.
-    _sharedSolver = new z3.Solver();
-    _declaredSorts.clear();
-    _satCache.clear();
-    pending = computePendingDecls(formula);
-  }
-  if (pending) {
-    _sharedSolver.fromString(pending);
-    _recordDecls(formula);
-  }
+    let pushed = false;
+    let completed = false;
+    let result;
+    try {
+      _prepareSharedSolver(z3, formula, timeoutMs);
+      _sharedSolver.push();
+      pushed = true;
+      _sharedSolver.fromString(assertText);
+      result = await _sharedSolver.check();
+      completed = true;
+    } finally {
+      if (!completed) {
+        // Any throw from `fromString` or `check` can leave Z3's
+        // push stack or parser decl table out of sync; discard
+        // the solver so subsequent calls start clean.
+        _invalidateSharedSolver();
+      } else if (pushed && _sharedSolver) {
+        _sharedSolver.pop();
+      }
+    }
 
-  // Configure per-check timeout. The Z3 Solver.set API
-  // accepts ('timeout', <ms>). Supported in current builds.
-  if (typeof timeoutMs === 'number' && timeoutMs > 0) {
-    _sharedSolver.set('timeout', timeoutMs);
-  }
+    let verdict;
+    if (result === 'unsat') verdict = 'unsat';
+    else if (result === 'sat') verdict = 'sat';
+    else verdict = 'unknown';
 
-  _sharedSolver.push();
-  _sharedSolver.fromString(assertText);
-  const result = await _sharedSolver.check();
-  _sharedSolver.pop();
-
-  let verdict;
-  if (result === 'unsat') verdict = 'unsat';
-  else if (result === 'sat') verdict = 'sat';
-  else verdict = 'unknown';
-  _satCachePut(cacheKey, verdict);
-  return verdict;
+    // Only cache definite verdicts — 'unknown' depends on
+    // timeoutMs and shouldn't poison future calls with a larger
+    // budget.
+    if (verdict === 'sat' || verdict === 'unsat') {
+      _satCachePut(cacheKey, verdict);
+    }
+    return verdict;
+  });
 }
 
 // --- getModel -------------------------------------------------------------
 //
 // Ask Z3 to produce a satisfying assignment for `formula`. On
 // SAT, returns { [symName]: string | number | boolean } keyed
-// by the original sym names (stripped of pipe quoting). On
-// UNSAT or UNKNOWN, returns null.
-//
-// This is the witness-extraction half of the solver interface:
-// `checkPathSat` decides feasibility, `getModel` turns a
-// feasible formula into a concrete attacker input. The
-// `taint-report` consumer conjoins a taint flow's pathFormula
-// with a sink-specific exploitability constraint and calls
-// this function to get a payload — exploit shapes don't live
-// in the engine (see docs/DESIGN-DECISIONS.md D11.1).
-//
-// Like `checkPathSat`, this function uses the shared solver
-// with push/pop so concurrent `refuteTrace` calls don't
-// corrupt each other. Unlike `checkPathSat` it does NOT cache
-// results — models can grow large and the SAT cache entry
-// size is the inverse of throughput.
+// by the original sym names. On UNSAT or UNKNOWN, returns null.
 async function getModel(formula, timeoutMs) {
   if (!formula) return Object.create(null);   // top — no constraints, empty witness
-  if (formula.value && formula.value.kind === 'bool') {
-    return formula.value.val ? Object.create(null) : null;
+  if (formula.incompatible || (formula.sorts && formula.sorts.__conflict)) {
+    return null;
   }
-  if (formula.incompatible) return null;
 
   const asserted = formula.isBool
     ? formula.expr
     : SMT._internals.toBool(formula);
+  if (asserted === 'true') return Object.create(null);
+  if (asserted === 'false') return null;
+
   const assertText = '(assert ' + asserted + ')\n';
-
   const z3 = await _initZ3();
-  if (!_sharedSolver) _sharedSolver = new z3.Solver();
 
-  let pending = computePendingDecls(formula);
-  if (pending === null) {
-    _sharedSolver = new z3.Solver();
-    _declaredSorts.clear();
-    _satCache.clear();
-    pending = computePendingDecls(formula);
-  }
-  if (pending) {
-    _sharedSolver.fromString(pending);
-    _recordDecls(formula);
-  }
-
-  if (typeof timeoutMs === 'number' && timeoutMs > 0) {
-    _sharedSolver.set('timeout', timeoutMs);
+  // Map Z3's unpiped encoded symbol names back to the original
+  // keys in `formula.sorts`.
+  const encodedToOrig = Object.create(null);
+  if (formula.sorts) {
+    for (const origName in formula.sorts) {
+      if (origName === '__conflict') continue;
+      const q = SMT._internals.quoteName(origName);
+      encodedToOrig[q.slice(1, -1)] = origName;
+      encodedToOrig[origName] = origName;
+    }
   }
 
-  _sharedSolver.push();
-  _sharedSolver.fromString(assertText);
-  const verdict = await _sharedSolver.check();
-  if (verdict !== 'sat') {
-    _sharedSolver.pop();
-    return null;
-  }
-  const model = _sharedSolver.model();
-
-  // Walk the model's declarations and pull out every sym that
-  // appears in `formula.sorts`. The vendored z3-solver exposes
-  // the model as an iterable of FuncDecl; each decl has a
-  // `.name()` (the symbol name) and a `.call()` that returns
-  // the corresponding application AST. `model.eval(app)`
-  // yields the value AST, whose `asString()` gives the
-  // textual form (unquoted for String sort, decimal for Int /
-  // Real, 'true'/'false' for Bool).
-  const out = Object.create(null);
-  for (const decl of model) {
-    const name = String(typeof decl.name === 'function' ? decl.name() : decl.name);
-    if (!(name in formula.sorts) || name === '__conflict') continue;
-    const ast = model.eval(decl.call());
-    out[name] = astToJs(ast, formula.sorts[name]);
-  }
-  _sharedSolver.pop();
-  return out;
+  return _withSolverLock(async () => {
+    let pushed = false;
+    let completed = false;
+    let out = null;
+    try {
+      _prepareSharedSolver(z3, formula, timeoutMs);
+      _sharedSolver.push();
+      pushed = true;
+      _sharedSolver.fromString(assertText);
+      const verdict = await _sharedSolver.check();
+      if (verdict === 'sat') {
+        const model = _sharedSolver.model();
+        out = Object.create(null);
+        for (const decl of model) {
+          const rawName = String(typeof decl.name === 'function' ? decl.name() : decl.name);
+          const origName = encodedToOrig[rawName] || SMT._internals.unquoteName(rawName);
+          if (!formula.sorts || !(origName in formula.sorts) || origName === '__conflict') continue;
+          const ast = model.eval(decl.call());
+          out[origName] = astToJs(ast, formula.sorts[origName]);
+        }
+      }
+      completed = true;
+    } finally {
+      if (!completed) {
+        _invalidateSharedSolver();
+      } else if (pushed && _sharedSolver) {
+        _sharedSolver.pop();
+      }
+    }
+    return out;
+  });
 }
 
-// astToJs — decode a Z3 model AST into a JS primitive. Uses
-// `asString()` when the vendored z3-solver exposes it
-// (preferred — it already handles String sort de-quoting and
-// Int / Real formatting); falls back to `toString()` for
-// older bindings.
+// Decode SMT-LIB v2.6 `\u{hex}` escapes emitted by Z3's String
+// AST printer into JS UTF-16 code units / code points.
+function decodeZ3StringEscapes(s) {
+  return s.replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (_, hex) => {
+    const cp = parseInt(hex, 16);
+    if (cp <= 0xffff) return String.fromCharCode(cp);
+    return String.fromCodePoint(cp);
+  });
+}
+
+// astToJs — decode a Z3 model AST into a JS primitive.
 function astToJs(ast, sort) {
   if (ast == null) return undefined;
-  const raw = typeof ast.asString === 'function'
-    ? ast.asString()
-    : String(ast);
+  const hasAsString = typeof ast.asString === 'function';
+  const raw = hasAsString ? ast.asString() : String(ast);
   if (raw == null) return undefined;
   if (sort === 'String') {
-    // `asString()` on the vendored build returns the raw
-    // characters (no outer quotes). Older bindings return
-    // `"…"`; strip quotes if present.
-    if (raw.length >= 2 && raw[0] === '"' && raw[raw.length - 1] === '"') {
-      return raw.slice(1, -1).replace(/""/g, '"');
+    let str = raw;
+    // `asString()` on the vendored build already returns the
+    // unquoted content; stripping outer quotes there would
+    // corrupt real string values like `"quoted"`. Only strip
+    // SMT-LIB outer quotes when falling back to `toString()`.
+    if (!hasAsString && str.length >= 2 && str[0] === '"' && str[str.length - 1] === '"') {
+      str = str.slice(1, -1).replace(/""/g, '"');
     }
-    return raw;
+    return decodeZ3StringEscapes(str);
   }
   if (sort === 'Bool') {
     return raw === 'true';
   }
-  // Int / Real: `(- 5)` style negatives need parsing.
-  const m = raw.match(/^\(- (\d+(?:\.\d+)?)\)$/);
-  if (m) return -Number(m[1]);
+  // Int / Real: handle `(- N)`, `a/b`, `-a/b`, `(/ a b)`, `(- (/ a b))`.
+  const negRat = raw.match(/^\(- \(\/ (\d+(?:\.\d+)?) (\d+(?:\.\d+)?)\)\)$/);
+  if (negRat) return -(Number(negRat[1]) / Number(negRat[2]));
+  const posRat = raw.match(/^\(\/ (\d+(?:\.\d+)?) (\d+(?:\.\d+)?)\)$/);
+  if (posRat) return Number(posRat[1]) / Number(posRat[2]);
+  const slashRat = raw.match(/^(-?\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)$/);
+  if (slashRat) return Number(slashRat[1]) / Number(slashRat[2]);
+  const negNum = raw.match(/^\(- (\d+(?:\.\d+)?)\)$/);
+  if (negNum) return -Number(negNum[1]);
   const n = Number(raw);
   return Number.isNaN(n) ? raw : n;
 }
@@ -372,16 +393,11 @@ function astToJs(ast, sort) {
 // --- refuteTrace ----------------------------------------------------------
 //
 // Post-pass refutation over a completed trace. For each flow
-// whose pathFormula is non-trivial, ask checkPathSat; drop
-// flows with 'unsat' verdicts into `trace.refutedFlows`. Flows
-// already killed during the Layer 5 cascade never reach this
-// pass (they weren't emitted in the first place).
-//
-// PoC witness synthesis is NOT performed here — that's a
-// consumer concern (see consumers/taint-report.js). The engine
-// stops once feasibility is decided; exploit shapes per sink
-// kind are third-party knowledge and live outside src/.
-async function refuteTrace(trace, timeoutMs) {
+// whose pathFormula is non-null, ask checkPathSat; drop flows
+// with 'unsat' verdicts into `trace.refutedFlows`. Raises an
+// `unsolvable-math` assumption when Z3 returns 'unknown' and an
+// AssumptionTracker is supplied.
+async function refuteTrace(trace, timeoutMs, assumptions) {
   if (!trace || !trace.taintFlows || trace.taintFlows.length === 0) {
     return trace;
   }
@@ -389,7 +405,7 @@ async function refuteTrace(trace, timeoutMs) {
   const refuted = trace.refutedFlows ? trace.refutedFlows.slice() : [];
   for (const flow of trace.taintFlows) {
     const f = flow.pathFormula;
-    if (!f || f.incompatible || !SMT.hasSym(f)) {
+    if (!f) {
       kept.push(flow);
       continue;
     }
@@ -397,6 +413,17 @@ async function refuteTrace(trace, timeoutMs) {
     if (verdict === 'unsat') {
       refuted.push(flow);
     } else {
+      if (verdict === 'unknown' && assumptions) {
+        const loc = (flow.sink && flow.sink.location) ||
+          { file: '<solver>', line: 0, col: 0, pos: 0 };
+        assumptions.raise(
+          REASONS.UNSOLVABLE_MATH,
+          f.incompatible
+            ? 'SMT formula incompatible with solver sorts — kept flow conservatively'
+            : 'Z3 returned unknown/timeout on path feasibility — kept flow conservatively',
+          loc
+        );
+      }
       kept.push(flow);
     }
   }
@@ -411,4 +438,5 @@ module.exports = {
   getModel,
   refuteTrace,
   resetCache,
+  _internals: { astToJs, decodeZ3StringEscapes },
 };
