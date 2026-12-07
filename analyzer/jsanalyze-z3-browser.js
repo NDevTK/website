@@ -66,15 +66,14 @@
   // not duplicating the 33 MB wasm.
   var VENDOR_DIR = '../jsanalyze/vendor/z3-solver/';
 
-  // Cached promise for the init function. The lazy bootstrap only
-  // runs on first invocation, and only once.
+  // Cached promise for the init function. Cleared on error or
+  // watchdog timeout so transient failures can recover on retry.
   var _initPromise = null;
 
-  // Per-check wall-clock budget for a single Z3 `async_call`, and
-  // the latch set when one blows through it. See
-  // installInitZ3Wrapper for why the failure has to be terminal.
+  // Baseline per-check wall-clock budget for a single Z3 `async_call`.
+  // Dynamically extended when the caller asks for a larger
+  // `smtTimeoutMs` (published on `globalThis.__jsanalyzeZ3TimeoutMs`).
   var WATCHDOG_MS = 15000;
-  var wedgedError = null;
 
   function loadClassicScript(src) {
     return new Promise(function (resolve, reject) {
@@ -114,7 +113,7 @@
   // instead of negotiating its own, which is exactly what we
   // want. So we hand emscripten a Blob of z3-built.js's source;
   // it calls `URL.createObjectURL` and boots the pthread from
-  // the resulting `blob:` URL. `worker-src 'self' blob: data:`
+  // the resulting `blob:` URL. `worker-src 'self' blob:`
   // in the page's CSP covers it.
   //
   // Measured, not assumed: with the Blob suppressed the pthread
@@ -123,17 +122,16 @@
   // about the worker's own policy negotiation and NOT about the
   // service worker being in the request path.
   //
-  // Why the watchdog latches
-  // ------------------------
-  // A timed-out `async_call` cannot be cancelled: the WASM call
-  // is still in flight on a thread we can no longer reach. Z3's
-  // high-level API serialises calls behind a mutex, and rejecting
-  // releases that mutex, so the NEXT call walks straight into
-  // "you can't execute multiple async functions at the same
-  // time" — one real failure turning into a stream of misleading
-  // ones. Once the watchdog fires we therefore latch: Z3 is
-  // wedged for the lifetime of this page, and every later call
-  // rejects immediately with that one honest message.
+  // Why the watchdog latches per Emscripten instance & resets
+  // ---------------------------------------------------------
+  // A timed-out `async_call` cannot be cancelled on its existing
+  // Emscripten module: the WASM call is still in flight on that
+  // instance's mutex, so any further call into THAT instance
+  // would collide with it. We therefore latch `instanceWedged`
+  // on the dead module instance, best-effort terminate its
+  // pthreads, clear `_initPromise`, and invoke
+  // `globalThis.__jsanalyzeResetZ3()` so the NEXT analysis boots
+  // a fresh WASM instance rather than locking out the page.
   //
   // Idempotent via a sentinel flag.
   function installInitZ3Wrapper(z3BuiltBlob) {
@@ -142,6 +140,7 @@
     var origInitZ3 = window.initZ3;
     window.initZ3 = function (moduleArg) {
       moduleArg = moduleArg || {};
+      var instanceWedged = null;
       if (z3BuiltBlob && !moduleArg.mainScriptUrlOrBlob) {
         moduleArg.mainScriptUrlOrBlob = z3BuiltBlob;
       }
@@ -169,15 +168,31 @@
         var origAsyncCall = moduleArg.async_call;
         moduleArg.async_call = function (f) {
           var args = Array.prototype.slice.call(arguments, 1);
-          if (wedgedError) return Promise.reject(wedgedError);
+          if (instanceWedged) return Promise.reject(instanceWedged);
+          var requestedMs = (typeof globalThis !== 'undefined' &&
+            typeof globalThis.__jsanalyzeZ3TimeoutMs === 'number' &&
+            globalThis.__jsanalyzeZ3TimeoutMs > 0)
+            ? globalThis.__jsanalyzeZ3TimeoutMs
+            : 0;
+          var budgetMs = Math.max(WATCHDOG_MS, requestedMs + 10000);
           return new Promise(function (resolve, reject) {
             var watchdog = setTimeout(function () {
-              wedgedError = new Error(
-                'z3 is unavailable: a solver call did not return within ' +
-                (WATCHDOG_MS / 1000) + 's, so its pthread worker died. ' +
-                'Reload the page to retry.');
-              reject(wedgedError);
-            }, WATCHDOG_MS);
+              instanceWedged = new Error(
+                'z3 call timed out after ' +
+                Math.round(budgetMs / 1000) + 's; resetting Z3 WASM worker for the next run.');
+              try {
+                if (moduleArg.PThread &&
+                    typeof moduleArg.PThread.terminateAllThreads === 'function') {
+                  moduleArg.PThread.terminateAllThreads();
+                }
+              } catch (_) {}
+              _initPromise = null;
+              if (typeof globalThis !== 'undefined' &&
+                  typeof globalThis.__jsanalyzeResetZ3 === 'function') {
+                globalThis.__jsanalyzeResetZ3();
+              }
+              reject(instanceWedged);
+            }, budgetMs);
             var inner;
             try {
               inner = origAsyncCall.apply(moduleArg, [f].concat(args));
@@ -261,12 +276,21 @@
   // Lazily expose on globalThis. jsanalyze.js's _initZ3 checks
   // `typeof globalThis.__htmldomZ3Init === 'function'` first; we
   // satisfy that check by registering a wrapper that defers the
-  // actual bootstrap until it's called.
+  // actual bootstrap until it's called. Failed loads clear
+  // `_initPromise` so a transient network/WASM error can retry.
   globalThis.__htmldomZ3Init = async function () {
     if (!_initPromise) {
-      _initPromise = initZ3Browser();
+      _initPromise = initZ3Browser().catch(function (err) {
+        _initPromise = null;
+        throw err;
+      });
     }
     var init = await _initPromise;
-    return await init();
+    try {
+      return await init();
+    } catch (err) {
+      _initPromise = null;
+      throw err;
+    }
   };
 })();

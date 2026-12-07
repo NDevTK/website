@@ -65,18 +65,45 @@ self.addEventListener('fetch', function (event) {
     return;
   }
 
+  // Only intercept same-origin requests — leave cross-origin CDN
+  // subresources (Monaco) untouched so we never interfere with
+  // external caching, redirects, or CORS responses.
+  var reqUrl;
+  try {
+    reqUrl = new URL(event.request.url);
+  } catch (_) {
+    return;
+  }
+  if (reqUrl.origin !== self.location.origin) {
+    return;
+  }
+
   event.respondWith(
     fetch(event.request)
       .then(function (response) {
-        // Opaque responses (status 0) can't have their headers
-        // rewritten — just pass through.
-        if (response.status === 0) return response;
+        // Opaque, opaqueredirect, and HTTP redirect responses
+        // should be passed through unmodified to preserve
+        // browser navigation/redirect semantics (304 Not Modified
+        // is NOT a redirect and still needs COOP/COEP headers).
+        var isRedirect = response.type === 'opaqueredirect' ||
+          response.status === 301 || response.status === 302 ||
+          response.status === 303 || response.status === 307 ||
+          response.status === 308;
+        if (response.status === 0 || isRedirect) {
+          return response;
+        }
 
         var newHeaders = new Headers(response.headers);
         newHeaders.set('Cross-Origin-Embedder-Policy', 'credentialless');
         newHeaders.set('Cross-Origin-Opener-Policy', 'same-origin');
 
-        return new Response(response.body, {
+        // Per Fetch spec, constructing a Response with a non-null
+        // body for 204 / 205 / 304 throws TypeError.
+        var isNullBody = response.status === 204 ||
+          response.status === 205 ||
+          response.status === 304;
+
+        return new Response(isNullBody ? null : response.body, {
           status: response.status,
           statusText: response.statusText,
           headers: newHeaders,

@@ -635,6 +635,37 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
   const sinkKey = (sinkLoc ? sinkLoc.file + ':' + sinkLoc.pos : '?') +
     '|' + (sinkInfo.type || '') + '|' + (sinkInfo.prop || '') +
     '|' + (targetType || '') + '|' + labelsList.join(',');
+  // Extract per-label deliveries for this value. Prefer exact deliveries
+  // recorded on symbols in `value.formula` and on `value.assumptionIds`
+  // (NOT `ctx._stateAssumptionIds`, which belong to control-flow guards)
+  // so reading `location.hash` later in the file never clobbers an
+  // earlier `location.search` flow whose formula was lost to loop widening.
+  const deliveriesByLabel = Object.create(null);
+  function addLabelDelivery(lbl, deliv) {
+    if (!lbl || !deliv) return;
+    if (!deliveriesByLabel[lbl]) deliveriesByLabel[lbl] = [];
+    if (deliveriesByLabel[lbl].indexOf(deliv) < 0) {
+      deliveriesByLabel[lbl].push(deliv);
+    }
+  }
+  if (value.formula && value.formula.sorts && ctx._symbolTable) {
+    for (const symName in value.formula.sorts) {
+      if (symName === '__conflict') continue;
+      const meta = ctx._symbolTable[symName];
+      if (meta && meta.label && meta.delivery) {
+        addLabelDelivery(meta.label, meta.delivery);
+      }
+    }
+  }
+  if (value.assumptionIds && ctx._deliveryByAssumptionId) {
+    for (let i = 0; i < value.assumptionIds.length; i++) {
+      const rec = ctx._deliveryByAssumptionId[value.assumptionIds[i]];
+      if (rec && rec.label && rec.delivery) {
+        addLabelDelivery(rec.label, rec.delivery);
+      }
+    }
+  }
+
   const existingFlow = ctx._emittedFlowsByKey.get(sinkKey);
   if (existingFlow) {
     const newPath = ctx.currentPath || null;
@@ -646,35 +677,64 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
     if (value.assumptionIds) for (const id of value.assumptionIds) idSet.add(id);
     if (ctx._stateAssumptionIds) for (const id of ctx._stateAssumptionIds) idSet.add(id);
     existingFlow.assumptionIds = Array.from(idSet);
+    // Merge any newly discovered specific deliveries for existing labels.
+    if (existingFlow.source) {
+      const seenSrc = new Set();
+      for (const s of existingFlow.source) {
+        seenSrc.add(s.label + '|' + (s.delivery || ''));
+      }
+      const provNow = (value.provenance && value.provenance.length > 0)
+        ? value.provenance
+        : [sinkLoc];
+      for (const label of value.labels) {
+        const delivs = deliveriesByLabel[label];
+        if (!delivs || delivs.length === 0) continue;
+        for (const d of delivs) {
+          const k = label + '|' + d;
+          if (seenSrc.has(k)) continue;
+          // Upgrade an existing null-delivery placeholder for this label first.
+          const placeholder = existingFlow.source.find(s => s.label === label && !s.delivery);
+          if (placeholder) {
+            placeholder.delivery = d;
+            seenSrc.add(k);
+          } else {
+            seenSrc.add(k);
+            existingFlow.source.push({
+              label,
+              location: provNow[provNow.length - 1] || sinkLoc,
+              delivery: d,
+              handlerContext: ctx._currentHandlerContext || null,
+            });
+          }
+        }
+      }
+    }
     return;
   }
 
-  // Extract sources from the value's labels. Prefer the exact
-  // delivery recorded in ctx._symbolTable for symbols referenced
-  // in `value.formula` so reading `location.hash` later in the
-  // file doesn't clobber an earlier `location.search` flow's
-  // delivery mechanism.
-  const formulaDeliveryByLabel = Object.create(null);
-  if (value.formula && value.formula.sorts && ctx._symbolTable) {
-    for (const symName in value.formula.sorts) {
-      if (symName === '__conflict') continue;
-      const meta = ctx._symbolTable[symName];
-      if (meta && meta.label && meta.delivery && !formulaDeliveryByLabel[meta.label]) {
-        formulaDeliveryByLabel[meta.label] = meta.delivery;
-      }
-    }
-  }
   const prov = (value.provenance && value.provenance.length > 0)
     ? value.provenance
     : [sinkLoc];
   const sources = [];
   for (const label of value.labels) {
-    sources.push({
-      label,
-      location: prov[prov.length - 1] || sinkLoc,
-      delivery: formulaDeliveryByLabel[label] || sourceDeliveryForLabel(ctx, label),
-      handlerContext: ctx._currentHandlerContext || null,
-    });
+    const delivs = deliveriesByLabel[label];
+    if (delivs && delivs.length > 0) {
+      for (const d of delivs) {
+        sources.push({
+          label,
+          location: prov[prov.length - 1] || sinkLoc,
+          delivery: d,
+          handlerContext: ctx._currentHandlerContext || null,
+        });
+      }
+    } else {
+      sources.push({
+        label,
+        location: prov[prov.length - 1] || sinkLoc,
+        delivery: sourceDeliveryForLabel(ctx, label),
+        handlerContext: ctx._currentHandlerContext || null,
+      });
+    }
   }
   const valueIds = value.assumptionIds ? value.assumptionIds.slice() : [];
   const blockIds = (ctx._stateAssumptionIds &&
@@ -713,21 +773,17 @@ function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
 
 // recordSourceDelivery — called at every source read
 // (GetProp / GetGlobal / resolveCallReturnViaDB) with the
-// SPECIFIC descriptor's delivery code. Stashed on ctx so flow
-// emission can attribute the correct delivery per label.
-//
-// A single label (e.g. 'url') has multiple Location-* deliveries
-// (hash, search, pathname). The last read wins for that label
-// in this analysis — matching the common case where a program
-// reads one URL source and flows it to a sink. Programs that
-// read multiple url sources and combine them into one sink get
-// the delivery of the last-read source; the reproducer covers
-// that case by constructing a URL with whichever part was most
-// recently seen, which is a reasonable (if not perfect) default.
-function recordSourceDelivery(ctx, label, delivery) {
+// SPECIFIC descriptor's delivery code and optional assumption id.
+// Stashed on ctx both per-assumption (exact attribution even when
+// a value's formula is lost in widening) and per-label (fallback).
+function recordSourceDelivery(ctx, label, delivery, assumptionId) {
   if (!ctx || !label || !delivery) return;
   if (!ctx._deliveryByLabel) ctx._deliveryByLabel = Object.create(null);
   ctx._deliveryByLabel[label] = delivery;
+  if (assumptionId != null) {
+    if (!ctx._deliveryByAssumptionId) ctx._deliveryByAssumptionId = Object.create(null);
+    ctx._deliveryByAssumptionId[assumptionId] = { label, delivery };
+  }
 }
 
 // sourceDeliveryForLabel — retrieve the delivery recorded at
@@ -1500,7 +1556,7 @@ function applyGetGlobal(ctx, state, instr) {
       // Record the delivery declared on the type itself
       // (e.g. selfSource 'storage' → delivery 'localStorage').
       if (typeDesc && typeDesc.delivery) {
-        recordSourceDelivery(ctx, selfSource, typeDesc.delivery);
+        recordSourceDelivery(ctx, selfSource, typeDesc.delivery, assumption.id);
       }
       const v = D.opaque([assumption.id], typeName, loc, [selfSource]);
       return D.setReg(state, instr.dest, D.withFormula(v, sym));
@@ -1827,7 +1883,7 @@ function propLookupForVariant(ctx, state, obj, instr, loc) {
           // Location.hash this is 'location-fragment'; for
           // MessageEvent.data it is 'postMessage:data'.
           if (desc.delivery) {
-            recordSourceDelivery(ctx, desc.source, desc.delivery);
+            recordSourceDelivery(ctx, desc.source, desc.delivery, assumption.id);
           }
         }
         // Derived-formula propagation for non-source props (e.g.
@@ -5286,6 +5342,9 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
     );
     chainIds.push(assumption.id);
     resultLabels = mergeLabelSets(resultLabels, Object.freeze(new Set([desc.source])));
+    if (desc.delivery) {
+      recordSourceDelivery(ctx, desc.source, desc.delivery, assumption.id);
+    }
     // Fresh untrusted source is never pre-sanitized.
     resultSanitizedFor = null;
   }

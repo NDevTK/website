@@ -23,3 +23,5 @@ jobs:
         run: node jsanalyze/test/run.js
       - name: Rebuild browser bundle (sanity check)
         run: node jsanalyze/scripts/build-bundle.js
+      - name: Verify browser bundle is up to date
+        run: git diff --exit-code jsanalyze/browser-bundle.js

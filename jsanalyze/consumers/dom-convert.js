@@ -1539,7 +1539,7 @@ async function convertProject(files, options) {
     options.trace != null &&
     generatedJs.size === 0 &&
     projects.length === 1 &&
-    htmlPaths.length === 0;
+    htmlPaths.length <= 1;
 
   for (const project of projects) {
     const liveFiles = Object.create(null);

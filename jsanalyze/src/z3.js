@@ -154,6 +154,18 @@ function resetCache() {
   _invalidateSharedSolver();
 }
 
+// resetZ3Instance() — tear down the cached Z3 WASM/runtime handle so
+// a subsequent check re-initialises a clean instance (used by the
+// browser watchdog to recover instead of permanently locking out).
+function resetZ3Instance() {
+  _z3 = null;
+  _z3Promise = null;
+  _invalidateSharedSolver();
+}
+if (typeof globalThis !== 'undefined') {
+  globalThis.__jsanalyzeResetZ3 = resetZ3Instance;
+}
+
 function _buildDeclSignature(formula) {
   if (!formula || !formula.sorts) return '';
   const names = Object.keys(formula.sorts).sort();
@@ -210,6 +222,9 @@ function _prepareSharedSolver(z3, formula, timeoutMs) {
     ? Math.floor(timeoutMs)
     : 0;
   _sharedSolver.set('timeout', effectiveTimeout);
+  if (typeof globalThis !== 'undefined') {
+    globalThis.__jsanalyzeZ3TimeoutMs = effectiveTimeout;
+  }
 }
 
 // --- checkPathSat ---------------------------------------------------------
@@ -455,5 +470,6 @@ module.exports = {
   getModelWithStatus,
   refuteTrace,
   resetCache,
+  resetZ3Instance,
   _internals: { astToJs, decodeZ3StringEscapes },
 };

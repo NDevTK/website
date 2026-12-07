@@ -77,9 +77,9 @@
     convertHtmlMarkup: function (html, pagePath, reserved) {
       return J.consumers.domConvert.convertHtmlMarkup(html, pagePath, reserved);
     },
-    convertJsFile: async function (jsContent, filename) {
+    convertJsFile: async function (jsContent, filename, options) {
       var name = filename || '<input>.js';
-      var trace = await J.analyze({ [name]: jsContent });
+      var trace = await J.analyze({ [name]: jsContent }, buildAnalyseOptions(options));
       return J.consumers.domConvert.convertJsFile(jsContent, trace, name);
     },
   };
@@ -88,7 +88,7 @@
   //
   // `__runAllConsumers` takes an optional second argument:
   //
-  //   { accept: string[] | null }
+  //   { accept: string[] | null, smtTimeoutMs?: number, contextUrl?: string }
   //
   // When `accept` is an array, it's forwarded as-is to every
   // engine entry point. When null / undefined, the engine
@@ -122,6 +122,9 @@
     if (options && options.accept != null) {
       opts.accept = options.accept;
     }
+    if (options && options.smtTimeoutMs != null) {
+      opts.smtTimeoutMs = options.smtTimeoutMs;
+    }
     return opts;
   }
 
@@ -129,9 +132,10 @@
   //
   // For every consumer that's pure-over-trace we run a single
   // `analyze()` on the whole input map and share its result.
-  // dom-convert is the exception: it's project-aware (per-HTML
-  // page script grouping) and runs its own analyze calls via
-  // convertProject.
+  // dom-convert reuses this trace directly for JS-only and
+  // external-script projects, and runs a scoped per-page pass
+  // only when Stage 1 extracted inline scripts/handlers with new
+  // byte offsets.
   //
   // When the input has multiple HTML pages with different
   // script-src sets, this shared trace is an over-approximation
@@ -143,16 +147,19 @@
   async function analyseAll(files, options) {
     var input = Object.create(null);
     for (var p in files) input[p] = files[p];
-    var trace = await J.analyze(input, buildAnalyseOptions(options));
+    var engineOpts = buildAnalyseOptions(options);
+    var trace = await J.analyze(input, engineOpts);
     // PoC synthesis lives in the taint-report consumer (D11.1 —
     // exploit shapes are consumer output, not engine knowledge).
-    // Forward `contextUrl` so the reproducer's `window.open(...)`
-    // targets the right victim page. Defaults are inside the
-    // consumer; we only pass through what the UI set.
+    // Forward `contextUrl`, `accept`, and `smtTimeoutMs` so Fast
+    // mode skips Z3 end-to-end and the reproducer targets the
+    // right victim page.
     if (J.consumers && J.consumers.taintReport &&
         typeof J.consumers.taintReport.synthesisePocs === 'function') {
       await J.consumers.taintReport.synthesisePocs(trace, {
         contextUrl: options && options.contextUrl,
+        accept: engineOpts.accept,
+        smtTimeoutMs: engineOpts.smtTimeoutMs,
       });
     }
     return trace;
@@ -198,8 +205,13 @@
     for (var i = 0; i < flows.length; i++) {
       var f = flows[i];
       var sources = [];
+      var seenSrc = Object.create(null);
       for (var j = 0; j < (f.source || []).length; j++) {
-        sources.push(f.source[j].label);
+        var lbl = f.source[j].label;
+        if (lbl && !seenSrc[lbl]) {
+          seenSrc[lbl] = true;
+          sources.push(lbl);
+        }
       }
       var sinkLoc = (f.sink && f.sink.location) || null;
       var conditions = [];
@@ -248,7 +260,7 @@
         } : null,
       });
     }
-    var counts = { high: 0, medium: 0, low: 0, total: findings.length };
+    var counts = { critical: 0, high: 0, medium: 0, low: 0, total: findings.length };
     for (var k = 0; k < findings.length; k++) {
       var s = findings[k].severity;
       if (counts[s] != null) counts[s]++;
@@ -266,63 +278,95 @@
 
   // --- Unified runner --------------------------------------------------
   //
-  // Runs one shared analyse() call and dispatches its trace to
-  // every trace-over consumer. dom-convert runs its own pass
-  // via convertProject because it's project-aware (per-HTML
-  // page). Returns an aggregate object the UI renders from.
+  // Runs ONE shared analyse() call and passes its `trace` into
+  // every consumer (`domConvert`, `cspDerive`, `fetchTrace`, and
+  // taint/PoC reshaping). Returns an aggregate object the UI
+  // renders from.
   //
-  // `options.accept` is passed through to analyze() AND to
-  // every consumer's own analyze-capable entry point so the
-  // whole run obeys the same precision setting. The aggregate
-  // result echoes the accept set back so the UI can keep its
-  // control in sync with what was actually used.
+  // `options.accept` and `options.smtTimeoutMs` are forwarded
+  // consistently so every consumer obeys the same precision /
+  // budget setting. Any consumer failure is surfaced in
+  // `warnings` with `partial: true` — never silently swallowed.
   globalThis.__runAllConsumers = async function (files, options) {
     options = options || {};
     var engineOpts = buildAnalyseOptions(options);
-
-    var convertedFiles = {};
-    try {
-      convertedFiles = (await J.consumers.domConvert.convertProject(
-        files, engineOpts)) || {};
-    } catch (e) {
-      console.error('[analyzer] convertProject failed:', e && (e.stack || e.message));
-    }
 
     var trace;
     try {
       trace = await analyseAll(files, options);
     } catch (e) {
       console.error('[analyzer] analyse failed:', e && (e.stack || e.message));
+      var fallbackWarnings = [{
+        severity: 'error',
+        message: 'analysis failed: ' + (e && e.message ? e.message : String(e)),
+      }];
+      var fallbackConverted = {};
+      try {
+        fallbackConverted = (await J.consumers.domConvert.convertProject(
+          files, engineOpts)) || {};
+      } catch (ce) {
+        console.error('[analyzer] convertProject failed:', ce && (ce.stack || ce.message));
+        fallbackWarnings.push({
+          severity: 'error',
+          message: 'convertProject failed: ' + (ce && ce.message ? ce.message : String(ce)),
+        });
+      }
       return {
-        convertedFiles: convertedFiles,
-        taint:   { findings: [], summary: { total: 0, high: 0, medium: 0, low: 0 } },
+        convertedFiles: fallbackConverted,
+        taint:   { findings: [], summary: { total: 0, critical: 0, high: 0, medium: 0, low: 0 } },
         csp:     null,
         fetches: [],
         accept:  options.accept || null,
         allAssumptions: [],
         rejectedAssumptions: [],
         partial: true,
-        warnings: [{ severity: 'error', message: 'analysis failed: ' +
-          (e && e.message ? e.message : String(e)) }],
+        warnings: fallbackWarnings,
         error:   e && e.message,
       };
+    }
+
+    var sharedOpts = Object.assign({}, engineOpts, { trace: trace });
+    var warnings = (trace.warnings || []).slice();
+    var partial = !!trace.partial;
+
+    var convertedFiles = {};
+    try {
+      convertedFiles = (await J.consumers.domConvert.convertProject(
+        files, sharedOpts)) || {};
+    } catch (e) {
+      console.error('[analyzer] convertProject failed:', e && (e.stack || e.message));
+      partial = true;
+      warnings.push({
+        severity: 'error',
+        message: 'convertProject failed: ' + (e && e.message ? e.message : String(e)),
+      });
     }
 
     var taint  = taintFindingsFromTrace(trace);
     var csp    = null;
     var fetches = [];
     // Each consumer is independent — a failure in one shouldn't
-    // take down the others. The UI panel just shows empty for
-    // a failing consumer.
+    // take down the others, but it MUST mark the run partial and
+    // surface a warning so incomplete output is never silent.
     try {
-      csp = await J.consumers.cspDerive.derive(files, engineOpts);
+      csp = await J.consumers.cspDerive.derive(files, sharedOpts);
     } catch (e) {
       console.error('[analyzer] cspDerive failed:', e && (e.stack || e.message));
+      partial = true;
+      warnings.push({
+        severity: 'error',
+        message: 'cspDerive failed: ' + (e && e.message ? e.message : String(e)),
+      });
     }
     try {
-      fetches = await J.consumers.fetchTrace.trace(files, engineOpts);
+      fetches = await J.consumers.fetchTrace.trace(files, sharedOpts);
     } catch (e) {
       console.error('[analyzer] fetchTrace failed:', e && (e.stack || e.message));
+      partial = true;
+      warnings.push({
+        severity: 'error',
+        message: 'fetchTrace failed: ' + (e && e.message ? e.message : String(e)),
+      });
     }
 
     return {
@@ -333,11 +377,11 @@
       accept:  options.accept || null,
       allAssumptions:      trace.assumptions || [],
       rejectedAssumptions: trace.rejectedAssumptions || [],
-      // Contained per-file failures. Zero findings from a
-      // partial run is not a clean result and must not render
-      // as one.
-      partial:  !!trace.partial,
-      warnings: trace.warnings || [],
+      // Contained per-file and per-consumer failures. Zero
+      // findings from a partial run is not a clean result and
+      // must not render as one.
+      partial:  partial,
+      warnings: warnings,
     };
   };
 

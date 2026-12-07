@@ -35,6 +35,13 @@ function remapLocation(loc, inlineOrigin) {
 // every embedded location's `file` via remapLocation. The
 // flow object is mutated in-place; consumers see HTML
 // filenames on every location field.
+function remapHandlerContext(hc, inlineOrigin) {
+  if (!hc || !hc.registrationSite) return hc;
+  const remapped = remapLocation(hc.registrationSite, inlineOrigin);
+  if (remapped === hc.registrationSite) return hc;
+  return Object.assign({}, hc, { registrationSite: remapped });
+}
+
 function remapFlowLocations(flow, inlineOrigin) {
   if (flow.sink && flow.sink.location) {
     flow.sink.location = remapLocation(flow.sink.location, inlineOrigin);
@@ -43,6 +50,9 @@ function remapFlowLocations(flow, inlineOrigin) {
     for (const s of flow.source) {
       if (s && s.location) {
         s.location = remapLocation(s.location, inlineOrigin);
+      }
+      if (s && s.handlerContext) {
+        s.handlerContext = remapHandlerContext(s.handlerContext, inlineOrigin);
       }
     }
   }
@@ -507,6 +517,9 @@ async function analyze(input, options) {
         if (trace.symbolTable[name]) continue;
         const entry = Object.assign({}, ctx._symbolTable[name]);
         entry.location = remapLocation(entry.location, inlineOrigin);
+        if (entry.handlerContext) {
+          entry.handlerContext = remapHandlerContext(entry.handlerContext, inlineOrigin);
+        }
         trace.symbolTable[name] = entry;
       }
     }

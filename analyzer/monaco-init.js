@@ -8,17 +8,23 @@
     'vs/nls': { availableLanguages: { '*': '' } }
   });
 
+  var cachedWorkerUrl = null;
   window.MonacoEnvironment = {
     getWorkerUrl: function () {
-      return 'data:text/javascript;charset=utf-8,' + encodeURIComponent(
-        'self.MonacoEnvironment = { baseUrl: "' + CDN + '/" };' +
-        'importScripts("' + CDN + '/base/worker/workerMain.js");'
-      );
+      if (!cachedWorkerUrl) {
+        var workerCode =
+          'self.MonacoEnvironment = { baseUrl: ' + JSON.stringify(CDN + '/') + ' };\n' +
+          'importScripts(' + JSON.stringify(CDN + '/base/worker/workerMain.js') + ');\n';
+        cachedWorkerUrl = URL.createObjectURL(
+          new Blob([workerCode], { type: 'text/javascript' })
+        );
+      }
+      return cachedWorkerUrl;
     }
   };
 
   require(['vs/editor/editor.main'], function () {
-    var defaultInput = '<div style="position: fixed; z-index: -99; width: 100%; height: 100%">\n  <iframe credentialless loading="lazy" id="background" title="background" sandbox="allow-scripts" frameborder="0" height="100%" width="100%" src="https://ndevtk.github.io/Dynamic-Random/"></iframe>\n</div>\n<button onclick="alert(\'hello\')">Greet</button>\n<script>\nvar items = [\'Home\', \'About\', \'Contact\', location.search];\nvar html = \'<nav>\';\nfor (var i = 0; i < items.length; i++) {\n  html += \'<a href="/\' + items[i].toLowerCase() + \'"\' + \'>\' + items[i] + \'</a>\';\n}\nhtml += \'</nav>\';\ndocument.body.innerHTML = html;\n\nvar postMessageHandler = function(msg) {\n  var content = msg.data;\n  var msgObj = eval(content);\n  if (msgObj.isActive) {\n    document.write("PostMessage arrived!");\n  }\n}\nwindow.addEventListener(\'message\', postMessageHandler, false);\n\nvar redirect = location.hash.slice(1);\nlocation.href = redirect;\n\nvar frame = document.createElement(\'iframe\');\nframe.src = redirect;\ndocument.body.appendChild(frame);\n<\/script>';
+    var defaultInput = '<div style="position: fixed; z-index: -99; width: 100%; height: 100%">\n  <iframe credentialless loading="lazy" id="background" title="background" sandbox="allow-scripts" frameborder="0" height="100%" width="100%" src="https://ndevtk.github.io/Dynamic-Random/"></iframe>\n</div>\n<button onclick="alert(\'hello\')">Greet</button>\n<script>\nvar items = [\'Home\', \'About\', \'Contact\', location.search];\nvar html = \'<nav>\';\nfor (var i = 0; i < items.length; i++) {\n  html += \'<a href="/\' + items[i].toLowerCase() + \'"\' + \'>\' + items[i] + \'</a>\';\n}\nhtml += \'</nav>\';\ndocument.body.innerHTML = html;\n\nvar postMessageHandler = function(msg) {\n  var content = msg.data;\n  var msgObj = eval(content);\n  if (msgObj && msgObj.isActive) {\n    document.write("PostMessage arrived!");\n  }\n}\nwindow.addEventListener(\'message\', postMessageHandler, false);\n\nvar redirect = location.hash.slice(1);\nlocation.href = redirect;\n\nvar frame = document.createElement(\'iframe\');\nframe.src = redirect;\ndocument.body.appendChild(frame);\n<\/script>';
 
     var editor = monaco.editor.create(document.getElementById('editor'), {
       value: defaultInput,
@@ -35,15 +41,59 @@
     window._monacoIn = editor;
     window._monacoOut = { setValue: function() {}, getValue: function() { return ''; } };
 
+    // --- State -----------------------------------------------------------
+    var folderFiles = { 'example.html': defaultInput };
+    var outputFiles = {};
+    var dirHandle = null;
+    var currentFolderLabel = '';
+    var activeFile = null;          // { path: string, source: 'input' | 'output' }
+    var taintResults = null;
+    var cspResults = null;
+    var fetchResults = null;
+    var rejectedAssumptions = [];
+    var allAssumptions = [];
+    // Set when the engine could not complete the walk (parse
+    // error, worklist error, Z3 unavailable, or script load
+    // failure). Rendered as a banner above the findings so an
+    // incomplete run is never mistaken for a clean one.
+    var analysisPartial = false;
+    var analysisWarnings = [];
+    var editorDecorations = [];
+    var analysisMode = 'precise';
+    var customAccept = null;
+    var convertAllRunning = false;
+    var convertAllPending = false;
+    var settingEditorValue = false;
+    var activeTab = 'taint';
+    var contextUrl = '';  // forwarded to the taint-report consumer's PoC builder
+    var initTimer = null;
+
+    function reportBootstrapError(stage, err) {
+      if (initTimer) {
+        clearInterval(initTimer);
+        initTimer = null;
+      }
+      var msg = 'Analyzer failed to load (' + stage + ')' +
+        (err && err.message ? ': ' + err.message : '');
+      console.error('[analyzer]', msg, err || '');
+      analysisPartial = true;
+      analysisWarnings = [{ severity: 'error', message: msg }];
+      renderTaint();
+    }
+
     // Script load order:
     //   1. jsanalyze/vendor/acorn.mjs           (globalThis.acorn)
     //   2. analyzer/jsanalyze-z3-browser.js     (Z3 bootstrap)
     //   3. jsanalyze/browser-bundle.js          (globalThis.Jsanalyze)
     //   4. analyzer/jsanalyze-bridge.js         (window.__runAllConsumers)
-    function appendScript(src, onload) {
+    function appendScript(src, onload, onerror) {
       var s = document.createElement('script');
       s.src = src;
       if (onload) s.onload = onload;
+      s.onerror = function () {
+        if (onerror) onerror(new Error('failed to load script ' + src));
+        else reportBootstrapError(src);
+      };
       document.body.appendChild(s);
     }
     // Monaco's AMD loader defines window.define with .amd set. Acorn's
@@ -53,33 +103,18 @@
       globalThis.acorn = mod;
       appendScript('jsanalyze-z3-browser.js', function () {
         appendScript('../jsanalyze/browser-bundle.js', function () {
-          appendScript('jsanalyze-bridge.js');
+          appendScript('jsanalyze-bridge.js', null, function (e) {
+            reportBootstrapError('jsanalyze-bridge.js', e);
+          });
+        }, function (e) {
+          reportBootstrapError('../jsanalyze/browser-bundle.js', e);
         });
+      }, function (e) {
+        reportBootstrapError('jsanalyze-z3-browser.js', e);
       });
+    }).catch(function (err) {
+      reportBootstrapError('../jsanalyze/vendor/acorn.mjs', err);
     });
-
-    // --- State -----------------------------------------------------------
-    var folderFiles = { 'example.html': defaultInput };
-    var outputFiles = {};
-    var dirHandle = null;
-    var activeFile = null;          // { path: string, source: 'input' | 'output' }
-    var taintResults = null;
-    var cspResults = null;
-    var fetchResults = null;
-    var rejectedAssumptions = [];
-    var allAssumptions = [];
-    // Set when the engine could not complete the walk (parse
-    // error, worklist error, Z3 unavailable). Rendered as a
-    // banner above the findings so an incomplete run is never
-    // mistaken for a clean one.
-    var analysisPartial = false;
-    var analysisWarnings = [];
-    var editorDecorations = [];
-    var analysisMode = 'precise';
-    var customAccept = null;
-    var convertAllRunning = false;
-    var activeTab = 'taint';
-    var contextUrl = '';  // forwarded to the taint-report consumer's PoC builder
 
     function langFor(name) {
       if (/\.html?$/i.test(name)) return 'html';
@@ -89,7 +124,7 @@
 
     function iconFor(name) {
       if (/\.html?$/i.test(name)) return 'H';
-      if (/\.js$/i.test(name))    return 'J';
+      if (/\.m?js$/i.test(name))  return 'J';
       if (/\.css$/i.test(name))   return 'C';
       return '·';
     }
@@ -99,10 +134,10 @@
       var files = {};
       for await (var entry of dirHandle.values()) {
         var path = prefix ? prefix + '/' + entry.name : entry.name;
-        if (entry.kind === 'file' && /\.(html?|js|css)$/i.test(entry.name)) {
+        if (entry.kind === 'file' && /\.(html?|m?js|css)$/i.test(entry.name)) {
           files[path] = await (await entry.getFile()).text();
         } else if (entry.kind === 'directory' &&
-                   !/^(node_modules|\.git|\.svn|dist|build)$/.test(entry.name)) {
+                   !/^(node_modules|\.git|\.svn|dist|build|converted)$/.test(entry.name)) {
           Object.assign(files, await readFolder(entry, path));
         }
       }
@@ -170,7 +205,7 @@
         if (n > 0) {
           badge.classList.add('findings');
           badge.textContent = n + ' issue' + (n === 1 ? '' : 's');
-        } else if (/\.(html?|js)$/i.test(path)) {
+        } else if (/\.(html?|m?js)$/i.test(path)) {
           badge.classList.add('clean');
           badge.textContent = 'clean';
         }
@@ -226,7 +261,12 @@
       var content = map[path];
       if (content == null) return;
       activeFile = { path: path, source: source };
-      editor.setValue(content);
+      settingEditorValue = true;
+      try {
+        editor.setValue(content);
+      } finally {
+        settingEditorValue = false;
+      }
       monaco.editor.setModelLanguage(editor.getModel(), langFor(path));
       editor.updateOptions({ readOnly: source === 'output' });
       document.getElementById('editorFilename').textContent =
@@ -238,7 +278,11 @@
 
     // --- Analysis pipeline ----------------------------------------------
     async function convertAll() {
-      if (convertAllRunning || !folderFiles) return;
+      if (!folderFiles) return;
+      if (convertAllRunning) {
+        convertAllPending = true;
+        return;
+      }
       convertAllRunning = true;
       try {
         if (globalThis.__runAllConsumers) {
@@ -279,6 +323,10 @@
         }
       } finally {
         convertAllRunning = false;
+        if (convertAllPending) {
+          convertAllPending = false;
+          convertAll();
+        }
       }
     }
 
@@ -447,38 +495,37 @@
 
           // Reproducer actions: Copy + Show toggle.
           if (finding.poc.reproducer) {
-            var actions = document.createElement('div');
+            const reproText = finding.poc.reproducer;
+            const actions = document.createElement('div');
             actions.className = 'reproducer-actions';
-            var copyBtn = document.createElement('button');
+            const copyBtn = document.createElement('button');
             copyBtn.className = 'copy-exploit';
             copyBtn.textContent = 'Copy PoC';
             copyBtn.title = 'Copy a runnable JavaScript reproducer to the clipboard';
-            var pre = document.createElement('pre');
-            pre.className = 'reproducer-pre';
-            pre.textContent = finding.poc.reproducer;
-            var showBtn = document.createElement('button');
+            const reproPre = document.createElement('pre');
+            reproPre.className = 'reproducer-pre';
+            reproPre.textContent = reproText;
+            const showBtn = document.createElement('button');
             showBtn.className = 'show-reproducer';
             showBtn.textContent = 'Show PoC';
             showBtn.addEventListener('click', function (ev) {
               ev.stopPropagation();
-              var visible = pre.classList.toggle('visible');
+              const visible = reproPre.classList.toggle('visible');
               showBtn.textContent = visible ? 'Hide PoC' : 'Show PoC';
             });
-            copyBtn.addEventListener('click', (function (repro) {
-              return function (ev) {
-                ev.stopPropagation();
-                navigator.clipboard.writeText(repro).then(function () {
-                  copyBtn.textContent = 'Copied!';
-                  setTimeout(function () { copyBtn.textContent = 'Copy PoC'; }, 1200);
-                }, function () {
-                  copyBtn.textContent = 'Copy failed';
-                });
-              };
-            })(finding.poc.reproducer));
+            copyBtn.addEventListener('click', function (ev) {
+              ev.stopPropagation();
+              navigator.clipboard.writeText(reproText).then(function () {
+                copyBtn.textContent = 'Copied!';
+                setTimeout(function () { copyBtn.textContent = 'Copy PoC'; }, 1200);
+              }, function () {
+                copyBtn.textContent = 'Copy failed';
+              });
+            });
             actions.appendChild(copyBtn);
             actions.appendChild(showBtn);
             el.appendChild(actions);
-            el.appendChild(pre);
+            el.appendChild(reproPre);
           }
 
           // Bindings — per-source values Z3 chose. Only shown
@@ -504,9 +551,9 @@
           // its own line: without it the finding reads as
           // directly reachable when it is really behind a
           // cross-handler state machine.
-          var pre = finding.poc.prerequisites || [];
-          for (var pi = 0; pi < pre.length; pi++) {
-            var pr = pre[pi];
+          const prereqs = finding.poc.prerequisites || [];
+          for (var pi = 0; pi < prereqs.length; pi++) {
+            var pr = prereqs[pi];
             var prEl = document.createElement('div');
             prEl.className = 'row-sub';
             var where = pr.handlerContext && pr.handlerContext.event
@@ -702,6 +749,24 @@
     }
 
     // --- Editor decorations ---------------------------------------------
+    function escapeMarkdownText(text) {
+      return String(text == null ? '' : text).replace(/[\\`*_{}[\]()#+\-.!|<>]/g, '\\$&');
+    }
+
+    function markdownCodeSpan(text) {
+      var s = String(text == null ? '' : text).replace(/\r?\n/g, ' ');
+      var runs = s.match(/`+/g);
+      var maxRun = 0;
+      if (runs) {
+        for (var i = 0; i < runs.length; i++) {
+          if (runs[i].length > maxRun) maxRun = runs[i].length;
+        }
+      }
+      var fence = '`'.repeat(maxRun + 1);
+      var pad = (s.startsWith('`') || s.endsWith('`')) ? ' ' : '';
+      return fence + pad + s + pad + fence;
+    }
+
     function updateEditorDecorations() {
       if (!taintResults || !activeFile) {
         editorDecorations = editor.deltaDecorations(editorDecorations, []);
@@ -723,21 +788,21 @@
         var sinkLabel = (f.sink.kind ? f.sink.kind + ':' : '') + f.sink.prop +
           (f.sink.elementTag ? ' on <' + f.sink.elementTag + '>' : '');
         var hoverLines = [
-          '**' + f.severity.toUpperCase() + '**: ' +
-            f.sources.join(', ') + ' \u2192 ' + sinkLabel,
+          '**' + escapeMarkdownText(String(f.severity || '').toUpperCase()) + '**: ' +
+            escapeMarkdownText(f.sources.join(', ')) + ' \u2192 ' + escapeMarkdownText(sinkLabel),
         ];
         if (f.poc && f.poc.payload != null) {
-          hoverLines.push('', '_payload:_ `' + f.poc.payload + '`');
+          hoverLines.push('', '_payload:_ ' + markdownCodeSpan(f.poc.payload));
         }
         if (f.conditions && f.conditions.length) {
-          hoverLines.push('', '_when:_ `' + f.conditions.join(' && ') + '`');
+          hoverLines.push('', '_when:_ ' + markdownCodeSpan(f.conditions.join(' && ')));
         }
         if (f.assumptions && f.assumptions.length) {
           var reasons = [];
           var seen = {};
           for (var ri = 0; ri < f.assumptions.length; ri++) {
             var rr = f.assumptions[ri].reason;
-            if (!seen[rr]) { seen[rr] = 1; reasons.push(rr); }
+            if (!seen[rr]) { seen[rr] = 1; reasons.push(escapeMarkdownText(rr)); }
           }
           hoverLines.push('', '_assumes:_ ' + reasons.join(', '));
         }
@@ -766,12 +831,19 @@
       modalBody.innerHTML = '';
       if (hint) modalBody.appendChild(hint);
       var catalog = globalThis.__assumptionCatalog || [];
+      if (!catalog.length || !globalThis.Jsanalyze) {
+        var loading = document.createElement('div');
+        loading.className = 'empty-hint';
+        loading.textContent = 'Analyzer engine is still loading…';
+        modalBody.appendChild(loading);
+        return;
+      }
+      var defaultAccept = Array.from(globalThis.Jsanalyze.DEFAULT_ACCEPT || []);
       var preset = customAccept != null
         ? customAccept
         : (globalThis.__buildAcceptSet
-            ? (globalThis.__buildAcceptSet(analysisMode) ||
-               Array.from(globalThis.Jsanalyze.DEFAULT_ACCEPT || []))
-            : []);
+            ? (globalThis.__buildAcceptSet(analysisMode) || defaultAccept)
+            : defaultAccept);
       var presetSet = new Set(preset);
       catalog.forEach(function (group) {
         var g = document.createElement('div');
@@ -859,13 +931,27 @@
         dirHandle = await window.showDirectoryPicker({ mode: 'read' });
         folderFiles = await readFolder(dirHandle, '');
         outputFiles = {};
-        document.getElementById('folderName').textContent = dirHandle.name;
+        currentFolderLabel = dirHandle.name || '';
+        document.getElementById('folderName').textContent = currentFolderLabel;
         renderFileList();
+        var sortedPaths = Object.keys(folderFiles).sort();
+        var first = sortedPaths.find(function (n) { return /\.html?$/i.test(n); }) ||
+          sortedPaths.find(function (n) { return /\.m?js$/i.test(n); }) ||
+          sortedPaths[0] || null;
+        if (first) {
+          selectFile(first, 'input');
+        } else {
+          activeFile = null;
+          settingEditorValue = true;
+          try {
+            editor.setValue('');
+          } finally {
+            settingEditorValue = false;
+          }
+          document.getElementById('editorFilename').textContent = 'No supported files in folder';
+          document.getElementById('downloadCurrent').disabled = true;
+        }
         await convertAll();
-        var first = Object.keys(folderFiles).sort().find(function (n) {
-          return /\.html?$/i.test(n);
-        });
-        if (first) selectFile(first, 'input');
       } catch (e) {
         if (e.name !== 'AbortError') console.error(e);
       }
@@ -876,6 +962,13 @@
       if (!activeFile || outputFiles[activeFile.path] == null) return;
       downloadFile(activeFile.path, outputFiles[activeFile.path]);
     });
+
+    function sanitizeOutputPath(rawPath) {
+      return String(rawPath || '')
+        .replace(/\\/g, '/')
+        .split('/')
+        .filter(function (seg) { return seg && seg !== '.' && seg !== '..'; });
+    }
 
     document.getElementById('downloadAll').addEventListener('click', async function () {
       if (!Object.keys(outputFiles).length) return;
@@ -897,7 +990,8 @@
         }
         var convertedDir = await saveHandle.getDirectoryHandle('converted', { create: true });
         for (var path of Object.keys(outputFiles)) {
-          var parts = path.split('/');
+          var parts = sanitizeOutputPath(path);
+          if (!parts.length) continue;
           var dir = convertedDir;
           for (var pi = 0; pi < parts.length - 1; pi++) {
             dir = await dir.getDirectoryHandle(parts[pi], { create: true });
@@ -907,7 +1001,9 @@
           await writable.write(outputFiles[path]);
           await writable.close();
         }
-        document.getElementById('folderName').textContent += ' — saved to converted/';
+        var baseLabel = currentFolderLabel || (saveHandle && saveHandle.name) || '';
+        document.getElementById('folderName').textContent =
+          (baseLabel ? baseLabel + ' — ' : '') + 'saved to converted/';
       } catch (e) {
         if (e.name !== 'AbortError') console.error('Save failed:', e);
       }
@@ -918,9 +1014,10 @@
       var url = URL.createObjectURL(blob);
       var a = document.createElement('a');
       a.href = url;
-      a.download = name.indexOf('/') >= 0 ? name.slice(name.lastIndexOf('/') + 1) : name;
+      var parts = sanitizeOutputPath(name);
+      a.download = parts.length ? parts[parts.length - 1] : 'output.txt';
       a.click();
-      URL.revokeObjectURL(url);
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
     }
 
     document.getElementById('copy').addEventListener('click', async function () {
@@ -935,8 +1032,10 @@
     // --- Auto-reconvert on edit -----------------------------------------
     var reconvertTimer = null;
     editor.onDidChangeModelContent(function () {
-      if (activeFile && activeFile.source === 'input' &&
-          folderFiles[activeFile.path] !== undefined) {
+      if (settingEditorValue || !activeFile || activeFile.source !== 'input') {
+        return;
+      }
+      if (folderFiles[activeFile.path] !== undefined) {
         folderFiles[activeFile.path] = editor.getValue();
       }
       clearTimeout(reconvertTimer);
@@ -944,11 +1043,12 @@
     });
 
     // --- Initial analyse ------------------------------------------------
-    var initTimer = setInterval(function () {
+    initTimer = setInterval(function () {
       if (globalThis.__runAllConsumers) {
         clearInterval(initTimer);
-        convertAll();
+        initTimer = null;
         selectFile('example.html', 'input');
+        convertAll();
       }
     }, 50);
   });

@@ -158,6 +158,13 @@ function jsRepr(v) {
   return JSON.stringify(v);
 }
 
+function acceptsSmtSkipped(options) {
+  if (!options || !options.accept) return false;
+  if (options.accept instanceof Set) return options.accept.has('smt-skipped');
+  if (Array.isArray(options.accept)) return options.accept.indexOf('smt-skipped') >= 0;
+  return false;
+}
+
 async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable) {
   const timeoutMs = options.smtTimeoutMs != null ? options.smtTimeoutMs : 5000;
   const val = flow.valueFormula;
@@ -211,6 +218,20 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       witness: null,
       note: 'direct attacker-controlled flow; attacker-supplied ' +
         'source value equals the sink-arriving payload',
+    };
+  }
+
+  // When the caller opted into `smt-skipped` (e.g. Fast mode), do not invoke Z3.
+  if (acceptsSmtSkipped(options)) {
+    return {
+      verdict: 'unsolvable',
+      payload: null,
+      bindings: {},
+      deliveries: [],
+      prerequisites: [],
+      attempt: null,
+      witness: null,
+      note: 'SMT solving skipped (smt-skipped accepted) — switch to Precise mode for Z3 PoC synthesis',
     };
   }
 
