@@ -81,6 +81,7 @@ const testFiles = [
   'm29-spread-numeric-origin-regex.test.js',
   'm30-nested-dom-encoders-getall.test.js',
   'm31-closures-blob-stringify-pushjoin.test.js',
+  'm32-regexp-matchall-multivariant-callloops.test.js',
 ];
 
 async function main() {

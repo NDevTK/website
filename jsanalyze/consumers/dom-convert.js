@@ -1342,6 +1342,60 @@ function emitFromTemplate(jsSource, ih) {
   return null;
 }
 
+// Emit DOM creation statements for a `loop` template (optional outer element +
+// preserved bookkeeping + loop body with each accumulator append rewritten).
+function emitLoopBody(tmpl, targetRef, jsSource) {
+  const pre = [];
+  let parentRef;
+  let outerNs = null;
+  if (tmpl.outer) {
+    if (tmpl.outer.tag === 'script') {
+      return targetRef + '.appendChild(document.createComment("[inert script removed]"));';
+    }
+    outerNs = elementNsFor(tmpl.outer.tag, null);
+    pre.push('var __p = ' + createElementCall(tmpl.outer.tag, tmpl.outer.tagRaw, outerNs) + ';');
+    const seenAttrs = new Set();
+    for (const a of tmpl.outer.attrList || []) {
+      if (seenAttrs.has(a.name)) continue;
+      seenAttrs.add(a.name);
+      emitStaticAttrLines('__p', a, pre, outerNs);
+    }
+    pre.push(targetRef + '.appendChild(__p);');
+    parentRef = '__p';
+    outerNs = childNsFor(tmpl.outer.tag, outerNs);
+  } else {
+    parentRef = targetRef;
+  }
+
+  const sh = tmpl.loopShape;
+  const sites = (tmpl.accumSites || []).slice().sort((a, b) => a.start - b.start);
+
+  let loopSrc = jsSource.slice(sh.loopStart, sh.headerEnd);
+  let cursor = sh.headerEnd;
+  for (const site of sites) {
+    loopSrc += jsSource.slice(cursor, site.start);
+    const indent = detectLineIndent(jsSource, site.start);
+    const childLines = emitChildBlock(site.child, parentRef, jsSource, outerNs);
+    loopSrc += childLines.join('\n' + indent);
+    cursor = site.end;
+  }
+  loopSrc += jsSource.slice(cursor, sh.bodyEnd);
+  loopSrc += jsSource.slice(sh.bodyEnd, sh.loopEnd);
+
+  let bookkeeping = '';
+  if (tmpl.betweenRange !== undefined) {
+    if (tmpl.betweenRange) {
+      bookkeeping = jsSource.slice(tmpl.betweenRange.start, tmpl.betweenRange.end).trim();
+      if (bookkeeping) bookkeeping += '\n';
+    }
+  } else {
+    const openStmtEnd = findOpenStmtEnd(jsSource, tmpl.rangeStart, sh.loopStart);
+    bookkeeping = jsSource.slice(openStmtEnd, sh.loopStart).trimStart();
+  }
+
+  return (pre.length > 0 ? pre.join('\n') + '\n' : '') + bookkeeping + loopSrc;
+}
+
 // Emit DOM creation statements for a `map-loop` template (optional outer
 // wrapper element + `.forEach(...)` callback appending children to `targetRef`).
 function emitMapLoopBody(tmpl, targetRef, jsSource) {
@@ -1733,22 +1787,33 @@ function convertJsFile(jsSource, trace, filename) {
           jsSource, c.site.pos, 0, filename || '<input>.js', astCache
         );
         let body = null;
+        let spanStart = c.site.pos;
+        let spanEnd = c.site.endPos;
+        let isSingle = true;
         if (tpl && tpl.kind === 'concrete' && tpl.nodes) {
           body = emitDomCalls(tpl.nodes, '__f');
         } else if (tpl && tpl.kind === 'child' && tpl.child) {
           body = emitChildBlock(tpl.child, '__f', jsSource).join('\n');
         } else if (tpl && tpl.kind === 'map-loop') {
-          body = emitMapLoopBody(tpl, '__f', jsSource);
+          const bk = tpl.betweenRange ? jsSource.slice(tpl.betweenRange.start, tpl.betweenRange.end).trim() : '';
+          const mb = emitMapLoopBody(tpl, '__f', jsSource);
+          body = mb === null ? null : (bk ? bk + '\n' + mb : mb);
+          if (tpl.multiStmt) { spanStart = tpl.rangeStart; spanEnd = tpl.rangeEnd; isSingle = false; }
+        } else if (tpl && tpl.kind === 'loop') {
+          body = emitLoopBody(tpl, '__f', jsSource);
+          spanStart = tpl.rangeStart;
+          spanEnd = tpl.rangeEnd;
+          isSingle = false;
         }
         if (body) {
           const rawRewrite = {
-            start: c.site.pos,
-            end: c.site.endPos,
+            start: spanStart,
+            end: spanEnd,
             replacement: 'var __f = document.createDocumentFragment();\n' + body + '\ndocument.body.appendChild(__f);',
             isMultiStmt: true,
-            singleSite: true,
+            singleSite: isSingle,
           };
-          const siteCtx = siteContextByPos[c.site.pos + ':' + c.site.endPos] || null;
+          const siteCtx = isSingle ? (siteContextByPos[c.site.pos + ':' + c.site.endPos] || null) : null;
           replacements.push(wrapReplacementForContext(rawRewrite, siteCtx));
           continue;
         }
@@ -1881,6 +1946,9 @@ function convertJsFile(jsSource, trace, filename) {
     if (methodName === 'setHTMLUnsafe') {
       const htmlArg = c.args[0];
       let body = null;
+      let spanStart = c.site.pos;
+      let spanEnd = c.site.endPos;
+      let isSingle = true;
       if (htmlArg && htmlArg.kind === 'concrete' && typeof htmlArg.value === 'string') {
         const parsed = html.parse(htmlArg.value);
         body = emitDomCalls(parsed, recv);
@@ -1893,18 +1961,26 @@ function convertJsFile(jsSource, trace, filename) {
         } else if (tpl && tpl.kind === 'child' && tpl.child) {
           body = emitChildBlock(tpl.child, recv, jsSource).join('\n');
         } else if (tpl && tpl.kind === 'map-loop') {
-          body = emitMapLoopBody(tpl, recv, jsSource);
+          const bk = tpl.betweenRange ? jsSource.slice(tpl.betweenRange.start, tpl.betweenRange.end).trim() : '';
+          const mb = emitMapLoopBody(tpl, recv, jsSource);
+          body = mb === null ? null : (bk ? bk + '\n' + mb : mb);
+          if (tpl.multiStmt) { spanStart = tpl.rangeStart; spanEnd = tpl.rangeEnd; isSingle = false; }
+        } else if (tpl && tpl.kind === 'loop') {
+          body = emitLoopBody(tpl, recv, jsSource);
+          spanStart = tpl.rangeStart;
+          spanEnd = tpl.rangeEnd;
+          isSingle = false;
         }
       }
       if (body === null) continue;
       const rawRewrite = {
-        start: c.site.pos,
-        end: c.site.endPos,
+        start: spanStart,
+        end: spanEnd,
         replacement: body ? (recv + '.replaceChildren();\n' + body) : (recv + '.replaceChildren();'),
         isMultiStmt: !!body,
-        singleSite: true,
+        singleSite: isSingle,
       };
-      const siteCtx = siteContextByPos[c.site.pos + ':' + c.site.endPos] || null;
+      const siteCtx = isSingle ? (siteContextByPos[c.site.pos + ':' + c.site.endPos] || null) : null;
       replacements.push(wrapReplacementForContext(rawRewrite, siteCtx));
       continue;
     }
@@ -1950,6 +2026,9 @@ function convertJsFile(jsSource, trace, filename) {
     if (known.indexOf(position) < 0) continue;
 
     let body = null;
+    let spanStart = c.site.pos;
+    let spanEnd = c.site.endPos;
+    let isSingle = true;
     if (htmlArg && htmlArg.kind === 'concrete' && typeof htmlArg.value === 'string') {
       const parsed = html.parse(htmlArg.value);
       body = emitDomCalls(parsed, '__f');
@@ -1962,7 +2041,15 @@ function convertJsFile(jsSource, trace, filename) {
       } else if (tpl && tpl.kind === 'child' && tpl.child) {
         body = emitChildBlock(tpl.child, '__f', jsSource).join('\n');
       } else if (tpl && tpl.kind === 'map-loop') {
-        body = emitMapLoopBody(tpl, '__f', jsSource);
+        const bk = tpl.betweenRange ? jsSource.slice(tpl.betweenRange.start, tpl.betweenRange.end).trim() : '';
+        const mb = emitMapLoopBody(tpl, '__f', jsSource);
+        body = mb === null ? null : (bk ? bk + '\n' + mb : mb);
+        if (tpl.multiStmt) { spanStart = tpl.rangeStart; spanEnd = tpl.rangeEnd; isSingle = false; }
+      } else if (tpl && tpl.kind === 'loop') {
+        body = emitLoopBody(tpl, '__f', jsSource);
+        spanStart = tpl.rangeStart;
+        spanEnd = tpl.rangeEnd;
+        isSingle = false;
       }
     }
     if (body === null) continue;
@@ -1980,13 +2067,13 @@ function convertJsFile(jsSource, trace, filename) {
       lines.push(recv + '.parentNode.insertBefore(__f, ' + recv + '.nextSibling);');
     }
     const rawRewrite = {
-      start: c.site.pos,
-      end: c.site.endPos,
+      start: spanStart,
+      end: spanEnd,
       replacement: lines.join('\n'),
       isMultiStmt: true,
-      singleSite: true,
+      singleSite: isSingle,
     };
-    const siteCtx = siteContextByPos[c.site.pos + ':' + c.site.endPos] || null;
+    const siteCtx = isSingle ? (siteContextByPos[c.site.pos + ':' + c.site.endPos] || null) : null;
     replacements.push(wrapReplacementForContext(rawRewrite, siteCtx));
   }
 

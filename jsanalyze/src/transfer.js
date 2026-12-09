@@ -7243,15 +7243,29 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     if (m === 'stringify') {
       const arg = unwrapPromiseValue(effectiveArgs[0]);
       const replacerArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+      const spaceArg = effectiveArgs.length >= 3 ? unwrapPromiseValue(effectiveArgs[2]) : null;
       const hasCustomReplacer = !!(replacerArg && !(replacerArg.kind === D.V.CONCRETE &&
         (replacerArg.value === null || replacerArg.value === undefined)));
+      const hasSpace = !!(spaceArg && !(spaceArg.kind === D.V.CONCRETE &&
+        (spaceArg.value === null || spaceArg.value === undefined)));
       const reached = collectReachableHeapTaint(state, arg ? [arg] : []);
-      if (!hasCustomReplacer && arg && arg.kind === D.V.CONCRETE &&
+      if (!hasCustomReplacer && !hasSpace && arg && arg.kind === D.V.CONCRETE &&
           (typeof arg.value === 'string' || typeof arg.value === 'number' ||
            typeof arg.value === 'boolean' || arg.value === null)) {
         let out = D.concrete(JSON.stringify(arg.value), 'string', loc, reached.labels);
         if (reached.chainIds.length > 0) out = D.withAssumptionIds(out, reached.chainIds);
         return { state, value: out };
+      }
+      // Concrete folding for acyclic plain Object / Array graphs with concrete
+      // primitive values (so `fetch(url, { body: JSON.stringify({ user: "alice" }) })`
+      // exposes its exact JSON body to fetch-trace / Copy cURL and constant checks fold).
+      if (!hasCustomReplacer && !hasSpace && arg && arg.kind === D.V.OBJECT && arg.objId) {
+        const concreteJson = serializeConcreteHeapJson(state, arg);
+        if (concreteJson !== null) {
+          let out = D.concrete(concreteJson, 'string', loc, reached.labels);
+          if (reached.chainIds.length > 0) out = D.withAssumptionIds(out, reached.chainIds);
+          return { state, value: out };
+        }
       }
       // Exact SMT modeling for `JSON.stringify(str)` when the operand is a known
       // string and no custom replacer is given: JSON wraps the string in `"..."`
@@ -8457,14 +8471,15 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     return null;
   };
   const tvReInfo = m === 'exec' ? regexInfoOf(tv) : null;
-  if ((m === 'match' && (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) ||
+  if (((m === 'match' || m === 'matchAll') && (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) ||
       (m === 'exec' && tvReInfo !== null)) {
-    const strVal = m === 'match' ? tv : unwrapPromiseValue(effectiveArgs[0]);
-    const reInfo = m === 'match' ? regexInfoOf(unwrapPromiseValue(effectiveArgs[0])) : tvReInfo;
+    const strVal = (m === 'match' || m === 'matchAll') ? tv : unwrapPromiseValue(effectiveArgs[0]);
+    const reInfo = (m === 'match' || m === 'matchAll') ? regexInfoOf(unwrapPromiseValue(effectiveArgs[0])) : tvReInfo;
     const rePattern = reInfo ? reInfo.pattern : null;
     const reFlags = reInfo ? reInfo.flags : '';
+    const isMatchAll = m === 'matchAll';
     // (a) Cookie-name extraction (kept first for exact cookie delivery).
-    if (strVal && strVal.labels && strVal.labels.has('cookie') && rePattern !== null) {
+    if (!isMatchAll && strVal && strVal.labels && strVal.labels.has('cookie') && rePattern !== null) {
       const keyMatch = rePattern.match(/(?:^|\)\s*|\[\^;\]\*|\\b|\s|;)([A-Za-z0-9_.-]+)=\(/);
       if (keyMatch && keyMatch[1]) {
         const cookieKey = keyMatch[1];
@@ -8491,7 +8506,50 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
       }
     }
     // (b) Concrete folding when string & RegExp are both concrete (skip stateful g/y exec).
-    if (strVal && strVal.kind === D.V.CONCRETE && typeof strVal.value === 'string' &&
+    if (isMatchAll && strVal && strVal.kind === D.V.CONCRETE && typeof strVal.value === 'string' &&
+        reInfo && reInfo.reObj instanceof RegExp && reInfo.reObj.global) {
+      const reCopy = new RegExp(reInfo.reObj.source, reInfo.reObj.flags);
+      const matches = Array.from(strVal.value.matchAll(reCopy));
+      const matchRefs = [];
+      for (let mi = 0; mi < matches.length; mi++) {
+        const resMatch = matches[mi];
+        const elems = [];
+        for (let i = 0; i < resMatch.length; i++) {
+          let ev = resMatch[i] === undefined
+            ? D.concrete(undefined, 'undefined', loc)
+            : D.concrete(resMatch[i], 'string', loc, strVal.labels);
+          if (strVal.assumptionIds && strVal.assumptionIds.length > 0 && resMatch[i] !== undefined) {
+            ev = D.withAssumptionIds(ev, strVal.assumptionIds);
+          }
+          if (strVal.sanitizedFor && resMatch[i] !== undefined) {
+            ev = D.withSanitizedFor(ev, strVal.sanitizedFor);
+          }
+          elems.push(ev);
+        }
+        const arr = allocArrayFromValues(ctx, state, instr, 'rma' + mi, elems, elems.length, loc);
+        state = arr.state;
+        if (resMatch.groups && typeof resMatch.groups === 'object') {
+          const gId = siteObjId(ctx, state, instr, 'rmag' + mi);
+          const gFields = Object.create(null);
+          for (const gk of Object.keys(resMatch.groups)) {
+            const gv = resMatch.groups[gk];
+            let ev = gv === undefined
+              ? D.concrete(undefined, 'undefined', loc)
+              : D.concrete(gv, 'string', loc, strVal.labels);
+            if (strVal.sanitizedFor && gv !== undefined) ev = D.withSanitizedFor(ev, strVal.sanitizedFor);
+            gFields[gk] = ev;
+          }
+          state = writeHeapCell(state, gId, Object.freeze({
+            kind: 'Object', fields: Object.freeze(gFields), typeName: null, origin: loc,
+          }));
+          state = writeHeapField(state, arr.ref.objId, 'groups', D.objectRef(gId, null, loc));
+        }
+        matchRefs.push(arr.ref);
+      }
+      const outerArr = allocArrayFromValues(ctx, state, instr, 'rmall', matchRefs, matchRefs.length, loc);
+      return { state: outerArr.state, value: outerArr.ref };
+    }
+    if (!isMatchAll && strVal && strVal.kind === D.V.CONCRETE && typeof strVal.value === 'string' &&
         reInfo && reInfo.reObj instanceof RegExp &&
         !(m === 'exec' && (reInfo.reObj.global || reInfo.reObj.sticky))) {
       const prevIdx = reInfo.reObj.lastIndex;
@@ -8538,7 +8596,7 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     if (strVal && strVal.formula && strVal.formula.expr &&
         strVal.labels && strVal.labels.size > 0 &&
         rePattern !== null &&
-        (m === 'exec' || reFlags.indexOf('g') === -1)) {
+        (m === 'exec' || isMatchAll || reFlags.indexOf('g') === -1)) {
       const parsedRe = parseSimpleCaptureRegex(rePattern, reFlags);
       if (parsedRe && parsedRe.captureCount >= 1) {
         const reRootName = '__re_' + instr._id;
@@ -8630,6 +8688,10 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
             kind: 'Object', fields: Object.freeze(namedVals), typeName: null, origin: loc,
           }));
           state = writeHeapField(state, arr.ref.objId, 'groups', D.objectRef(gId, null, loc));
+        }
+        if (isMatchAll) {
+          const iterArr = allocArrayFromValues(ctx, state, instr, 'remall', [arr.ref], null, loc);
+          return { state: iterArr.state, value: iterArr.ref };
         }
         return { state, value: D.join(arr.ref, D.concrete(null, 'null', loc)) };
       }
@@ -9238,6 +9300,208 @@ function deepCloneValue(ctx, state, instr, val, loc, cloneMap) {
   return { state, value: newRef };
 }
 
+// Strictly iterative concrete JSON serializer for acyclic plain Object / Array
+// heap cells containing only concrete primitives. Returns `null` if any field is
+// non-concrete, opaque, dynamic, cyclic, or exceeds bounds.
+function serializeConcreteHeapJson(state, rootVal) {
+  if (!state || !state.heap || !rootVal) return null;
+  const active = new Set();
+  const stack = [{ kind: 'val', val: rootVal, depth: 0 }];
+  const out = [];
+  let nodes = 0;
+
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (item.kind === 'emit') {
+      out.push(item.text);
+      continue;
+    }
+    if (item.kind === 'leave') {
+      active.delete(item.objId);
+      out.push(item.text);
+      continue;
+    }
+    if (++nodes > 256 || item.depth > 16) return null;
+    const v = unwrapPromiseValue(item.val);
+    if (!v) return null;
+    if (v.kind === D.V.CONCRETE) {
+      if (v.value === undefined) {
+        out.push('null');
+        continue;
+      }
+      if (typeof v.value === 'string' || typeof v.value === 'number' ||
+          typeof v.value === 'boolean' || v.value === null) {
+        out.push(JSON.stringify(v.value));
+        continue;
+      }
+      return null;
+    }
+    if (v.kind !== D.V.OBJECT || !v.objId) return null;
+    if (active.has(v.objId)) return null;
+    const cell = D.overlayGet(state.heap, v.objId);
+    if (!cell || !cell.fields) return null;
+    if (cell.fields.__opaqueSource__ || cell.fields.__any__ || cell.fields.__urlParamsBacked__) {
+      return null;
+    }
+    if (isArrayCell(v, cell)) {
+      const info = inspectArrayCell(cell);
+      if (info.exactLen === null || info.numKeys.length !== info.exactLen) return null;
+      active.add(v.objId);
+      out.push('[');
+      stack.push({ kind: 'leave', objId: v.objId, text: ']' });
+      for (let i = info.exactLen - 1; i >= 0; i--) {
+        const ev = info.fields[String(i)];
+        stack.push({ kind: 'val', val: ev || D.concrete(null, 'null', null), depth: item.depth + 1 });
+        if (i > 0) stack.push({ kind: 'emit', text: ',' });
+      }
+      continue;
+    }
+    if (cell.kind !== 'Object' && cell.kind !== 'object') return null;
+    const keys = [];
+    for (const k in cell.fields) {
+      if (k.startsWith('__') && k.endsWith('__')) continue;
+      if (k.startsWith(GETTER_PREFIX) || k.startsWith(SETTER_PREFIX)) return null;
+      const fv = unwrapPromiseValue(cell.fields[k]);
+      if (!fv) return null;
+      if (fv.kind === D.V.CONCRETE && fv.value === undefined) continue;
+      keys.push({ k, fv });
+    }
+    active.add(v.objId);
+    out.push('{');
+    stack.push({ kind: 'leave', objId: v.objId, text: '}' });
+    for (let i = keys.length - 1; i >= 0; i--) {
+      stack.push({ kind: 'val', val: keys[i].fv, depth: item.depth + 1 });
+      stack.push({ kind: 'emit', text: JSON.stringify(keys[i].k) + ':' });
+      if (i > 0) stack.push({ kind: 'emit', text: ',' });
+    }
+  }
+  return out.join('');
+}
+
+// Extract the leading static string literal prefix from an SMT-LIB `(str.++ ...)`
+// or quoted literal expression (strictly iterative).
+function extractFormulaStaticPrefix(expr) {
+  if (typeof expr !== 'string' || !expr) return '';
+  let cur = expr.trim();
+  let prefix = '';
+  let guard = 0;
+  while (cur && ++guard < 64) {
+    if (cur[0] === '"') {
+      let i = 1;
+      let lit = '';
+      while (i < cur.length) {
+        if (cur[i] === '"') {
+          if (i + 1 < cur.length && cur[i + 1] === '"') { lit += '"'; i += 2; continue; }
+          return prefix + lit;
+        }
+        lit += cur[i++];
+      }
+      return prefix;
+    }
+    if (!cur.startsWith('(str.++ ')) return prefix;
+    // Read the first argument of `(str.++ A B)`
+    let i = 8;
+    while (i < cur.length && cur[i] === ' ') i++;
+    if (i >= cur.length) return prefix;
+    if (cur[i] === '"') {
+      let j = i + 1;
+      let lit = '';
+      while (j < cur.length) {
+        if (cur[j] === '"') {
+          if (j + 1 < cur.length && cur[j + 1] === '"') { lit += '"'; j += 2; continue; }
+          j++;
+          break;
+        }
+        lit += cur[j++];
+      }
+      prefix += lit;
+      while (j < cur.length && cur[j] === ' ') j++;
+      if (j < cur.length && cur[j] !== ')') {
+        // Extract second arg up to matching ')'
+        const rest = cur.slice(j, cur.length - 1).trim();
+        cur = rest;
+        continue;
+      }
+      return prefix;
+    }
+    if (cur[i] === '(') {
+      let depth = 0;
+      let inStr = false;
+      let j = i;
+      while (j < cur.length) {
+        const ch = cur[j];
+        if (inStr) {
+          if (ch === '"') {
+            if (j + 1 < cur.length && cur[j + 1] === '"') { j += 2; continue; }
+            inStr = false;
+          }
+          j++;
+          continue;
+        }
+        if (ch === '"') { inStr = true; j++; continue; }
+        if (ch === '(') depth++;
+        else if (ch === ')') { depth--; if (depth === 0) { j++; break; } }
+        j++;
+      }
+      cur = cur.slice(i, j).trim();
+      continue;
+    }
+    return prefix;
+  }
+  return prefix;
+}
+
+function isSafeBaseUrlArg(ctx, baseArg) {
+  if (!baseArg) return false;
+  if (baseArg.kind === D.V.CONCRETE && typeof baseArg.value === 'string') {
+    return /^https?:\/\//i.test(baseArg.value.trim());
+  }
+  if (baseArg.sanitizedFor && (baseArg.sanitizedFor.has('url') || baseArg.sanitizedFor.has('navigation'))) {
+    return true;
+  }
+  if (baseArg.formula && baseArg.formula.symName && ctx && ctx._symbolTable) {
+    const meta = ctx._symbolTable[baseArg.formula.symName];
+    if (meta && ((meta.typeName === 'Location' && (meta.prop === 'origin' || meta.prop === 'href')) ||
+        (meta.typeName === 'Window' && meta.prop === 'origin'))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildConcreteRegExpValue(patArg, flagsArg, loc) {
+  const p = unwrapPromiseValue(patArg);
+  const f = flagsArg !== undefined ? unwrapPromiseValue(flagsArg) : null;
+  let patStr = null;
+  let flagStr = '';
+  if (!p || (p.kind === D.V.CONCRETE && p.value === undefined)) {
+    patStr = '(?:)';
+  } else if (p.kind === D.V.CONCRETE && typeof p.value === 'string') {
+    patStr = p.value;
+  } else if (p.kind === D.V.CONCRETE && p.value) {
+    if (p.value instanceof RegExp) {
+      patStr = p.value.source;
+      flagStr = p.value.flags;
+    } else if (typeof p.value.pattern === 'string') {
+      patStr = p.value.pattern;
+      flagStr = typeof p.value.flags === 'string' ? p.value.flags : '';
+    }
+  }
+  if (patStr === null) return null;
+  if (f && !(f.kind === D.V.CONCRETE && f.value === undefined)) {
+    if (f.kind !== D.V.CONCRETE || typeof f.value !== 'string') return null;
+    flagStr = f.value;
+  }
+  if (!/^[dgimsuvy]*$/.test(flagStr)) return null;
+  const seenFlags = new Set();
+  for (let i = 0; i < flagStr.length; i++) {
+    if (seenFlags.has(flagStr[i])) return null;
+    seenFlags.add(flagStr[i]);
+  }
+  const labels = f ? D.unionLabels(p, f) : (p ? p.labels : D.EMPTY_LABELS);
+  return D.concrete(Object.freeze({ pattern: patStr, flags: flagStr }), 'RegExp', loc, labels);
+}
+
 function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
   const reached = collectReachableHeapTaint(state, baseArg ? [urlArg, baseArg] : [urlArg]);
   const isInputTainted = reached.labels.size > 0;
@@ -9337,6 +9601,18 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         stringResult: true,
       });
     }
+    // Relative-path / http(s)-prefix URL scheme soundness:
+    //   - `new URL('/items/' + x, location.origin)` (prefix `/[^/\\]` or `[?#]`
+    //     with a safe `http:`/`https:` base) is guaranteed to inherit the base's
+    //     `http:`/`https:` scheme and cannot ever produce `javascript:`/`data:`.
+    //   - `new URL('https://...' + x)` is already `http:`/`https:`.
+    const staticPref = rawF && rawF.expr ? extractFormulaStaticPrefix(rawF.expr) : '';
+    const safePrefixScheme = /^https?:\/\//i.test(staticPref) ||
+      ((/^\/[^/\\]/.test(staticPref) || /^[?#]/.test(staticPref)) && isSafeBaseUrlArg(ctx, baseArg));
+    if (safePrefixScheme && urlLabels && urlLabels.size > 0) {
+      hrefVal = D.withSanitizedFor(hrefVal, ['url', 'navigation']);
+      protoVal = D.withSanitizedFor(protoVal, ['url', 'navigation']);
+    }
     urlFields.href = hrefVal;
     urlFields.protocol = protoVal;
     urlFields.origin = originVal;
@@ -9357,6 +9633,9 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
   if (isInputTainted) {
     urlRef = D.withLabels(urlRef, reached.labels);
     if (reached.chainIds.length > 0) urlRef = D.withAssumptionIds(urlRef, reached.chainIds);
+    if (urlFields.href && urlFields.href.sanitizedFor && urlFields.href.sanitizedFor.has('url')) {
+      urlRef = D.withSanitizedFor(urlRef, ['url', 'navigation']);
+    }
   }
   return { state, value: urlRef };
 }
@@ -9587,6 +9866,12 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
         return { state, value: out };
       }
     }
+    return null;
+  }
+
+  if (effectiveName === 'RegExp' && isWinThis) {
+    const reVal = buildConcreteRegExpValue(effectiveArgs[0], effectiveArgs[1], loc);
+    if (reVal) return { state, value: reVal };
     return null;
   }
 
@@ -10993,6 +11278,14 @@ async function applyConstructCore(ctx, state, instr, ctorValue, effectiveArgs, l
     });
     state = writeHeapCell(state, objId, cell);
     return D.setReg(state, instr.dest, D.objectRef(objId, kind, loc));
+  }
+
+  // Builtin `new RegExp(pattern, flags?)` — fold concrete patterns/flags into a
+  // concrete RegExp lattice value so `.test()`, `.exec()`, `.match()`, `.matchAll()`,
+  // `.replace()`, and anchored validation/protocol guards work identically to literals.
+  if (ctorValue && ctorValue.globalName === 'RegExp') {
+    const reVal = buildConcreteRegExpValue(effectiveArgs[0], effectiveArgs[1], loc);
+    if (reVal) return D.setReg(state, instr.dest, reVal);
   }
 
   // Builtin `new Set(iterable?)`.

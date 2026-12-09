@@ -881,17 +881,59 @@ async function analyze(input, options) {
       trace.innerHtmlAssignments.push(ih);
     }
 
-    const seenCallKeys = new Set();
+    // Join two trace-projected Values while preserving `.props` snapshots on
+    // ObjectRef arguments (so multi-variant `fetch(url, init)` and DOM mutations
+    // retain all reachable URLs, headers, and bodies instead of keeping only
+    // the first B4 variant).
+    function joinSnappedValue(a, b) {
+      if (!a) return b;
+      if (!b) return a;
+      if (a.kind === D.V.OBJECT && b.kind === D.V.OBJECT && a.objId === b.objId &&
+          (a.props || b.props)) {
+        const base = D.join(a, b);
+        const pa = a.props || Object.create(null);
+        const pb = b.props || Object.create(null);
+        const mergedProps = Object.create(null);
+        for (const k in pa) {
+          mergedProps[k] = pb[k] !== undefined ? joinSnappedValue(pa[k], pb[k]) : pa[k];
+        }
+        for (const k in pb) {
+          if (mergedProps[k] === undefined) mergedProps[k] = pb[k];
+        }
+        return Object.freeze(Object.assign({}, base, { props: Object.freeze(mergedProps) }));
+      }
+      return D.join(a, b);
+    }
+
+    const mergedCallByKey = new Map();
     const dedupCalls = [];
     for (const c of ctx.calls) {
       if (c.site) c.site = remapLocation(c.site, inlineOrigin);
       const ck = (c.site ? c.site.file + ':' + c.site.pos : '?') +
         '|' + ((c.callee && c.callee.typeName) || '') +
         '|' + ((c.callee && (c.callee.methodName || c.callee.calleeName)) || '');
-      if (seenCallKeys.has(ck)) continue;
-      seenCallKeys.add(ck);
-      dedupCalls.push(c);
-      trace.calls.push(c);
+      const prev = mergedCallByKey.get(ck);
+      if (prev) {
+        const maxLen = Math.max((prev.args && prev.args.length) || 0, (c.args && c.args.length) || 0);
+        const nextArgs = new Array(maxLen);
+        for (let ai = 0; ai < maxLen; ai++) {
+          const pa = prev.args && ai < prev.args.length ? prev.args[ai] : null;
+          const ca = c.args && ai < c.args.length ? c.args[ai] : null;
+          nextArgs[ai] = (pa && ca) ? joinSnappedValue(pa, ca) : (pa || ca);
+        }
+        prev.args = nextArgs;
+        if (c.thisArg) {
+          prev.thisArg = prev.thisArg ? D.join(prev.thisArg, c.thisArg) : c.thisArg;
+        }
+        prev.pathFormula = D.joinPaths(prev.pathFormula, c.pathFormula);
+      } else {
+        const entry = Object.assign({}, c, {
+          args: Array.isArray(c.args) ? c.args.slice() : [],
+        });
+        mergedCallByKey.set(ck, entry);
+        dedupCalls.push(entry);
+        trace.calls.push(entry);
+      }
     }
 
     const seenStrKeys = new Set();
@@ -904,13 +946,34 @@ async function analyze(input, options) {
       trace.stringLiterals.push(s);
     }
 
-    const seenDomKeys = new Set();
+    const mergedDomByKey = new Map();
     for (const d of ctx.domMutations) {
       if (d.site) d.site = remapLocation(d.site, inlineOrigin);
       const dk = (d.site ? d.site.file + ':' + d.site.pos : '?') + '|' + (d.kind || '') + '|' + (d.prop || d.method || '');
-      if (seenDomKeys.has(dk)) continue;
-      seenDomKeys.add(dk);
-      trace.domMutations.push(d);
+      const prev = mergedDomByKey.get(dk);
+      if (prev) {
+        if (d.value) {
+          prev.value = prev.value ? D.join(prev.value, d.value) : d.value;
+        }
+        if (Array.isArray(d.args) || Array.isArray(prev.args)) {
+          const maxLen = Math.max((prev.args && prev.args.length) || 0, (d.args && d.args.length) || 0);
+          const nextArgs = new Array(maxLen);
+          for (let ai = 0; ai < maxLen; ai++) {
+            const pa = prev.args && ai < prev.args.length ? prev.args[ai] : null;
+            const da = d.args && ai < d.args.length ? d.args[ai] : null;
+            nextArgs[ai] = (pa && da) ? joinSnappedValue(pa, da) : (pa || da);
+          }
+          prev.args = nextArgs;
+        }
+        if (d.target) {
+          prev.target = prev.target ? D.join(prev.target, d.target) : d.target;
+        }
+        prev.pathFormula = D.joinPaths(prev.pathFormula, d.pathFormula);
+      } else {
+        const entry = Object.assign({}, d, Array.isArray(d.args) ? { args: d.args.slice() } : {});
+        mergedDomByKey.set(dk, entry);
+        trace.domMutations.push(entry);
+      }
     }
 
     const seenWalkedKeys = new Set();

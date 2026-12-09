@@ -2349,22 +2349,55 @@ function finalizeChildShape(childTag, childAttrs, textParts) {
   };
 }
 
-// extractCallArgTemplate — extract a concrete or single-child dynamic HTML
-// template from argument `argIndex` of a CallExpression located at `callPos`
-// (used by dom-convert for dynamic `el.insertAdjacentHTML(pos, "<b>" + x + "</b>")`).
+// extractCallArgTemplate — extract a concrete, single-child dynamic,
+// map/reduce, or preceding loop/array-push/forEach accumulator HTML template
+// from argument `argIndex` of a CallExpression located at `callPos`
+// (used by dom-convert for `insertAdjacentHTML`, `setHTMLUnsafe`,
+// `createContextualFragment`, and `document.write`/`writeln`).
 function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
   const ast = parseAst(jsSource, filename, cache);
   if (!ast) return null;
   let targetCall = null;
-  const stack = [ast];
+  let callStmts = null;
+  let callStmtIdx = -1;
+  const stack = [{ n: ast, stmts: null, idx: -1 }];
   while (stack.length > 0) {
-    const n = stack.pop();
+    const item = stack.pop();
+    const n = item.n;
     if (!n || typeof n !== 'object') continue;
     if (n.type === 'CallExpression' && n.start === callPos) {
       targetCall = n;
+      callStmts = item.stmts;
+      callStmtIdx = item.idx;
       break;
     }
     if (n.start != null && n.end != null && (callPos < n.start || callPos > n.end)) {
+      continue;
+    }
+    if ((n.type === 'Program' || n.type === 'BlockStatement') && Array.isArray(n.body)) {
+      for (let i = n.body.length - 1; i >= 0; i--) {
+        const st = n.body[i];
+        const isDirectCallStmt = st && st.type === 'ExpressionStatement' &&
+          st.expression && st.expression.type === 'CallExpression' && st.expression.start === callPos;
+        stack.push({
+          n: st,
+          stmts: isDirectCallStmt ? n.body : null,
+          idx: isDirectCallStmt ? i : -1,
+        });
+      }
+      continue;
+    }
+    if (n.type === 'SwitchCase' && Array.isArray(n.consequent)) {
+      for (let i = n.consequent.length - 1; i >= 0; i--) {
+        const st = n.consequent[i];
+        const isDirectCallStmt = st && st.type === 'ExpressionStatement' &&
+          st.expression && st.expression.type === 'CallExpression' && st.expression.start === callPos;
+        stack.push({
+          n: st,
+          stmts: isDirectCallStmt ? n.consequent : null,
+          idx: isDirectCallStmt ? i : -1,
+        });
+      }
       continue;
     }
     for (const key in n) {
@@ -2373,10 +2406,15 @@ function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
       if (!v || typeof v !== 'object') continue;
       if (Array.isArray(v)) {
         for (let i = v.length - 1; i >= 0; i--) {
-          if (v[i] && typeof v[i] === 'object') stack.push(v[i]);
+          if (v[i] && typeof v[i] === 'object') {
+            stack.push({ n: v[i], stmts: null, idx: -1 });
+          }
         }
       } else if (v.type) {
-        stack.push(v);
+        const passDown = (n.type === 'ExpressionStatement' && key === 'expression' && item.stmts)
+          ? { stmts: item.stmts, idx: item.idx }
+          : { stmts: null, idx: -1 };
+        stack.push({ n: v, stmts: passDown.stmts, idx: passDown.idx });
       }
     }
   }
@@ -2387,13 +2425,43 @@ function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
   if (pureLit !== null) {
     return { kind: 'concrete', html: pureLit, nodes: html.parse(pureLit) };
   }
-  // Try `.map(...).join('')` / `.reduce(...)` FIRST so `'<ul>' + items.map(...).join('') + '</ul>'`
-  // is recognised as a `map-loop` rather than a `<ul>` with a text node.
+  // Preceding string/forEach loop accumulator (`let h = '...'; for/forEach ...; call(h);`).
+  if (argNode.type === 'Identifier' && callStmts && callStmtIdx >= 0) {
+    const recvNode = (targetCall.callee && targetCall.callee.type === 'MemberExpression')
+      ? targetCall.callee.object
+      : targetCall.callee;
+    // Make sure other call arguments don't reference the accumulator variable either.
+    let usedInOtherArg = false;
+    for (let ai = 0; ai < targetCall.arguments.length; ai++) {
+      if (ai !== argIndex && referencesIdentifier(targetCall.arguments[ai], argNode.name)) {
+        usedInOtherArg = true;
+        break;
+      }
+    }
+    if (!usedInOtherArg) {
+      const accTpl = extractFromAccumulator(
+        jsSource, callStmts, callStmtIdx, argNode.name, recvNode, 'call-arg'
+      );
+      if (accTpl && (accTpl.kind === 'loop' || accTpl.kind === 'map-loop')) {
+        return accTpl;
+      }
+    }
+  }
+  // Try `.map(...).join('')` / `.reduce(...)` and array-push `out.join('')` FIRST.
   if (argNode.type === 'CallExpression' ||
       (argNode.type === 'BinaryExpression' && argNode.operator === '+') ||
       argNode.type === 'TemplateLiteral') {
     const mapTpl = extractMapLoop(jsSource, targetCall, targetCall, argNode, '=', 'call-arg');
     if (mapTpl) return mapTpl;
+    if (callStmts && callStmtIdx >= 0) {
+      const recvNode = (targetCall.callee && targetCall.callee.type === 'MemberExpression')
+        ? targetCall.callee.object
+        : targetCall.callee;
+      const arrPushTpl = extractArrayPushLoop(
+        jsSource, callStmts, callStmtIdx, argNode, recvNode, 'call-arg'
+      );
+      if (arrPushTpl) return arrPushTpl;
+    }
   }
   const frags = flattenConcat(argNode);
   if (frags) {

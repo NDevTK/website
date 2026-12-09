@@ -565,6 +565,71 @@
           ].join('\n'),
         },
       },
+      'regexp-matchall-call-loops': {
+        label: 'Demo: Dynamic RegExp, matchAll, Branched CSP & Call Loops',
+        primary: 'app.js',
+        files: {
+          'index.html': [
+            '<!DOCTYPE html>',
+            '<html>',
+            '<body>',
+            '  <div id="safeSlug"></div>',
+            '  <div id="userBox"></div>',
+            '  <div id="matchBox"></div>',
+            '  <ul id="adjList"></ul>',
+            '  <div id="unsafeHost"></div>',
+            '  <script src="app.js"></script>',
+            '</body>',
+            '</html>',
+          ].join('\n'),
+          'app.js': [
+            'const h = location.hash.slice(1);',
+            '',
+            '// 1. Dynamic new RegExp anchored allowlist -> 0 false positives',
+            'const slugRe = new RegExp("^[a-z0-9_-]+$", "i");',
+            'if (slugRe.test(h)) document.getElementById("safeSlug").innerHTML = h;',
+            '',
+            '// 2. Relative-path new URL("/items/" + h, location.origin) -> 0 false positives',
+            'const rel = new URL("/items/" + h, location.origin);',
+            'document.getElementById("safeSlug").dataset.href = rel.href;',
+            'location.href = rel.href;',
+            '',
+            '// 3. Dynamic new RegExp capture group -> synthesizes #user=<img ...>',
+            'const m = new RegExp("user=([^&]+)").exec(h);',
+            'if (m) document.getElementById("userBox").innerHTML = m[1];',
+            '',
+            '// 4. String.prototype.matchAll capture group -> synthesizes #v=<img ...> (safe \\d+ yields 0 flows)',
+            'for (const dm of h.matchAll(/id=(\\d+)/g)) document.getElementById("safeSlug").innerHTML = dm[1];',
+            'for (const vm of h.matchAll(/v=([^&]+)/g)) document.getElementById("matchBox").innerHTML = vm[1];',
+            '',
+            '// 5. Branched fetch + concrete JSON.stringify body -> multi-variant CSP derives BOTH origins & Copy cURL shows JSON body',
+            'let apiUrl = "https://api-primary.example/v1/login";',
+            'if (location.search === "?canary=1") apiUrl = "https://api-canary.example/v1/login";',
+            'fetch(apiUrl, {',
+            '  method: "POST",',
+            '  headers: { "Content-Type": "application/json" },',
+            '  body: JSON.stringify({ user: "alice", role: "viewer" }),',
+            '});',
+            '',
+            '// 6. Loop & array-push accumulators into insertAdjacentHTML and setHTMLUnsafe -> safe DOM conversion',
+            'function appendRows(rows) {',
+            '  let html = "<ul>";',
+            '  for (const r of rows) {',
+            '    html += "<li><a href=\\"" + r.href + "\\">" + r.label + "</a></li>";',
+            '  }',
+            '  html += "</ul>";',
+            '  document.getElementById("adjList").insertAdjacentHTML("beforeend", html);',
+            '}',
+            'function replacePanel(items) {',
+            '  const out = [];',
+            '  for (const it of items) {',
+            '    out.push("<p>" + it.text + "</p>");',
+            '  }',
+            '  document.getElementById("unsafeHost").setHTMLUnsafe(out.join(""));',
+            '}',
+          ].join('\n'),
+        },
+      },
     };
 
     var editor = monaco.editor.create(document.getElementById('editor'), {
@@ -1235,8 +1300,12 @@
 
         var sourcesText = (f.sources && f.sources.length) ? f.sources.join(', ') : 'untrusted source';
         var msg = 'Tainted data from ' + sourcesText + ' flows into ' + sinkLabel + '.';
-        if (f.poc && f.poc.verdict === 'synthesised' && f.poc.reproducer) {
-          msg += ' Synthesized PoC (' + (f.poc.attempt || kind) + '): ' + f.poc.reproducer;
+        if (f.poc && f.poc.verdict === 'synthesised') {
+          if (f.poc.exploitUrl) {
+            msg += ' Exploit URL: ' + f.poc.exploitUrl + '.';
+          } else if (f.poc.reproducer) {
+            msg += ' Synthesized PoC (' + (f.poc.attempt || kind) + '): ' + f.poc.reproducer;
+          }
         }
 
         var fLoc = f.location || {};
@@ -1263,6 +1332,7 @@
             sink: sinkLabel,
             sources: f.sources || [],
             verdict: (f.poc && f.poc.verdict) || null,
+            exploitUrl: (f.poc && f.poc.exploitUrl) || null,
             poc: f.poc || null,
           },
         };
@@ -1974,29 +2044,39 @@
     }
 
     function buildCurlCommand(req) {
-      if (!req || !req.url) return null;
+      if (!req) return null;
       if (req.api === 'WebSocket') return null;
-      var parts = ['curl'];
+      var urls = [];
+      if (req.url) {
+        urls.push(req.url);
+      } else if (req.urlValue && req.urlValue.kind === 'oneOf' && Array.isArray(req.urlValue.values)) {
+        for (var ui = 0; ui < req.urlValue.values.length; ui++) {
+          if (typeof req.urlValue.values[ui] === 'string') urls.push(req.urlValue.values[ui]);
+        }
+      }
+      if (!urls.length) return null;
+      var baseParts = ['curl'];
       var method = (req.method || 'GET').toUpperCase();
-      if (method !== 'GET') parts.push('-X', method);
+      if (method !== 'GET') baseParts.push('-X', method);
       if (req.headers && typeof req.headers === 'object') {
         var hKeys = Object.keys(req.headers);
         for (var hi = 0; hi < hKeys.length; hi++) {
           var hk = hKeys[hi];
-          parts.push('-H', shellSingleQuote(hk + ': ' + req.headers[hk]));
+          baseParts.push('-H', shellSingleQuote(hk + ': ' + req.headers[hk]));
         }
       }
       if (req.body != null) {
-        parts.push('--data-raw', shellSingleQuote(req.body));
+        baseParts.push('--data-raw', shellSingleQuote(req.body));
       } else if (req.bodyFields && typeof req.bodyFields === 'object') {
         var fKeys = Object.keys(req.bodyFields);
         for (var fi = 0; fi < fKeys.length; fi++) {
           var fk = fKeys[fi];
-          parts.push('-F', shellSingleQuote(fk + '=' + req.bodyFields[fk]));
+          baseParts.push('-F', shellSingleQuote(fk + '=' + req.bodyFields[fk]));
         }
       }
-      parts.push(shellSingleQuote(req.url));
-      return parts.join(' ');
+      return urls.map(function (u) {
+        return baseParts.concat([shellSingleQuote(u)]).join(' ');
+      }).join('\n');
     }
 
     function renderFetch() {

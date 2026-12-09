@@ -1229,6 +1229,9 @@ function canonKey(v) {
   if (v === null) return 'null';
   if (v === undefined) return 'undefined';
   if (typeof v === 'bigint') return 'b:' + v.toString();
+  if (v && typeof v === 'object' && typeof v.pattern === 'string') {
+    return 're:/' + v.pattern + '/' + (typeof v.flags === 'string' ? v.flags : '');
+  }
   return typeof v + ':' + String(v);
 }
 
