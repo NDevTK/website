@@ -1057,7 +1057,7 @@ function parseSmtExpr(expr) {
     if (ch === '|') {
       const end = expr.indexOf('|', i + 1);
       if (end < 0) { ok = false; break; }
-      pushVal({ sym: expr.slice(i + 1, end) });
+      pushVal({ sym: expr.slice(i + 1, end), piped: true });
       i = end + 1;
       continue;
     }
@@ -1462,15 +1462,186 @@ function evalSmtString(expr, witness) {
   return typeof lastVal === 'string' ? lastVal : null;
 }
 
+// Strictly iterative serializer converting an SMT AST node back to SMT-LIB.
+function serializeSmtAst(root) {
+  if (!root) return '';
+  const stack = [root];
+  const out = [];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (typeof item === 'string') { out.push(item); continue; }
+    if (!item) continue;
+    if (item.lit !== undefined) { out.push(quoteString(item.lit)); continue; }
+    if (item.int !== undefined) {
+      out.push(item.int < 0 ? '(- ' + (-item.int) + ')' : String(item.int));
+      continue;
+    }
+    if (item.bool !== undefined) { out.push(item.bool ? 'true' : 'false'); continue; }
+    if (item.sym !== undefined) {
+      out.push(item.piped ? '|' + item.sym + '|' : item.sym);
+      continue;
+    }
+    out.push('(' + item.op);
+    stack.push(')');
+    for (let i = item.args.length - 1; i >= 0; i--) {
+      stack.push(item.args[i]);
+      stack.push(' ');
+    }
+  }
+  return out.join('');
+}
+
+// Strictly iterative bottom-up AST rewriter. `visitor(node)` is called on each
+// node after its children have been rewritten and returns a replacement node
+// (or the same node).
+function rewriteSmtAst(root, visitor) {
+  if (!root) return null;
+  const stack = [{ node: root, idx: 0, args: null, changed: false }];
+  let lastVal = null;
+  while (stack.length > 0) {
+    const f = stack[stack.length - 1];
+    const n = f.node;
+    if (!n || !Array.isArray(n.args)) {
+      stack.pop();
+      lastVal = visitor(n);
+      continue;
+    }
+    if (!f.args) f.args = new Array(n.args.length);
+    if (f.idx > 0) {
+      const prevIdx = f.idx - 1;
+      f.args[prevIdx] = lastVal;
+      if (lastVal !== n.args[prevIdx]) f.changed = true;
+    }
+    if (f.idx < n.args.length) {
+      const child = n.args[f.idx++];
+      stack.push({ node: child, idx: 0, args: null, changed: false });
+      continue;
+    }
+    stack.pop();
+    const nextNode = f.changed ? { op: n.op, args: f.args } : n;
+    lastVal = visitor(nextNode);
+  }
+  return lastVal;
+}
+
+// AST-based no-op reduction for `(str.replace_all INNER NEEDLE REPL)`:
+// replaces each call bottom-up with `INNER` and collects the sound guard
+// `(not (str.contains INNER NEEDLE))`.
+function reduceReplaceAllNoOp(formula) {
+  if (!formula || typeof formula.expr !== 'string' ||
+      formula.expr.indexOf('(str.replace_all ') === -1) {
+    return { formula, guards: [] };
+  }
+  const root = parseSmtExpr(formula.expr);
+  if (!root) return { formula, guards: [] };
+  const guards = [];
+  const seen = new Set();
+  const rewritten = rewriteSmtAst(root, (n) => {
+    if (n && n.op === 'str.replace_all' && Array.isArray(n.args) && n.args.length === 3) {
+      const innerStr = serializeSmtAst(n.args[0]);
+      const needleStr = serializeSmtAst(n.args[1]);
+      const guard = '(not (str.contains ' + innerStr + ' ' + needleStr + '))';
+      if (!seen.has(guard)) {
+        seen.add(guard);
+        guards.push(guard);
+      }
+      return n.args[0];
+    }
+    return n;
+  });
+  if (guards.length === 0) return { formula, guards };
+  return {
+    formula: {
+      expr: serializeSmtAst(rewritten),
+      sorts: formula.sorts,
+      isBool: formula.isBool,
+      stringResult: formula.stringResult,
+    },
+    guards,
+  };
+}
+
+// Sound AST check: if `expr` is a direct `(str.replace_all ...)` chain where an
+// inner replacement eliminates a single character `c` present in `payload` and
+// no outer replacement re-introduces `c`, then `payload` is provably UNSAT.
+function replaceAllEliminatesSubstr(expr, payload) {
+  if (typeof expr !== 'string' || typeof payload !== 'string' || !payload ||
+      expr.indexOf('(str.replace_all ') === -1) {
+    return false;
+  }
+  let cur = parseSmtExpr(expr);
+  const outerRepls = [];
+  while (cur && cur.op === 'str.replace_all' && Array.isArray(cur.args) && cur.args.length === 3) {
+    const needle = cur.args[1] && cur.args[1].lit !== undefined ? cur.args[1].lit : null;
+    const repl = cur.args[2] && cur.args[2].lit !== undefined ? cur.args[2].lit : null;
+    if (needle === null || repl === null) break;
+    if (needle.length === 1 &&
+        repl.indexOf(needle) === -1 &&
+        payload.indexOf(needle) !== -1 &&
+        outerRepls.every(r => r.indexOf(needle) === -1)) {
+      return true;
+    }
+    outerRepls.push(repl);
+    cur = cur.args[0];
+  }
+  return false;
+}
+
+// Sound iterative AST check: inspect top-level conjuncts of `basePath` for
+// `(not (str.contains valExpr lit))` or De Morgan `(not (or ... (str.contains valExpr lit) ...))`.
+function pathForbidsPayloadSubstr(basePath, valExpr, payload) {
+  if (!basePath || typeof basePath.expr !== 'string' ||
+      typeof valExpr !== 'string' || typeof payload !== 'string' || !payload) {
+    return false;
+  }
+  const pathRoot = parseSmtExpr(basePath.expr);
+  const valRoot = parseSmtExpr(valExpr);
+  if (!pathRoot || !valRoot) return false;
+  const targetKey = nodeKey(valRoot);
+  const targetLowerKey = nodeKey({ op: 'js.toLowerCase', args: [valRoot] });
+  const payloadLower = payload.toLowerCase();
+
+  const conjStack = [pathRoot];
+  while (conjStack.length > 0) {
+    const c = conjStack.pop();
+    if (!c) continue;
+    if (c.op === 'and' && Array.isArray(c.args)) {
+      for (let i = 0; i < c.args.length; i++) conjStack.push(c.args[i]);
+      continue;
+    }
+    if (c.op === 'not' && Array.isArray(c.args) && c.args.length === 1) {
+      const negStack = [c.args[0]];
+      while (negStack.length > 0) {
+        const t = negStack.pop();
+        if (!t) continue;
+        if (t.op === 'or' && Array.isArray(t.args)) {
+          for (let i = 0; i < t.args.length; i++) negStack.push(t.args[i]);
+          continue;
+        }
+        if (t.op === 'str.contains' && Array.isArray(t.args) && t.args.length === 2 &&
+            t.args[1] && typeof t.args[1].lit === 'string' && t.args[1].lit.length > 0) {
+          const hayKey = nodeKey(t.args[0]);
+          const lit = t.args[1].lit;
+          if (hayKey === targetKey && payload.indexOf(lit) !== -1) return true;
+          if (hayKey === targetLowerKey && lit === lit.toLowerCase() &&
+              payloadLower.indexOf(lit) !== -1) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 module.exports = {
   mkSym, mkConst, mkNot, mkAnd, mkOr, mkCmp,
   mkConcat, mkLength, mkContains, mkPrefixOf, mkSuffixOf, mkSubstr,
   mkAt, mkIndexOf, mkReplace, mkReplaceAll, mkToLower, mkToUpper,
   mkArith, mkIte,
   hasSym, emitDeclarations,
-  // Canonical SMT-LIB AST, prefix/pattern queries, catch-free codecs & evaluator
-  parseSmtExpr, nodeKey, readSmtSexp, parseSmtStringLit,
+  // Canonical SMT-LIB AST, rewriters, prefix/pattern queries, catch-free codecs & evaluator
+  parseSmtExpr, serializeSmtAst, rewriteSmtAst, nodeKey, readSmtSexp, parseSmtStringLit,
   extractStaticPrefix, extractConcatPattern, evalSmtString,
+  reduceReplaceAllNoOp, replaceAllEliminatesSubstr, pathForbidsPayloadSubstr,
   encodeBase64Latin1, decodeBase64Latin1,
   encodePercentUtf8, decodePercentUtf8, decodeJsonStringInner,
   // Internals exposed for tests

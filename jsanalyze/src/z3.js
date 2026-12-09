@@ -408,63 +408,9 @@ function _lowerCustomJsOpsForRefutation(expr, origSorts) {
 
   // 1. Replace WHATWG URL ops with fresh symbols + exact lowercase prefix axioms.
   if (_hasUrlProtocolOp(cur)) {
-    const URL_TAGS = [
-      { tag: '(js.urlProtocol ', kind: 'protocol', prefix: '__ruproto_' },
-      { tag: '(js.urlOrigin ',   kind: 'origin',   prefix: '__ruorig_' },
-      { tag: '(js.urlHostname ', kind: 'hostname', prefix: '__ruhostn_' },
-      { tag: '(js.urlHost ',     kind: 'host',     prefix: '__ruhost_' },
-    ];
-    const keyToSym = new Map();
-    const entries = [];
-    while (true) {
-      let hit = null;
-      let i = 0;
-      while (i < cur.length) {
-        const ch = cur[i];
-        if (ch === '"') {
-          i++;
-          while (i < cur.length) {
-            if (cur[i] === '"') {
-              if (i + 1 < cur.length && cur[i + 1] === '"') { i += 2; continue; }
-              i++;
-              break;
-            }
-            i++;
-          }
-          continue;
-        }
-        if (ch === '|') {
-          i++;
-          while (i < cur.length && cur[i] !== '|') i++;
-          if (i < cur.length) i++;
-          continue;
-        }
-        if (ch === '(') {
-          for (let ti = 0; ti < URL_TAGS.length; ti++) {
-            if (cur.startsWith(URL_TAGS[ti].tag, i)) {
-              hit = { idx: i, spec: URL_TAGS[ti] };
-              break;
-            }
-          }
-        }
-        i++;
-      }
-      if (!hit) break;
-      const arg = SMT.readSmtSexp(cur, hit.idx + hit.spec.tag.length);
-      if (!arg) break;
-      let close = arg.next;
-      while (close < cur.length && cur[close] === ' ') close++;
-      if (close >= cur.length || cur[close] !== ')') break;
-      const dedupKey = hit.spec.kind + '\0' + arg.expr;
-      let symName = keyToSym.get(dedupKey);
-      if (!symName) {
-        symName = hit.spec.prefix + entries.length;
-        keyToSym.set(dedupKey, symName);
-        entries.push({ symName, kind: hit.spec.kind, innerExpr: arg.expr });
-      }
-      cur = cur.slice(0, hit.idx) + '|' + symName + '|' + cur.slice(close + 1);
-    }
-    for (const e of entries) {
+    const rep = _replaceUrlOpsAst(cur, '__ru');
+    cur = rep.expr;
+    for (const e of rep.entries) {
       sorts[e.symName] = 'String';
       const symTok = '|' + e.symName + '|';
       if (e.kind === 'protocol') {
@@ -628,125 +574,125 @@ function _applyJsNormalizer(op, str) {
   return s;
 }
 
-function _findRightmostNormalizerTag(expr) {
-  let last = null;
-  let i = 0;
-  while (i < expr.length) {
-    const ch = expr[i];
-    if (ch === '"') {
-      i++;
-      while (i < expr.length) {
-        if (expr[i] === '"') {
-          if (i + 1 < expr.length && expr[i + 1] === '"') { i += 2; continue; }
-          i++;
-          break;
-        }
-        i++;
+const _URL_OP_SPEC = Object.freeze({
+  'js.urlProtocol': { kind: 'protocol', suffix: 'proto_' },
+  'js.urlOrigin':   { kind: 'origin',   suffix: 'orig_' },
+  'js.urlHostname': { kind: 'hostname', suffix: 'hostn_' },
+  'js.urlHost':     { kind: 'host',     suffix: 'host_' },
+});
+
+const _NORMALIZER_OP_MAP = Object.freeze({
+  'js.trim': 'trim',
+  'js.trimStart': 'trimStart',
+  'js.trimEnd': 'trimEnd',
+  'js.toLowerCase': 'toLowerCase',
+  'js.toUpperCase': 'toUpperCase',
+});
+
+const _DECODER_OP_MAP = Object.freeze({
+  'js.atob': 'atob',
+  'js.decodeURIComponent': 'decodeURIComponent',
+  'js.decodeURI': 'decodeURI',
+  'js.encodeURIComponent': 'encodeURIComponent',
+  'js.encodeURI': 'encodeURI',
+  'js.jsonStringifyInner': 'jsonStringifyInner',
+});
+
+function _replaceUrlOpsAst(expr, prefixBase) {
+  const root = SMT.parseSmtExpr(expr);
+  if (!root) return { expr, entries: [] };
+  const keyToSym = new Map();
+  const entries = [];
+  const pfx = prefixBase || '__u';
+  const rewritten = SMT.rewriteSmtAst(root, (n) => {
+    if (n && n.op && Object.prototype.hasOwnProperty.call(_URL_OP_SPEC, n.op) &&
+        Array.isArray(n.args) && n.args.length === 1) {
+      const spec = _URL_OP_SPEC[n.op];
+      const innerExpr = SMT.serializeSmtAst(n.args[0]);
+      const dedupKey = spec.kind + '\0' + innerExpr;
+      let symName = keyToSym.get(dedupKey);
+      if (!symName) {
+        symName = pfx + spec.suffix + entries.length;
+        keyToSym.set(dedupKey, symName);
+        entries.push({ symName, kind: spec.kind, innerExpr });
       }
-      continue;
+      return { sym: symName, piped: true };
     }
-    if (ch === '|') {
-      i++;
-      while (i < expr.length && expr[i] !== '|') i++;
-      if (i < expr.length) i++;
-      continue;
-    }
-    if (ch === '(') {
-      for (let t = 0; t < _NORMALIZER_TAGS.length; t++) {
-        if (expr.startsWith(_NORMALIZER_TAGS[t].tag, i)) {
-          last = { idx: i, tag: _NORMALIZER_TAGS[t].tag, op: _NORMALIZER_TAGS[t].op };
-          break;
-        }
-      }
-    }
-    i++;
-  }
-  return last;
+    return n;
+  });
+  return { expr: entries.length > 0 ? SMT.serializeSmtAst(rewritten) : expr, entries };
 }
 
 function _replaceInnermostNormalizers(expr) {
-  let cur = expr;
+  const root = SMT.parseSmtExpr(expr);
+  if (!root) return { expr, entries: [] };
   const keyToSym = new Map();
   const entries = [];
-  while (true) {
-    const hit = _findRightmostNormalizerTag(cur);
-    if (!hit) break;
-    const arg = SMT.readSmtSexp(cur, hit.idx + hit.tag.length);
-    if (!arg) break;
-    let close = arg.next;
-    while (close < cur.length && cur[close] === ' ') close++;
-    if (close >= cur.length || cur[close] !== ')') break;
-    const dedupKey = hit.op + '\0' + arg.expr;
-    let symName = keyToSym.get(dedupKey);
-    if (!symName) {
-      symName = '__norm_' + entries.length;
-      keyToSym.set(dedupKey, symName);
-      entries.push({ symName, op: hit.op, innerExpr: arg.expr });
+  const rewritten = SMT.rewriteSmtAst(root, (n) => {
+    if (n && n.op && Object.prototype.hasOwnProperty.call(_NORMALIZER_OP_MAP, n.op) &&
+        Array.isArray(n.args) && n.args.length === 1) {
+      const op = _NORMALIZER_OP_MAP[n.op];
+      const innerExpr = SMT.serializeSmtAst(n.args[0]);
+      const dedupKey = op + '\0' + innerExpr;
+      let symName = keyToSym.get(dedupKey);
+      if (!symName) {
+        symName = '__norm_' + entries.length;
+        keyToSym.set(dedupKey, symName);
+        entries.push({ symName, op, innerExpr });
+      }
+      return { sym: symName, piped: true };
     }
-    cur = cur.slice(0, hit.idx) + '|' + symName + '|' + cur.slice(close + 1);
-  }
-  return { expr: cur, entries };
+    return n;
+  });
+  return { expr: entries.length > 0 ? SMT.serializeSmtAst(rewritten) : expr, entries };
 }
 
+// Strictly iterative top-down AST pass replacing outermost `(js.<decoder> INNER)`
+// calls without descending into their inner arguments.
 function _replaceOutermostDecoder(expr, depth) {
+  const root = SMT.parseSmtExpr(expr);
+  if (!root) return { expr, entries: [] };
   const keyToSym = new Map();
   const entries = [];
-  let out = '';
-  let i = 0;
-  while (i < expr.length) {
-    const ch = expr[i];
-    if (ch === '"') {
-      const start = i++;
-      while (i < expr.length) {
-        if (expr[i] === '"') {
-          if (i + 1 < expr.length && expr[i + 1] === '"') { i += 2; continue; }
-          i++;
-          break;
-        }
-        i++;
+  const stack = [{ node: root, idx: 0, args: null, changed: false }];
+  let lastVal = null;
+  while (stack.length > 0) {
+    const f = stack[stack.length - 1];
+    const n = f.node;
+    if (n && n.op && Object.prototype.hasOwnProperty.call(_DECODER_OP_MAP, n.op) &&
+        Array.isArray(n.args) && n.args.length === 1) {
+      const op = _DECODER_OP_MAP[n.op];
+      const innerExpr = SMT.serializeSmtAst(n.args[0]);
+      const dedupKey = op + '\0' + innerExpr;
+      let symName = keyToSym.get(dedupKey);
+      if (!symName) {
+        symName = '__dec_' + depth + '_' + entries.length;
+        keyToSym.set(dedupKey, symName);
+        entries.push({ symName, op, innerExpr });
       }
-      out += expr.slice(start, i);
+      stack.pop();
+      lastVal = { sym: symName, piped: true };
       continue;
     }
-    if (ch === '|') {
-      const start = i++;
-      while (i < expr.length && expr[i] !== '|') i++;
-      if (i < expr.length) i++;
-      out += expr.slice(start, i);
+    if (!n || !Array.isArray(n.args)) {
+      stack.pop();
+      lastVal = n;
       continue;
     }
-    let matched = null;
-    if (ch === '(') {
-      for (let t = 0; t < _DECODER_TAGS.length; t++) {
-        if (expr.startsWith(_DECODER_TAGS[t].tag, i)) {
-          matched = _DECODER_TAGS[t];
-          break;
-        }
-      }
+    if (!f.args) f.args = new Array(n.args.length);
+    if (f.idx > 0) {
+      const prevIdx = f.idx - 1;
+      f.args[prevIdx] = lastVal;
+      if (lastVal !== n.args[prevIdx]) f.changed = true;
     }
-    if (matched) {
-      const arg = SMT.readSmtSexp(expr, i + matched.tag.length);
-      if (arg) {
-        let close = arg.next;
-        while (close < expr.length && expr[close] === ' ') close++;
-        if (close < expr.length && expr[close] === ')') {
-          const dedupKey = matched.op + '\0' + arg.expr;
-          let symName = keyToSym.get(dedupKey);
-          if (!symName) {
-            symName = '__dec_' + depth + '_' + entries.length;
-            keyToSym.set(dedupKey, symName);
-            entries.push({ symName, op: matched.op, innerExpr: arg.expr });
-          }
-          out += '|' + symName + '|';
-          i = close + 1;
-          continue;
-        }
-      }
+    if (f.idx < n.args.length) {
+      stack.push({ node: n.args[f.idx++], idx: 0, args: null, changed: false });
+      continue;
     }
-    out += ch;
-    i++;
+    stack.pop();
+    lastVal = f.changed ? { op: n.op, args: f.args } : n;
   }
-  return { expr: out, entries };
+  return { expr: entries.length > 0 ? SMT.serializeSmtAst(lastVal) : expr, entries };
 }
 
 function _encodeDecoderCandidates(op, decoded) {
@@ -783,63 +729,9 @@ function _encodeDecoderCandidates(op, decoded) {
 }
 
 async function _solveWithUrlProtocolAxioms(formula, timeoutMs, opts) {
-  const TAGS = [
-    { tag: '(js.urlProtocol ', kind: 'protocol', prefix: '__uproto_' },
-    { tag: '(js.urlOrigin ',   kind: 'origin',   prefix: '__uorig_' },
-    { tag: '(js.urlHostname ', kind: 'hostname', prefix: '__uhostn_' },
-    { tag: '(js.urlHost ',     kind: 'host',     prefix: '__uhost_' },
-  ];
-  let cur = formula.expr;
-  const keyToSym = new Map();
-  const entries = [];
-  while (true) {
-    let hit = null;
-    let i = 0;
-    while (i < cur.length) {
-      const ch = cur[i];
-      if (ch === '"') {
-        i++;
-        while (i < cur.length) {
-          if (cur[i] === '"') {
-            if (i + 1 < cur.length && cur[i + 1] === '"') { i += 2; continue; }
-            i++;
-            break;
-          }
-          i++;
-        }
-        continue;
-      }
-      if (ch === '|') {
-        i++;
-        while (i < cur.length && cur[i] !== '|') i++;
-        if (i < cur.length) i++;
-        continue;
-      }
-      if (ch === '(') {
-        for (let ti = 0; ti < TAGS.length; ti++) {
-          if (cur.startsWith(TAGS[ti].tag, i)) {
-            hit = { idx: i, spec: TAGS[ti] };
-            break;
-          }
-        }
-      }
-      i++;
-    }
-    if (!hit) break;
-    const arg = SMT.readSmtSexp(cur, hit.idx + hit.spec.tag.length);
-    if (!arg) break;
-    let close = arg.next;
-    while (close < cur.length && cur[close] === ' ') close++;
-    if (close >= cur.length || cur[close] !== ')') break;
-    const dedupKey = hit.spec.kind + '\0' + arg.expr;
-    let symName = keyToSym.get(dedupKey);
-    if (!symName) {
-      symName = hit.spec.prefix + entries.length;
-      keyToSym.set(dedupKey, symName);
-      entries.push({ symName, kind: hit.spec.kind, innerExpr: arg.expr });
-    }
-    cur = cur.slice(0, hit.idx) + '|' + symName + '|' + cur.slice(close + 1);
-  }
+  const rep = _replaceUrlOpsAst(formula.expr, '__u');
+  const cur = rep.expr;
+  const entries = rep.entries;
   if (entries.length === 0) {
     return await _solveWithCustomJsOps(formula, timeoutMs, opts);
   }
@@ -1379,11 +1271,579 @@ async function refuteTrace(trace, timeoutMs, assumptions) {
   return trace;
 }
 
+// --- Engine-owned witness solver (browser invariants & virtual decoders) --
+//
+// Moves all knowledge of engine-internal source metadata (`Location.hash_1`,
+// `__json_*`, `__split_*`, `__re_*`) into the engine so consumers never encode
+// internal symbol conventions or re-implement virtual-decoder solving.
+
+function buildBrowserSourceInvariants(formula, symbolTable) {
+  if (!formula || !formula.sorts || !symbolTable) return null;
+  let acc = null;
+  for (const symName of Object.keys(formula.sorts)) {
+    if (formula.sorts[symName] !== 'String') continue;
+    const meta = symbolTable[symName];
+    if (!meta) continue;
+    let reqPrefix = null;
+    if (meta.prop === 'hash' && meta.delivery === 'location-fragment') {
+      reqPrefix = '#';
+    } else if (meta.prop === 'search' && meta.delivery === 'location-search' && !meta.queryParam) {
+      reqPrefix = '?';
+    } else if (meta.prop === 'pathname' && meta.delivery === 'location-pathname') {
+      reqPrefix = '/';
+    } else if (meta.delivery === 'postMessage:origin' || meta.delivery === 'referrer') {
+      reqPrefix = 'https://';
+    }
+    if (!reqPrefix) continue;
+    const symF = SMT.mkSym(symName, 'String');
+    const inv = SMT.mkPrefixOf(SMT.mkConst(reqPrefix), symF);
+    if (inv && !inv.incompatible) {
+      acc = acc ? SMT.mkAnd(acc, inv) : inv;
+    }
+  }
+  return acc;
+}
+
+function addSplitDelimiterGuards(formula, symbolTable) {
+  if (!formula || !formula.sorts || !symbolTable) return null;
+  let acc = null;
+  for (const symName of Object.keys(formula.sorts)) {
+    if (formula.sorts[symName] !== 'String') continue;
+    const meta = symbolTable[symName];
+    if (!meta || typeof meta.splitSep !== 'string' || !meta.splitSep) continue;
+    const symF = SMT.mkSym(symName, 'String');
+    const contains = SMT.mkContains(symF, SMT.mkConst(meta.splitSep));
+    const guard = contains ? SMT.mkNot(contains) : null;
+    if (guard && !guard.incompatible) {
+      acc = acc ? SMT.mkAnd(acc, guard) : guard;
+    }
+  }
+  return acc;
+}
+
+function addRegexCaptureGuards(formula, symbolTable) {
+  if (!formula || !formula.sorts || !symbolTable) return null;
+  let acc = null;
+  const conjoin = (g) => {
+    if (g && !g.incompatible) acc = acc ? SMT.mkAnd(acc, g) : g;
+  };
+  for (const symName of Object.keys(formula.sorts)) {
+    if (formula.sorts[symName] !== 'String') continue;
+    const meta = symbolTable[symName];
+    if (!meta || typeof meta.reGroupIndex !== 'number') continue;
+    const symF = SMT.mkSym(symName, 'String');
+    if (Array.isArray(meta.reAllowedLits) && meta.reAllowedLits.length > 0) {
+      let disj = null;
+      for (const lit of meta.reAllowedLits) {
+        const eq = SMT.mkCmp('===', symF, SMT.mkConst(lit));
+        if (eq && !eq.incompatible) disj = disj ? SMT.mkOr(disj, eq) : eq;
+      }
+      conjoin(disj);
+      continue;
+    }
+    if (Array.isArray(meta.reForbidChars)) {
+      for (const ch of meta.reForbidChars) {
+        const c = SMT.mkContains(symF, SMT.mkConst(ch));
+        if (c) conjoin(SMT.mkNot(c));
+      }
+    }
+    if (Array.isArray(meta.reForbidLits)) {
+      for (const lit of meta.reForbidLits) {
+        const c = SMT.mkContains(symF, SMT.mkConst(lit));
+        if (c) conjoin(SMT.mkNot(c));
+      }
+    }
+    if (typeof meta.reMinLen === 'number' && meta.reMinLen > 0) {
+      const lenF = SMT.mkLength(symF);
+      if (lenF) conjoin(SMT.mkCmp('>=', lenF, SMT.mkConst(meta.reMinLen)));
+    }
+    if (typeof meta.reMaxLen === 'number' && meta.reMaxLen >= 0) {
+      const lenF = SMT.mkLength(symF);
+      if (lenF) conjoin(SMT.mkCmp('<=', lenF, SMT.mkConst(meta.reMaxLen)));
+    }
+  }
+  return acc;
+}
+
+function addVirtualSourceGuards(formula, symbolTable) {
+  const splitGuards = addSplitDelimiterGuards(formula, symbolTable);
+  const regexGuards = addRegexCaptureGuards(formula, symbolTable);
+  if (splitGuards && regexGuards) return SMT.mkAnd(splitGuards, regexGuards);
+  return splitGuards || regexGuards || null;
+}
+
+function buildChildToParentMap(schema, symbolTable) {
+  const map = Object.create(null);
+  if (schema) {
+    for (const parent in schema) {
+      const list = schema[parent];
+      if (!Array.isArray(list)) continue;
+      for (const c of list) {
+        if (c && c.name && c.prop !== undefined) {
+          map[c.name] = { parent, prop: String(c.prop) };
+        }
+      }
+    }
+  }
+  if (symbolTable) {
+    for (const sym of Object.keys(symbolTable)) {
+      if (map[sym]) continue;
+      const meta = symbolTable[sym];
+      if (meta && meta.parent && meta.prop !== undefined) {
+        map[sym] = { parent: meta.parent, prop: String(meta.prop) };
+      }
+    }
+  }
+  return map;
+}
+
+function walkSymbolAncestry(sym, childToParent) {
+  const path = [];
+  let cur = sym;
+  const seen = new Set();
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    const link = childToParent[cur];
+    if (!link || !link.parent) break;
+    path.unshift(link.prop);
+    cur = link.parent;
+  }
+  return { root: cur, path };
+}
+
+const _CANONICAL_ARRAY_IDX_RE = /^(?:0|[1-9]\d*)$/;
+
+function materializeNestedTree(entries) {
+  const root = { hasValue: false, value: undefined, children: new Map() };
+  for (const ent of entries) {
+    if (!ent || !Array.isArray(ent.path) || ent.path.length === 0) continue;
+    let node = root;
+    for (let i = 0; i < ent.path.length; i++) {
+      const seg = String(ent.path[i]);
+      let next = node.children.get(seg);
+      if (!next) {
+        next = { hasValue: false, value: undefined, children: new Map() };
+        node.children.set(seg, next);
+      }
+      node = next;
+    }
+    node.hasValue = true;
+    node.value = ent.value;
+  }
+  const stack = [{ node: root, keys: null, idx: 0, allIdx: true, maxIdx: -1, vals: null }];
+  let lastVal = undefined;
+  while (stack.length > 0) {
+    const f = stack[stack.length - 1];
+    const n = f.node;
+    if (n.children.size === 0) {
+      stack.pop();
+      lastVal = n.value;
+      continue;
+    }
+    if (!f.keys) {
+      f.keys = Array.from(n.children.keys());
+      f.vals = new Array(f.keys.length);
+      for (let i = 0; i < f.keys.length; i++) {
+        const k = f.keys[i];
+        if (!_CANONICAL_ARRAY_IDX_RE.test(k)) { f.allIdx = false; break; }
+        const num = Number(k);
+        if (!Number.isSafeInteger(num) || num > 32) { f.allIdx = false; break; }
+        if (num > f.maxIdx) f.maxIdx = num;
+      }
+    }
+    if (f.idx > 0) {
+      f.vals[f.idx - 1] = lastVal;
+    }
+    if (f.idx < f.keys.length) {
+      const child = n.children.get(f.keys[f.idx++]);
+      stack.push({ node: child, keys: null, idx: 0, allIdx: true, maxIdx: -1, vals: null });
+      continue;
+    }
+    stack.pop();
+    if (f.allIdx && f.maxIdx >= 0) {
+      const arr = new Array(f.maxIdx + 1).fill(null);
+      for (let i = 0; i < f.keys.length; i++) arr[Number(f.keys[i])] = f.vals[i];
+      lastVal = arr;
+    } else {
+      const obj = {};
+      for (let i = 0; i < f.keys.length; i++) obj[f.keys[i]] = f.vals[i];
+      lastVal = obj;
+    }
+  }
+  return lastVal;
+}
+
+async function solveWithBrowserInvariants(candFormula, symbolTable, timeoutMs) {
+  const inv = buildBrowserSourceInvariants(candFormula, symbolTable);
+  if (inv) {
+    let simpFormula = candFormula;
+    const sl1Syms = [];
+    if (candFormula && typeof candFormula.expr === 'string' &&
+        candFormula.expr.indexOf('(str.substr ') !== -1 && symbolTable && candFormula.sorts) {
+      let expr = candFormula.expr;
+      let sorts = null;
+      const extraEqs = [];
+      for (const symName of Object.keys(candFormula.sorts)) {
+        if (candFormula.sorts[symName] !== 'String') continue;
+        const meta = symbolTable[symName];
+        if (!meta) continue;
+        let pfx = null;
+        if (meta.prop === 'hash' && meta.delivery === 'location-fragment') pfx = '#';
+        else if (meta.prop === 'search' && meta.delivery === 'location-search' && !meta.queryParam) pfx = '?';
+        else if (meta.prop === 'pathname' && meta.delivery === 'location-pathname') pfx = '/';
+        if (!pfx) continue;
+        const qSym = SMT._internals.quoteName(symName);
+        const subPat = '(str.substr ' + qSym + ' 1 (- (str.len ' + qSym + ') 1))';
+        if (expr.indexOf(subPat) === -1) continue;
+        const tailSym = '__sl1_' + sl1Syms.length;
+        sl1Syms.push(tailSym);
+        if (!sorts) sorts = Object.assign(Object.create(null), candFormula.sorts);
+        sorts[tailSym] = 'String';
+        expr = expr.split(subPat).join('|' + tailSym + '|');
+        extraEqs.push('(= ' + qSym + ' (str.++ ' + SMT.mkConst(pfx).expr + ' |' + tailSym + '|))');
+      }
+      if (extraEqs.length > 0) {
+        simpFormula = {
+          expr: '(and ' + expr + ' ' + extraEqs.join(' ') + ')',
+          sorts,
+          isBool: true,
+        };
+      }
+    }
+    const preferred = sl1Syms.length > 0 ? simpFormula : SMT.mkAnd(candFormula, inv);
+    if (preferred && !preferred.incompatible) {
+      const prefRes = await getModelWithStatus(preferred, timeoutMs);
+      if (prefRes && prefRes.status === 'sat' && prefRes.model) {
+        if (sl1Syms.length > 0) {
+          const clean = Object.create(null);
+          for (const k of Object.keys(prefRes.model)) {
+            if (k.startsWith('__sl1_')) continue;
+            clean[k] = prefRes.model[k];
+          }
+          return { status: 'sat', model: clean };
+        }
+        return prefRes;
+      }
+      if (prefRes && prefRes.status === 'unknown' && sl1Syms.length === 0 &&
+          typeof candFormula.expr === 'string' && candFormula.sorts && symbolTable) {
+        let stExpr = candFormula.expr;
+        const stSorts = Object.assign(Object.create(null), candFormula.sorts);
+        const pfxRewrites = [];
+        for (const symName of Object.keys(candFormula.sorts)) {
+          if (candFormula.sorts[symName] !== 'String') continue;
+          const meta = symbolTable[symName];
+          if (!meta) continue;
+          let pfx = null;
+          if (meta.prop === 'hash' && meta.delivery === 'location-fragment') pfx = '#';
+          else if (meta.prop === 'search' && meta.delivery === 'location-search' && !meta.queryParam) pfx = '?';
+          else if (meta.prop === 'pathname' && meta.delivery === 'location-pathname') pfx = '/';
+          else if (meta.delivery === 'postMessage:origin' || meta.delivery === 'referrer') pfx = 'https://';
+          if (!pfx) continue;
+          const qSym = SMT._internals.quoteName(symName);
+          const containsHead = '(str.contains ' + qSym + ' ';
+          if (stExpr.indexOf(containsHead) === -1) continue;
+          const tailName = '__pfx_' + pfxRewrites.length;
+          stSorts[tailName] = 'String';
+          stExpr = stExpr.split(containsHead).join('(str.contains |' + tailName + '| ');
+          pfxRewrites.push({ symName, tailName, pfx, qSym });
+        }
+        if (pfxRewrites.length > 0) {
+          const eqParts = pfxRewrites.map(rw =>
+            '(= ' + rw.qSym + ' (str.++ ' + SMT.mkConst(rw.pfx).expr + ' |' + rw.tailName + '|))'
+          );
+          const strongFormula = {
+            expr: '(and ' + stExpr + ' ' + eqParts.join(' ') + ')',
+            sorts: stSorts,
+            isBool: true,
+          };
+          const stRes = await getModelWithStatus(strongFormula, timeoutMs);
+          if (stRes && stRes.status === 'sat' && stRes.model) {
+            const clean = Object.create(null);
+            for (const k of Object.keys(stRes.model)) {
+              if (k.startsWith('__pfx_')) continue;
+              clean[k] = stRes.model[k];
+            }
+            return { status: 'sat', model: clean };
+          }
+        }
+      }
+    }
+  }
+  return await getModelWithStatus(candFormula, timeoutMs);
+}
+
+async function resolveVirtualDecoderRoots(witness, solveFormula, symbolTable, timeoutMs, depth) {
+  depth = depth || 0;
+  if (!witness || !symbolTable || depth > 4) return null;
+
+  const childToParent = buildChildToParentMap(null, symbolTable);
+  const jsonGroups = Object.create(null);
+  const splitGroups = Object.create(null);
+  const regexGroups = Object.create(null);
+  const virtualSyms = new Set();
+  const symToVirtualRoot = Object.create(null);
+
+  for (const sym of Object.keys(witness)) {
+    const anc = walkSymbolAncestry(sym, childToParent);
+    if (!anc.path.length) continue;
+    const rMeta = symbolTable[anc.root];
+    if (!rMeta) continue;
+    if (rMeta.jsonRoot && rMeta.jsonSourceExpr) {
+      virtualSyms.add(sym);
+      symToVirtualRoot[sym] = anc.root;
+      if (!jsonGroups[anc.root]) jsonGroups[anc.root] = { meta: rMeta, entries: [] };
+      jsonGroups[anc.root].entries.push({ path: anc.path, value: witness[sym] });
+    } else if (rMeta.splitRoot && rMeta.splitSourceExpr) {
+      virtualSyms.add(sym);
+      symToVirtualRoot[sym] = anc.root;
+      if (!splitGroups[anc.root]) splitGroups[anc.root] = { meta: rMeta, parts: Object.create(null), maxIdx: -1 };
+      const meta = symbolTable[sym];
+      const idx = (meta && typeof meta.splitIndex === 'number') ? meta.splitIndex : Number(anc.path[0]);
+      if (Number.isInteger(idx) && idx >= 0) {
+        splitGroups[anc.root].parts[idx] = String(witness[sym]);
+        if (idx > splitGroups[anc.root].maxIdx) splitGroups[anc.root].maxIdx = idx;
+      }
+    } else if (rMeta.regexRoot && rMeta.reSourceExpr) {
+      virtualSyms.add(sym);
+      symToVirtualRoot[sym] = anc.root;
+      if (!regexGroups[anc.root]) regexGroups[anc.root] = { meta: rMeta, caps: Object.create(null) };
+      const meta = symbolTable[sym];
+      const idx = (meta && typeof meta.reGroupIndex === 'number') ? meta.reGroupIndex : Number(anc.path[0]);
+      if (Number.isInteger(idx) && idx >= 1) {
+        regexGroups[anc.root].caps[idx] = String(witness[sym]);
+      }
+    }
+  }
+
+  if (solveFormula && solveFormula.sorts) {
+    for (const sym of Object.keys(solveFormula.sorts)) {
+      if (virtualSyms.has(sym)) continue;
+      const anc = walkSymbolAncestry(sym, childToParent);
+      if (!anc.path.length) continue;
+      const rMeta = symbolTable[anc.root];
+      if (rMeta && (
+          (rMeta.jsonRoot && rMeta.jsonSourceExpr) ||
+          (rMeta.splitRoot && rMeta.splitSourceExpr) ||
+          (rMeta.regexRoot && rMeta.reSourceExpr))) {
+        virtualSyms.add(sym);
+        symToVirtualRoot[sym] = anc.root;
+      }
+    }
+  }
+
+  const allJsonRoots = Object.keys(jsonGroups);
+  const allSplitRoots = Object.keys(splitGroups);
+  const allRegexRoots = Object.keys(regexGroups);
+  if (allJsonRoots.length === 0 && allSplitRoots.length === 0 && allRegexRoots.length === 0) return null;
+
+  const dependedRoots = new Set();
+  const markDeps = (srcSorts) => {
+    if (!srcSorts) return;
+    for (const s of Object.keys(srcSorts)) {
+      const anc = walkSymbolAncestry(s, childToParent);
+      if (anc.path.length && (jsonGroups[anc.root] || splitGroups[anc.root] || regexGroups[anc.root])) {
+        dependedRoots.add(anc.root);
+      }
+    }
+  };
+  for (const r of allJsonRoots) markDeps(jsonGroups[r].meta.jsonSourceSorts);
+  for (const r of allSplitRoots) markDeps(splitGroups[r].meta.splitSourceSorts);
+  for (const r of allRegexRoots) markDeps(regexGroups[r].meta.reSourceSorts);
+
+  const jsonRoots = allJsonRoots.filter(r => !dependedRoots.has(r));
+  const splitRoots = allSplitRoots.filter(r => !dependedRoots.has(r));
+  const regexRoots = allRegexRoots.filter(r => !dependedRoots.has(r));
+  const activeRootSet = new Set(jsonRoots.concat(splitRoots, regexRoots));
+  if (activeRootSet.size === 0) {
+    for (const r of allJsonRoots) { jsonRoots.push(r); activeRootSet.add(r); }
+    for (const r of allSplitRoots) { splitRoots.push(r); activeRootSet.add(r); }
+    for (const r of allRegexRoots) { regexRoots.push(r); activeRootSet.add(r); }
+  }
+
+  const activeVirtualSyms = new Set();
+  for (const sym of virtualSyms) {
+    const vr = symToVirtualRoot[sym];
+    if (vr && activeRootSet.has(vr)) activeVirtualSyms.add(sym);
+  }
+
+  let expr = (solveFormula && typeof solveFormula.expr === 'string') ? solveFormula.expr : 'true';
+  const sorts = Object.assign(Object.create(null), (solveFormula && solveFormula.sorts) || Object.create(null));
+
+  for (const sym of activeVirtualSyms) {
+    const sort = sorts[sym] || 'String';
+    delete sorts[sym];
+    const tok = SMT.mkSym(sym, sort).expr;
+    const rawVal = Object.prototype.hasOwnProperty.call(witness, sym)
+      ? witness[sym]
+      : (sort === 'Int' ? 0 : (sort === 'Bool' ? false : ''));
+    const lit = SMT.mkConst(rawVal).expr;
+    expr = expr.split(tok).join(lit);
+  }
+
+  const eqs = [];
+  const relaxedEqs = [];
+  let hasRelaxed = false;
+  for (const root of jsonRoots) {
+    const g = jsonGroups[root];
+    const materialized = materializeNestedTree(g.entries);
+    const encoded = JSON.stringify(materialized);
+    const lit = SMT.mkConst(encoded).expr;
+    const eq = '(= ' + g.meta.jsonSourceExpr + ' ' + lit + ')';
+    eqs.push(eq);
+    relaxedEqs.push(eq);
+    const srcSorts = g.meta.jsonSourceSorts || {};
+    for (const sk of Object.keys(srcSorts)) sorts[sk] = srcSorts[sk];
+  }
+  for (const root of splitRoots) {
+    const g = splitGroups[root];
+    const arr = [];
+    for (let i = 0; i <= g.maxIdx; i++) {
+      arr.push(Object.prototype.hasOwnProperty.call(g.parts, i) ? g.parts[i] : '');
+    }
+    const encoded = arr.join(g.meta.splitSep);
+    const lit = SMT.mkConst(encoded).expr;
+    const eq = '(= ' + g.meta.splitSourceExpr + ' ' + lit + ')';
+    eqs.push(eq);
+    relaxedEqs.push(eq);
+    const srcSorts = g.meta.splitSourceSorts || {};
+    for (const sk of Object.keys(srcSorts)) sorts[sk] = srcSorts[sk];
+  }
+  const regexVerifiers = [];
+  for (const root of regexRoots) {
+    const g = regexGroups[root];
+    const segs = g.meta.reSegments || [];
+    let encoded = '';
+    for (let si = 0; si < segs.length; si++) {
+      const seg = segs[si];
+      if (seg.kind === 'lit') encoded += seg.value;
+      else if (seg.kind === 'noncap') encoded += seg.sample;
+      else if (seg.kind === 'cap') {
+        encoded += Object.prototype.hasOwnProperty.call(g.caps, seg.index)
+          ? g.caps[seg.index]
+          : seg.defaultSample;
+      }
+    }
+    const cleanFlags = String(g.meta.reFlags || '').replace(/[gy]/g, '');
+    if (typeof g.meta.rePattern !== 'string' || !/^[dimsuv]*$/.test(cleanFlags)) {
+      return { status: 'unknown', model: null };
+    }
+    const jsRe = new RegExp(g.meta.rePattern, cleanFlags);
+    const checkMatch = (str) => {
+      const m = jsRe.exec(str);
+      if (!m) return false;
+      for (const k of Object.keys(g.caps)) {
+        if (m[Number(k)] !== g.caps[k]) return false;
+      }
+      return true;
+    };
+    if (!checkMatch(encoded)) return { status: 'unknown', model: null };
+    if (!g.meta.reAnchoredStart) {
+      const rawSrc = g.meta.reSourceExpr.trim();
+      const bareSym = (rawSrc.startsWith('|') && rawSrc.endsWith('|') && rawSrc.indexOf('|', 1) === rawSrc.length - 1)
+        ? rawSrc.slice(1, -1)
+        : rawSrc;
+      const srcMeta = symbolTable[bareSym];
+      if (srcMeta) {
+        let pfx = null;
+        if (srcMeta.prop === 'hash' && srcMeta.delivery === 'location-fragment') pfx = '#';
+        else if (srcMeta.prop === 'search' && srcMeta.delivery === 'location-search' && !srcMeta.queryParam) pfx = '?';
+        else if (srcMeta.prop === 'pathname' && srcMeta.delivery === 'location-pathname') pfx = '/';
+        else if (srcMeta.prop === 'href' && srcMeta.delivery === 'location-href') pfx = 'https://example.com/?';
+        if (pfx && !encoded.startsWith(pfx) && checkMatch(pfx + encoded)) {
+          encoded = pfx + encoded;
+        }
+      }
+    }
+    const lit = SMT.mkConst(encoded).expr;
+    eqs.push('(= ' + g.meta.reSourceExpr + ' ' + lit + ')');
+    if (!g.meta.reAnchoredStart) {
+      hasRelaxed = true;
+      relaxedEqs.push('(str.suffixof ' + lit + ' ' + g.meta.reSourceExpr + ')');
+      regexVerifiers.push({ sourceExpr: g.meta.reSourceExpr, checkMatch });
+    } else if (!g.meta.reAnchoredEnd) {
+      hasRelaxed = true;
+      relaxedEqs.push('(str.prefixof ' + lit + ' ' + g.meta.reSourceExpr + ')');
+      regexVerifiers.push({ sourceExpr: g.meta.reSourceExpr, checkMatch });
+    } else {
+      relaxedEqs.push('(= ' + g.meta.reSourceExpr + ' ' + lit + ')');
+    }
+    const srcSorts = g.meta.reSourceSorts || {};
+    for (const sk of Object.keys(srcSorts)) sorts[sk] = srcSorts[sk];
+  }
+
+  let nextFormula = { expr: '(and ' + expr + ' ' + eqs.join(' ') + ')', sorts, isBool: true };
+  let step2 = await solveWithBrowserInvariants(nextFormula, symbolTable, timeoutMs);
+  if ((!step2 || step2.status !== 'sat' || !step2.model) && hasRelaxed) {
+    const relaxedFormula = { expr: '(and ' + expr + ' ' + relaxedEqs.join(' ') + ')', sorts, isBool: true };
+    const r2 = await solveWithBrowserInvariants(relaxedFormula, symbolTable, timeoutMs);
+    if (r2 && r2.status === 'sat' && r2.model) {
+      let allMatch = true;
+      for (const rv of regexVerifiers) {
+        const concreteSrc = SMT.evalSmtString(rv.sourceExpr, r2.model);
+        if (concreteSrc !== null && !rv.checkMatch(concreteSrc)) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (allMatch) {
+        nextFormula = relaxedFormula;
+        step2 = r2;
+      }
+    }
+  }
+  if (!step2 || step2.status !== 'sat' || !step2.model) {
+    return step2 || { status: 'unknown', model: null };
+  }
+
+  const merged = Object.create(null);
+  for (const k of Object.keys(witness)) {
+    if (!activeVirtualSyms.has(k)) merged[k] = witness[k];
+  }
+  for (const k of Object.keys(step2.model)) {
+    if (!activeVirtualSyms.has(k)) merged[k] = step2.model[k];
+  }
+
+  const nested = await resolveVirtualDecoderRoots(merged, nextFormula, symbolTable, timeoutMs, depth + 1);
+  if (nested) return nested;
+  return { status: 'sat', model: merged };
+}
+
+// High-level engine witness solver: conjoins virtual source guards (split /
+// regex capture invariants), solves with browser prefix invariants + slice(1)
+// strengthening, and resolves any virtual decoder roots back to concrete
+// input source witnesses.
+async function solveWitness(formula, symbolTable, options) {
+  const opts = options || {};
+  const timeoutMs = opts.timeoutMs != null ? opts.timeoutMs : 5000;
+  if (!formula) return { status: 'sat', model: Object.create(null) };
+  const virtualGuards = addVirtualSourceGuards(formula, symbolTable);
+  const fullFormula = virtualGuards ? SMT.mkAnd(formula, virtualGuards) : formula;
+  if (!fullFormula || fullFormula.incompatible) {
+    return { status: 'incompatible', model: null };
+  }
+  let res = await solveWithBrowserInvariants(fullFormula, symbolTable, timeoutMs);
+  if (res && res.status === 'sat' && res.model && symbolTable) {
+    const resolved = await resolveVirtualDecoderRoots(res.model, fullFormula, symbolTable, timeoutMs, 0);
+    if (resolved) res = resolved;
+  }
+  return res;
+}
+
 module.exports = {
   _initZ3,
   checkPathSat,
   getModel,
   getModelWithStatus,
+  solveWithBrowserInvariants,
+  resolveVirtualDecoderRoots,
+  solveWitness,
+  addSplitDelimiterGuards,
+  addRegexCaptureGuards,
+  addVirtualSourceGuards,
+  buildBrowserSourceInvariants,
+  buildChildToParentMap,
+  walkSymbolAncestry,
+  materializeNestedTree,
   refuteTrace,
   resetCache,
   resetZ3Instance,

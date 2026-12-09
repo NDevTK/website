@@ -201,7 +201,9 @@ async function analyze(input, options) {
     partial: false,
     sourceSchema: Object.create(null),
     symbolTable: Object.create(null),
+    solveWitness: null,
   };
+  trace.solveWitness = (formula, opts) => Z3.solveWitness(formula, trace.symbolTable, opts);
 
   // Extract inline <script> content from HTML files so the
   // walker sees the JS. Skip non-JS data/template scripts
