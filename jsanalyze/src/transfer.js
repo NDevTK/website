@@ -1286,6 +1286,15 @@ function computeBinOp(op, a, b, loc) {
     }
   }
 
+  const BITWISE_INT_OPS = op === '|' || op === '&' || op === '^' ||
+    op === '<<' || op === '>>' || op === '>>>';
+  if (BITWISE_INT_OPS && labels && labels.size > 0) {
+    // 32-bit bitwise integer coercion (`x | 0`, `x >>> 0`, `x & 0xff`) always
+    // yields a finite integer (or BigInt), which can never carry HTML/JS/URL
+    // injection syntax.
+    mergedSan = Object.freeze(new Set(['html', 'code', 'url', 'navigation', 'css', 'text']));
+  }
+
   // Assumption ids propagate from both operands. Previously
   // this only pulled from Opaque — but values of any kind may
   // carry assumption ids (a Disjunct envelope, a Top reached
@@ -1538,6 +1547,28 @@ function computeIntervalBinOp(op, aLo, aHi, bLo, bHi) {
 // to the SMT layer — consumers fall back to label-based
 // reasoning).
 function buildBinOpFormula(op, a, b) {
+  if (op === '===' || op === '==' || op === '!==' || op === '!=') {
+    const disjSide = (a && a.kind === D.V.DISJUNCT && !(b && b.kind === D.V.DISJUNCT))
+      ? { disj: a, other: b, swap: false }
+      : (b && b.kind === D.V.DISJUNCT && !(a && a.kind === D.V.DISJUNCT))
+        ? { disj: b, other: a, swap: true }
+        : null;
+    if (disjSide) {
+      const fo = formulaOf(disjSide.other);
+      if (fo && !fo.incompatible) {
+        let acc = null;
+        let ok = true;
+        for (const v of disjSide.disj.variants) {
+          const fv = formulaOf(v);
+          if (!fv || fv.incompatible) { ok = false; break; }
+          const cmp = disjSide.swap ? SMT.mkCmp(op, fo, fv) : SMT.mkCmp(op, fv, fo);
+          if (!cmp || cmp.incompatible) { ok = false; break; }
+          acc = acc ? SMT.mkOr(acc, cmp) : cmp;
+        }
+        if (ok && acc && !acc.incompatible) return acc;
+      }
+    }
+  }
   const fa = formulaOf(a);
   const fb = formulaOf(b);
   if (!fa && !fb) return null;
@@ -1677,7 +1708,9 @@ function applyUnOp(ctx, state, instr) {
   const op = instr.operator;
   const opLabels = (operand && operand.labels) || D.EMPTY_LABELS;
   const opIds = (operand && operand.assumptionIds) ? operand.assumptionIds.slice() : [];
-  const opSan = (operand && operand.sanitizedFor) || null;
+  const opSan = (op === '~' && opLabels.size > 0)
+    ? Object.freeze(new Set(['html', 'code', 'url', 'navigation', 'css', 'text']))
+    : ((operand && operand.sanitizedFor) || null);
   const preserveTaint = (op !== 'void' && op !== 'typeof');
 
   const attachUnOpMeta = (val) => {
@@ -2007,7 +2040,11 @@ async function applyGetProp(ctx, state, instr) {
   // Accessor / Proxy path: only taken when some receiver variant
   // has a getter for this name or is a Proxy cell, so the plain
   // data-property path below is bit-for-bit what it always was.
-  const variants = D.disjunctVariants(obj);
+  const rawVariants = D.disjunctVariants(obj);
+  const nonNullishVariants = (obj && obj.kind === D.V.DISJUNCT)
+    ? rawVariants.filter(v => !(v && v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined)))
+    : rawVariants;
+  const variants = nonNullishVariants.length > 0 ? nonNullishVariants : rawVariants;
   let hasSpecial = false;
   for (const v of variants) {
     if (accessorClosures(state, v, GETTER_PREFIX, instr.propName).length > 0) {
@@ -2079,6 +2116,14 @@ async function applyGetProp(ctx, state, instr) {
     }
     return D.setReg(newState, instr.dest, joined || D.bottom());
   }
+  if (obj && obj.kind === D.V.DISJUNCT && variants.length !== rawVariants.length) {
+    let joined = null;
+    for (const variant of variants) {
+      const v = propLookupForVariant(ctx, state, variant, instr, loc);
+      if (v && v.kind !== D.V.BOTTOM) joined = joined ? D.join(joined, v) : v;
+    }
+    return D.setReg(state, instr.dest, joined || D.bottom());
+  }
   const result = D.disjunctMap(obj, (variant) =>
     propLookupForVariant(ctx, state, variant, instr, loc));
   return D.setReg(state, instr.dest, result);
@@ -2140,6 +2185,11 @@ function propLookupForVariant(ctx, state, obj, instr, loc) {
       );
       return D.withFormula(D.opaque(chainIds, 'String', loc, ['url']), sym);
     }
+    if (cell && cell.fields && cell.fields.__opaqueSource__ &&
+        typeof instr.propName === 'string' && instr.propName.length > 0 &&
+        !(instr.propName.startsWith('__') && instr.propName.endsWith('__'))) {
+      return propLookupForVariant(ctx, state, cell.fields.__opaqueSource__, instr, loc);
+    }
     if (obj.labels && obj.labels.size > 0) {
       return D.opaque(obj.assumptionIds || [], null, loc, obj.labels);
     }
@@ -2174,7 +2224,7 @@ function propLookupForVariant(ctx, state, obj, instr, loc) {
         let resultLabels = existingLabels;
         const chainIds = obj.assumptionIds ? obj.assumptionIds.slice() : [];
         let resultFormula = null;
-        if (desc.source) {
+        if (desc.source && !(obj.sameOriginTrusted && desc.source === 'postMessage')) {
           const reason = sourceLabelToReason(desc.source);
           const assumption = ctx.assumptions.raise(
             reason,
@@ -2415,9 +2465,13 @@ async function applyGetIndex(ctx, state, instr) {
     obj = unwrapPromiseValue(obj);
   }
   if (obj && obj.kind === D.V.DISJUNCT) {
+    const nonNullish = obj.variants.filter(
+      v => !(v && v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))
+    );
+    const iterVariants = nonNullish.length > 0 ? nonNullish : obj.variants;
     let joined = null;
     let newState = state;
-    for (const variant of obj.variants) {
+    for (const variant of iterVariants) {
       newState = await indexLookupForVariant(ctx, newState, variant, instr, loc);
       const v = D.getReg(newState, instr.dest);
       if (v && v.kind !== D.V.BOTTOM) {
@@ -3705,7 +3759,21 @@ function writeHeapField(state, objId, field, value) {
 
 // --- Alloc / Func / New / Call / Cast -----------------------------------
 
-function applyObjectSpreadIntoFields(state, fields, srcVal, metaOut) {
+function mergeOpaqueSourceIntoFields(ctx, state, fields, opaqueVal, loc) {
+  for (const k in fields) {
+    if (k.startsWith('__') && k.endsWith('__')) continue;
+    const overVal = propLookupForVariant(ctx, state, opaqueVal, { propName: k }, loc);
+    fields[k] = fields[k] !== undefined ? D.join(fields[k], overVal) : overVal;
+  }
+  fields.__opaqueSource__ = fields.__opaqueSource__
+    ? D.join(fields.__opaqueSource__, opaqueVal)
+    : opaqueVal;
+  fields.__any__ = fields.__any__
+    ? D.join(fields.__any__, opaqueVal)
+    : opaqueVal;
+}
+
+function applyObjectSpreadIntoFields(ctx, state, fields, srcVal, metaOut, loc) {
   const unwrapped = unwrapPromiseValue(srcVal);
   const variants = D.disjunctVariants(unwrapped);
   const weak = variants.length > 1;
@@ -3716,11 +3784,14 @@ function applyObjectSpreadIntoFields(state, fields, srcVal, metaOut) {
       if (srcCell && srcCell.fields) {
         const isArr = srcCell.kind === 'Array' || sv.typeName === 'Array';
         for (const k in srcCell.fields) {
-          // Only skip non-enumerable Array `.length`; keep own
-          // `.length` properties on plain objects (`{ length: h }`).
+          // Only skip non-enumerable Array `.length` and internal opaque markers (handled below).
           if (isArr && k === 'length') continue;
+          if (k === '__opaqueSource__' || k === '__any__') continue;
           const v = srcCell.fields[k];
           fields[k] = (weak && fields[k] !== undefined) ? D.join(fields[k], v) : v;
+        }
+        if (srcCell.fields.__opaqueSource__) {
+          mergeOpaqueSourceIntoFields(ctx, state, fields, srcCell.fields.__opaqueSource__, loc);
         }
       }
       if (sv.labels && sv.labels.size > 0) {
@@ -3730,6 +3801,7 @@ function applyObjectSpreadIntoFields(state, fields, srcVal, metaOut) {
         for (const id of sv.assumptionIds) metaOut.ids.push(id);
       }
     } else if (sv.kind === D.V.OPAQUE || sv.kind === D.V.TOP) {
+      mergeOpaqueSourceIntoFields(ctx, state, fields, sv, loc);
       if (sv.labels && sv.labels.size > 0) {
         metaOut.labels = mergeLabelSets(metaOut.labels, sv.labels);
       }
@@ -3808,7 +3880,7 @@ function applyAlloc(ctx, state, instr) {
           : ('__computed_' + (computedIdx++) + '__');
         fields[keyName] = valVal;
       } else if (entry.kind === 'spread') {
-        applyObjectSpreadIntoFields(state, fields, D.getReg(state, entry.reg), allocMeta);
+        applyObjectSpreadIntoFields(ctx, state, fields, D.getReg(state, entry.reg), allocMeta, loc);
       }
     }
   } else {
@@ -3824,7 +3896,7 @@ function applyAlloc(ctx, state, instr) {
       for (const k in fields) staticFields[k] = fields[k];
       for (const k in fields) delete fields[k];
       for (const srcReg of instr.spreads) {
-        applyObjectSpreadIntoFields(state, fields, D.getReg(state, srcReg), allocMeta);
+        applyObjectSpreadIntoFields(ctx, state, fields, D.getReg(state, srcReg), allocMeta, loc);
       }
       for (const k in staticFields) {
         fields[k] = fields[k] !== undefined ? D.join(fields[k], staticFields[k]) : staticFields[k];
@@ -5707,9 +5779,33 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
               if (sc && sc.fields) {
                 for (const k in sc.fields) {
                   if (k === 'length' && sc.kind === 'Array') continue;
+                  if (k === '__opaqueSource__' || k === '__any__') continue;
                   const fv = sc.fields[k];
                   for (const tgt of targetVariants) {
                     state = await writePropCore(ctx, state, tgt, k, fv, loc, srcWeak);
+                  }
+                }
+                if (sc.fields.__opaqueSource__) {
+                  for (const tgt of targetVariants) {
+                    if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
+                      const tc = D.overlayGet(state.heap, tgt.objId);
+                      if (tc && tc.fields) {
+                        const nf = Object.assign(Object.create(null), tc.fields);
+                        mergeOpaqueSourceIntoFields(ctx, state, nf, sc.fields.__opaqueSource__, loc);
+                        state = replaceHeapCell(state, tgt.objId, Object.freeze(Object.assign({}, tc, { fields: Object.freeze(nf) })), srcWeak);
+                      }
+                    }
+                  }
+                }
+              }
+            } else if (sv && (sv.kind === D.V.OPAQUE || sv.kind === D.V.TOP)) {
+              for (const tgt of targetVariants) {
+                if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
+                  const tc = D.overlayGet(state.heap, tgt.objId);
+                  if (tc && tc.fields) {
+                    const nf = Object.assign(Object.create(null), tc.fields);
+                    mergeOpaqueSourceIntoFields(ctx, state, nf, sv, loc);
+                    state = replaceHeapCell(state, tgt.objId, Object.freeze(Object.assign({}, tc, { fields: Object.freeze(nf) })), srcWeak);
                   }
                 }
               }
@@ -6772,7 +6868,9 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
           : null;
         const isVirtualChild = !!(argSymMeta && argSymMeta.parent && ctx._symbolTable &&
           ctx._symbolTable[argSymMeta.parent] &&
-          (ctx._symbolTable[argSymMeta.parent].splitRoot || ctx._symbolTable[argSymMeta.parent].jsonRoot));
+          (ctx._symbolTable[argSymMeta.parent].splitRoot ||
+           ctx._symbolTable[argSymMeta.parent].jsonRoot ||
+           ctx._symbolTable[argSymMeta.parent].regexRoot));
         if (arg.formula.symName && !isVirtualChild) {
           out = Object.freeze(Object.assign({}, D.withFormula(out, arg.formula), { jsonDecoded: true }));
         } else if (arg.formula.expr) {
@@ -6793,6 +6891,31 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
         }
       }
       return { state, value: out };
+    }
+  }
+
+  // --- 5b. Math.* and Number.* static numeric methods (concrete folding; TypeDB handles sanitization) ---
+  if ((tv.globalName === 'Math' || tv.typeName === 'GlobalMath') && typeof Math[m] === 'function' && m !== 'random') {
+    const allNum = effectiveArgs.every(a => {
+      const u = unwrapPromiseValue(a);
+      return u && u.kind === D.V.CONCRETE && (typeof u.value === 'number' || typeof u.value === 'string' || typeof u.value === 'boolean');
+    });
+    if (allNum && effectiveArgs.length > 0) {
+      const numArgs = effectiveArgs.map(a => Number(unwrapPromiseValue(a).value));
+      const res = Math[m].apply(Math, numArgs);
+      return { state, value: D.withFormula(D.concrete(res, 'number', loc), SMT.mkConst(res)) };
+    }
+  }
+  if ((tv.globalName === 'Number' || tv.typeName === 'GlobalNumber') && typeof Number[m] === 'function') {
+    const allPrim = effectiveArgs.every(a => {
+      const u = unwrapPromiseValue(a);
+      return u && u.kind === D.V.CONCRETE && (typeof u.value === 'number' || typeof u.value === 'string' || typeof u.value === 'boolean');
+    });
+    if (allPrim && effectiveArgs.length > 0) {
+      const rawArgs = effectiveArgs.map(a => unwrapPromiseValue(a).value);
+      const res = Number[m].apply(Number, rawArgs);
+      const typeTag = typeof res === 'boolean' ? 'boolean' : 'number';
+      return { state, value: D.withFormula(D.concrete(res, typeTag, loc), SMT.mkConst(res)) };
     }
   }
 
@@ -7753,19 +7876,36 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     }
   }
 
-  // --- 10. Cookie-name extraction from `document.cookie.match(/name=(...)/)` & `/name=(...)/.exec(document.cookie)` ---
-  const regexPatternOf = (v) => {
+  // --- 10. RegExp.prototype.exec / String.prototype.match:
+  //     (a) Exact cookie-name extraction from `document.cookie`,
+  //     (b) Concrete folding for constant string + RegExp,
+  //     (c) Symbolic capture-group virtual decoder (`__re_<id>`) with sound
+  //         character-class sanitization and named `.groups` support. ---
+  const regexInfoOf = (v) => {
     if (!v || v.kind !== D.V.CONCRETE || !v.value) return null;
-    if (v.value instanceof RegExp) return v.value.source;
-    if (typeof v.value.pattern === 'string') return v.value.pattern;
-    if (v.value.value instanceof RegExp) return v.value.value.source;
+    if (v.value instanceof RegExp) {
+      return { pattern: v.value.source, flags: v.value.flags, reObj: v.value };
+    }
+    if (typeof v.value.pattern === 'string') {
+      return {
+        pattern: v.value.pattern,
+        flags: typeof v.value.flags === 'string' ? v.value.flags : '',
+        reObj: v.value.value instanceof RegExp ? v.value.value : null,
+      };
+    }
+    if (v.value.value instanceof RegExp) {
+      return { pattern: v.value.value.source, flags: v.value.value.flags, reObj: v.value.value };
+    }
     return null;
   };
-  const tvRePattern = m === 'exec' ? regexPatternOf(tv) : null;
+  const tvReInfo = m === 'exec' ? regexInfoOf(tv) : null;
   if ((m === 'match' && (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) ||
-      (m === 'exec' && tvRePattern !== null)) {
+      (m === 'exec' && tvReInfo !== null)) {
     const strVal = m === 'match' ? tv : unwrapPromiseValue(effectiveArgs[0]);
-    const rePattern = m === 'match' ? regexPatternOf(unwrapPromiseValue(effectiveArgs[0])) : tvRePattern;
+    const reInfo = m === 'match' ? regexInfoOf(unwrapPromiseValue(effectiveArgs[0])) : tvReInfo;
+    const rePattern = reInfo ? reInfo.pattern : null;
+    const reFlags = reInfo ? reInfo.flags : '';
+    // (a) Cookie-name extraction (kept first for exact cookie delivery).
     if (strVal && strVal.labels && strVal.labels.has('cookie') && rePattern !== null) {
       const keyMatch = rePattern.match(/(?:^|\)\s*|\[\^;\]\*|\\b|\s|;)([A-Za-z0-9_.-]+)=\(/);
       if (keyMatch && keyMatch[1]) {
@@ -7792,9 +7932,539 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
         return { state, value: arr.ref };
       }
     }
+    // (b) Concrete folding when string & RegExp are both concrete (skip stateful g/y exec).
+    if (strVal && strVal.kind === D.V.CONCRETE && typeof strVal.value === 'string' &&
+        reInfo && reInfo.reObj instanceof RegExp &&
+        !(m === 'exec' && (reInfo.reObj.global || reInfo.reObj.sticky))) {
+      const prevIdx = reInfo.reObj.lastIndex;
+      reInfo.reObj.lastIndex = 0;
+      const resMatch = m === 'match' ? strVal.value.match(reInfo.reObj) : reInfo.reObj.exec(strVal.value);
+      reInfo.reObj.lastIndex = prevIdx;
+      if (resMatch === null) {
+        return { state, value: D.concrete(null, 'null', loc, strVal.labels) };
+      }
+      const elems = [];
+      for (let i = 0; i < resMatch.length; i++) {
+        let ev = resMatch[i] === undefined
+          ? D.concrete(undefined, 'undefined', loc)
+          : D.concrete(resMatch[i], 'string', loc, strVal.labels);
+        if (strVal.assumptionIds && strVal.assumptionIds.length > 0 && resMatch[i] !== undefined) {
+          ev = D.withAssumptionIds(ev, strVal.assumptionIds);
+        }
+        if (strVal.sanitizedFor && resMatch[i] !== undefined) {
+          ev = D.withSanitizedFor(ev, strVal.sanitizedFor);
+        }
+        elems.push(ev);
+      }
+      const arr = allocArrayFromValues(ctx, state, instr, 'rm', elems, elems.length, loc);
+      state = arr.state;
+      if (resMatch.groups && typeof resMatch.groups === 'object') {
+        const gId = siteObjId(ctx, state, instr, 'rmg');
+        const gFields = Object.create(null);
+        for (const gk of Object.keys(resMatch.groups)) {
+          const gv = resMatch.groups[gk];
+          let ev = gv === undefined
+            ? D.concrete(undefined, 'undefined', loc)
+            : D.concrete(gv, 'string', loc, strVal.labels);
+          if (strVal.sanitizedFor && gv !== undefined) ev = D.withSanitizedFor(ev, strVal.sanitizedFor);
+          gFields[gk] = ev;
+        }
+        state = writeHeapCell(state, gId, Object.freeze({
+          kind: 'Object', fields: Object.freeze(gFields), typeName: null, origin: loc,
+        }));
+        state = writeHeapField(state, arr.ref.objId, 'groups', D.objectRef(gId, null, loc));
+      }
+      return { state, value: arr.ref };
+    }
+    // (c) Symbolic capture-group virtual decoder (`__re_<id>`).
+    if (strVal && strVal.formula && strVal.formula.expr &&
+        strVal.labels && strVal.labels.size > 0 &&
+        rePattern !== null &&
+        (m === 'exec' || reFlags.indexOf('g') === -1)) {
+      const parsedRe = parseSimpleCaptureRegex(rePattern, reFlags);
+      if (parsedRe && parsedRe.captureCount >= 1) {
+        const reRootName = '__re_' + instr._id;
+        const firstLabel = Array.from(strVal.labels)[0] || 'url';
+        if (!ctx._symbolTable) ctx._symbolTable = Object.create(null);
+        ctx._symbolTable[reRootName] = {
+          name: reRootName,
+          label: firstLabel,
+          delivery: null,
+          regexRoot: true,
+          rePattern,
+          reFlags,
+          reAnchoredStart: parsedRe.anchoredStart,
+          reAnchoredEnd: parsedRe.anchoredEnd,
+          reSegments: parsedRe.segments,
+          reSourceExpr: strVal.formula.expr,
+          reSourceSorts: strVal.formula.sorts || Object.create(null),
+          fnId: ctx.currentFn ? ctx.currentFn.id : null,
+        };
+        const chainIds = strVal.assumptionIds ? strVal.assumptionIds.slice() : [];
+        const elems = new Array(parsedRe.captureCount + 1);
+        const capSyms = Object.create(null);
+        const namedVals = Object.create(null);
+        let hasNamed = false;
+        let allExactForFull = true;
+        let fullF = null;
+        for (let si = 0; si < parsedRe.segments.length; si++) {
+          const seg = parsedRe.segments[si];
+          if (seg.kind === 'lit') {
+            if (allExactForFull && seg.value.length > 0) {
+              const lf = SMT.mkConst(seg.value);
+              fullF = fullF ? SMT.mkConcat(fullF, lf) : lf;
+            }
+          } else if (seg.kind === 'noncap') {
+            allExactForFull = false;
+          } else if (seg.kind === 'cap') {
+            // If this capture group is followed immediately by a literal delimiter
+            // and is unconstrained/greedy, forbid that literal delimiter inside
+            // the capture to prevent greedy spillover during PoC reconstruction.
+            let forbidLits = null;
+            if (si + 1 < parsedRe.segments.length && parsedRe.segments[si + 1].kind === 'lit') {
+              const nextLit = parsedRe.segments[si + 1].value;
+              if (nextLit.length > 0) {
+                const alreadyBlocked = seg.forbidChars && seg.forbidChars.some(ch => nextLit.indexOf(ch) !== -1);
+                if (!alreadyBlocked && !seg.allowedLits) {
+                  forbidLits = [nextLit];
+                }
+              }
+            }
+            const childSym = allocChildSym(
+              ctx, reRootName + '.' + seg.index, reRootName, String(seg.index), 'page',
+              {
+                reGroupIndex: seg.index,
+                reForbidChars: seg.forbidChars && seg.forbidChars.length > 0 ? seg.forbidChars : null,
+                reForbidLits: forbidLits,
+                reMinLen: seg.minLen,
+                reMaxLen: seg.maxLen,
+                reAllowedLits: seg.allowedLits || null,
+              }
+            );
+            capSyms[seg.index] = childSym;
+            let cv = D.withFormula(D.opaque(chainIds, 'String', loc, strVal.labels), childSym);
+            if (strVal.sanitizedFor || (seg.sanitizedFor && seg.sanitizedFor.length > 0)) {
+              const sanSet = new Set(strVal.sanitizedFor || []);
+              if (seg.sanitizedFor) {
+                for (let k = 0; k < seg.sanitizedFor.length; k++) sanSet.add(seg.sanitizedFor[k]);
+              }
+              cv = D.withSanitizedFor(cv, sanSet);
+            }
+            elems[seg.index] = cv;
+            if (seg.name) {
+              namedVals[seg.name] = cv;
+              hasNamed = true;
+            }
+            if (allExactForFull) {
+              fullF = fullF ? SMT.mkConcat(fullF, childSym) : childSym;
+            }
+          }
+        }
+        let fullVal = D.opaque(chainIds, 'String', loc, strVal.labels);
+        if (allExactForFull && fullF) fullVal = D.withFormula(fullVal, fullF);
+        if (strVal.sanitizedFor) fullVal = D.withSanitizedFor(fullVal, strVal.sanitizedFor);
+        elems[0] = fullVal;
+        const arr = allocArrayFromValues(ctx, state, instr, 're', elems, elems.length, loc);
+        state = arr.state;
+        if (hasNamed) {
+          const gId = siteObjId(ctx, state, instr, 'reg');
+          state = writeHeapCell(state, gId, Object.freeze({
+            kind: 'Object', fields: Object.freeze(namedVals), typeName: null, origin: loc,
+          }));
+          state = writeHeapField(state, arr.ref.objId, 'groups', D.objectRef(gId, null, loc));
+        }
+        return { state, value: D.join(arr.ref, D.concrete(null, 'null', loc)) };
+      }
+    }
   }
 
   return null;
+}
+
+// Parse simple linear capture-group regexes (e.g. `/user=([a-z0-9_]+)&bio=(.+)/`,
+// `/[?&]q=([^&]+)/`, `/(?<role>admin|guest):(?<msg>.+)/`) into alternating
+// literal / noncap / capture segments without using `new RegExp` or `try/catch`.
+// Returns `null` conservatively for lookarounds, backreferences, nested groups,
+// or top-level alternations.
+function parseSimpleCaptureRegex(pattern, flags) {
+  if (typeof pattern !== 'string' || pattern.length === 0) return null;
+  flags = typeof flags === 'string' ? flags : '';
+  const dotAll = flags.indexOf('s') !== -1;
+  let start = 0;
+  let end = pattern.length;
+  let anchoredStart = false;
+  let anchoredEnd = false;
+  if (pattern[0] === '^') { anchoredStart = true; start = 1; }
+  // Check trailing unescaped `$`.
+  if (end > start && pattern[end - 1] === '$') {
+    let bs = 0;
+    for (let k = end - 2; k >= start && pattern[k] === '\\'; k--) bs++;
+    if (bs % 2 === 0) { anchoredEnd = true; end--; }
+  }
+  const HTML_META = ['<', '>', '"', "'"];
+  const URL_META = [':', '/', '\\', '\t', '\n', '\r'];
+
+  const decodeEsc = (ch) => {
+    if (ch === 'n') return '\n';
+    if (ch === 'r') return '\r';
+    if (ch === 't') return '\t';
+    if (ch === 'f') return '\f';
+    if (ch === 'v') return '\v';
+    return ch;
+  };
+
+  // Parse a quantifier at `pos` inside `src` (up to `limit`), returning
+  // `{ minLen, maxLen, nextPos }`.
+  const readQuant = (src, pos, limit) => {
+    if (pos >= limit) return { minLen: 1, maxLen: 1, nextPos: pos, hasQuant: false };
+    const ch = src[pos];
+    if (ch === '*' || ch === '+' || ch === '?') {
+      let next = pos + 1;
+      if (next < limit && src[next] === '?') next++; // lazy modifier
+      return {
+        minLen: ch === '+' ? 1 : 0,
+        maxLen: ch === '?' ? 1 : null,
+        nextPos: next,
+        hasQuant: true,
+      };
+    }
+    if (ch === '{') {
+      const m = src.slice(pos, limit).match(/^\{(\d+)(?:,(\d*))?\}\??/);
+      if (m) {
+        const minLen = parseInt(m[1], 10);
+        const maxLen = m[2] === undefined ? minLen : (m[2] === '' ? null : parseInt(m[2], 10));
+        if (maxLen !== null && maxLen < minLen) return null;
+        return { minLen, maxLen, nextPos: pos + m[0].length, hasQuant: true };
+      }
+    }
+    return { minLen: 1, maxLen: 1, nextPos: pos, hasQuant: false };
+  };
+
+  // Parse a bracketed character class `[...]` (inner text without `[` and `]`).
+  const parseCharClass = (inner) => {
+    if (!inner) return null;
+    if (inner === '\\s\\S' || inner === '\\S\\s') {
+      return { negated: false, forbidChars: [], sampleChar: 'a', sanitizedFor: null };
+    }
+    if (inner[0] === '^') {
+      const excluded = new Set();
+      for (let k = 1; k < inner.length; k++) {
+        let ch = inner[k];
+        if (ch === '\\') {
+          if (k + 1 >= inner.length) return null;
+          const nx = inner[++k];
+          if (nx === 's') { excluded.add(' '); excluded.add('\t'); excluded.add('\n'); excluded.add('\r'); continue; }
+          if ('dDwWSbBpPk0123456789cu'.indexOf(nx) !== -1) return null;
+          ch = decodeEsc(nx);
+        } else if (ch === '[' || ch === ']') {
+          return null;
+        } else if (ch === '-' && k > 1 && k < inner.length - 1) {
+          return null;
+        }
+        excluded.add(ch);
+      }
+      const candidates = ['a', 'x', '1', '_', 'z'];
+      let sampleChar = null;
+      for (let c = 0; c < candidates.length; c++) {
+        if (!excluded.has(candidates[c])) { sampleChar = candidates[c]; break; }
+      }
+      if (!sampleChar) {
+        for (let code = 33; code <= 126; code++) {
+          const ch = String.fromCharCode(code);
+          if (!excluded.has(ch)) { sampleChar = ch; break; }
+        }
+      }
+      if (!sampleChar) return null;
+      const san = HTML_META.every(mc => excluded.has(mc)) ? ['html'] : null;
+      return { negated: true, forbidChars: Array.from(excluded), sampleChar, sanitizedFor: san };
+    }
+    // Positive character class `[...]`.
+    let hasHtmlMeta = false;
+    let hasUrlMeta = false;
+    let nonDigit = false;
+    let sampleChar = null;
+    const markChar = (ch) => {
+      if (HTML_META.indexOf(ch) !== -1) hasHtmlMeta = true;
+      if (URL_META.indexOf(ch) !== -1) hasUrlMeta = true;
+      if (ch < '0' || ch > '9') nonDigit = true;
+      if (sampleChar === null) sampleChar = ch;
+    };
+    let k = 0;
+    while (k < inner.length) {
+      let ch = inner[k];
+      if (ch === '\\') {
+        if (k + 1 >= inner.length) return null;
+        const nx = inner[++k];
+        if (nx === 'd') { markChar('1'); k++; continue; }
+        if (nx === 'w') { nonDigit = true; markChar('a'); k++; continue; }
+        if (nx === 's') { hasUrlMeta = true; nonDigit = true; markChar(' '); k++; continue; }
+        if ('DWSbBpPk0123456789cu'.indexOf(nx) !== -1) return null;
+        ch = decodeEsc(nx);
+      } else if (ch === '[' || ch === ']') {
+        return null;
+      }
+      if (k + 2 < inner.length && inner[k + 1] === '-') {
+        let endCh = inner[k + 2];
+        let step = 3;
+        if (endCh === '\\') {
+          if (k + 3 >= inner.length) return null;
+          endCh = decodeEsc(inner[k + 3]);
+          step = 4;
+        }
+        const lo = ch.charCodeAt(0);
+        const hi = endCh.charCodeAt(0);
+        if (hi < lo || hi > 127) return null;
+        for (let code = lo; code <= hi; code++) markChar(String.fromCharCode(code));
+        k += step;
+        continue;
+      }
+      markChar(ch);
+      k++;
+    }
+    if (sampleChar === null) return null;
+    const san = [];
+    if (!hasHtmlMeta) san.push('html');
+    if (!hasUrlMeta) { san.push('url'); san.push('navigation'); }
+    if (!nonDigit) san.push('code');
+    return { negated: false, forbidChars: [], sampleChar, sanitizedFor: san.length > 0 ? san : null };
+  };
+
+  // Parse a pure literal string or literal alternation `a|b|c` (used for capture
+  // groups like `(admin|guest)` or non-capturing `(?:^|&)`).
+  const parseLiteralAlts = (src) => {
+    const parts = [];
+    let cur = '';
+    for (let k = 0; k < src.length; k++) {
+      const ch = src[k];
+      if (ch === '|') { parts.push(cur); cur = ''; continue; }
+      if (ch === '\\') {
+        if (k + 1 >= src.length) return null;
+        const nx = src[++k];
+        if ('dDwWsSbBpPk0123456789cux'.indexOf(nx) !== -1) return null;
+        cur += decodeEsc(nx);
+        continue;
+      }
+      if ('^$.*+?()[]{}'.indexOf(ch) !== -1) return null;
+      cur += ch;
+    }
+    parts.push(cur);
+    return parts.length > 0 ? parts : null;
+  };
+
+  // Analyze the interior of a single capturing group `(...)`.
+  const analyzeCaptureBody = (body) => {
+    if (!body) return null;
+    // Check finite literal / literal alternation `(admin|guest)`.
+    const lits = parseLiteralAlts(body);
+    if (lits && lits.length >= 1) {
+      const hasHtml = lits.some(s => /[<>"']/.test(s));
+      const hasUrl = lits.some(s => /[:/\\\t\n\r]/.test(s));
+      const allDigits = lits.every(s => /^\d+$/.test(s));
+      const san = [];
+      if (!hasHtml) san.push('html');
+      if (!hasUrl) { san.push('url'); san.push('navigation'); }
+      if (allDigits) san.push('code');
+      return {
+        minLen: 0,
+        maxLen: null,
+        forbidChars: [],
+        defaultSample: lits[0],
+        allowedLits: lits,
+        sanitizedFor: san.length > 0 ? san : null,
+      };
+    }
+    // Single atom + optional quantifier.
+    let atomEnd = 0;
+    let atomInfo = null;
+    if (body[0] === '.') {
+      atomEnd = 1;
+      atomInfo = { forbidChars: dotAll ? [] : ['\n', '\r'], sampleChar: 'a', sanitizedFor: null };
+    } else if (body[0] === '\\' && body.length >= 2) {
+      const nx = body[1];
+      atomEnd = 2;
+      if (nx === 'd') atomInfo = { forbidChars: [], sampleChar: '1', sanitizedFor: ['html', 'url', 'navigation', 'code'] };
+      else if (nx === 'w') atomInfo = { forbidChars: [], sampleChar: 'a', sanitizedFor: ['html', 'url', 'navigation'] };
+      else if (nx === 'S') atomInfo = { forbidChars: [' ', '\t', '\n', '\r'], sampleChar: 'a', sanitizedFor: null };
+      else if (nx === 's') atomInfo = { forbidChars: [], sampleChar: ' ', sanitizedFor: ['html'] };
+      else return null;
+    } else if (body[0] === '[') {
+      let close = -1;
+      for (let k = 1; k < body.length; k++) {
+        if (body[k] === '\\') { k++; continue; }
+        if (body[k] === ']') { close = k; break; }
+      }
+      if (close < 0) return null;
+      atomInfo = parseCharClass(body.slice(1, close));
+      if (!atomInfo) return null;
+      atomEnd = close + 1;
+    } else {
+      return null;
+    }
+    const q = readQuant(body, atomEnd, body.length);
+    if (!q || q.nextPos !== body.length) return null;
+    const rep = Math.max(1, q.minLen);
+    return {
+      minLen: q.minLen,
+      maxLen: q.maxLen,
+      forbidChars: atomInfo.forbidChars,
+      defaultSample: q.maxLen === 0 ? '' : atomInfo.sampleChar.repeat(rep),
+      allowedLits: null,
+      sanitizedFor: atomInfo.sanitizedFor,
+    };
+  };
+
+  const segments = [];
+  const pushLit = (s) => {
+    if (!s) return;
+    if (segments.length > 0 && segments[segments.length - 1].kind === 'lit') {
+      segments[segments.length - 1].value += s;
+    } else {
+      segments.push({ kind: 'lit', value: s });
+    }
+  };
+
+  let capIndex = 0;
+  let i = start;
+  while (i < end) {
+    const ch = pattern[i];
+    if (ch === '|' || ch === '^' || ch === '$' || ch === ')') return null;
+
+    if (ch === '(') {
+      // Find matching `)` (disallowing nested groups).
+      let isNonCap = false;
+      let groupName = null;
+      let bodyStart = i + 1;
+      if (pattern.startsWith('(?:', i)) {
+        isNonCap = true;
+        bodyStart = i + 3;
+      } else if (pattern.startsWith('(?<', i) && !pattern.startsWith('(?<=', i) && !pattern.startsWith('(?<!', i)) {
+        const gt = pattern.indexOf('>', i + 3);
+        if (gt < 0 || gt >= end) return null;
+        const nm = pattern.slice(i + 3, gt);
+        if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(nm)) return null;
+        groupName = nm;
+        bodyStart = gt + 1;
+      } else if (i + 1 < end && pattern[i + 1] === '?') {
+        return null; // lookahead / inline flags
+      }
+      let inClass = false;
+      let close = -1;
+      for (let k = bodyStart; k < end; k++) {
+        const c = pattern[k];
+        if (c === '\\') { k++; continue; }
+        if (inClass) { if (c === ']') inClass = false; continue; }
+        if (c === '[') { inClass = true; continue; }
+        if (c === '(') return null; // nested group
+        if (c === ')') { close = k; break; }
+      }
+      if (close < 0) return null;
+      const body = pattern.slice(bodyStart, close);
+      const q = readQuant(pattern, close + 1, end);
+      if (!q) return null;
+
+      if (isNonCap) {
+        if (q.minLen === 0) {
+          segments.push({ kind: 'noncap', sample: '' });
+          i = q.nextPos;
+          continue;
+        }
+        // Check alternatives like `(?:^|&)` or `(?:^|;\s*)` or `(?:foo|bar)`.
+        const alts = body.split('|');
+        let sample = null;
+        if (alts.indexOf('^') !== -1) {
+          sample = '';
+        } else {
+          const parsedAlts = parseLiteralAlts(body);
+          if (parsedAlts && parsedAlts.length > 0) sample = parsedAlts[0].repeat(Math.max(1, q.minLen));
+        }
+        if (sample === null) return null;
+        segments.push({ kind: 'noncap', sample });
+        i = q.nextPos;
+        continue;
+      }
+
+      // Capturing group cannot have a quantifier after `)`.
+      if (q.hasQuant) return null;
+      const spec = analyzeCaptureBody(body);
+      if (!spec) return null;
+      capIndex++;
+      segments.push({
+        kind: 'cap',
+        index: capIndex,
+        name: groupName,
+        minLen: spec.minLen,
+        maxLen: spec.maxLen,
+        forbidChars: spec.forbidChars,
+        defaultSample: spec.defaultSample,
+        allowedLits: spec.allowedLits,
+        sanitizedFor: spec.sanitizedFor,
+      });
+      i = close + 1;
+      continue;
+    }
+
+    if (ch === '[') {
+      let close = -1;
+      for (let k = i + 1; k < end; k++) {
+        if (pattern[k] === '\\') { k++; continue; }
+        if (pattern[k] === ']') { close = k; break; }
+      }
+      if (close < 0) return null;
+      const cc = parseCharClass(pattern.slice(i + 1, close));
+      if (!cc) return null;
+      const q = readQuant(pattern, close + 1, end);
+      if (!q) return null;
+      const sample = q.minLen === 0 ? '' : cc.sampleChar.repeat(q.minLen);
+      segments.push({ kind: 'noncap', sample });
+      i = q.nextPos;
+      continue;
+    }
+
+    if (ch === '\\') {
+      if (i + 1 >= end) return null;
+      const nx = pattern[i + 1];
+      if (nx === 'b') { i += 2; continue; }
+      const q = readQuant(pattern, i + 2, end);
+      if (!q) return null;
+      if (nx === 's' || nx === 'd' || nx === 'w' || nx === 'S') {
+        const sc = nx === 'd' ? '1' : (nx === 's' ? ' ' : 'a');
+        segments.push({ kind: 'noncap', sample: q.minLen === 0 ? '' : sc.repeat(q.minLen) });
+        i = q.nextPos;
+        continue;
+      }
+      if ('DWBpPk0123456789cux'.indexOf(nx) !== -1) return null;
+      const litCh = decodeEsc(nx);
+      if (q.hasQuant) {
+        segments.push({ kind: 'noncap', sample: q.minLen === 0 ? '' : litCh.repeat(q.minLen) });
+      } else {
+        pushLit(litCh);
+      }
+      i = q.nextPos;
+      continue;
+    }
+
+    if (ch === '.') {
+      const q = readQuant(pattern, i + 1, end);
+      if (!q) return null;
+      segments.push({ kind: 'noncap', sample: q.minLen === 0 ? '' : 'a'.repeat(q.minLen) });
+      i = q.nextPos;
+      continue;
+    }
+
+    if (ch === '*' || ch === '+' || ch === '?' || ch === '{') return null;
+
+    const q = readQuant(pattern, i + 1, end);
+    if (!q) return null;
+    if (q.hasQuant) {
+      segments.push({ kind: 'noncap', sample: q.minLen === 0 ? '' : ch.repeat(q.minLen) });
+    } else {
+      pushLit(ch);
+    }
+    i = q.nextPos;
+  }
+
+  if (capIndex === 0) return null;
+  return { segments, captureCount: capIndex, anchoredStart, anchoredEnd, pattern, flags };
 }
 
 const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';

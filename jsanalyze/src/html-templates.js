@@ -1865,6 +1865,14 @@ function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
   if (pureLit !== null) {
     return { kind: 'concrete', html: pureLit, nodes: html.parse(pureLit) };
   }
+  // Try `.map(...).join('')` / `.reduce(...)` FIRST so `'<ul>' + items.map(...).join('') + '</ul>'`
+  // is recognised as a `map-loop` rather than a `<ul>` with a text node.
+  if (argNode.type === 'CallExpression' ||
+      (argNode.type === 'BinaryExpression' && argNode.operator === '+') ||
+      argNode.type === 'TemplateLiteral') {
+    const mapTpl = extractMapLoop(jsSource, targetCall, targetCall, argNode, '=', 'call-arg');
+    if (mapTpl) return mapTpl;
+  }
   const frags = flattenConcat(argNode);
   if (frags) {
     const parsed = parseLoopBodyFragments(frags);
@@ -1885,8 +1893,52 @@ function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
   return null;
 }
 
+// findAllHtmlSinkCalls — O(1)-stack AST scan locating every
+// `*.insertAdjacentHTML(...)`, `*.setHTMLUnsafe(...)`, and
+// `*.createContextualFragment(...)` call expression in `jsSource` (including
+// inside uncalled/exported helper functions that `trace.calls` did not execute).
+function findAllHtmlSinkCalls(jsSource, filename, cache) {
+  const ast = parseAst(jsSource, filename, cache);
+  if (!ast) return [];
+  const out = [];
+  const stack = [ast];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n || typeof n !== 'object') continue;
+    if (n.type === 'CallExpression' && n.callee && n.callee.type === 'MemberExpression' &&
+        !n.callee.computed && n.callee.property && n.callee.property.type === 'Identifier') {
+      const mName = n.callee.property.name;
+      if (mName === 'insertAdjacentHTML' || mName === 'setHTMLUnsafe' || mName === 'createContextualFragment') {
+        const posLit = (mName === 'insertAdjacentHTML' && Array.isArray(n.arguments) && n.arguments.length >= 2)
+          ? isPureStringLiteral(n.arguments[0])
+          : null;
+        out.push({
+          methodName: mName,
+          pos: n.start,
+          endPos: n.end,
+          posLit,
+        });
+      }
+    }
+    for (const key in n) {
+      if (key === 'loc' || key === 'range') continue;
+      const v = n[key];
+      if (!v || typeof v !== 'object') continue;
+      if (Array.isArray(v)) {
+        for (let i = v.length - 1; i >= 0; i--) {
+          if (v[i] && typeof v[i] === 'object') stack.push(v[i]);
+        }
+      } else if (v.type) {
+        stack.push(v);
+      }
+    }
+  }
+  return out;
+}
+
 module.exports = {
   extractTemplate,
   extractCallArgTemplate,
   findAllAssignments,
+  findAllHtmlSinkCalls,
 };

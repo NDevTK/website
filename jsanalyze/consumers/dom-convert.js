@@ -1238,78 +1238,81 @@ function emitFromTemplate(jsSource, ih) {
     } else if (tmpl.operator !== '+=') {
       pre.push(receiver + '.replaceChildren();');
     }
-    let parentRef;
-    let outerNs = null;
-    if (tmpl.outer) {
-      if (tmpl.outer.tag === 'script') {
-        pre.push(targetRef + '.appendChild(document.createComment("[inert script removed]"));');
-        if (isOuter) pre.push(receiver + '.parentNode.replaceChild(__f, ' + receiver + ');');
-        return {
-          start: tmpl.rangeStart,
-          end: tmpl.rangeEnd,
-          replacement: pre.join('\n'),
-          isMultiStmt: true,
-          singleSite: true,
-        };
-      }
-      outerNs = elementNsFor(tmpl.outer.tag, null);
-      pre.push('var __p = ' + createElementCall(tmpl.outer.tag, tmpl.outer.tagRaw, outerNs) + ';');
-      const seenAttrs = new Set();
-      for (const a of tmpl.outer.attrList || []) {
-        if (seenAttrs.has(a.name)) continue;
-        seenAttrs.add(a.name);
-        emitStaticAttrLines('__p', a, pre, outerNs);
-      }
-      pre.push(targetRef + '.appendChild(__p);');
-      parentRef = '__p';
-      outerNs = childNsFor(tmpl.outer.tag, outerNs);
-    } else {
-      parentRef = targetRef;
-    }
-
-    const arraySrc = jsSource.slice(tmpl.arrayExpr.start, tmpl.arrayExpr.end);
-    const paramList = (tmpl.params || []).map(p => jsSource.slice(p.start, p.end)).join(', ');
-    const cbOpen = tmpl.isArrow
-      ? ('(' + paramList + ') => {')
-      : ('function(' + paramList + ') {');
-    const bodyLines = [];
-    if (tmpl.prefixRange) {
-      const prefixSrc = jsSource.slice(tmpl.prefixRange.start, tmpl.prefixRange.end).trim();
-      if (prefixSrc) {
-        for (const l of prefixSrc.split('\n')) bodyLines.push('  ' + l);
-      }
-    }
-    if (tmpl.nodes) {
-      const domBody = emitDomCalls(tmpl.nodes, parentRef, 0, null, outerNs);
-      if (domBody) {
-        for (const l of domBody.split('\n')) bodyLines.push('  ' + l);
-      }
-    } else if (tmpl.child) {
-      for (const l of emitChildBlock(tmpl.child, parentRef, jsSource, outerNs)) {
-        bodyLines.push('  ' + l);
-      }
-    } else {
-      return null;
-    }
-    const thisArgSuffix = tmpl.thisArgExpr
-      ? ', ' + jsSource.slice(tmpl.thisArgExpr.start, tmpl.thisArgExpr.end)
-      : '';
-    const forEachStmt = arraySrc + '.forEach(' + cbOpen + '\n' +
-      bodyLines.join('\n') + '\n}' + thisArgSuffix + ');';
-    const lines = pre.concat([forEachStmt]);
+    const mapBody = emitMapLoopBody(tmpl, targetRef, jsSource);
+    if (mapBody === null) return null;
+    if (mapBody) pre.push(mapBody);
     if (isOuter) {
-      lines.push(receiver + '.parentNode.replaceChild(__f, ' + receiver + ');');
+      pre.push(receiver + '.parentNode.replaceChild(__f, ' + receiver + ');');
     }
     return {
       start: tmpl.rangeStart,
       end: tmpl.rangeEnd,
-      replacement: lines.join('\n'),
+      replacement: pre.join('\n'),
       isMultiStmt: true,
       singleSite: true,
     };
   }
 
   return null;
+}
+
+// Emit DOM creation statements for a `map-loop` template (optional outer
+// wrapper element + `.forEach(...)` callback appending children to `targetRef`).
+function emitMapLoopBody(tmpl, targetRef, jsSource) {
+  if (!tmpl || tmpl.kind !== 'map-loop') return null;
+  const lines = [];
+  let parentRef;
+  let outerNs = null;
+  if (tmpl.outer) {
+    if (tmpl.outer.tag === 'script') {
+      lines.push(targetRef + '.appendChild(document.createComment("[inert script removed]"));');
+      return lines.join('\n');
+    }
+    outerNs = elementNsFor(tmpl.outer.tag, null);
+    lines.push('var __p = ' + createElementCall(tmpl.outer.tag, tmpl.outer.tagRaw, outerNs) + ';');
+    const seenAttrs = new Set();
+    for (const a of tmpl.outer.attrList || []) {
+      if (seenAttrs.has(a.name)) continue;
+      seenAttrs.add(a.name);
+      emitStaticAttrLines('__p', a, lines, outerNs);
+    }
+    lines.push(targetRef + '.appendChild(__p);');
+    parentRef = '__p';
+    outerNs = childNsFor(tmpl.outer.tag, outerNs);
+  } else {
+    parentRef = targetRef;
+  }
+
+  const arraySrc = jsSource.slice(tmpl.arrayExpr.start, tmpl.arrayExpr.end);
+  const paramList = (tmpl.params || []).map(p => jsSource.slice(p.start, p.end)).join(', ');
+  const cbOpen = tmpl.isArrow
+    ? ('(' + paramList + ') => {')
+    : ('function(' + paramList + ') {');
+  const bodyLines = [];
+  if (tmpl.prefixRange) {
+    const prefixSrc = jsSource.slice(tmpl.prefixRange.start, tmpl.prefixRange.end).trim();
+    if (prefixSrc) {
+      for (const l of prefixSrc.split('\n')) bodyLines.push('  ' + l);
+    }
+  }
+  if (tmpl.nodes) {
+    const domBody = emitDomCalls(tmpl.nodes, parentRef, 0, null, outerNs);
+    if (domBody) {
+      for (const l of domBody.split('\n')) bodyLines.push('  ' + l);
+    }
+  } else if (tmpl.child) {
+    for (const l of emitChildBlock(tmpl.child, parentRef, jsSource, outerNs)) {
+      bodyLines.push('  ' + l);
+    }
+  } else {
+    return null;
+  }
+  const thisArgSuffix = tmpl.thisArgExpr
+    ? ', ' + jsSource.slice(tmpl.thisArgExpr.start, tmpl.thisArgExpr.end)
+    : '';
+  lines.push(arraySrc + '.forEach(' + cbOpen + '\n' +
+    bodyLines.join('\n') + '\n}' + thisArgSuffix + ');');
+  return lines.join('\n');
 }
 
 // Wrap a single-site multi-statement replacement when it sits inside a
@@ -1648,6 +1651,8 @@ function convertJsFile(jsSource, trace, filename) {
           body = emitDomCalls(tpl.nodes, '__f');
         } else if (tpl && tpl.kind === 'child' && tpl.child) {
           body = emitChildBlock(tpl.child, '__f', jsSource).join('\n');
+        } else if (tpl && tpl.kind === 'map-loop') {
+          body = emitMapLoopBody(tpl, '__f', jsSource);
         }
         if (body) {
           const rawRewrite = {
@@ -1744,6 +1749,10 @@ function convertJsFile(jsSource, trace, filename) {
   }
 
   // --- 5. insertAdjacentHTML / setHTMLUnsafe / createContextualFragment -
+  // Combine traced calls with AST-discovered calls in uncalled/exported
+  // helper functions (deduplicated by `pos:endPos`).
+  const htmlSinkCalls = [];
+  const seenHtmlSinkCallKeys = new Set();
   for (const c of trace.calls || []) {
     if (!matchesFile(c.site)) continue;
     const methodName = c.callee && c.callee.methodName;
@@ -1752,6 +1761,29 @@ function convertJsFile(jsSource, trace, filename) {
         methodName !== 'createContextualFragment') {
       continue;
     }
+    const key = c.site.pos + ':' + c.site.endPos;
+    if (seenHtmlSinkCallKeys.has(key)) continue;
+    seenHtmlSinkCallKeys.add(key);
+    htmlSinkCalls.push({ methodName, site: c.site, args: c.args || [] });
+  }
+  if (typeof HtmlTemplates.findAllHtmlSinkCalls === 'function') {
+    const astCalls = HtmlTemplates.findAllHtmlSinkCalls(jsSource, filename || '<input>.js', astCache);
+    for (const ac of astCalls) {
+      const key = ac.pos + ':' + ac.endPos;
+      if (seenHtmlSinkCallKeys.has(key)) continue;
+      seenHtmlSinkCallKeys.add(key);
+      const synthArgs = ac.methodName === 'insertAdjacentHTML'
+        ? [ac.posLit !== null ? { kind: 'concrete', value: ac.posLit } : null, null]
+        : [null];
+      htmlSinkCalls.push({
+        methodName: ac.methodName,
+        site: { pos: ac.pos, endPos: ac.endPos },
+        args: synthArgs,
+      });
+    }
+  }
+  for (const c of htmlSinkCalls) {
+    const methodName = c.methodName;
 
     const stmtText = jsSource.slice(c.site.pos, c.site.endPos);
     const parsedCall = splitTopLevelCall(stmtText);
@@ -1774,6 +1806,8 @@ function convertJsFile(jsSource, trace, filename) {
           body = emitDomCalls(tpl.nodes, recv);
         } else if (tpl && tpl.kind === 'child' && tpl.child) {
           body = emitChildBlock(tpl.child, recv, jsSource).join('\n');
+        } else if (tpl && tpl.kind === 'map-loop') {
+          body = emitMapLoopBody(tpl, recv, jsSource);
         }
       }
       if (body === null) continue;
@@ -1803,6 +1837,8 @@ function convertJsFile(jsSource, trace, filename) {
           body = emitDomCalls(tpl.nodes, '__f');
         } else if (tpl && tpl.kind === 'child' && tpl.child) {
           body = emitChildBlock(tpl.child, '__f', jsSource).join('\n');
+        } else if (tpl && tpl.kind === 'map-loop') {
+          body = emitMapLoopBody(tpl, '__f', jsSource);
         }
       }
       if (body === null) continue;
@@ -1839,6 +1875,8 @@ function convertJsFile(jsSource, trace, filename) {
         body = emitDomCalls(tpl.nodes, '__f');
       } else if (tpl && tpl.kind === 'child' && tpl.child) {
         body = emitChildBlock(tpl.child, '__f', jsSource).join('\n');
+      } else if (tpl && tpl.kind === 'map-loop') {
+        body = emitMapLoopBody(tpl, '__f', jsSource);
       }
     }
     if (body === null) continue;

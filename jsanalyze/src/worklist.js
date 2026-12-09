@@ -865,6 +865,23 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
     }
     break;
   }
+  // Narrow DISJUNCT condition register by branch truthiness (e.g. `RegExp.exec` /
+  // `String.match` returning `Array | null`: truthy branch keeps `Array`, falsy
+  // branch keeps `null`).
+  const curVal = D.getReg(state, curReg);
+  if (curVal && curVal.kind === D.V.DISJUNCT && Array.isArray(curVal.variants)) {
+    const kept = [];
+    for (let i = 0; i < curVal.variants.length; i++) {
+      const v = curVal.variants[i];
+      const vt = D.truthiness(v);
+      if (curTaken ? (vt !== false) : (vt !== true)) kept.push(v);
+    }
+    if (kept.length !== curVal.variants.length) {
+      let narrowed = kept.length === 0 ? D.bottom() : kept[0];
+      for (let i = 1; i < kept.length; i++) narrowed = D.join(narrowed, kept[i]);
+      state = D.setReg(state, curReg, narrowed);
+    }
+  }
   const def = defs.get(curReg);
   if (!def) return state;
 
@@ -883,10 +900,11 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
   //     Object.hasOwn / hasOwnProperty allowlists,
   //     and collection allowlist refinement (`arr.includes(x)` / `set.has(x)` / `map.has(x)`) ---
   if (def.op === OP.CALL && curTaken === true) {
-    // 1. Anchored regex validation (`re.test(s)` / `s.match(re)`):
+    // 1. Anchored regex validation (`re.test(s)` / `re.exec(s)` / `s.match(re)`):
     let reVal = null;
     let targetReg = null;
-    if (def.methodName === 'test' && def.thisArg != null && def.args && def.args.length >= 1) {
+    if ((def.methodName === 'test' || def.methodName === 'exec') &&
+        def.thisArg != null && def.args && def.args.length >= 1) {
       reVal = D.getReg(state, def.thisArg);
       targetReg = def.args[0];
     } else if (def.methodName === 'match' && def.thisArg != null && def.args && def.args.length >= 1) {
@@ -1066,17 +1084,58 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
 
   const lv = D.getReg(state, def.left);
   const rv = D.getReg(state, def.right);
-  // Same-origin check: `u.origin === location.origin` (neither side is a concrete literal).
+  // Same-origin checks:
+  //   1. `u.origin === location.origin` / `window.origin` -> safe URL protocol.
+  //   2. `ev.origin === location.origin` / `window.origin` -> same-origin postMessage
+  //      (browser SOP prevents cross-origin attackers from forging `location.origin`).
   if ((isEq && taken) || (isNeq && !taken)) {
     const lDef = defs.get(def.left);
     const rDef = defs.get(def.right);
+    const isSelfOriginDef = (sideDef) => {
+      if (!sideDef) return false;
+      if (sideDef.op === OP.GET_GLOBAL && sideDef.name === 'origin') return true;
+      if (sideDef.op === OP.GET_PROP && sideDef.propName === 'origin') {
+        const oVal = D.getReg(state, sideDef.object);
+        if (oVal && (oVal.typeName === 'Location' || oVal.typeName === 'Window')) return true;
+      }
+      return false;
+    };
     const checkSameOriginPair = (uSideDef, locSideDef) => {
       if (!uSideDef || uSideDef.op !== OP.GET_PROP || uSideDef.propName !== 'origin') return null;
-      if (!locSideDef || locSideDef.op !== OP.GET_PROP || locSideDef.propName !== 'origin') return null;
-      const uVal = D.getReg(state, uSideDef.object);
-      const locVal = D.getReg(state, locSideDef.object);
-      if (uVal && uVal.typeName === 'URL' && locVal && locVal.typeName === 'Location') {
+      if (!isSelfOriginDef(locSideDef)) return null;
+      const oVal = D.getReg(state, uSideDef.object);
+      if (oVal && oVal.typeName === 'URL') {
         return refineUrlObjectSafeProtocol(state, defs, uSideDef.object, null);
+      }
+      if (oVal && oVal.typeName === 'MessageEvent') {
+        let next = D.setReg(
+          state,
+          uSideDef.object,
+          Object.freeze(Object.assign({}, oVal, { sameOriginTrusted: true }))
+        );
+        // Also neutralize registers already loaded from `ev.data` (or `JSON.parse(ev.data)`)
+        // before the `if (ev.origin !== location.origin) return;` guard.
+        const trustedDataRegs = new Set();
+        for (const [regId, d] of defs) {
+          if (d && d.op === OP.GET_PROP && d.propName === 'data' && d.object === uSideDef.object) {
+            trustedDataRegs.add(regId);
+          }
+        }
+        for (const [regId, d] of defs) {
+          if (d && d.op === OP.CALL && d.methodName === 'parse' &&
+              d.args && d.args.length >= 1 && trustedDataRegs.has(d.args[0])) {
+            trustedDataRegs.add(regId);
+          }
+        }
+        for (const regId of trustedDataRegs) {
+          const dv = D.getReg(next, regId);
+          if (dv && dv.labels && dv.labels.size === 1 && dv.labels.has('postMessage')) {
+            const cleared = Object.assign({}, dv, { labels: D.EMPTY_LABELS });
+            delete cleared.sanitizedFor;
+            next = D.setReg(next, regId, Object.freeze(cleared));
+          }
+        }
+        return next;
       }
       return null;
     };

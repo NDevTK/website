@@ -394,6 +394,65 @@
           ].join('\n'),
         },
       },
+      'postmessage-json-regex': {
+        label: 'Demo: postMessage Origin, JSON Spread & RegExp',
+        primary: 'app.js',
+        files: {
+          'index.html': [
+            '<!DOCTYPE html>',
+            '<html>',
+            '<body>',
+            '  <div id="sameOrigin"></div>',
+            '  <div id="weakOrigin"></div>',
+            '  <div id="profile"></div>',
+            '  <div id="counter"></div>',
+            '  <div id="bio"></div>',
+            '  <ul id="feed"></ul>',
+            '  <script src="app.js"></script>',
+            '</body>',
+            '</html>',
+          ].join('\n'),
+          'app.js': [
+            '// 1. Safe same-origin postMessage guard (0 false positives)',
+            'window.addEventListener("message", function (ev) {',
+            '  if (ev.origin !== location.origin) return;',
+            '  document.getElementById("sameOrigin").innerHTML = ev.data;',
+            '});',
+            '',
+            '// 2. Vulnerable endsWith origin check (bypassable by https://evil-trusted.example)',
+            'window.addEventListener("message", function (ev) {',
+            '  if (ev.origin.endsWith("trusted.example")) {',
+            '    document.getElementById("weakOrigin").innerHTML = ev.data;',
+            '  }',
+            '});',
+            '',
+            '// 3. Object.assign overriding default role with JSON.parse(location.hash.slice(1))',
+            'const cfg = Object.assign({ role: "user" }, JSON.parse(location.hash.slice(1)));',
+            'if (cfg.role === "admin") {',
+            '  document.getElementById("profile").innerHTML = cfg.bio;',
+            '}',
+            '',
+            '// 4. Safe numeric sanitizers & 32-bit bitwise coercion (0 false positives)',
+            'const pageNum = Number.parseInt(location.hash.slice(1), 10);',
+            'const clamped = Math.floor(location.hash.slice(1)) | 0;',
+            'document.getElementById("counter").innerHTML = "Page " + pageNum + " / " + clamped;',
+            '',
+            '// 5. RegExp capture-group SMT synthesis (user=admin&bio=<img...>)',
+            'const m = /user=([a-z0-9_]+)&bio=(.+)/.exec(location.hash.slice(1));',
+            'if (m && m[1] === "admin") {',
+            '  document.getElementById("bio").innerHTML = m[2];',
+            '}',
+            '',
+            '// 6. insertAdjacentHTML with .map(...).join("") -> safe DocumentFragment + forEach',
+            'function appendFeed(items) {',
+            '  document.getElementById("feed").insertAdjacentHTML(',
+            '    "beforeend",',
+            '    items.map((item) => "<li class=\\"entry\\">" + item + "</li>").join("")',
+            '  );',
+            '}',
+          ].join('\n'),
+        },
+      },
     };
 
     var editor = monaco.editor.create(document.getElementById('editor'), {
@@ -863,6 +922,15 @@
             : Date.now()) - t0
         ));
         var findingCount = taintResults ? taintResults.findings.length : 0;
+        var pocReadyCount = 0;
+        if (taintResults && Array.isArray(taintResults.findings)) {
+          for (var pi = 0; pi < taintResults.findings.length; pi++) {
+            var fp = taintResults.findings[pi];
+            if (fp && fp.poc && fp.poc.verdict === 'synthesised') pocReadyCount++;
+          }
+        }
+        var refutedCount = taintResults && Array.isArray(taintResults.refuted)
+          ? taintResults.refuted.length : 0;
         if (analysisPartial) {
           setStatusPill(
             'Incomplete (' + elapsedMs + 'ms · ' + analysisWarnings.length + ' warning' +
@@ -870,10 +938,13 @@
             'warn'
           );
         } else {
-          setStatusPill(
-            elapsedMs + 'ms · ' + findingCount + ' finding' + (findingCount === 1 ? '' : 's'),
-            'ok'
-          );
+          var statusParts = [
+            elapsedMs + 'ms',
+            findingCount + ' finding' + (findingCount === 1 ? '' : 's'),
+          ];
+          if (pocReadyCount > 0) statusParts.push(pocReadyCount + ' PoC');
+          if (refutedCount > 0) statusParts.push(refutedCount + ' refuted');
+          setStatusPill(statusParts.join(' · '), 'ok');
         }
         renderFileList();
         renderTaint();

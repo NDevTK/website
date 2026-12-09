@@ -78,6 +78,7 @@ const testFiles = [
   'html-context-oracle.test.js',
   'allowlists-trustedtypes-mapjoin.test.js',
   'js-oracle-dict-svg-reduce.test.js',
+  'm29-spread-numeric-origin-regex.test.js',
 ];
 
 async function main() {
