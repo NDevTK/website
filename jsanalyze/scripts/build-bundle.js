@@ -34,15 +34,25 @@ const OUT_FILE = path.join(ROOT, 'browser-bundle.js');
 const modules = [];
 
 function addDir(dir, prefix) {
-  for (const f of fs.readdirSync(dir).sort()) {
-    const full = path.join(dir, f);
-    const st = fs.statSync(full);
-    if (st.isDirectory()) continue;
-    if (!f.endsWith('.js')) continue;
-    modules.push({
-      id: prefix + f,
-      content: fs.readFileSync(full, 'utf8'),
-    });
+  const stack = [{ dir, prefix }];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    const entries = fs.readdirSync(cur.dir).sort();
+    const subdirs = [];
+    for (const f of entries) {
+      const full = path.join(cur.dir, f);
+      const st = fs.statSync(full);
+      if (st.isDirectory()) {
+        subdirs.push({ dir: full, prefix: cur.prefix + f + '/' });
+        continue;
+      }
+      if (!f.endsWith('.js')) continue;
+      modules.push({
+        id: cur.prefix + f,
+        content: fs.readFileSync(full, 'utf8'),
+      });
+    }
+    for (let i = subdirs.length - 1; i >= 0; i--) stack.push(subdirs[i]);
   }
 }
 

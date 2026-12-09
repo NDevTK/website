@@ -85,9 +85,23 @@ const tests = [
         assert(!/acorn/i.test(vf), 'vendored acorn file must be removed: ' + vf);
       }
       const srcDir = path.join(__dirname, '..', 'src');
-      for (const f of fs.readdirSync(srcDir).filter(x => x.endsWith('.js'))) {
-        const s = fs.readFileSync(path.join(srcDir, f), 'utf8');
-        assert(!/\bacorn\b/i.test(s), 'src/' + f + ' must not reference acorn');
+      const walkJs = (dir, prefix) => {
+        const res = [];
+        const stack = [{ dir, prefix: prefix || '' }];
+        while (stack.length > 0) {
+          const cur = stack.pop();
+          for (const f of fs.readdirSync(cur.dir).sort()) {
+            const full = path.join(cur.dir, f);
+            const st = fs.statSync(full);
+            if (st.isDirectory()) stack.push({ dir: full, prefix: cur.prefix + f + '/' });
+            else if (f.endsWith('.js')) res.push({ rel: cur.prefix + f, full });
+          }
+        }
+        return res;
+      };
+      for (const f of walkJs(srcDir, 'src/')) {
+        const s = fs.readFileSync(f.full, 'utf8');
+        assert(!/\bacorn\b/i.test(s), f.rel + ' must not reference acorn');
       }
       for (const f of fs.readdirSync(CONSUMERS_DIR).filter(x => x.endsWith('.js'))) {
         const s = fs.readFileSync(path.join(CONSUMERS_DIR, f), 'utf8');

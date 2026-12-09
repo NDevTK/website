@@ -13,13 +13,30 @@ const { assert, assertEqual } = require('./run.js');
 
 const SRC_DIR = path.join(__dirname, '..', 'src');
 
+function listJsFiles(dir, relPrefix) {
+  const out = [];
+  const stack = [{ dir, prefix: relPrefix || '' }];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    for (const f of fs.readdirSync(cur.dir).sort()) {
+      const full = path.join(cur.dir, f);
+      const st = fs.statSync(full);
+      if (st.isDirectory()) {
+        stack.push({ dir: full, prefix: cur.prefix + f + '/' });
+      } else if (f.endsWith('.js')) {
+        out.push({ rel: cur.prefix + f, full });
+      }
+    }
+  }
+  return out;
+}
+
 // Read the combined source of every module in src/ so we can
 // grep-check for specific patterns. Used to assert structural
 // properties (no `maxIterations`, etc.) that unit tests can't.
 function readAllSource() {
-  const files = fs.readdirSync(SRC_DIR).filter(f => f.endsWith('.js'));
   let text = '';
-  for (const f of files) text += fs.readFileSync(path.join(SRC_DIR, f), 'utf8') + '\n';
+  for (const f of listJsFiles(SRC_DIR)) text += fs.readFileSync(f.full, 'utf8') + '\n';
   return text;
 }
 
@@ -43,7 +60,8 @@ const tests = [
   {
     name: 'no cartesian product cap in transfer source',
     fn: () => {
-      const src = fs.readFileSync(path.join(SRC_DIR, 'transfer.js'), 'utf8');
+      const transferFiles = listJsFiles(SRC_DIR).filter(f => f.rel === 'transfer.js' || f.rel.startsWith('transfer/'));
+      const src = transferFiles.map(f => fs.readFileSync(f.full, 'utf8')).join('\n');
       // The old code used `length * length <= 64` and `length <= 16`.
       assert(!/values\.length\s*\*\s*[a-z.]+\.values\.length\s*<=\s*\d/.test(src),
         'cartesian product cap found — broadcast limit reintroduced');
@@ -78,16 +96,15 @@ const tests = [
       // registered callbacks; failing to continue would turn
       // one bad callback into a whole-file analysis failure).
       // Everywhere else: none.
-      for (const f of fs.readdirSync(SRC_DIR)) {
-        if (!f.endsWith('.js')) continue;
-        const src = fs.readFileSync(path.join(SRC_DIR, f), 'utf8');
+      for (const f of listJsFiles(SRC_DIR)) {
+        const src = fs.readFileSync(f.full, 'utf8');
         const matches = src.match(/\bcatch\s*\(/g) || [];
-        if (f === 'index.js') {
+        if (f.rel === 'index.js') {
           assertEqual(matches.length, 3,
             'index.js must have exactly 3 boundary catches, found ' + matches.length);
         } else {
           assertEqual(matches.length, 0,
-            f + ' must have zero catch clauses, found ' + matches.length);
+            f.rel + ' must have zero catch clauses, found ' + matches.length);
         }
       }
     },

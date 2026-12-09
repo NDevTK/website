@@ -65,18 +65,18 @@
 
 const { analyze, defaultTypeDB: TDB, smt: SMT } = require('../src/index.js');
 
-// Read the TypeDB-resolved network descriptor attached to `CallInfo.resolved`
+// Read the TypeDB-resolved semantic effect attached to `CallInfo.resolved`
 // by the engine. Never matches bare function/method names (so shadowed local
 // functions like `function fetch()` or `function Request()` produce zero FPs).
 function matchFetchApi(callInfo) {
-  const net = callInfo && callInfo.resolved && callInfo.resolved.network;
-  if (!net || net.xhrOp) return null;
+  const eff = callInfo && callInfo.resolved && callInfo.resolved.effect;
+  if (!eff || eff.kind !== 'network-request' || eff.xhrOp) return null;
   return {
-    api: net.api,
-    urlArgIdx: net.urlArg,
-    initArgIdx: net.initArg,
-    methodArgIdx: net.methodArg,
-    bodyArgIdx: net.bodyArg,
+    api: eff.transport,
+    urlArgIdx: eff.urlArg,
+    initArgIdx: eff.initArg,
+    methodArgIdx: eff.methodArg,
+    bodyArgIdx: eff.bodyArg,
   };
 }
 
@@ -94,11 +94,11 @@ async function trace(input, options) {
   const xhrHeadersByObjId = new Map();
   const xhrBodyByObjId = new Map();
   for (const c of t.calls || []) {
-    const net = c.resolved && c.resolved.network;
-    if (!net || net.api !== 'XMLHttpRequest' || !net.xhrOp) continue;
+    const eff = c.resolved && c.resolved.effect;
+    if (!eff || eff.kind !== 'network-request' || eff.transport !== 'XMLHttpRequest' || !eff.xhrOp) continue;
     const objId = c.thisArg && c.thisArg.kind === 'object' ? c.thisArg.objId : null;
     if (!objId) continue;
-    if (net.xhrOp === 'setRequestHeader') {
+    if (eff.xhrOp === 'setRequestHeader') {
       const k = concreteString(c.args && c.args[0]);
       const v = concreteString(c.args && c.args[1]);
       if (k != null && v != null) {
@@ -106,7 +106,7 @@ async function trace(input, options) {
         if (!map) { map = Object.create(null); xhrHeadersByObjId.set(objId, map); }
         map[k] = v;
       }
-    } else if (net.xhrOp === 'send') {
+    } else if (eff.xhrOp === 'send') {
       if (c.args && c.args.length > 0 && c.args[0] &&
           !(c.args[0].kind === 'concrete' && (c.args[0].value === null || c.args[0].value === undefined))) {
         xhrBodyByObjId.set(objId, c.args[0]);

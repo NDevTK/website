@@ -298,22 +298,20 @@ const DEFAULT_TYPE_DB = {
         write: {
           args: [{ sink: 'html', exploit: 'html-document-write' }],
           restSink: { sink: 'html', exploit: 'html-document-write' },
-          csp: { unsafeInline: true },
-          domConvert: { kind: 'doc-write', newline: false },
+          effect: { kind: 'html-write', method: 'document.write', htmlArg: 0, newline: false, inlineHtml: true },
         },
         writeln: {
           args: [{ sink: 'html', exploit: 'html-document-write' }],
           restSink: { sink: 'html', exploit: 'html-document-write' },
-          csp: { unsafeInline: true },
-          domConvert: { kind: 'doc-write', newline: true },
+          effect: { kind: 'html-write', method: 'document.writeln', htmlArg: 0, newline: true, inlineHtml: true },
         },
       },
     },
     CSSStyleSheet: {
       methods: {
-        insertRule:  { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }, {}], csp: { unsafeInline: true, cssTextArg: 0 } },
-        replace:     { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }], returnType: 'Promise', innerType: 'CSSStyleSheet', csp: { unsafeInline: true, cssTextArg: 0 } },
-        replaceSync: { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }], csp: { unsafeInline: true, cssTextArg: 0 } },
+        insertRule:  { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }, {}], effect: { kind: 'css-rule-write', cssTextArg: 0 } },
+        replace:     { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }], returnType: 'Promise', innerType: 'CSSStyleSheet', effect: { kind: 'css-rule-write', cssTextArg: 0 } },
+        replaceSync: { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }], effect: { kind: 'css-rule-write', cssTextArg: 0 } },
       },
     },
     GlobalCSSStyleSheetCtor: {
@@ -341,7 +339,7 @@ const DEFAULT_TYPE_DB = {
         createContextualFragment: {
           args: [{ sink: 'html', exploit: 'html-innerHTML' }],
           returnType: 'DocumentFragment',
-          domConvert: { kind: 'html-call', method: 'createContextualFragment', argIndex: 0 },
+          effect: { kind: 'html-write', method: 'createContextualFragment', htmlArg: 0, inlineHtml: false },
         },
       },
     },
@@ -371,8 +369,7 @@ const DEFAULT_TYPE_DB = {
       methods: {
         sendBeacon: {
           args: [{}, {}],
-          network: { api: 'Beacon', urlArg: 0, bodyArg: 1 },
-          csp: { directive: 'connect-src', urlArg: 0 },
+          effect: { kind: 'network-request', transport: 'Beacon', urlArg: 0, bodyArg: 1 },
         },
       },
     },
@@ -382,7 +379,7 @@ const DEFAULT_TYPE_DB = {
         register: {
           args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }, {}],
           returnType: 'Promise',
-          csp: { directive: 'worker-src', urlArg: 0 },
+          effect: { kind: 'resource-load', resourceType: 'worker', urlArg: 0 },
         },
       },
     },
@@ -416,21 +413,19 @@ const DEFAULT_TYPE_DB = {
       methods: {
         eval: {
           args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
-          csp: { unsafeEval: true },
-          domConvert: { kind: 'eval' },
+          effect: { kind: 'code-eval', form: 'eval', codeArg: 0 },
         },
         Function: {
           args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
           restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
-          csp: { unsafeEval: true },
-          domConvert: { kind: 'function-ctor' },
+          effect: { kind: 'code-eval', form: 'function-ctor' },
         },
         open: { args: [{ sink: 'navigation', severity: 'medium', exploit: 'url-javascript-scheme' }], returnType: 'Window' },
         postMessage: {},
         importScripts: {
           args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }],
           restSink: { sink: 'url', severity: 'high', exploit: 'url-script' },
-          csp: { directive: 'script-src', allArgs: true },
+          effect: { kind: 'resource-load', resourceType: 'script', allArgs: true },
         },
         // setTimeout / setInterval: arg 0 is either a string
         // (code sink — unsafe-eval path) OR a callback
@@ -440,15 +435,13 @@ const DEFAULT_TYPE_DB = {
           args: [{ sink: 'code', exploit: 'js-expression' }],
           callbackArgs: [0],
           callbackExtraArgsFrom: 2,
-          csp: { unsafeEvalIfNonCallableArg: 0 },
-          domConvert: { kind: 'timer', timerName: 'setTimeout' },
+          effect: { kind: 'code-eval', form: 'timer', timerName: 'setTimeout', codeArg: 0 },
         },
         setInterval: {
           args: [{ sink: 'code', exploit: 'js-expression' }],
           callbackArgs: [0],
           callbackExtraArgsFrom: 2,
-          csp: { unsafeEvalIfNonCallableArg: 0 },
-          domConvert: { kind: 'timer', timerName: 'setInterval' },
+          effect: { kind: 'code-eval', form: 'timer', timerName: 'setInterval', codeArg: 0 },
         },
         clearTimeout:  {},
         clearInterval: {},
@@ -492,8 +485,7 @@ const DEFAULT_TYPE_DB = {
       methods: {
         setHTMLUnsafe: {
           args: [{ sink: 'html', exploit: 'html-innerHTML' }],
-          csp: { unsafeInline: true },
-          domConvert: { kind: 'html-call', method: 'setHTMLUnsafe', argIndex: 0 },
+          effect: { kind: 'html-write', method: 'setHTMLUnsafe', htmlArg: 0, inlineHtml: true },
         },
         getElementById:   { returnType: 'HTMLElement', domIdentity: 'arg:0' },
         querySelector:    { returnType: 'HTMLElement', domIdentity: 'arg:0' },
@@ -533,13 +525,11 @@ const DEFAULT_TYPE_DB = {
       methods: {
         insertAdjacentHTML: {
           args: [{}, { sink: 'html', exploit: 'html-innerHTML' }],
-          csp: { unsafeInline: true },
-          domConvert: { kind: 'html-call', method: 'insertAdjacentHTML', argIndex: 1 },
+          effect: { kind: 'html-write', method: 'insertAdjacentHTML', positionArg: 0, htmlArg: 1, inlineHtml: true },
         },
         setHTMLUnsafe: {
           args: [{ sink: 'html', exploit: 'html-innerHTML' }],
-          csp: { unsafeInline: true },
-          domConvert: { kind: 'html-call', method: 'setHTMLUnsafe', argIndex: 0 },
+          effect: { kind: 'html-write', method: 'setHTMLUnsafe', htmlArg: 0, inlineHtml: true },
         },
         attachShadow:       { args: [{}], returnType: 'ShadowRoot' },
         setAttribute: {
@@ -552,12 +542,12 @@ const DEFAULT_TYPE_DB = {
           // so there's one source of truth.
           args: [{ sinkIfArgEquals: { arg: 1, values: null } }, {}],
           domStateWrite: { nameArg: 0, valueArg: 1, prefix: 'attr:' },
-          domConvert: { kind: 'set-attribute', ns: false },
+          effect: { kind: 'dom-attr-write', ns: false, attrArg: 0, valueArg: 1 },
         },
         setAttributeNS: {
           args: [{}, { sinkIfArgEquals: { arg: 2, values: null } }, {}],
           domStateWrite: { nameArg: 1, valueArg: 2, prefix: 'attr:' },
-          domConvert: { kind: 'set-attribute', ns: true },
+          effect: { kind: 'dom-attr-write', ns: true, attrArg: 1, valueArg: 2 },
         },
         removeAttribute: { args: [{}] },
         getAttribute:    {
@@ -775,16 +765,15 @@ const DEFAULT_TYPE_DB = {
       methods: {
         open: {
           args: [{}, {}],
-          network: { api: 'XMLHttpRequest', urlArg: 1, methodArg: 0 },
-          csp: { directive: 'connect-src', urlArg: 1 },
+          effect: { kind: 'network-request', transport: 'XMLHttpRequest', urlArg: 1, methodArg: 0 },
         },
         send: {
           args: [{}],
-          network: { api: 'XMLHttpRequest', xhrOp: 'send' },
+          effect: { kind: 'network-request', transport: 'XMLHttpRequest', xhrOp: 'send' },
         },
         setRequestHeader: {
           args: [{}, {}],
-          network: { api: 'XMLHttpRequest', xhrOp: 'setRequestHeader' },
+          effect: { kind: 'network-request', transport: 'XMLHttpRequest', xhrOp: 'setRequestHeader' },
         },
         getResponseHeader: { args: [{}], returnType: 'String' },
         abort:           {},
@@ -853,22 +842,19 @@ const DEFAULT_TYPE_DB = {
     GlobalEval: {
       call: {
         args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
-        csp: { unsafeEval: true },
-        domConvert: { kind: 'eval' },
+        effect: { kind: 'code-eval', form: 'eval', codeArg: 0 },
       },
     },
     GlobalFunctionCtor: {
       construct: {
         args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
         restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
-        csp: { unsafeEval: true },
-        domConvert: { kind: 'function-ctor' },
+        effect: { kind: 'code-eval', form: 'function-ctor' },
       },
       call: {
         args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
         restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
-        csp: { unsafeEval: true },
-        domConvert: { kind: 'function-ctor' },
+        effect: { kind: 'code-eval', form: 'function-ctor' },
       },
     },
     GlobalSetTimeout: {
@@ -879,8 +865,7 @@ const DEFAULT_TYPE_DB = {
         args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }, {}],
         callbackArgs: [0],
         callbackExtraArgsFrom: 2,
-        csp: { unsafeEvalIfNonCallableArg: 0 },
-        domConvert: { kind: 'timer', timerName: 'setTimeout' },
+        effect: { kind: 'code-eval', form: 'timer', timerName: 'setTimeout', codeArg: 0 },
       },
     },
     GlobalSetInterval: {
@@ -888,8 +873,7 @@ const DEFAULT_TYPE_DB = {
         args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }, {}],
         callbackArgs: [0],
         callbackExtraArgsFrom: 2,
-        csp: { unsafeEvalIfNonCallableArg: 0 },
-        domConvert: { kind: 'timer', timerName: 'setInterval' },
+        effect: { kind: 'code-eval', form: 'timer', timerName: 'setInterval', codeArg: 0 },
       },
     },
     GlobalFetch: {
@@ -904,8 +888,7 @@ const DEFAULT_TYPE_DB = {
         source: 'network',
         returnType: 'Promise',
         innerType: 'Response',
-        network: { api: 'fetch', urlArg: 0, initArg: 1 },
-        csp: { directive: 'connect-src', urlArg: 0 },
+        effect: { kind: 'network-request', transport: 'fetch', urlArg: 0, initArg: 1 },
       },
     },
     GlobalXMLHttpRequestCtor: {
@@ -921,16 +904,14 @@ const DEFAULT_TYPE_DB = {
       construct: {
         source: 'network',
         returnType: 'WebSocket',
-        network: { api: 'WebSocket', urlArg: 0 },
-        csp: { directive: 'connect-src', urlArg: 0 },
+        effect: { kind: 'network-request', transport: 'WebSocket', urlArg: 0 },
       },
     },
     GlobalEventSourceCtor: {
       construct: {
         source: 'network',
         returnType: 'EventSource',
-        network: { api: 'EventSource', urlArg: 0 },
-        csp: { directive: 'connect-src', urlArg: 0 },
+        effect: { kind: 'network-request', transport: 'EventSource', urlArg: 0 },
       },
     },
     GlobalURLCtor: {
@@ -952,14 +933,14 @@ const DEFAULT_TYPE_DB = {
       call: {
         args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }],
         restSink: { sink: 'url', severity: 'high', exploit: 'url-script' },
-        csp: { directive: 'script-src', allArgs: true },
+        effect: { kind: 'resource-load', resourceType: 'script', allArgs: true },
       },
     },
     GlobalImport: {
       call: {
         args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }],
         returnType: 'Promise',
-        csp: { directive: 'script-src', urlArg: 0 },
+        effect: { kind: 'resource-load', resourceType: 'script', urlArg: 0 },
       },
     },
     GlobalURLSearchParamsCtor: {
@@ -1091,7 +1072,7 @@ const DEFAULT_TYPE_DB = {
       construct: {
         args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }],
         returnType: 'Worker',
-        csp: { directive: 'worker-src', urlArg: 0 },
+        effect: { kind: 'resource-load', resourceType: 'worker', urlArg: 0 },
       },
     },
     IDBObjectStore: {
@@ -1204,8 +1185,7 @@ const DEFAULT_TYPE_DB = {
     GlobalRequestCtor: {
       construct: {
         returnType: 'Request',
-        network: { api: 'Request', urlArg: 0, initArg: 1 },
-        csp: { directive: 'connect-src', urlArg: 0 },
+        effect: { kind: 'network-request', transport: 'Request', urlArg: 0, initArg: 1 },
       },
     },
     SharedWorker: {
@@ -1215,7 +1195,7 @@ const DEFAULT_TYPE_DB = {
       construct: {
         returnType: 'SharedWorker',
         args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }, {}],
-        csp: { directive: 'worker-src', urlArg: 0 },
+        effect: { kind: 'resource-load', resourceType: 'worker', urlArg: 0 },
       },
     },
     MessageChannel: {
@@ -1247,7 +1227,7 @@ const DEFAULT_TYPE_DB = {
         defaultPolicy: { readType: 'TrustedTypePolicy' },
       },
       methods: {
-        createPolicy: { args: [{}, {}], returnType: 'TrustedTypePolicy', csp: { trustedTypesPolicyArg: 0 } },
+        createPolicy: { args: [{}, {}], returnType: 'TrustedTypePolicy', effect: { kind: 'trusted-types-policy', nameArg: 0 } },
         isHTML:       { args: [{}], returnType: 'Bool' },
         isScript:     { args: [{}], returnType: 'Bool' },
         isScriptURL:  { args: [{}], returnType: 'Bool' },

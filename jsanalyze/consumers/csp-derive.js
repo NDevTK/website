@@ -193,71 +193,86 @@ async function derive(input, options) {
     'object-src': objectSrc,
   };
 
-  // --- 1. Call sites: purely TypeDB-driven via `c.resolved.csp` (no name matching) ---
+  // --- 1. Call sites: purely semantic-effect driven via `c.resolved.effect` ---
   for (const c of trace.calls || []) {
-    const cspMeta = c.resolved && c.resolved.csp;
-    if (!cspMeta) continue;
+    const eff = c.resolved && c.resolved.effect;
+    if (!eff) continue;
 
-    if (cspMeta.directive) {
-      const targetSet = directiveSets[cspMeta.directive];
-      const targetSources = sources[cspMeta.directive];
-      if (targetSet && targetSources) {
-        if (cspMeta.allArgs) {
-          for (const sArg of c.args || []) {
-            addOrigins(sArg, targetSet, targetSources, c.site);
-          }
-        } else if (typeof cspMeta.urlArg === 'number') {
-          const arg = c.args && c.args[cspMeta.urlArg];
-          if (cspMeta.directive === 'connect-src' && arg && arg.kind === 'object' && arg.typeName === 'Request') {
-            const props = arg.props || arg.fields || null;
-            addOrigins(props && props.url ? props.url : arg, targetSet, targetSources, c.site);
-          } else if (cspMeta.directive === 'connect-src' && arg && arg.kind === 'disjunct' && Array.isArray(arg.variants)) {
-            for (const v of arg.variants) {
-              if (v && v.kind === 'object' && v.typeName === 'Request') {
-                const props = v.props || v.fields || null;
-                addOrigins(props && props.url ? props.url : v, targetSet, targetSources, c.site);
-              } else {
-                addOrigins(v, targetSet, targetSources, c.site);
-              }
-            }
+    if (eff.kind === 'network-request' && !eff.xhrOp && typeof eff.urlArg === 'number') {
+      const arg = c.args && c.args[eff.urlArg];
+      if (arg && arg.kind === 'object' && arg.typeName === 'Request') {
+        const props = arg.props || arg.fields || null;
+        addOrigins(props && props.url ? props.url : arg, connectSrc, sources['connect-src'], c.site);
+      } else if (arg && arg.kind === 'disjunct' && Array.isArray(arg.variants)) {
+        for (const v of arg.variants) {
+          if (v && v.kind === 'object' && v.typeName === 'Request') {
+            const props = v.props || v.fields || null;
+            addOrigins(props && props.url ? props.url : v, connectSrc, sources['connect-src'], c.site);
           } else {
-            addOrigins(arg, targetSet, targetSources, c.site);
+            addOrigins(v, connectSrc, sources['connect-src'], c.site);
           }
         }
+      } else {
+        addOrigins(arg, connectSrc, sources['connect-src'], c.site);
       }
+      continue;
     }
 
-    if (cspMeta.unsafeInline) {
-      needsUnsafeInline = true;
+    if (eff.kind === 'resource-load') {
+      const dir = eff.resourceType === 'script' ? 'script-src'
+        : eff.resourceType === 'worker' ? 'worker-src'
+        : null;
+      const targetSet = dir ? directiveSets[dir] : null;
+      const targetSources = dir ? sources[dir] : null;
+      if (targetSet && targetSources) {
+        if (eff.allArgs) {
+          for (const sArg of c.args || []) addOrigins(sArg, targetSet, targetSources, c.site);
+        } else if (typeof eff.urlArg === 'number') {
+          addOrigins(c.args && c.args[eff.urlArg], targetSet, targetSources, c.site);
+        }
+      }
+      continue;
     }
 
-    if (typeof cspMeta.trustedTypesPolicyArg === 'number') {
-      const nameArg = c.args && c.args[cspMeta.trustedTypesPolicyArg];
+    if (eff.kind === 'html-write') {
+      if (eff.inlineHtml) needsUnsafeInline = true;
+      continue;
+    }
+
+    if (eff.kind === 'trusted-types-policy' && typeof eff.nameArg === 'number') {
+      const nameArg = c.args && c.args[eff.nameArg];
       if (nameArg && nameArg.kind === 'concrete' && typeof nameArg.value === 'string' && nameArg.value.trim()) {
         const pname = nameArg.value.trim();
         trustedTypes.add(pname);
         sources['trusted-types'].push({ origin: pname, site: c.site, source: 'trusted-types' });
       }
+      continue;
     }
 
-    if (typeof cspMeta.cssTextArg === 'number') {
-      const cssArg = c.args && c.args[cspMeta.cssTextArg];
-      if (cssArg && cssArg.kind === 'concrete' && typeof cssArg.value === 'string') {
-        addCssTextOrigins(cssArg.value, c.site, 'css-api');
+    if (eff.kind === 'css-rule-write') {
+      needsUnsafeInline = true;
+      if (typeof eff.cssTextArg === 'number') {
+        const cssArg = c.args && c.args[eff.cssTextArg];
+        if (cssArg && cssArg.kind === 'concrete' && typeof cssArg.value === 'string') {
+          addCssTextOrigins(cssArg.value, c.site, 'css-api');
+        }
       }
+      continue;
     }
 
-    if (cspMeta.unsafeEval) {
-      needsUnsafeEval = true;
-    } else if (typeof cspMeta.unsafeEvalIfNonCallableArg === 'number') {
-      const arg0 = c.args && c.args[cspMeta.unsafeEvalIfNonCallableArg];
-      if (arg0 && !isDefinitelyCallableValue(arg0)) {
-        if ((arg0.kind === 'concrete' && typeof arg0.value === 'string') ||
-            arg0.kind === 'strPattern' ||
-            arg0.kind === 'oneOf' ||
-            arg0.kind === 'opaque' ||
-            arg0.kind === 'top') {
-          needsUnsafeEval = true;
+    if (eff.kind === 'code-eval') {
+      if (eff.form === 'eval' || eff.form === 'function-ctor') {
+        needsUnsafeEval = true;
+      } else if (eff.form === 'timer' && typeof eff.codeArg === 'number') {
+        const arg0 = c.args && c.args[eff.codeArg];
+        if (arg0 && !isDefinitelyCallableValue(arg0)) {
+          if ((arg0.kind === 'concrete' && typeof arg0.value === 'string') ||
+              arg0.kind === 'strPattern' ||
+              arg0.kind === 'oneOf' ||
+              arg0.kind === 'opaque' ||
+              arg0.kind === 'top') {
+            needsUnsafeEval = true;
+          }
         }
       }
     }

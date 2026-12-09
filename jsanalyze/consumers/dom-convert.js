@@ -1385,7 +1385,10 @@ function convertJsFile(jsSource, trace, filename) {
     if (!traceByPos[k]) walkedNonDom.add(k);
   }
 
-  const siteList = (trace.htmlSites || []).filter(s => matchesFile(s));
+  const rewriteData = (typeof trace.getRewriteData === 'function')
+    ? trace.getRewriteData()
+    : { htmlSites: trace.htmlSites || [], htmlCallSites: trace.htmlCallSites || [] };
+  const siteList = (rewriteData.htmlSites || []).filter(s => matchesFile(s));
   const siteContextByPos = Object.create(null);
   for (const site of siteList) {
     siteContextByPos[site.pos + ':' + site.endPos] = site;
@@ -1548,18 +1551,20 @@ function convertJsFile(jsSource, trace, filename) {
   const walkedNonDomCallSites = new Set();
   for (const c of trace.calls || []) {
     if (!matchesFile(c.site)) continue;
-    const dcMeta = c.resolved && c.resolved.domConvert;
-    if (!dcMeta || dcMeta.kind !== 'html-call') {
+    const eff = c.resolved && c.resolved.effect;
+    const isHtmlCallEff = !!(eff && eff.kind === 'html-write' &&
+      (eff.method === 'insertAdjacentHTML' || eff.method === 'setHTMLUnsafe' || eff.method === 'createContextualFragment'));
+    if (!isHtmlCallEff) {
       walkedNonDomCallSites.add(c.site.pos + ':' + c.site.endPos);
     }
-    if (!dcMeta) continue;
-    const isEval = dcMeta.kind === 'eval';
-    const isFunctionCtor = dcMeta.kind === 'function-ctor';
-    const timerName = dcMeta.kind === 'timer' ? dcMeta.timerName : null;
-    const isDocWrite = dcMeta.kind === 'doc-write';
-    const isDocWriteln = isDocWrite && !!dcMeta.newline;
-    const isSetAttr = dcMeta.kind === 'set-attribute' && !dcMeta.ns;
-    const isSetAttrNS = dcMeta.kind === 'set-attribute' && !!dcMeta.ns;
+    if (!eff) continue;
+    const isEval = eff.kind === 'code-eval' && eff.form === 'eval';
+    const isFunctionCtor = eff.kind === 'code-eval' && eff.form === 'function-ctor';
+    const timerName = (eff.kind === 'code-eval' && eff.form === 'timer') ? eff.timerName : null;
+    const isDocWrite = eff.kind === 'html-write' && (eff.method === 'document.write' || eff.method === 'document.writeln');
+    const isDocWriteln = isDocWrite && !!eff.newline;
+    const isSetAttr = eff.kind === 'dom-attr-write' && !eff.ns;
+    const isSetAttrNS = eff.kind === 'dom-attr-write' && !!eff.ns;
 
     if (isEval) {
       const arg0 = c.args[0];
@@ -1734,9 +1739,12 @@ function convertJsFile(jsSource, trace, filename) {
   const seenHtmlSinkCallKeys = new Set();
   for (const c of trace.calls || []) {
     if (!matchesFile(c.site)) continue;
-    const dcMeta = c.resolved && c.resolved.domConvert;
-    if (!dcMeta || dcMeta.kind !== 'html-call') continue;
-    const methodName = dcMeta.method;
+    const eff = c.resolved && c.resolved.effect;
+    if (!eff || eff.kind !== 'html-write' ||
+        (eff.method !== 'insertAdjacentHTML' && eff.method !== 'setHTMLUnsafe' && eff.method !== 'createContextualFragment')) {
+      continue;
+    }
+    const methodName = eff.method;
     const key = c.site.pos + ':' + c.site.endPos;
     if (seenHtmlSinkCallKeys.has(key)) continue;
     seenHtmlSinkCallKeys.add(key);
@@ -1748,7 +1756,7 @@ function convertJsFile(jsSource, trace, filename) {
       argTemplate: c.argTemplate || null,
     });
   }
-  for (const ac of trace.htmlCallSites || []) {
+  for (const ac of rewriteData.htmlCallSites || []) {
     if (!matchesFile(ac)) continue;
     const key = ac.pos + ':' + ac.endPos;
     if (seenHtmlSinkCallKeys.has(key) || walkedNonDomCallSites.has(key)) continue;

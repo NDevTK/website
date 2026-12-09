@@ -166,17 +166,11 @@ async function analyze(input, options) {
     innerHtmlAssignments: [],
     // Every syntactic innerHTML / outerHTML write the
     // worklist actually executed, DOM-typed receiver or
-    // not. Populated by applySetProp; read by the
-    // dom-convert consumer's dead-branch recovery path to
-    // avoid rewriting walked plain-object field writes.
+    // not. Populated by applySetProp; read by source-rewrite
+    // consumers to avoid rewriting walked plain-object writes.
     walkedHtmlSites: [],
-    // Pre-extracted syntactic HTML assignment/call site contexts and
-    // templates (D11.1: engine owns JS AST parsing; consumers only emit).
-    htmlSites: [],
-    htmlCallSites: [],
     // Pre-extracted static HTML & CSS resource inventory (D11.1: engine
-    // tokenizes HTML once; csp-derive reads trace.htmlResources without
-    // re-tokenizing input HTML files).
+    // tokenizes HTML once so consumers never re-tokenize HTML files).
     htmlResources: {
       directives: [],
       cssTexts: [],
@@ -202,6 +196,7 @@ async function analyze(input, options) {
     sourceSchema: Object.create(null),
     symbolTable: Object.create(null),
     solveWitness: null,
+    getRewriteData: null,
   };
   trace.solveWitness = (formula, opts) => Z3.solveWitness(formula, trace.symbolTable, opts);
 
@@ -668,7 +663,13 @@ async function analyze(input, options) {
 
   let globalNextFlowId = 1;
   let globalNextSymId = 0;
-  const scannedHtmlSiteFiles = new Set();
+  // Lightweight records captured during analysis so `trace.getRewriteData()`
+  // can lazily extract AST syntax spans & HTML templates on demand without
+  // making non-rewriting callers pay for rewrite AST passes.
+  const parsedJsFiles = new Set();
+  const rawFlowSinkRefs = [];
+  const rawCallRefs = [];
+  const rawIhRefs = [];
 
   for (const unit of walkUnits) {
     const filename = unit.name;
@@ -918,38 +919,9 @@ async function analyze(input, options) {
       }
     }
 
-    const astCache = Object.create(null);
-
-    // Pre-extract exact AST `{ start, end }` spans for every traced taint sink
-    // and DOM-convertible call site BEFORE remapping synthetic inline filenames,
-    // so consumers (dom-convert.js) never parse JS source themselves.
-    const wantedSpansByFile = Object.create(null);
-    function addWantedSpan(loc) {
-      if (!loc || !loc.file || loc.pos == null || loc.endPos == null) return;
-      if (workingFiles[loc.file] == null) return;
-      let m = wantedSpansByFile[loc.file];
-      if (!m) { m = new Map(); wantedSpansByFile[loc.file] = m; }
-      let s = m.get(loc.pos);
-      if (!s) { s = new Set(); m.set(loc.pos, s); }
-      s.add(loc.endPos);
-    }
-    for (const flow of ctx.taintFlows) {
-      if (flow && flow.sink && flow.sink.location) addWantedSpan(flow.sink.location);
-    }
-    for (const c of ctx.calls) {
-      if (c && c.site && c.resolved && c.resolved.domConvert) addWantedSpan(c.site);
-    }
-    const syntaxSpansByFile = Object.create(null);
-    for (const sf in wantedSpansByFile) {
-      if (!astCache[sf]) astCache[sf] = Object.create(null);
-      syntaxSpansByFile[sf] = HtmlTemplates.extractSyntaxSpans(
-        workingFiles[sf], sf, astCache[sf], wantedSpansByFile[sf]
-      );
-    }
-    function lookupSyntaxSpan(loc) {
-      if (!loc || !loc.file || loc.pos == null || loc.endPos == null) return null;
-      const tbl = syntaxSpansByFile[loc.file];
-      return tbl ? (tbl[loc.pos + ':' + loc.endPos] || null) : null;
+    const unitFileList = unit.order ? unit.order : [filename];
+    for (const uf of unitFileList) {
+      if (workingFiles[uf] != null) parsedJsFiles.add(uf);
     }
 
     // Copy taint flows emitted during the walk into the trace.
@@ -957,8 +929,7 @@ async function analyze(input, options) {
     // so streaming consumers never receive refuted dead-branch flows.
     for (const flow of ctx.taintFlows) {
       if (flow && flow.sink && flow.sink.location) {
-        const syn = lookupSyntaxSpan(flow.sink.location);
-        if (syn) flow.sink.syntax = syn;
+        rawFlowSinkRefs.push({ flow, rawLoc: Object.assign({}, flow.sink.location) });
       }
       remapFlowLocations(flow, inlineOrigin);
       trace.taintFlows.push(flow);
@@ -1028,26 +999,9 @@ async function analyze(input, options) {
         ih.htmlTokens = null;
         ih.concrete = null;
       }
-      const srcFile = ih.location && ih.location.file;
-      let astTemplate = null;
-      if (srcFile && workingFiles[srcFile] != null) {
-        if (!astCache[srcFile]) astCache[srcFile] = Object.create(null);
-        astTemplate = HtmlTemplates.extractTemplate(
-          workingFiles[srcFile],
-          ih.location.pos,
-          srcFile,
-          astCache[srcFile]);
-      }
-      if (astTemplate && astTemplate.kind !== 'opaque') {
-        ih.template = astTemplate;
-      } else if (ih.concrete != null && ih.parsedHtml) {
-        ih.template = {
-          kind: 'concrete',
-          html: ih.concrete,
-          nodes: ih.parsedHtml,
-        };
-      } else {
-        ih.template = astTemplate;
+      const rawFile = ih.location && ih.location.file;
+      if (rawFile && workingFiles[rawFile] != null) {
+        rawIhRefs.push({ ih, rawFile, rawPos: ih.location.pos });
       }
       remapLocationField(ih, inlineOrigin);
       trace.innerHtmlAssignments.push(ih);
@@ -1093,24 +1047,7 @@ async function analyze(input, options) {
     const mergedCallByKey = new Map();
     const dedupCalls = [];
     for (const c of ctx.calls) {
-      const rawSite = c.site;
-      const callSyn = lookupSyntaxSpan(rawSite);
-      let callArgTemplate = null;
-      const dcMeta = c.resolved && c.resolved.domConvert;
-      if (dcMeta && rawSite && rawSite.file && workingFiles[rawSite.file] != null) {
-        let argIdx = -1;
-        if (dcMeta.kind === 'doc-write' && Array.isArray(c.args) && c.args.length === 1) {
-          argIdx = 0;
-        } else if (dcMeta.kind === 'html-call') {
-          argIdx = dcMeta.method === 'insertAdjacentHTML' ? 1 : 0;
-        }
-        if (argIdx >= 0) {
-          if (!astCache[rawSite.file]) astCache[rawSite.file] = Object.create(null);
-          callArgTemplate = HtmlTemplates.extractCallArgTemplate(
-            workingFiles[rawSite.file], rawSite.pos, argIdx, rawSite.file, astCache[rawSite.file]
-          );
-        }
-      }
+      const rawSite = c.site ? Object.assign({}, c.site) : null;
       if (c.site) c.site = remapLocation(c.site, inlineOrigin);
       const ck = (c.site ? c.site.file + ':' + c.site.pos : '?') +
         '|' + ((c.callee && c.callee.typeName) || '') +
@@ -1128,8 +1065,6 @@ async function analyze(input, options) {
         if (c.thisArg) {
           prev.thisArg = prev.thisArg ? D.join(prev.thisArg, c.thisArg) : c.thisArg;
         }
-        if (!prev.syntax && callSyn) prev.syntax = callSyn;
-        if (!prev.argTemplate && callArgTemplate) prev.argTemplate = callArgTemplate;
         if (c.resolved) {
           const pr = prev.resolved;
           if (!pr) {
@@ -1139,9 +1074,7 @@ async function analyze(input, options) {
               isUserClosure: !!(pr.isUserClosure && c.resolved.isUserClosure),
               targetType: pr.targetType || c.resolved.targetType || null,
               prop: pr.prop || c.resolved.prop || null,
-              network: pr.network || c.resolved.network || null,
-              csp: pr.csp || c.resolved.csp || null,
-              domConvert: pr.domConvert || c.resolved.domConvert || null,
+              effect: pr.effect || c.resolved.effect || null,
             });
           }
         }
@@ -1150,56 +1083,12 @@ async function analyze(input, options) {
         const entry = Object.assign({}, c, {
           args: Array.isArray(c.args) ? c.args.slice() : [],
         });
-        if (callSyn) entry.syntax = callSyn;
-        if (callArgTemplate) entry.argTemplate = callArgTemplate;
+        if (rawSite && rawSite.file && workingFiles[rawSite.file] != null) {
+          rawCallRefs.push({ entry, rawSite });
+        }
         mergedCallByKey.set(ck, entry);
         dedupCalls.push(entry);
         trace.calls.push(entry);
-      }
-    }
-
-    // Pre-extract syntactic HTML assignment sites and uncalled HTML sink call
-    // sites (plus their templates) for every parsed JS file in this unit.
-    const unitFileList = unit.order ? unit.order : [filename];
-    const HTML_SITE_HINT_RE = /(?:innerHTML|outerHTML|insertAdjacentHTML|setHTMLUnsafe|write|writeln)\b/;
-    const HTML_CALL_HINT_RE = /(?:insertAdjacentHTML|setHTMLUnsafe|createContextualFragment)\b/;
-    for (const uf of unitFileList) {
-      if (scannedHtmlSiteFiles.has(uf)) continue;
-      const src = workingFiles[uf];
-      if (typeof src !== 'string') continue;
-      scannedHtmlSiteFiles.add(uf);
-      const remappedFile = inlineOrigin[uf] || uf;
-      if (HTML_SITE_HINT_RE.test(src)) {
-        if (!astCache[uf]) astCache[uf] = Object.create(null);
-        const sites = HtmlTemplates.findAllAssignments(src, uf, astCache[uf]);
-        for (const site of sites) {
-          let tpl = null;
-          if (site.kind === 'innerHTML' || site.kind === 'outerHTML') {
-            const ihKey = uf + ':' + site.pos + '|' + site.kind;
-            const matchedIh = mergedIhBySite.get(ihKey);
-            if (matchedIh && matchedIh.template) {
-              tpl = matchedIh.template;
-            } else {
-              tpl = HtmlTemplates.extractTemplate(src, site.pos, uf, astCache[uf]);
-            }
-          }
-          trace.htmlSites.push(Object.assign({}, site, {
-            file: remappedFile,
-            template: tpl,
-          }));
-        }
-      }
-      if (HTML_CALL_HINT_RE.test(src)) {
-        if (!astCache[uf]) astCache[uf] = Object.create(null);
-        const callSites = HtmlTemplates.findAllHtmlSinkCalls(src, uf, astCache[uf]);
-        for (const ac of callSites) {
-          const argIdx = ac.methodName === 'insertAdjacentHTML' ? 1 : 0;
-          const tpl = HtmlTemplates.extractCallArgTemplate(src, ac.pos, argIdx, uf, astCache[uf]);
-          trace.htmlCallSites.push(Object.assign({}, ac, {
-            file: remappedFile,
-            template: tpl,
-          }));
-        }
       }
     }
 
@@ -1308,6 +1197,123 @@ async function analyze(input, options) {
       trace.partial = true;
     }
   }
+
+  // Lazy, cached source-rewrite metadata extraction (only computed if a
+  // source-rewriting consumer such as dom-convert calls `trace.getRewriteData()`).
+  // Non-rewriting consumers (taint-report, csp-derive, fetch-trace) pay zero
+  // AST/template-extraction cost during `analyze()`.
+  let _rewriteDataCache = null;
+  trace.getRewriteData = function getRewriteData() {
+    if (_rewriteDataCache) return _rewriteDataCache;
+    const astCache = Object.create(null);
+    const wantedSpansByFile = Object.create(null);
+    function addWantedSpan(loc) {
+      if (!loc || !loc.file || loc.pos == null || loc.endPos == null) return;
+      if (workingFiles[loc.file] == null) return;
+      let m = wantedSpansByFile[loc.file];
+      if (!m) { m = new Map(); wantedSpansByFile[loc.file] = m; }
+      let s = m.get(loc.pos);
+      if (!s) { s = new Set(); m.set(loc.pos, s); }
+      s.add(loc.endPos);
+    }
+    for (const ref of rawFlowSinkRefs) addWantedSpan(ref.rawLoc);
+    for (const ref of rawCallRefs) {
+      const eff = ref.entry.resolved && ref.entry.resolved.effect;
+      if (eff && (eff.kind === 'html-write' || eff.kind === 'dom-attr-write' || eff.kind === 'code-eval')) {
+        addWantedSpan(ref.rawSite);
+      }
+    }
+    const syntaxSpansByFile = Object.create(null);
+    for (const sf in wantedSpansByFile) {
+      if (!astCache[sf]) astCache[sf] = Object.create(null);
+      syntaxSpansByFile[sf] = HtmlTemplates.extractSyntaxSpans(
+        workingFiles[sf], sf, astCache[sf], wantedSpansByFile[sf]
+      );
+    }
+    function lookupSyntax(loc) {
+      if (!loc || !loc.file || loc.pos == null || loc.endPos == null) return null;
+      const tbl = syntaxSpansByFile[loc.file];
+      return tbl ? (tbl[loc.pos + ':' + loc.endPos] || null) : null;
+    }
+    for (const ref of rawFlowSinkRefs) {
+      const syn = lookupSyntax(ref.rawLoc);
+      if (syn && ref.flow && ref.flow.sink) ref.flow.sink.syntax = syn;
+    }
+    const ihTemplateByKey = new Map();
+    for (const ref of rawIhRefs) {
+      const { ih, rawFile, rawPos } = ref;
+      if (!astCache[rawFile]) astCache[rawFile] = Object.create(null);
+      const astTemplate = HtmlTemplates.extractTemplate(
+        workingFiles[rawFile], rawPos, rawFile, astCache[rawFile]
+      );
+      if (astTemplate && astTemplate.kind !== 'opaque') {
+        ih.template = astTemplate;
+      } else if (ih.concrete != null && ih.parsedHtml) {
+        ih.template = { kind: 'concrete', html: ih.concrete, nodes: ih.parsedHtml };
+      } else {
+        ih.template = astTemplate;
+      }
+      if (ih.template) {
+        ihTemplateByKey.set(rawFile + ':' + rawPos + '|' + (ih.kind || ih.prop || ''), ih.template);
+      }
+    }
+    for (const ref of rawCallRefs) {
+      const { entry, rawSite } = ref;
+      const eff = entry.resolved && entry.resolved.effect;
+      if (!eff) continue;
+      if (eff.kind === 'html-write' || eff.kind === 'dom-attr-write' || eff.kind === 'code-eval') {
+        const syn = lookupSyntax(rawSite);
+        if (syn) entry.syntax = syn;
+      }
+      if (eff.kind === 'html-write') {
+        const isDocWrite = eff.method === 'document.write' || eff.method === 'document.writeln';
+        const argIdx = isDocWrite
+          ? (Array.isArray(entry.args) && entry.args.length === 1 ? 0 : -1)
+          : (typeof eff.htmlArg === 'number' ? eff.htmlArg : -1);
+        if (argIdx >= 0) {
+          if (!astCache[rawSite.file]) astCache[rawSite.file] = Object.create(null);
+          const tpl = HtmlTemplates.extractCallArgTemplate(
+            workingFiles[rawSite.file], rawSite.pos, argIdx, rawSite.file, astCache[rawSite.file]
+          );
+          if (tpl) entry.argTemplate = tpl;
+        }
+      }
+    }
+
+    const htmlSites = [];
+    const htmlCallSites = [];
+    const HTML_SITE_HINT_RE = /(?:innerHTML|outerHTML|insertAdjacentHTML|setHTMLUnsafe|write|writeln)\b/;
+    const HTML_CALL_HINT_RE = /(?:insertAdjacentHTML|setHTMLUnsafe|createContextualFragment)\b/;
+    for (const uf of parsedJsFiles) {
+      const src = workingFiles[uf];
+      if (typeof src !== 'string') continue;
+      const remappedFile = inlineOrigin[uf] || uf;
+      if (HTML_SITE_HINT_RE.test(src)) {
+        if (!astCache[uf]) astCache[uf] = Object.create(null);
+        const sites = HtmlTemplates.findAllAssignments(src, uf, astCache[uf]);
+        for (const site of sites) {
+          let tpl = null;
+          if (site.kind === 'innerHTML' || site.kind === 'outerHTML') {
+            const ihKey = uf + ':' + site.pos + '|' + site.kind;
+            tpl = ihTemplateByKey.get(ihKey) ||
+              HtmlTemplates.extractTemplate(src, site.pos, uf, astCache[uf]);
+          }
+          htmlSites.push(Object.assign({}, site, { file: remappedFile, template: tpl }));
+        }
+      }
+      if (HTML_CALL_HINT_RE.test(src)) {
+        if (!astCache[uf]) astCache[uf] = Object.create(null);
+        const callSites = HtmlTemplates.findAllHtmlSinkCalls(src, uf, astCache[uf]);
+        for (const ac of callSites) {
+          const argIdx = ac.methodName === 'insertAdjacentHTML' ? 1 : 0;
+          const tpl = HtmlTemplates.extractCallArgTemplate(src, ac.pos, argIdx, uf, astCache[uf]);
+          htmlCallSites.push(Object.assign({}, ac, { file: remappedFile, template: tpl }));
+        }
+      }
+    }
+    _rewriteDataCache = { htmlSites, htmlCallSites };
+    return _rewriteDataCache;
+  };
 
   if (trace.warnings.length > 0) {
     for (const w of trace.warnings) {
