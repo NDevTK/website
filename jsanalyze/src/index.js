@@ -152,7 +152,9 @@ async function analyze(input, options) {
   // the same Set controls every engine decision uniformly.
   const smtSkipped = accept.has(REASONS.SMT_SKIPPED);
   const files = typeof input === 'string'
-    ? { '<input>.js': input }
+    ? (/^\s*<(!doctype|html|head|body|script|style|iframe|img|link|div|form|base|object|embed|audio|video)\b/i.test(input)
+        ? { '<input>.html': input }
+        : { '<input>.js': input })
     : Object.assign(Object.create(null), input);
 
   const trace = {
@@ -167,6 +169,22 @@ async function analyze(input, options) {
     // dom-convert consumer's dead-branch recovery path to
     // avoid rewriting walked plain-object field writes.
     walkedHtmlSites: [],
+    // Pre-extracted syntactic HTML assignment/call site contexts and
+    // templates (D11.1: engine owns JS AST parsing; consumers only emit).
+    htmlSites: [],
+    htmlCallSites: [],
+    // Pre-extracted static HTML & CSS resource inventory (D11.1: engine
+    // tokenizes HTML once; csp-derive reads trace.htmlResources without
+    // re-tokenizing input HTML files).
+    htmlResources: {
+      directives: [],
+      cssTexts: [],
+      hasInlineScript: false,
+      hasInlineStyle: false,
+      hasInlineHandler: false,
+      hasJavascriptUrl: false,
+      hasSrcdoc: false,
+    },
     stringLiterals: [],
     domMutations: [],
     mayBe: Object.create(null),
@@ -230,10 +248,121 @@ async function analyze(input, options) {
       }
     }
   }
+  function collectHtmlResources(initialFile, initialTokens, htmlResources) {
+    const htmlQueue = [{ file: initialFile, tokens: initialTokens, depth: 0 }];
+    for (let qi = 0; qi < htmlQueue.length; qi++) {
+      const hf = htmlQueue[qi];
+      const tokens = hf.tokens || HTML.tokenize(hf.content);
+      for (let ti = 0; ti < tokens.length; ti++) {
+        const tok = tokens[ti];
+        if (tok.type !== 'start' && tok.type !== 'self') continue;
+        const site = { file: hf.file, pos: tok.start, endPos: tok.end, line: 0, col: 0 };
+        const attrs = Object.create(null);
+        for (const a of tok.attrs || []) {
+          const aname = a.name ? a.name.toLowerCase() : '';
+          if (!aname) continue;
+          if (!(aname in attrs)) attrs[aname] = a.value;
+          if (aname.length > 2 && aname.slice(0, 2) === 'on') {
+            htmlResources.hasInlineHandler = true;
+          } else if (aname === 'style') {
+            htmlResources.hasInlineStyle = true;
+            if (a.value) {
+              htmlResources.cssTexts.push({ css: String(a.value), site, source: 'html-inline-style' });
+            }
+          } else if ((aname === 'href' || aname === 'action' || aname === 'formaction') &&
+                     /^\s*javascript:/i.test(String(a.value || '').replace(/[\t\n\r]+/g, ''))) {
+            htmlResources.hasJavascriptUrl = true;
+          }
+        }
+        const tag = tok.tagName ? tok.tagName.toLowerCase() : '';
+        if (tag === 'script') {
+          if (attrs.src) {
+            htmlResources.directives.push({ directive: 'script-src', url: attrs.src, site, source: 'html' });
+          } else if (tok.type === 'start' && isExecutableScriptAttrs(tok.attrs)) {
+            let body = '';
+            for (let k = ti + 1; k < tokens.length; k++) {
+              if (tokens[k].type === 'end' && tokens[k].tagName && tokens[k].tagName.toLowerCase() === 'script') break;
+              if (tokens[k].type === 'text') body += tokens[k].value;
+            }
+            if (body.trim().length > 0) htmlResources.hasInlineScript = true;
+          }
+        } else if (tag === 'style') {
+          let body = '';
+          for (let k = ti + 1; k < tokens.length; k++) {
+            if (tokens[k].type === 'end' && tokens[k].tagName && tokens[k].tagName.toLowerCase() === 'style') break;
+            if (tokens[k].type === 'text') body += tokens[k].value;
+          }
+          if (body.trim().length > 0) {
+            htmlResources.hasInlineStyle = true;
+            htmlResources.cssTexts.push({ css: body, site, source: 'html-style' });
+          }
+        } else if (tag === 'link' && attrs.href) {
+          const rel = String(attrs.rel || '').toLowerCase();
+          const asAttr = String(attrs.as || '').toLowerCase();
+          if (asAttr === 'font') {
+            htmlResources.directives.push({ directive: 'font-src', url: attrs.href, site, source: 'html' });
+          } else if (rel.indexOf('stylesheet') >= 0 || asAttr === 'style') {
+            htmlResources.directives.push({ directive: 'style-src', url: attrs.href, site, source: 'html' });
+          } else if (rel.indexOf('icon') >= 0 || asAttr === 'image') {
+            htmlResources.directives.push({ directive: 'img-src', url: attrs.href, site, source: 'html' });
+          } else if (asAttr === 'script') {
+            htmlResources.directives.push({ directive: 'script-src', url: attrs.href, site, source: 'html' });
+          }
+        } else if (tag === 'img') {
+          if (attrs.src) {
+            htmlResources.directives.push({ directive: 'img-src', url: attrs.src, site, source: 'html' });
+          }
+          if (attrs.srcset) {
+            for (const cand of attrs.srcset.split(',')) {
+              const urlPart = cand.trim().split(/\s+/)[0];
+              if (urlPart) {
+                htmlResources.directives.push({ directive: 'img-src', url: urlPart, site, source: 'html' });
+              }
+            }
+          }
+        } else if (tag === 'iframe' || tag === 'frame') {
+          if (attrs.src) {
+            htmlResources.directives.push({ directive: 'frame-src', url: attrs.src, site, source: 'html' });
+          }
+          if ('srcdoc' in attrs) {
+            htmlResources.hasSrcdoc = true;
+            if (attrs.srcdoc && hf.depth < 3) {
+              htmlQueue.push({ file: hf.file, content: String(attrs.srcdoc), tokens: null, depth: hf.depth + 1 });
+            }
+          }
+        } else if (tag === 'object' && attrs.data) {
+          htmlResources.directives.push({ directive: 'object-src', url: attrs.data, site, source: 'html' });
+        } else if (tag === 'embed' && attrs.src) {
+          htmlResources.directives.push({ directive: 'object-src', url: attrs.src, site, source: 'html' });
+        } else if (tag === 'form' && attrs.action) {
+          htmlResources.directives.push({ directive: 'form-action', url: attrs.action, site, source: 'html' });
+        } else if ((tag === 'button' || tag === 'input') && attrs.formaction) {
+          htmlResources.directives.push({ directive: 'form-action', url: attrs.formaction, site, source: 'html' });
+        } else if (tag === 'base' && attrs.href) {
+          htmlResources.directives.push({ directive: 'base-uri', url: attrs.href, site, source: 'html' });
+        } else if (tag === 'audio' || tag === 'video' || tag === 'source' || tag === 'track') {
+          if (attrs.src) {
+            htmlResources.directives.push({ directive: 'media-src', url: attrs.src, site, source: 'html' });
+          }
+          if (attrs.poster) {
+            htmlResources.directives.push({ directive: 'img-src', url: attrs.poster, site, source: 'html' });
+          }
+        }
+      }
+    }
+  }
   const JS_URL_ATTRS = new Set(['href', 'action', 'formaction', 'src', 'data', 'xlink:href']);
   const NON_JS_ASSET_RE = /\.(css|scss|less|sass|svg|json|txt|md|xml|map|wasm|png|jpe?g|gif|webp|ico|woff2?|ttf|otf|eot)$/i;
   for (const filename of Object.keys(files)) {
     if (!/\.html?$/i.test(filename)) {
+      if (/\.css$/i.test(filename) && typeof files[filename] === 'string') {
+        trace.htmlResources.cssTexts.push({
+          css: files[filename],
+          site: { file: filename, pos: 0, endPos: files[filename].length, line: 1, col: 0 },
+          source: 'css-file',
+        });
+        continue;
+      }
       if (NON_JS_ASSET_RE.test(filename)) continue;
       extracted[filename] = files[filename];
       continue;
@@ -241,6 +370,7 @@ async function analyze(input, options) {
     const htmlSource = files[filename];
     const toks = HTML.tokenize(htmlSource);
     indexHtmlDomTokens(toks);
+    collectHtmlResources(filename, toks, trace.htmlResources);
     let idx = 0;
     let hIdx = 0;
     const base = filename.replace(/\.html?$/i, '');
@@ -535,6 +665,7 @@ async function analyze(input, options) {
 
   let globalNextFlowId = 1;
   let globalNextSymId = 0;
+  const scannedHtmlSiteFiles = new Set();
 
   for (const unit of walkUnits) {
     const filename = unit.name;
@@ -784,10 +915,48 @@ async function analyze(input, options) {
       }
     }
 
+    const astCache = Object.create(null);
+
+    // Pre-extract exact AST `{ start, end }` spans for every traced taint sink
+    // and DOM-convertible call site BEFORE remapping synthetic inline filenames,
+    // so consumers (dom-convert.js) never parse JS source themselves.
+    const wantedSpansByFile = Object.create(null);
+    function addWantedSpan(loc) {
+      if (!loc || !loc.file || loc.pos == null || loc.endPos == null) return;
+      if (workingFiles[loc.file] == null) return;
+      let m = wantedSpansByFile[loc.file];
+      if (!m) { m = new Map(); wantedSpansByFile[loc.file] = m; }
+      let s = m.get(loc.pos);
+      if (!s) { s = new Set(); m.set(loc.pos, s); }
+      s.add(loc.endPos);
+    }
+    for (const flow of ctx.taintFlows) {
+      if (flow && flow.sink && flow.sink.location) addWantedSpan(flow.sink.location);
+    }
+    for (const c of ctx.calls) {
+      if (c && c.site && c.resolved && c.resolved.domConvert) addWantedSpan(c.site);
+    }
+    const syntaxSpansByFile = Object.create(null);
+    for (const sf in wantedSpansByFile) {
+      if (!astCache[sf]) astCache[sf] = Object.create(null);
+      syntaxSpansByFile[sf] = HtmlTemplates.extractSyntaxSpans(
+        workingFiles[sf], sf, astCache[sf], wantedSpansByFile[sf]
+      );
+    }
+    function lookupSyntaxSpan(loc) {
+      if (!loc || !loc.file || loc.pos == null || loc.endPos == null) return null;
+      const tbl = syntaxSpansByFile[loc.file];
+      return tbl ? (tbl[loc.pos + ':' + loc.endPos] || null) : null;
+    }
+
     // Copy taint flows emitted during the walk into the trace.
     // `watchers.onFinding` is fired after Z3 post-pass refutation
     // so streaming consumers never receive refuted dead-branch flows.
     for (const flow of ctx.taintFlows) {
+      if (flow && flow.sink && flow.sink.location) {
+        const syn = lookupSyntaxSpan(flow.sink.location);
+        if (syn) flow.sink.syntax = syn;
+      }
       remapFlowLocations(flow, inlineOrigin);
       trace.taintFlows.push(flow);
     }
@@ -819,7 +988,6 @@ async function analyze(input, options) {
       }
     }
 
-    const astCache = Object.create(null);
     // Merge multi-variant B4 observations at the same `(file, pos, kind)` site
     // so an empty/static 0-iteration loop variant never masks a dynamic/tainted
     // variant or tricks dom-convert into replacing dynamic HTML with `""`.
@@ -922,6 +1090,24 @@ async function analyze(input, options) {
     const mergedCallByKey = new Map();
     const dedupCalls = [];
     for (const c of ctx.calls) {
+      const rawSite = c.site;
+      const callSyn = lookupSyntaxSpan(rawSite);
+      let callArgTemplate = null;
+      const dcMeta = c.resolved && c.resolved.domConvert;
+      if (dcMeta && rawSite && rawSite.file && workingFiles[rawSite.file] != null) {
+        let argIdx = -1;
+        if (dcMeta.kind === 'doc-write' && Array.isArray(c.args) && c.args.length === 1) {
+          argIdx = 0;
+        } else if (dcMeta.kind === 'html-call') {
+          argIdx = dcMeta.method === 'insertAdjacentHTML' ? 1 : 0;
+        }
+        if (argIdx >= 0) {
+          if (!astCache[rawSite.file]) astCache[rawSite.file] = Object.create(null);
+          callArgTemplate = HtmlTemplates.extractCallArgTemplate(
+            workingFiles[rawSite.file], rawSite.pos, argIdx, rawSite.file, astCache[rawSite.file]
+          );
+        }
+      }
       if (c.site) c.site = remapLocation(c.site, inlineOrigin);
       const ck = (c.site ? c.site.file + ':' + c.site.pos : '?') +
         '|' + ((c.callee && c.callee.typeName) || '') +
@@ -939,6 +1125,8 @@ async function analyze(input, options) {
         if (c.thisArg) {
           prev.thisArg = prev.thisArg ? D.join(prev.thisArg, c.thisArg) : c.thisArg;
         }
+        if (!prev.syntax && callSyn) prev.syntax = callSyn;
+        if (!prev.argTemplate && callArgTemplate) prev.argTemplate = callArgTemplate;
         if (c.resolved) {
           const pr = prev.resolved;
           if (!pr) {
@@ -959,9 +1147,56 @@ async function analyze(input, options) {
         const entry = Object.assign({}, c, {
           args: Array.isArray(c.args) ? c.args.slice() : [],
         });
+        if (callSyn) entry.syntax = callSyn;
+        if (callArgTemplate) entry.argTemplate = callArgTemplate;
         mergedCallByKey.set(ck, entry);
         dedupCalls.push(entry);
         trace.calls.push(entry);
+      }
+    }
+
+    // Pre-extract syntactic HTML assignment sites and uncalled HTML sink call
+    // sites (plus their templates) for every parsed JS file in this unit.
+    const unitFileList = unit.order ? unit.order : [filename];
+    const HTML_SITE_HINT_RE = /(?:innerHTML|outerHTML|insertAdjacentHTML|setHTMLUnsafe|write|writeln)\b/;
+    const HTML_CALL_HINT_RE = /(?:insertAdjacentHTML|setHTMLUnsafe|createContextualFragment)\b/;
+    for (const uf of unitFileList) {
+      if (scannedHtmlSiteFiles.has(uf)) continue;
+      const src = workingFiles[uf];
+      if (typeof src !== 'string') continue;
+      scannedHtmlSiteFiles.add(uf);
+      const remappedFile = inlineOrigin[uf] || uf;
+      if (HTML_SITE_HINT_RE.test(src)) {
+        if (!astCache[uf]) astCache[uf] = Object.create(null);
+        const sites = HtmlTemplates.findAllAssignments(src, uf, astCache[uf]);
+        for (const site of sites) {
+          let tpl = null;
+          if (site.kind === 'innerHTML' || site.kind === 'outerHTML') {
+            const ihKey = uf + ':' + site.pos + '|' + site.kind;
+            const matchedIh = mergedIhBySite.get(ihKey);
+            if (matchedIh && matchedIh.template) {
+              tpl = matchedIh.template;
+            } else {
+              tpl = HtmlTemplates.extractTemplate(src, site.pos, uf, astCache[uf]);
+            }
+          }
+          trace.htmlSites.push(Object.assign({}, site, {
+            file: remappedFile,
+            template: tpl,
+          }));
+        }
+      }
+      if (HTML_CALL_HINT_RE.test(src)) {
+        if (!astCache[uf]) astCache[uf] = Object.create(null);
+        const callSites = HtmlTemplates.findAllHtmlSinkCalls(src, uf, astCache[uf]);
+        for (const ac of callSites) {
+          const argIdx = ac.methodName === 'insertAdjacentHTML' ? 1 : 0;
+          const tpl = HtmlTemplates.extractCallArgTemplate(src, ac.pos, argIdx, uf, astCache[uf]);
+          trace.htmlCallSites.push(Object.assign({}, ac, {
+            file: remappedFile,
+            template: tpl,
+          }));
+        }
       }
     }
 

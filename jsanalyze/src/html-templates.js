@@ -262,7 +262,9 @@ function findAllAssignments(jsSource, filename, astCache) {
         const name = lhs.property.name;
         if (name === 'innerHTML' || name === 'outerHTML') {
           if (!isKnownNonDomReceiver(lhs.object, scopeStack)) {
-            sites.push(Object.assign(locOf(node, name, filename), context));
+            sites.push(Object.assign(locOf(node, name, filename), context, {
+              receiver: { start: lhs.object.start, end: lhs.object.end },
+            }));
           }
         }
       }
@@ -273,7 +275,7 @@ function findAllAssignments(jsSource, filename, astCache) {
           !callee.computed && callee.property &&
           callee.property.type === 'Identifier') {
         const m = callee.property.name;
-        if (m === 'insertAdjacentHTML' || m === 'write' || m === 'writeln') {
+        if (m === 'insertAdjacentHTML' || m === 'setHTMLUnsafe' || m === 'write' || m === 'writeln') {
           if (!isKnownNonDomReceiver(callee.object, scopeStack)) {
             sites.push(Object.assign(locOf(node, m, filename), context));
           }
@@ -2687,10 +2689,22 @@ function findAllHtmlSinkCalls(jsSource, filename, cache) {
           ? isPureStringLiteral(n.arguments[0])
           : null;
         out.push({
+          file: filename || '<input>.js',
           methodName: mName,
           pos: n.start,
           endPos: n.end,
           posLit,
+          syntax: {
+            kind: 'call',
+            start: n.start,
+            end: n.end,
+            callee: { start: n.callee.start, end: n.callee.end },
+            receiver: { start: n.callee.object.start, end: n.callee.object.end },
+            method: mName,
+            args: Array.isArray(n.arguments)
+              ? n.arguments.map(a => ({ start: a.start, end: a.end }))
+              : [],
+          },
         });
       }
     }
@@ -2726,9 +2740,94 @@ function findAllHtmlSinkCalls(jsSource, filename, cache) {
   return out;
 }
 
+// extractSyntaxSpans(jsSource, filename, astCache, wantedSpans) —
+// Iterative AST lookup returning exact `{ start, end }` spans for
+// `CallExpression` and `AssignmentExpression` nodes matching the requested
+// `wantedSpans` (Map<number, Set<number>> mapping `pos -> Set<endPos>`).
+// Consumers (dom-convert.js) read these pre-extracted AST spans off the Trace
+// instead of re-parsing JS source with string scanners.
+function extractSyntaxSpans(jsSource, filename, astCache, wantedSpans) {
+  const bySpan = Object.create(null);
+  if (!wantedSpans || wantedSpans.size === 0) return bySpan;
+  const ast = getAst(jsSource, filename, astCache);
+  if (!ast) return bySpan;
+
+  const stack = [ast];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node.type !== 'string') continue;
+
+    if ((node.type === 'CallExpression' || node.type === 'AssignmentExpression') &&
+        wantedSpans.has(node.start)) {
+      const endSet = wantedSpans.get(node.start);
+      let matchedEnd = null;
+      if (endSet.has(node.end)) {
+        matchedEnd = node.end;
+      } else {
+        for (const reqEnd of endSet) {
+          if (reqEnd === node.end + 1 && jsSource[node.end] === ';') {
+            matchedEnd = reqEnd;
+            break;
+          }
+        }
+      }
+      if (matchedEnd !== null) {
+        const key = node.start + ':' + matchedEnd;
+        if (node.type === 'CallExpression') {
+          const callee = node.callee;
+          const isMember = !!(callee && callee.type === 'MemberExpression' &&
+            !callee.computed && callee.property && callee.property.type === 'Identifier');
+          bySpan[key] = {
+            kind: 'call',
+            start: node.start,
+            end: node.end,
+            callee: callee ? { start: callee.start, end: callee.end } : null,
+            receiver: isMember ? { start: callee.object.start, end: callee.object.end } : null,
+            method: isMember ? callee.property.name : null,
+            args: Array.isArray(node.arguments)
+              ? node.arguments.map(a => ({ start: a.start, end: a.end }))
+              : [],
+          };
+        } else {
+          const isStrLit = !!(node.right && node.right.type === 'Literal' && typeof node.right.value === 'string');
+          bySpan[key] = {
+            kind: 'assign',
+            start: node.start,
+            end: node.end,
+            operator: node.operator,
+            left: node.left ? { start: node.left.start, end: node.left.end } : null,
+            right: node.right ? { start: node.right.start, end: node.right.end } : null,
+            rightIsStringLiteral: isStrLit,
+            rightStringValue: isStrLit ? node.right.value : null,
+          };
+        }
+      }
+    }
+
+    const keys = Object.keys(node);
+    for (let ki = keys.length - 1; ki >= 0; ki--) {
+      const key = keys[ki];
+      if (key === 'type' || key === 'start' || key === 'end' ||
+          key === 'loc' || key === 'range' || key === 'parent') continue;
+      const child = node[key];
+      if (!child) continue;
+      if (Array.isArray(child)) {
+        for (let ci = child.length - 1; ci >= 0; ci--) {
+          const c = child[ci];
+          if (c && typeof c === 'object' && typeof c.type === 'string') stack.push(c);
+        }
+      } else if (typeof child === 'object' && typeof child.type === 'string') {
+        stack.push(child);
+      }
+    }
+  }
+  return bySpan;
+}
+
 module.exports = {
   extractTemplate,
   extractCallArgTemplate,
   findAllAssignments,
   findAllHtmlSinkCalls,
+  extractSyntaxSpans,
 };

@@ -57,25 +57,7 @@
 
 'use strict';
 
-const { analyze, defaultTypeDB: TDB, html: HTML, smt: SMT } = require('../src/index.js');
-
-const JS_SCRIPT_TYPES = new Set([
-  '',
-  'module',
-  'text/javascript',
-  'application/javascript',
-  'application/ecmascript',
-  'text/ecmascript',
-  'application/x-javascript',
-  'application/x-ecmascript',
-]);
-
-function isJsScriptAttrs(attrs) {
-  const typeAttr = (attrs || []).find(a => a.name === 'type');
-  if (!typeAttr) return true;
-  const mime = String(typeAttr.value || '').split(';')[0].trim().toLowerCase();
-  return JS_SCRIPT_TYPES.has(mime);
-}
+const { analyze, defaultTypeDB: TDB, smt: SMT } = require('../src/index.js');
 
 function isDefinitelyCallableValue(v) {
   if (!v) return false;
@@ -86,36 +68,6 @@ function isDefinitelyCallableValue(v) {
     return v.variants.every(isDefinitelyCallableValue);
   }
   return false;
-}
-
-function collectHtmlInputFiles(input) {
-  const out = [];
-  if (typeof input === 'string') {
-    if (/^\s*<(!doctype|html|head|body|script|style|iframe|img|link|div|form|base|object|embed|audio|video)/i.test(input)) {
-      out.push({ file: '<input>.html', content: input });
-    }
-    return out;
-  }
-  if (input && typeof input === 'object') {
-    for (const name of Object.keys(input)) {
-      if (/\.html?$/i.test(name) && typeof input[name] === 'string') {
-        out.push({ file: name, content: input[name] });
-      }
-    }
-  }
-  return out;
-}
-
-function collectCssInputFiles(input) {
-  const out = [];
-  if (input && typeof input === 'object') {
-    for (const name of Object.keys(input)) {
-      if (/\.css$/i.test(name) && typeof input[name] === 'string') {
-        out.push({ file: name, content: input[name] });
-      }
-    }
-  }
-  return out;
 }
 
 function extractCssImports(cssText) {
@@ -366,102 +318,33 @@ async function derive(input, options) {
     }
   }
 
-  // --- 3. Static HTML markup inspection (scripts, iframes, imgs, links, forms, handlers, srcdoc)
-  const htmlQueue = collectHtmlInputFiles(input).map(hf => ({ file: hf.file, content: hf.content, depth: 0 }));
-  for (let qi = 0; qi < htmlQueue.length; qi++) {
-    const hf = htmlQueue[qi];
-    const tokens = HTML.tokenize(hf.content);
-    for (let ti = 0; ti < tokens.length; ti++) {
-      const tok = tokens[ti];
-      if (tok.type !== 'start' && tok.type !== 'self') continue;
-      const site = { file: hf.file, pos: tok.start, endPos: tok.end, line: 0, col: 0 };
-      const attrs = Object.create(null);
-      for (const a of tok.attrs || []) {
-        if (!(a.name in attrs)) attrs[a.name] = a.value;
-        if (a.name.length > 2 && a.name.slice(0, 2) === 'on') {
-          needsUnsafeInline = true;
-        } else if (a.name === 'style') {
-          needsUnsafeInline = true;
-          for (const u of extractCssUrls(a.value)) {
-            addStaticOrigin(u, imgSrc, sources['img-src'], site);
-          }
-        } else if ((a.name === 'href' || a.name === 'action' || a.name === 'formaction') &&
-                   /^\s*javascript:/i.test(String(a.value || '').replace(/[\t\n\r]+/g, ''))) {
-          needsUnsafeInline = true;
-        }
-      }
-
-      if (tok.tagName === 'script') {
-        if (attrs.src) {
-          addStaticOrigin(attrs.src, scriptSrc, sources['script-src'], site);
-        } else if (tok.type === 'start' && isJsScriptAttrs(tok.attrs)) {
-          // Check if non-empty inline script body exists.
-          let body = '';
-          for (let k = ti + 1; k < tokens.length; k++) {
-            if (tokens[k].type === 'end' && tokens[k].tagName === 'script') break;
-            if (tokens[k].type === 'text') body += tokens[k].value;
-          }
-          if (body.trim().length > 0) needsUnsafeInline = true;
-        }
-      } else if (tok.tagName === 'style') {
-        let body = '';
-        for (let k = ti + 1; k < tokens.length; k++) {
-          if (tokens[k].type === 'end' && tokens[k].tagName === 'style') break;
-          if (tokens[k].type === 'text') body += tokens[k].value;
-        }
-        if (body.trim().length > 0) {
-          needsUnsafeInline = true;
-          addCssTextOrigins(body, site, 'html-style');
-        }
-      } else if (tok.tagName === 'link' && attrs.href) {
-        const rel = String(attrs.rel || '').toLowerCase();
-        const asAttr = String(attrs.as || '').toLowerCase();
-        if (asAttr === 'font') {
-          addStaticOrigin(attrs.href, fontSrc, sources['font-src'], site);
-        } else if (rel.indexOf('stylesheet') >= 0 || asAttr === 'style') {
-          addStaticOrigin(attrs.href, styleSrc, sources['style-src'], site);
-        } else if (rel.indexOf('icon') >= 0 || asAttr === 'image') {
-          addStaticOrigin(attrs.href, imgSrc, sources['img-src'], site);
-        } else if (asAttr === 'script') {
-          addStaticOrigin(attrs.href, scriptSrc, sources['script-src'], site);
-        }
-      } else if (tok.tagName === 'img') {
-        if (attrs.src) addStaticOrigin(attrs.src, imgSrc, sources['img-src'], site);
-        if (attrs.srcset) {
-          for (const cand of attrs.srcset.split(',')) {
-            const urlPart = cand.trim().split(/\s+/)[0];
-            if (urlPart) addStaticOrigin(urlPart, imgSrc, sources['img-src'], site);
-          }
-        }
-      } else if (tok.tagName === 'iframe' || tok.tagName === 'frame') {
-        if (attrs.src) addStaticOrigin(attrs.src, frameSrc, sources['frame-src'], site);
-        if ('srcdoc' in attrs) {
-          needsUnsafeInline = true;
-          if (attrs.srcdoc && hf.depth < 3) {
-            htmlQueue.push({ file: hf.file, content: String(attrs.srcdoc), depth: hf.depth + 1 });
-          }
-        }
-      } else if (tok.tagName === 'object' && attrs.data) {
-        addStaticOrigin(attrs.data, objectSrc, sources['object-src'], site);
-      } else if (tok.tagName === 'embed' && attrs.src) {
-        addStaticOrigin(attrs.src, objectSrc, sources['object-src'], site);
-      } else if (tok.tagName === 'form' && attrs.action) {
-        addStaticOrigin(attrs.action, formAction, sources['form-action'], site);
-      } else if ((tok.tagName === 'button' || tok.tagName === 'input') && attrs.formaction) {
-        addStaticOrigin(attrs.formaction, formAction, sources['form-action'], site);
-      } else if (tok.tagName === 'base' && attrs.href) {
-        addStaticOrigin(attrs.href, baseUri, sources['base-uri'], site);
-      } else if (tok.tagName === 'audio' || tok.tagName === 'video' || tok.tagName === 'source' || tok.tagName === 'track') {
-        if (attrs.src) addStaticOrigin(attrs.src, mediaSrc, sources['media-src'], site);
-        if (attrs.poster) addStaticOrigin(attrs.poster, imgSrc, sources['img-src'], site);
+  // --- 3. Static HTML & CSS resources pre-extracted on trace.htmlResources ---
+  const allDirectiveSets = Object.assign({
+    'base-uri': baseUri,
+    'form-action': formAction,
+  }, directiveSets);
+  const hr = trace.htmlResources || null;
+  if (hr) {
+    if (hr.hasInlineScript || hr.hasInlineStyle || hr.hasInlineHandler ||
+        hr.hasJavascriptUrl || hr.hasSrcdoc) {
+      needsUnsafeInline = true;
+    }
+    for (const d of hr.directives || []) {
+      const targetSet = allDirectiveSets[d.directive];
+      const targetList = sources[d.directive];
+      if (targetSet && targetList) {
+        addStaticOrigin(d.url, targetSet, targetList, d.site);
       }
     }
-  }
-
-  // --- 3b. External .css stylesheet files in multi-file project inputs ---
-  for (const cf of collectCssInputFiles(input)) {
-    const site = { file: cf.file, pos: 0, endPos: cf.content.length, line: 1, col: 0 };
-    addCssTextOrigins(cf.content, site, 'css-file');
+    for (const c of hr.cssTexts || []) {
+      if (c.source === 'html-inline-style') {
+        for (const u of extractCssUrls(c.css)) {
+          addStaticOrigin(u, imgSrc, sources['img-src'], c.site);
+        }
+      } else {
+        addCssTextOrigins(c.css, c.site, c.source || 'css');
+      }
+    }
   }
 
   // --- 4. Defaults ---------------------------------------------------

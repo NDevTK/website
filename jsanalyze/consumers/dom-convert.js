@@ -67,14 +67,14 @@
 
 'use strict';
 
-const html = require('../src/html.js');
-const HtmlTemplates = require('../src/html-templates.js');
+const { analyze, html, defaultTypeDB: DEFAULT_TDB } = require('../src/index.js');
 
 // Per D11.1 the consumer does NOT parse JS source itself.
 // Every piece of structured knowledge about JS accumulator
-// patterns comes from the engine's html-templates.js pass
-// and lands on the trace's innerHtmlAssignment.template
-// field. This consumer only EMITS code from the template.
+// patterns, call/assignment syntax spans, and uncalled HTML
+// sink sites comes from the engine on `trace` (`trace.htmlSites`,
+// `trace.htmlCallSites`, `c.syntax`, `c.argTemplate`,
+// `flow.sink.syntax`). This consumer only EMITS code.
 
 // --- Runtime helper injected into rewritten JS ---------------------------
 //
@@ -179,143 +179,6 @@ function isDangerousStaticUrl(val) {
   const norm = normalizeUrlSchemeCandidate(val);
   return /^(?:javascript|vbscript):/i.test(norm) ||
     /^data:\s*text\/html/i.test(norm);
-}
-
-// Strict check that a JS expression string is a single string literal with no
-// concatenation (rejects `"javascript:" + location.hash + ""`).
-function isPureStringLiteralExpr(s) {
-  return /^(?:"(?:[^"\\\r\n]|\\[\s\S])*"|'(?:[^'\\\r\n]|\\[\s\S])*')$/.test(s);
-}
-
-function splitTopLevelCallArgs(argText) {
-  const args = [];
-  let depth = 0;
-  let quote = null;
-  let start = 0;
-  for (let i = 0; i < argText.length; i++) {
-    const ch = argText[i];
-    if (quote) {
-      if (ch === '\\') { i++; continue; }
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === '`') {
-      quote = ch;
-      continue;
-    }
-    if (ch === '/' && argText[i + 1] === '/') {
-      const nl = argText.indexOf('\n', i + 2);
-      i = nl < 0 ? argText.length : nl;
-      continue;
-    }
-    if (ch === '/' && argText[i + 1] === '*') {
-      const end = argText.indexOf('*/', i + 2);
-      i = end < 0 ? argText.length : end + 1;
-      continue;
-    }
-    if (ch === '(' || ch === '[' || ch === '{') depth++;
-    else if (ch === ')' || ch === ']' || ch === '}') {
-      if (depth > 0) depth--;
-    } else if (ch === ',' && depth === 0) {
-      args.push(argText.slice(start, i).trim());
-      start = i + 1;
-    }
-  }
-  const tail = argText.slice(start).trim();
-  if (tail.length > 0 || args.length > 0) args.push(tail);
-  return args;
-}
-
-// Split a top-level simple assignment (`lhs = rhs;`) without being fooled by
-// parentheses inside the LHS (e.g. `document.querySelector("a").href = x`),
-// comparisons (`==`, `===`, `!=`, `<=`, `>=`), or arrow functions (`=>`).
-function splitTopLevelAssign(stmtText) {
-  const s = stmtText.replace(/;\s*$/, '').trim();
-  let depth = 0;
-  let quote = null;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (quote) {
-      if (ch === '\\') { i++; continue; }
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
-    if (ch === '/' && s[i + 1] === '/') {
-      const nl = s.indexOf('\n', i + 2);
-      i = nl < 0 ? s.length : nl;
-      continue;
-    }
-    if (ch === '/' && s[i + 1] === '*') {
-      const end = s.indexOf('*/', i + 2);
-      i = end < 0 ? s.length : end + 1;
-      continue;
-    }
-    if (ch === '(' || ch === '[' || ch === '{') { depth++; continue; }
-    if (ch === ')' || ch === ']' || ch === '}') { if (depth > 0) depth--; continue; }
-    if (ch === '=' && depth === 0) {
-      const prev = i > 0 ? s[i - 1] : '';
-      const next = i + 1 < s.length ? s[i + 1] : '';
-      if (next === '=' || next === '>' || prev === '!' || prev === '=' || prev === '<' || prev === '>') {
-        continue;
-      }
-      // Skip compound assignment operators (+=, -=, etc.)
-      if (/[+\-*/%&|^~?]/.test(prev)) continue;
-      const target = s.slice(0, i).trim();
-      const rhs = s.slice(i + 1).trim();
-      if (target && rhs) return { target, rhs };
-      return null;
-    }
-  }
-  return null;
-}
-
-// Split a top-level call expression (`callee(args);`) by matching the opening
-// `(` that pairs with the trailing `)`, so `a(b).c(d)` splits at `.c(` rather
-// than `a(`.
-function splitTopLevelCall(stmtText) {
-  const s = stmtText.replace(/;\s*$/, '').trim();
-  if (!s.endsWith(')')) return null;
-  // Walk forward tracking paren pairs at depth 0 -> 1 so we find the opening
-  // `(` that matches the very last `)`.
-  let depth = 0;
-  let quote = null;
-  let openForFinal = -1;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (quote) {
-      if (ch === '\\') { i++; continue; }
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
-    if (ch === '/' && s[i + 1] === '/') {
-      const nl = s.indexOf('\n', i + 2);
-      i = nl < 0 ? s.length : nl;
-      continue;
-    }
-    if (ch === '/' && s[i + 1] === '*') {
-      const end = s.indexOf('*/', i + 2);
-      i = end < 0 ? s.length : end + 1;
-      continue;
-    }
-    if (ch === '(') {
-      if (depth === 0) openForFinal = i;
-      depth++;
-    } else if (ch === ')') {
-      depth--;
-      if (depth === 0 && i !== s.length - 1) openForFinal = -1;
-    } else if (ch === '[' || ch === '{') {
-      depth++;
-    } else if (ch === ']' || ch === '}') {
-      if (depth > 0) depth--;
-    }
-  }
-  if (openForFinal <= 0 || depth !== 0) return null;
-  const calleeText = s.slice(0, openForFinal).trim();
-  const argText = s.slice(openForFinal + 1, -1);
-  if (!calleeText) return null;
-  return { calleeText, argText, args: splitTopLevelCallArgs(argText) };
 }
 
 // --- CSS declaration parser ---------------------------------------------
@@ -782,11 +645,6 @@ function emitDomCalls(rootNode, receiverExpr, depth, varCounter, initialNs) {
   return lines.join('\n');
 }
 
-function sliceStatement(source, loc) {
-  if (!loc || loc.pos == null || loc.endPos == null) return '';
-  return source.slice(loc.pos, loc.endPos);
-}
-
 function detectLineIndent(source, pos) {
   let lineStart = pos;
   while (lineStart > 0 && source[lineStart - 1] !== '\n') lineStart--;
@@ -1088,16 +946,15 @@ function emitBranchBody(tmpl, receiver, jsSource) {
 }
 
 // --- Emit code from a structured HtmlTemplate ---------------------------
-function emitFromTemplate(jsSource, ih) {
+function emitFromTemplate(jsSource, ih, site) {
   const tmpl = ih.template;
   if (!tmpl) return null;
   const isOuter = ih.kind === 'outerHTML' || tmpl.targetProp === 'outerHTML';
 
   if (tmpl.kind === 'concrete' && ih.parsedHtml) {
-    const stmtText = sliceStatement(jsSource, ih.location);
-    const m = stmtText.match(/^(.+?)\.(innerHTML|outerHTML|insertAdjacentHTML)\b/);
-    if (!m) return null;
-    const receiver = m[1];
+    const recvSpan = (site && site.receiver) || tmpl.receiver || null;
+    if (!recvSpan) return null;
+    const receiver = jsSource.slice(recvSpan.start, recvSpan.end);
 
     if (isOuter) {
       const body = emitDomCalls(ih.parsedHtml, '__f');
@@ -1528,9 +1385,7 @@ function convertJsFile(jsSource, trace, filename) {
     if (!traceByPos[k]) walkedNonDom.add(k);
   }
 
-  const astCache = Object.create(null);
-  const siteList = HtmlTemplates.findAllAssignments(
-    jsSource, filename || '<input>.js', astCache);
+  const siteList = (trace.htmlSites || []).filter(s => matchesFile(s));
   const siteContextByPos = Object.create(null);
   for (const site of siteList) {
     siteContextByPos[site.pos + ':' + site.endPos] = site;
@@ -1546,8 +1401,7 @@ function convertJsFile(jsSource, trace, filename) {
 
     let ih = traceByPos[key];
     if (!ih || !ih.template) {
-      const tmpl = HtmlTemplates.extractTemplate(
-        jsSource, site.pos, filename || '<input>.js', astCache);
+      const tmpl = site.template || null;
       if (!ih) {
         ih = {
           kind: site.kind,
@@ -1569,7 +1423,7 @@ function convertJsFile(jsSource, trace, filename) {
         }
       }
     }
-    const rawRewrite = emitFromTemplate(jsSource, ih);
+    const rawRewrite = emitFromTemplate(jsSource, ih, site);
     const rewrite = wrapReplacementForContext(rawRewrite, site);
     if (rewrite) replacements.push(rewrite);
   }
@@ -1600,15 +1454,14 @@ function convertJsFile(jsSource, trace, filename) {
       (sinkProp === 'textContent' || sinkProp === 'text' || sinkProp === 'innerText');
     if (!isNav && !isEventSetAttr && !isTaintedSrcdoc && !isTaintedScriptBody) continue;
 
-    const stmtText = sliceStatement(jsSource, flow.sink.location);
-    if (!stmtText) continue;
-
-    const parsedAssign = splitTopLevelAssign(stmtText);
-    const parsedCall = !parsedAssign ? splitTopLevelCall(stmtText) : null;
+    const syn = flow.sink.syntax || null;
+    if (!syn) continue;
+    const isAssign = syn.kind === 'assign' && syn.operator === '=';
+    const isCall = syn.kind === 'call';
 
     // Case 2a-block: tainted `iframe.srcdoc = expr`, `iframe.setAttribute("srcdoc", expr)`,
     // or `script.textContent = expr`.
-    if ((isTaintedSrcdoc && (parsedAssign || parsedCall)) || (isTaintedScriptBody && parsedAssign)) {
+    if ((isTaintedSrcdoc && (isAssign || isCall)) || (isTaintedScriptBody && isAssign)) {
       handledSinkSpans.add(spanKey);
       replacements.push({
         start: flow.sink.location.pos,
@@ -1621,66 +1474,60 @@ function convertJsFile(jsSource, trace, filename) {
     }
 
     // Case 2a: `el.setAttribute(attr, val)` / `el.setAttributeNS(ns, attr, val)`
-    if (parsedCall && /\.(setAttribute|setAttributeNS)$/.test(parsedCall.calleeText)) {
-      const mSet = parsedCall.calleeText.match(/^([\s\S]+?)\.(setAttribute|setAttributeNS)$/);
-      if (mSet) {
-        const recv = mSet[1].trim();
-        const method = mSet[2];
-        const isNS = method === 'setAttributeNS';
-        const args = parsedCall.args;
-        const valIdx = isNS ? 2 : 1;
-        if (args.length > valIdx) {
-          if (isEventSetAttr) {
-            handledSinkSpans.add(spanKey);
-            replacements.push({
-              start: flow.sink.location.pos,
-              end: flow.sink.location.endPos,
-              replacement: '/* [blocked: unsafe ' + method + ' event handler] */ void 0',
-            });
-            continue;
-          }
-          const prefixArgs = args.slice(0, valIdx).join(', ');
-          const valExpr = args[valIdx];
-          const restArgs = args.length > valIdx + 1 ? ', ' + args.slice(valIdx + 1).join(', ') : '';
+    if (isCall && syn.receiver && (syn.method === 'setAttribute' || syn.method === 'setAttributeNS')) {
+      const recv = jsSource.slice(syn.receiver.start, syn.receiver.end).trim();
+      const method = syn.method;
+      const isNS = method === 'setAttributeNS';
+      const args = (syn.args || []).map(a => jsSource.slice(a.start, a.end).trim());
+      const valIdx = isNS ? 2 : 1;
+      if (args.length > valIdx) {
+        if (isEventSetAttr) {
           handledSinkSpans.add(spanKey);
           replacements.push({
             start: flow.sink.location.pos,
             end: flow.sink.location.endPos,
-            replacement: '(function(){var __u=__safeNav(' + valExpr +
-              ');if(__u!==undefined)' + recv + '.' + method + '(' + prefixArgs +
-              ',__u' + restArgs + ')}())',
+            replacement: '/* [blocked: unsafe ' + method + ' event handler] */ void 0',
           });
           continue;
         }
-      }
-    }
-
-    // Case 2b: call-based navigation (`location.assign(x)`, `location.replace(x)`,
-    // `navigation.navigate(x)`, `window.open(x, ...)`, `open(x, ...)`).
-    if (isNav && parsedCall) {
-      const args = parsedCall.args;
-      if (args.length >= 1) {
-        const urlArg = args[0];
-        const tailArgs = args.length > 1 ? ', ' + args.slice(1).join(', ') : '';
+        const prefixArgs = args.slice(0, valIdx).join(', ');
+        const valExpr = args[valIdx];
+        const restArgs = args.length > valIdx + 1 ? ', ' + args.slice(valIdx + 1).join(', ') : '';
         handledSinkSpans.add(spanKey);
         replacements.push({
           start: flow.sink.location.pos,
           end: flow.sink.location.endPos,
-          replacement: '(function(){var __u=__safeNav(' + urlArg +
-            ');if(__u!==undefined)' + parsedCall.calleeText + '(__u' + tailArgs + ')}())',
+          replacement: '(function(){var __u=__safeNav(' + valExpr +
+            ');if(__u!==undefined)' + recv + '.' + method + '(' + prefixArgs +
+            ',__u' + restArgs + ')}())',
         });
         continue;
       }
     }
 
+    // Case 2b: call-based navigation (`location.assign(x)`, `location.replace(x)`,
+    // `navigation.navigate(x)`, `window.open(x, ...)`, `open(x, ...)`).
+    if (isNav && isCall && syn.callee && syn.args && syn.args.length >= 1) {
+      const calleeText = jsSource.slice(syn.callee.start, syn.callee.end).trim();
+      const args = syn.args.map(a => jsSource.slice(a.start, a.end).trim());
+      const urlArg = args[0];
+      const tailArgs = args.length > 1 ? ', ' + args.slice(1).join(', ') : '';
+      handledSinkSpans.add(spanKey);
+      replacements.push({
+        start: flow.sink.location.pos,
+        end: flow.sink.location.endPos,
+        replacement: '(function(){var __u=__safeNav(' + urlArg +
+          ');if(__u!==undefined)' + calleeText + '(__u' + tailArgs + ')}())',
+      });
+      continue;
+    }
+
     // Case 2c: assignment (`location.href = rhs`, `document.querySelector("a").href = rhs`,
     // `el.src = rhs`, `window.location = rhs`, etc.).
-    if (isNav && parsedAssign) {
-      const target = parsedAssign.target;
-      const rhs = parsedAssign.rhs;
-      // Only skip if RHS is a pure single safe string literal (NEVER fooled
-      // by `"javascript:" + location.hash + ""`).
-      if (isPureStringLiteralExpr(rhs) && !isDangerousStaticUrl(rhs.slice(1, -1))) {
+    if (isNav && isAssign && syn.left && syn.right) {
+      const target = jsSource.slice(syn.left.start, syn.left.end).trim();
+      const rhs = jsSource.slice(syn.right.start, syn.right.end).trim();
+      if (syn.rightIsStringLiteral && !isDangerousStaticUrl(syn.rightStringValue)) {
         continue;
       }
       handledSinkSpans.add(spanKey);
@@ -1769,10 +1616,8 @@ function convertJsFile(jsSource, trace, filename) {
         continue;
       }
       // Dynamic HTML template passed to document.write/writeln → DocumentFragment.
-      if (c.args.length === 1 && typeof HtmlTemplates.extractCallArgTemplate === 'function') {
-        const tpl = HtmlTemplates.extractCallArgTemplate(
-          jsSource, c.site.pos, 0, filename || '<input>.js', astCache
-        );
+      if (c.args.length === 1 && c.argTemplate) {
+        const tpl = c.argTemplate;
         let body = null;
         let spanStart = c.site.pos;
         let spanEnd = c.site.endPos;
@@ -1806,10 +1651,9 @@ function convertJsFile(jsSource, trace, filename) {
         }
       }
       // Bare dynamic/tainted document.write(expr) → safe createTextNode.
-      const callSlice = sliceStatement(jsSource, c.site);
-      const parsedDocWrite = callSlice && splitTopLevelCall(callSlice);
-      if (parsedDocWrite && parsedDocWrite.args.length >= 1) {
-        const rawArgs = parsedDocWrite.args;
+      const synDocWrite = c.syntax && c.syntax.kind === 'call' ? c.syntax : null;
+      if (synDocWrite && synDocWrite.args && synDocWrite.args.length >= 1) {
+        const rawArgs = synDocWrite.args.map(a => jsSource.slice(a.start, a.end).trim());
         const textExpr = rawArgs.length === 1
           ? 'String(' + rawArgs[0] + ')' + (isDocWriteln ? ' + "\\n"' : '')
           : '[' + rawArgs.join(', ') + '].join("")' + (isDocWriteln ? ' + "\\n"' : '');
@@ -1859,26 +1703,23 @@ function convertJsFile(jsSource, trace, filename) {
             ((valArg.labels instanceof Set && valArg.labels.size > 0) ||
              (Array.isArray(valArg.labels) && valArg.labels.length > 0)));
           if (hasTaint) {
-            const stmtText = sliceStatement(jsSource, c.site);
-            const parsedSet = stmtText && splitTopLevelCall(stmtText);
-            if (parsedSet && parsedSet.args.length > valIdx) {
-              const mSet = parsedSet.calleeText.match(/^([\s\S]+?)\.(setAttribute|setAttributeNS)$/);
-              if (mSet) {
-                const recv = mSet[1].trim();
-                const prefixArgs = parsedSet.args.slice(0, valIdx).join(', ');
-                const restArgs = parsedSet.args.length > valIdx + 1
-                  ? ', ' + parsedSet.args.slice(valIdx + 1).join(', ')
-                  : '';
-                handledSinkSpans.add(spanKey);
-                replacements.push({
-                  start: c.site.pos,
-                  end: c.site.endPos,
-                  replacement: '(function(){var __u=__safeNav(' + parsedSet.args[valIdx] +
-                    ');if(__u!==undefined)' + recv + '.' + method + '(' + prefixArgs +
-                    ',__u' + restArgs + ')}())',
-                });
-                continue;
-              }
+            const synSet = c.syntax && c.syntax.kind === 'call' ? c.syntax : null;
+            if (synSet && synSet.receiver && synSet.args && synSet.args.length > valIdx) {
+              const recv = jsSource.slice(synSet.receiver.start, synSet.receiver.end).trim();
+              const argTexts = synSet.args.map(a => jsSource.slice(a.start, a.end).trim());
+              const prefixArgs = argTexts.slice(0, valIdx).join(', ');
+              const restArgs = argTexts.length > valIdx + 1
+                ? ', ' + argTexts.slice(valIdx + 1).join(', ')
+                : '';
+              handledSinkSpans.add(spanKey);
+              replacements.push({
+                start: c.site.pos,
+                end: c.site.endPos,
+                replacement: '(function(){var __u=__safeNav(' + argTexts[valIdx] +
+                  ');if(__u!==undefined)' + recv + '.' + method + '(' + prefixArgs +
+                  ',__u' + restArgs + ')}())',
+              });
+              continue;
             }
           }
         }
@@ -1887,8 +1728,8 @@ function convertJsFile(jsSource, trace, filename) {
   }
 
   // --- 5. insertAdjacentHTML / setHTMLUnsafe / createContextualFragment -
-  // Combine TypeDB-resolved traced calls with AST-discovered calls in
-  // uncalled/exported helper functions (excluding walked non-DOM calls).
+  // Combine TypeDB-resolved traced calls with engine-pre-extracted AST calls
+  // in uncalled/exported helper functions (excluding walked non-DOM calls).
   const htmlSinkCalls = [];
   const seenHtmlSinkCallKeys = new Set();
   for (const c of trace.calls || []) {
@@ -1899,33 +1740,35 @@ function convertJsFile(jsSource, trace, filename) {
     const key = c.site.pos + ':' + c.site.endPos;
     if (seenHtmlSinkCallKeys.has(key)) continue;
     seenHtmlSinkCallKeys.add(key);
-    htmlSinkCalls.push({ methodName, site: c.site, args: c.args || [] });
+    htmlSinkCalls.push({
+      methodName,
+      site: c.site,
+      args: c.args || [],
+      syntax: c.syntax || null,
+      argTemplate: c.argTemplate || null,
+    });
   }
-  if (typeof HtmlTemplates.findAllHtmlSinkCalls === 'function') {
-    const astCalls = HtmlTemplates.findAllHtmlSinkCalls(jsSource, filename || '<input>.js', astCache);
-    for (const ac of astCalls) {
-      const key = ac.pos + ':' + ac.endPos;
-      if (seenHtmlSinkCallKeys.has(key) || walkedNonDomCallSites.has(key)) continue;
-      seenHtmlSinkCallKeys.add(key);
-      const synthArgs = ac.methodName === 'insertAdjacentHTML'
-        ? [ac.posLit !== null ? { kind: 'concrete', value: ac.posLit } : null, null]
-        : [null];
-      htmlSinkCalls.push({
-        methodName: ac.methodName,
-        site: { pos: ac.pos, endPos: ac.endPos },
-        args: synthArgs,
-      });
-    }
+  for (const ac of trace.htmlCallSites || []) {
+    if (!matchesFile(ac)) continue;
+    const key = ac.pos + ':' + ac.endPos;
+    if (seenHtmlSinkCallKeys.has(key) || walkedNonDomCallSites.has(key)) continue;
+    seenHtmlSinkCallKeys.add(key);
+    const synthArgs = ac.methodName === 'insertAdjacentHTML'
+      ? [ac.posLit !== null ? { kind: 'concrete', value: ac.posLit } : null, null]
+      : [null];
+    htmlSinkCalls.push({
+      methodName: ac.methodName,
+      site: { pos: ac.pos, endPos: ac.endPos },
+      args: synthArgs,
+      syntax: ac.syntax || null,
+      argTemplate: ac.template || null,
+    });
   }
   for (const c of htmlSinkCalls) {
     const methodName = c.methodName;
-
-    const stmtText = jsSource.slice(c.site.pos, c.site.endPos);
-    const parsedCall = splitTopLevelCall(stmtText);
-    if (!parsedCall) continue;
-    const mRecv = parsedCall.calleeText.match(/^([\s\S]+?)\.(insertAdjacentHTML|setHTMLUnsafe|createContextualFragment)$/);
-    if (!mRecv) continue;
-    const recv = mRecv[1].trim();
+    const syn = c.syntax && c.syntax.kind === 'call' ? c.syntax : null;
+    if (!syn || !syn.receiver) continue;
+    const recv = jsSource.slice(syn.receiver.start, syn.receiver.end).trim();
 
     if (methodName === 'setHTMLUnsafe') {
       const htmlArg = c.args[0];
@@ -1936,10 +1779,8 @@ function convertJsFile(jsSource, trace, filename) {
       if (htmlArg && htmlArg.kind === 'concrete' && typeof htmlArg.value === 'string') {
         const parsed = html.parse(htmlArg.value);
         body = emitDomCalls(parsed, recv);
-      } else if (typeof HtmlTemplates.extractCallArgTemplate === 'function') {
-        const tpl = HtmlTemplates.extractCallArgTemplate(
-          jsSource, c.site.pos, 0, filename || '<input>.js', astCache
-        );
+      } else if (c.argTemplate) {
+        const tpl = c.argTemplate;
         if (tpl && tpl.kind === 'concrete' && tpl.nodes) {
           body = emitDomCalls(tpl.nodes, recv);
         } else if (tpl && tpl.kind === 'child' && tpl.child) {
@@ -1976,10 +1817,8 @@ function convertJsFile(jsSource, trace, filename) {
       if (htmlArg && htmlArg.kind === 'concrete' && typeof htmlArg.value === 'string') {
         const parsed = html.parse(htmlArg.value);
         body = emitDomCalls(parsed, '__f');
-      } else if (typeof HtmlTemplates.extractCallArgTemplate === 'function') {
-        const tpl = HtmlTemplates.extractCallArgTemplate(
-          jsSource, c.site.pos, 0, filename || '<input>.js', astCache
-        );
+      } else if (c.argTemplate) {
+        const tpl = c.argTemplate;
         if (tpl && tpl.kind === 'concrete' && tpl.nodes) {
           body = emitDomCalls(tpl.nodes, '__f');
         } else if (tpl && tpl.kind === 'child' && tpl.child) {
@@ -2035,10 +1874,8 @@ function convertJsFile(jsSource, trace, filename) {
     if (htmlArg && htmlArg.kind === 'concrete' && typeof htmlArg.value === 'string') {
       const parsed = html.parse(htmlArg.value);
       body = emitDomCalls(parsed, '__f');
-    } else if (typeof HtmlTemplates.extractCallArgTemplate === 'function') {
-      const tpl = HtmlTemplates.extractCallArgTemplate(
-        jsSource, c.site.pos, 1, filename || '<input>.js', astCache
-      );
+    } else if (c.argTemplate) {
+      const tpl = c.argTemplate;
       if (tpl && tpl.kind === 'concrete' && tpl.nodes) {
         body = emitDomCalls(tpl.nodes, '__f');
       } else if (tpl && tpl.kind === 'child' && tpl.child) {
@@ -2164,8 +2001,7 @@ async function convertProject(files, options) {
   const jsPaths = keys.filter(p => /\.m?js$/i.test(p));
   for (const p of jsPaths) pendingJs[p] = files[p];
 
-  const { analyze } = require('../src/index.js');
-  const TDB = options.typeDB || require('../src/default-typedb.js');
+  const TDB = options.typeDB || DEFAULT_TDB;
 
   const projects = [];
   const seenInProject = new Set();

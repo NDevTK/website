@@ -83,6 +83,7 @@ const testFiles = [
   'm31-closures-blob-stringify-pushjoin.test.js',
   'm32-regexp-matchall-multivariant-callloops.test.js',
   'm33-dom-escaper-script-nodes-groupby-branches.test.js',
+  'architecture-boundary.test.js',
 ];
 
 async function main() {
