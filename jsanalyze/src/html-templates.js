@@ -424,9 +424,10 @@ function extractTemplate(jsSource, assignStmtPos, filename, astCache) {
     };
   }
 
-  // Non-literal RHS: `.map(...).join('')` (bare or wrapped in an outer element),
-  // a concat chain (BinaryExpression of `+`), or a template literal with ${…}.
-  // Try map-loop FIRST so `'<ul>' + items.map(x => '<li>' + x + '</li>').join('') + '</ul>'`
+  // Non-literal RHS: `.map(...).join('')` / `.reduce(...)` (bare or wrapped),
+  // array push-accumulator `out.join('')` (bare or wrapped), a concat chain,
+  // or a template literal with ${…}.
+  // Try map-loop and array-push-loop FIRST so `'<ul>' + out.join('') + '</ul>'`
   // is not misclassified as a `<ul>` containing a text node!
   if (rhs && (
       rhs.type === 'CallExpression' ||
@@ -434,6 +435,8 @@ function extractTemplate(jsSource, assignStmtPos, filename, astCache) {
       rhs.type === 'TemplateLiteral')) {
     const mapTpl = extractMapLoop(jsSource, assignStmt, lhs.object, rhs, '=', targetProp);
     if (mapTpl) return mapTpl;
+    const arrPushTpl = extractArrayPushLoop(jsSource, stmts, assignIdx, rhs, lhs.object, targetProp);
+    if (arrPushTpl) return arrPushTpl;
     if (rhs.type !== 'CallExpression') {
       const t = extractAppend(jsSource, stmts, assignStmt, assignIdx,
         lhs.object, rhs, '=', targetProp);
@@ -990,13 +993,17 @@ function extractFromAccumulator(jsSource, stmts, assignIdx, varName, receiverNod
     }
   }
 
-  // The loop MUST immediately precede `afterLoopIdx` (no skipping over
-  // intervening statements after the loop).
+  // The loop (or `.forEach(...)` accumulator call) MUST immediately precede `afterLoopIdx`.
   const afterLoopIdx = closeStmtIdx >= 0 ? closeStmtIdx : assignIdx;
   if (afterLoopIdx - 1 >= 0) {
     const cand = stmts[afterLoopIdx - 1];
     if (isLoopStatement(cand) && cand.body && cand.body.type === 'BlockStatement') {
       loopStmtIdx = afterLoopIdx - 1;
+    } else {
+      const feTpl = detectForEachAccumulator(
+        jsSource, stmts, assignIdx, afterLoopIdx - 1, closeStmtIdx, varName, receiverNode, prop
+      );
+      if (feTpl) return feTpl;
     }
   }
   if (loopStmtIdx < 0) {
@@ -1096,6 +1103,363 @@ function extractFromAccumulator(jsSource, stmts, assignIdx, varName, receiverNod
     rangeStart: openStmt.start,
     rangeEnd: stmts[assignIdx].end,
   };
+}
+
+// Parse an open/close outer HTML wrapper pair into `{ tag, tagRaw, attrList }`
+// or `null` when both are empty. Returns `false` if malformed / mismatched.
+function parseOuterWrapperPair(openLit, closeLit) {
+  const o = openLit || '';
+  const c = closeLit || '';
+  if (o.length === 0 && c.length === 0) return null;
+  if (o.length === 0 || c.length === 0) return false;
+  const openTree = html.parse(o);
+  let outerElem = null;
+  for (const ch of openTree.children) {
+    if (ch.type === 'element') { outerElem = ch; break; }
+  }
+  if (!outerElem) return false;
+  if (openTree.children.length !== 1 || (outerElem.children && outerElem.children.length > 0)) {
+    return false;
+  }
+  const closeMatch = c.trim().match(/^<\/([a-z][a-z0-9-]*)\s*>$/i);
+  if (!closeMatch || closeMatch[1].toLowerCase() !== outerElem.tag) return false;
+  return {
+    tag: outerElem.tag,
+    tagRaw: outerElem.tagRaw || outerElem.tag,
+    attrList: outerElem.attrList || [],
+  };
+}
+
+// Match `let h = '<ul>'; items.forEach(x => { h += '<li>' + x + '</li>'; }); h += '</ul>'; el.innerHTML = h;`
+// and emit a standard `map-loop` template so dom-convert reuses `emitMapLoopBody`.
+function detectForEachAccumulator(jsSource, stmts, assignIdx, feIdx, closeStmtIdx, varName, receiverNode, prop) {
+  const feStmt = stmts[feIdx];
+  if (!feStmt || feStmt.type !== 'ExpressionStatement') return null;
+  const call = feStmt.expression;
+  if (!call || call.type !== 'CallExpression') return null;
+  const callee = call.callee;
+  if (!callee || callee.type !== 'MemberExpression' || callee.computed ||
+      !callee.property || callee.property.type !== 'Identifier' ||
+      callee.property.name !== 'forEach') {
+    return null;
+  }
+  if (!Array.isArray(call.arguments) || call.arguments.length < 1 || call.arguments.length > 2) {
+    return null;
+  }
+  if (referencesIdentifier(callee.object, varName)) return null;
+  if (call.arguments.length === 2 && referencesIdentifier(call.arguments[1], varName)) return null;
+  const cb = call.arguments[0];
+  if (!cb || (cb.type !== 'ArrowFunctionExpression' && cb.type !== 'FunctionExpression')) return null;
+  if (cb.async || cb.generator) return null;
+  for (const p of (cb.params || [])) {
+    if (referencesIdentifier(p, varName)) return null;
+  }
+
+  let appendExpr = null;
+  let prefixRange = null;
+  if (cb.body && cb.body.type === 'BlockStatement') {
+    const body = cb.body.body || [];
+    if (body.length === 0) return null;
+    const last = body[body.length - 1];
+    if (!isAccumAssign(last, varName)) return null;
+    for (let i = 0; i < body.length - 1; i++) {
+      let bad = false;
+      walkAll(body[i], (n) => {
+        if (n.type === 'ReturnStatement') bad = true;
+        if (n.type === 'Identifier' && n.name === varName) bad = true;
+      });
+      if (bad) return null;
+    }
+    appendExpr = last.expression.right;
+    if (body.length > 1) {
+      prefixRange = { start: body[0].start, end: last.start };
+    }
+  } else if (cb.body && cb.body.type === 'AssignmentExpression' &&
+             cb.body.operator === '+=' &&
+             cb.body.left && cb.body.left.type === 'Identifier' &&
+             cb.body.left.name === varName) {
+    appendExpr = cb.body.right;
+  } else {
+    return null;
+  }
+  if (!appendExpr || referencesIdentifier(appendExpr, varName)) return null;
+
+  let openStmtIdx = -1;
+  for (let i = feIdx - 1; i >= 0; i--) {
+    const s = stmts[i];
+    if (s.type === 'VariableDeclaration') {
+      if (s.declarations.length === 1) {
+        const d = s.declarations[0];
+        if (d.id && d.id.type === 'Identifier' && d.id.name === varName &&
+            isPureStringLiteral(d.init) !== null) {
+          openStmtIdx = i;
+          break;
+        }
+      }
+      if (referencesIdentifier(s, varName)) break;
+      continue;
+    }
+    break;
+  }
+  if (openStmtIdx < 0) return null;
+
+  const openStmt = stmts[openStmtIdx];
+  const openLit = isPureStringLiteral(openStmt.declarations[0].init);
+  const closeLit = closeStmtIdx >= 0 ? literalOfAccumAssign(stmts[closeStmtIdx]) : '';
+  const outer = parseOuterWrapperPair(openLit, closeLit);
+  if (outer === false) return null;
+
+  let nodes = null;
+  let child = null;
+  const pureApp = isPureStringLiteral(appendExpr);
+  if (pureApp !== null) {
+    nodes = html.parse(pureApp);
+  } else {
+    const frags = flattenConcat(appendExpr);
+    if (!frags) return null;
+    const parsed = parseLoopBodyFragments(frags);
+    if (!parsed) return null;
+    child = {
+      tag: parsed.childTag,
+      attrs: parsed.childAttrs,
+      textExpr: parsed.textExpr ? { start: parsed.textExpr.start, end: parsed.textExpr.end } : null,
+      textParts: parsed.textParts || null,
+      tree: parsed.tree || null,
+    };
+  }
+
+  const betweenRange = feIdx > openStmtIdx + 1
+    ? { start: stmts[openStmtIdx + 1].start, end: stmts[feIdx - 1].end }
+    : null;
+
+  return {
+    kind: 'map-loop',
+    targetProp: prop,
+    operator: '=',
+    multiStmt: true,
+    betweenRange,
+    receiver: { start: receiverNode.start, end: receiverNode.end },
+    outer,
+    arrayExpr: { start: callee.object.start, end: callee.object.end },
+    thisArgExpr: call.arguments.length === 2
+      ? { start: call.arguments[1].start, end: call.arguments[1].end }
+      : null,
+    params: (cb.params || []).map(p => ({ start: p.start, end: p.end })),
+    isArrow: cb.type === 'ArrowFunctionExpression',
+    prefixRange,
+    nodes,
+    child,
+    rangeStart: openStmt.start,
+    rangeEnd: stmts[assignIdx].end,
+  };
+}
+
+// Match `const out = []; [out.push('<tag>');] for (...) { out.push('<child>...'); } [out.push('</tag>');] el.innerHTML = ['<tag>' +] out.join('') [+ '</tag>'];`
+// and emit a standard `loop` template so dom-convert reuses its loop-body rewriter.
+function extractArrayPushLoop(jsSource, stmts, assignIdx, rhs, receiverNode, targetProp) {
+  const prop = targetProp || 'innerHTML';
+  let arrVar = null;
+  let rhsOpenLit = '';
+  let rhsCloseLit = '';
+
+  const matchArrJoinEmpty = (n) => {
+    if (!n || n.type !== 'CallExpression') return null;
+    const c = n.callee;
+    if (!c || c.type !== 'MemberExpression' || c.computed ||
+        !c.object || c.object.type !== 'Identifier' ||
+        !c.property || c.property.type !== 'Identifier' || c.property.name !== 'join') {
+      return null;
+    }
+    if (!Array.isArray(n.arguments) || n.arguments.length !== 1) return null;
+    if (isPureStringLiteral(n.arguments[0]) !== '') return null;
+    return c.object.name;
+  };
+
+  if (rhs.type === 'CallExpression') {
+    arrVar = matchArrJoinEmpty(rhs);
+  } else if ((rhs.type === 'BinaryExpression' && rhs.operator === '+') ||
+             rhs.type === 'TemplateLiteral') {
+    const parts = flattenConcatNodes(rhs);
+    if (!parts) return null;
+    let exprIdx = -1;
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i].kind === 'expr') {
+        if (exprIdx >= 0) return null;
+        exprIdx = i;
+      }
+    }
+    if (exprIdx < 0) return null;
+    arrVar = matchArrJoinEmpty(parts[exprIdx].node);
+    if (!arrVar) return null;
+    for (let i = 0; i < exprIdx; i++) rhsOpenLit += parts[i].value;
+    for (let i = exprIdx + 1; i < parts.length; i++) rhsCloseLit += parts[i].value;
+  }
+  if (!arrVar) return null;
+
+  if (referencesIdentifier(receiverNode, arrVar) ||
+      referencesIdentifier(stmts.slice(assignIdx + 1), arrVar)) {
+    return null;
+  }
+
+  const getSinglePushArg = (stmt) => {
+    if (!stmt || stmt.type !== 'ExpressionStatement') return null;
+    const e = stmt.expression;
+    if (!e || e.type !== 'CallExpression') return null;
+    const c = e.callee;
+    if (!c || c.type !== 'MemberExpression' || c.computed ||
+        !c.object || c.object.type !== 'Identifier' || c.object.name !== arrVar ||
+        !c.property || c.property.type !== 'Identifier' || c.property.name !== 'push') {
+      return null;
+    }
+    if (!Array.isArray(e.arguments) || e.arguments.length !== 1) return null;
+    return e.arguments[0];
+  };
+
+  let closePushIdx = -1;
+  let pushCloseLit = '';
+  if (assignIdx - 1 >= 0 && !rhsCloseLit) {
+    const arg = getSinglePushArg(stmts[assignIdx - 1]);
+    const lit = arg ? isPureStringLiteral(arg) : null;
+    if (typeof lit === 'string' && /<\/[a-z][^>]*>/i.test(lit)) {
+      closePushIdx = assignIdx - 1;
+      pushCloseLit = lit;
+    }
+  }
+
+  const afterLoopIdx = closePushIdx >= 0 ? closePushIdx : assignIdx;
+  const loopStmtIdx = afterLoopIdx - 1;
+  if (loopStmtIdx < 0) return null;
+  const loopStmt = stmts[loopStmtIdx];
+  if (!isLoopStatement(loopStmt) || !loopStmt.body || loopStmt.body.type !== 'BlockStatement') {
+    return null;
+  }
+
+  // Optional `arrVar.push('<tag>')` immediately before the loop.
+  let openPushIdx = -1;
+  let pushOpenLit = '';
+  let searchFrom = loopStmtIdx - 1;
+  if (searchFrom >= 0 && !rhsOpenLit) {
+    const arg = getSinglePushArg(stmts[searchFrom]);
+    const lit = arg ? isPureStringLiteral(arg) : null;
+    if (typeof lit === 'string' && lit.length > 0 && /<[a-z]/i.test(lit)) {
+      openPushIdx = searchFrom;
+      pushOpenLit = lit;
+      searchFrom--;
+    }
+  }
+
+  let openStmtIdx = -1;
+  for (let i = searchFrom; i >= 0; i--) {
+    const s = stmts[i];
+    if (s.type === 'VariableDeclaration') {
+      if (s.declarations.length === 1) {
+        const d = s.declarations[0];
+        if (d.id && d.id.type === 'Identifier' && d.id.name === arrVar &&
+            d.init && d.init.type === 'ArrayExpression' &&
+            Array.isArray(d.init.elements) && d.init.elements.length === 0) {
+          openStmtIdx = i;
+          break;
+        }
+      }
+      if (referencesIdentifier(s, arrVar)) break;
+      continue;
+    }
+    break;
+  }
+  if (openStmtIdx < 0) return null;
+
+  const outer = parseOuterWrapperPair(rhsOpenLit || pushOpenLit, rhsCloseLit || pushCloseLit);
+  if (outer === false) return null;
+
+  const accumSites = [];
+  if (!collectArrayPushAppends(loopStmt.body, arrVar, accumSites)) return null;
+  if (accumSites.length === 0) return null;
+  for (const site of accumSites) {
+    if (!site.child) return null;
+  }
+
+  const betweenEndIdx = openPushIdx >= 0 ? openPushIdx - 1 : loopStmtIdx - 1;
+  const betweenRange = betweenEndIdx >= openStmtIdx + 1
+    ? { start: stmts[openStmtIdx + 1].start, end: stmts[betweenEndIdx].end }
+    : null;
+
+  return {
+    kind: 'loop',
+    targetProp: prop,
+    receiver: { start: receiverNode.start, end: receiverNode.end },
+    outer,
+    betweenRange,
+    loopShape: {
+      loopType: loopStmt.type,
+      headerEnd: loopStmt.body.start + 1,
+      bodyEnd:   loopStmt.body.end - 1,
+      loopStart: loopStmt.start,
+      loopEnd: loopStmt.end,
+    },
+    accumSites,
+    rangeStart: stmts[openStmtIdx].start,
+    rangeEnd: stmts[assignIdx].end,
+  };
+}
+
+function collectArrayPushAppends(rootNode, arrVar, out) {
+  if (!rootNode) return true;
+  const stack = [rootNode];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node) continue;
+    if (node.type === 'BlockStatement') {
+      const body = node.body || [];
+      for (let i = body.length - 1; i >= 0; i--) stack.push(body[i]);
+      continue;
+    }
+    if (node.type === 'IfStatement') {
+      if (referencesIdentifier(node.test, arrVar)) return false;
+      if (node.alternate) stack.push(node.alternate);
+      if (node.consequent) stack.push(node.consequent);
+      continue;
+    }
+    if (isLoopStatement(node)) {
+      if (referencesIdentifier(node.init, arrVar) ||
+          referencesIdentifier(node.test, arrVar) ||
+          referencesIdentifier(node.update, arrVar) ||
+          referencesIdentifier(node.left, arrVar) ||
+          referencesIdentifier(node.right, arrVar)) {
+        return false;
+      }
+      if (node.body) stack.push(node.body);
+      continue;
+    }
+    if (node.type === 'ExpressionStatement' &&
+        node.expression && node.expression.type === 'CallExpression') {
+      const c = node.expression.callee;
+      if (c && c.type === 'MemberExpression' && !c.computed &&
+          c.object && c.object.type === 'Identifier' && c.object.name === arrVar &&
+          c.property && c.property.type === 'Identifier' && c.property.name === 'push' &&
+          Array.isArray(node.expression.arguments) && node.expression.arguments.length === 1) {
+        const arg = node.expression.arguments[0];
+        if (referencesIdentifier(arg, arrVar)) return false;
+        const frags = flattenConcat(arg);
+        const parsed = frags ? parseLoopBodyFragments(frags) : null;
+        out.push({
+          start: node.start,
+          end: node.end,
+          child: parsed ? {
+            tag: parsed.childTag,
+            attrs: parsed.childAttrs,
+            textExpr: parsed.textExpr
+              ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
+              : null,
+            textParts: parsed.textParts || null,
+            tree: parsed.tree || null,
+          } : null,
+        });
+        continue;
+      }
+    }
+    if (referencesIdentifier(node, arrVar)) return false;
+  }
+  return true;
 }
 
 // Iterative O(1)-stack walk collecting every `varName += <concat>` statement

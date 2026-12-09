@@ -295,6 +295,11 @@ function forbiddenChars(n, guards) {
         for (const ch of '<>"\\`{}[] \t\n\r\f\v') base.add(ch);
         break;
       }
+      case 'js.jsonStringifyInner': {
+        // JSON string bodies always escape raw control characters `\n`, `\r`, `\t`.
+        for (const ch of '\n\r\t\f\b') base.add(ch);
+        break;
+      }
       case 'ite':
         if (a.length === 3) {
           const t = a[1].lit !== undefined ? null : forbiddenChars(a[1], guards);
@@ -608,6 +613,7 @@ function evalNode(n, env) {
     case 'js.decodeURI': return str(0) ? safeDecode(decodeURI, args[0]) : UNSUPPORTED;
     case 'js.encodeURIComponent': return str(0) ? safeDecode(encodeURIComponent, args[0]) : UNSUPPORTED;
     case 'js.encodeURI': return str(0) ? safeDecode(encodeURI, args[0]) : UNSUPPORTED;
+    case 'js.jsonStringifyInner': return str(0) ? JSON.stringify(args[0]).slice(1, -1) : UNSUPPORTED;
     case 'js.atob':
       return str(0) && typeof globalThis.atob === 'function'
         ? safeDecode(globalThis.atob, args[0]) : UNSUPPORTED;
@@ -702,7 +708,7 @@ function htmlPocExecutes(html, exploitName, depth) {
   return false;
 }
 
-const HTML_ORACLE_EXPLOITS = new Set(['html-innerHTML', 'html-document-write']);
+const HTML_ORACLE_EXPLOITS = new Set(['html-innerHTML', 'html-document-write', 'svg-xml']);
 
 // --- 4. Static HTML slot context classification & attempt ordering ----------
 //
@@ -1169,6 +1175,12 @@ function prioritizeJsAttempts(attempts, valExpr) {
 //       BEFORE escaping `quote` -> `\\` + `quote`, with no later replacement
 //       re-introducing `\\` or `quote`.
 function slotCannotBreakJsString(slotNode, quote, guards) {
+  if (slotNode && slotNode.op === 'js.jsonStringifyInner' && quote === '"') {
+    // JSON.stringify(str) always escapes `\\` -> `\\\\`, `"` -> `\\"`,
+    // `\n` -> `\\n`, `\r` -> `\\r` inside its surrounding `"..."` quotes,
+    // so no string input can ever break out of the double-quoted JS literal.
+    return true;
+  }
   const forbid = forbiddenChars(slotNode, guards);
   if (forbid.has(quote) && forbid.has('\\')) return true;
   if (slotNode && slotNode.op === 'str.replace_all') {

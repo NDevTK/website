@@ -819,12 +819,33 @@ async function analyze(input, options) {
     }
 
     const astCache = Object.create(null);
-    const seenIhKeys = new Set();
+    // Merge multi-variant B4 observations at the same `(file, pos, kind)` site
+    // so an empty/static 0-iteration loop variant never masks a dynamic/tainted
+    // variant or tricks dom-convert into replacing dynamic HTML with `""`.
+    const mergedIhBySite = new Map();
+    const mergedIhList = [];
     for (const ih of ctx.innerHtmlAssignments) {
-      const ihKey = (ih.location ? ih.location.file + ':' + ih.location.pos : '?') +
-        '|' + (ih.prop || '') + '|' + (ih.value && ih.value.kind === D.V.CONCRETE ? String(ih.value.value) : '');
-      if (seenIhKeys.has(ihKey)) continue;
-      seenIhKeys.add(ihKey);
+      const siteKey = (ih.location ? ih.location.file + ':' + ih.location.pos : '?') +
+        '|' + (ih.kind || ih.prop || '');
+      const prev = mergedIhBySite.get(siteKey);
+      if (prev) {
+        if (ih.value) {
+          prev.value = prev.value ? D.join(prev.value, ih.value) : ih.value;
+        }
+        if (ih.labels && ih.labels.length > 0) {
+          const lset = new Set(prev.labels || []);
+          for (const l of ih.labels) lset.add(l);
+          prev.labels = Array.from(lset).sort();
+        }
+      } else {
+        const entry = Object.assign({}, ih, {
+          labels: Array.isArray(ih.labels) ? ih.labels.slice() : [],
+        });
+        mergedIhBySite.set(siteKey, entry);
+        mergedIhList.push(entry);
+      }
+    }
+    for (const ih of mergedIhList) {
       const v = ih.value;
       if (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') {
         ih.parsedHtml = HTML.parse(v.value);

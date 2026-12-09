@@ -1529,6 +1529,25 @@ function join(a, b) {
     if (a.jsonDecoded && b.jsonDecoded) {
       merged = Object.freeze(Object.assign({}, merged, { jsonDecoded: true }));
     }
+    if (a.blobInfo || b.blobInfo) {
+      let bi = null;
+      if (a.blobInfo && b.blobInfo) {
+        bi = a.blobInfo.kind === b.blobInfo.kind
+          ? Object.freeze({
+              kind: a.blobInfo.kind,
+              contentFormula: (a.blobInfo.contentFormula && b.blobInfo.contentFormula &&
+                  a.blobInfo.contentFormula.expr === b.blobInfo.contentFormula.expr)
+                ? a.blobInfo.contentFormula
+                : null,
+            })
+          : Object.freeze({ kind: 'unknown', contentFormula: null });
+      } else if (a.blobInfo && a.labels && a.labels.size > 0 && !(b.labels && b.labels.size > 0)) {
+        bi = a.blobInfo;
+      } else if (b.blobInfo && b.labels && b.labels.size > 0 && !(a.labels && a.labels.size > 0)) {
+        bi = b.blobInfo;
+      }
+      if (bi) merged = Object.freeze(Object.assign({}, merged, { blobInfo: bi }));
+    }
     merged = attachMeta(merged, null, mergedSan);
     if (a.resolutionValue || b.resolutionValue || a.rejectionValue || b.rejectionValue) {
       const extra = {};

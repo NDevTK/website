@@ -206,16 +206,16 @@ function nextScopeFrameId(module) {
   return module ? (module.nextFrameId++) : (_fallbackFrameId++);
 }
 
-function createScopeMap(module) {
+function createScopeMap(module, scopeNode) {
   return {
-    frames: [{ id: nextScopeFrameId(module), kind: 'function', bindings: Object.create(null) }],
+    frames: [{ id: nextScopeFrameId(module), kind: 'function', scopeNode: scopeNode || null, bindings: Object.create(null) }],
   };
 }
-function pushFunctionFrame(scope, module) {
-  scope.frames.push({ id: nextScopeFrameId(module), kind: 'function', bindings: Object.create(null) });
+function pushFunctionFrame(scope, module, scopeNode) {
+  scope.frames.push({ id: nextScopeFrameId(module), kind: 'function', scopeNode: scopeNode || null, bindings: Object.create(null) });
 }
-function pushBlockFrame(scope, module) {
-  scope.frames.push({ id: nextScopeFrameId(module), kind: 'block', bindings: Object.create(null) });
+function pushBlockFrame(scope, module, scopeNode) {
+  scope.frames.push({ id: nextScopeFrameId(module), kind: 'block', scopeNode: scopeNode || null, bindings: Object.create(null) });
 }
 function popFrame(scope) { scope.frames.pop(); }
 
@@ -228,26 +228,413 @@ function nearestFunctionFrame(scope) {
 }
 
 // var / function / param binding: define in the nearest function frame.
-function defineHoisted(scope, name, reg, kind) {
+function defineHoisted(scope, name, reg, kind, boxed) {
   const i = nearestFunctionFrame(scope);
   const frame = scope.frames[i];
-  frame.bindings[name] = { reg, kind, frameId: frame.id };
+  frame.bindings[name] = boxed
+    ? { reg, kind, frameId: frame.id, boxed: true }
+    : { reg, kind, frameId: frame.id };
 }
 // let / const binding: define in the innermost (block or function) frame.
-function defineLexical(scope, name, reg, kind) {
+function defineLexical(scope, name, reg, kind, boxed) {
   const i = scope.frames.length - 1;
   const frame = scope.frames[i];
-  frame.bindings[name] = { reg, kind, frameId: frame.id };
+  frame.bindings[name] = boxed
+    ? { reg, kind, frameId: frame.id, boxed: true }
+    : { reg, kind, frameId: frame.id };
 }
 // Pre-bind a lexical declaration in the innermost frame as a TDZ
 // placeholder (without emitting any instruction) so inner closures
 // declared earlier in the same block capture the lexical slot.
-function defineLexicalTDZ(scope, name, reg, kind) {
+function defineLexicalTDZ(scope, name, reg, kind, boxed) {
   const i = scope.frames.length - 1;
   const frame = scope.frames[i];
   if (!frame.bindings[name]) {
-    frame.bindings[name] = { reg, kind, frameId: frame.id, tdz: true };
+    frame.bindings[name] = boxed
+      ? { reg, kind, frameId: frame.id, tdz: true, boxed: true }
+      : { reg, kind, frameId: frame.id, tdz: true };
   }
+}
+
+// Selective mutable closure cell boxing helpers:
+// A binding declared in an outer scope that is assigned/updated inside
+// a nested function is allocated in a single-field heap `ClosureCell`
+// (`{ v }`). Reads emit `GET_PROP(cell, 'v')` and writes emit
+// `SET_PROP(cell, 'v', val)`. All other bindings remain pure immutable
+// SSA registers with zero overhead.
+function isBoxedSlot(ctx, frame, name) {
+  if (!ctx || !ctx._boxedByScope || !frame || !frame.scopeNode) return false;
+  const set = ctx._boxedByScope.get(frame.scopeNode);
+  return !!(set && set.has(name));
+}
+function emitAllocBox(ctx, initReg, loc) {
+  const boxReg = newRegister(ctx.module);
+  const fields = new Map([['v', initReg]]);
+  emit(ctx.module, ctx.currentBlock, {
+    op: OP.ALLOC, dest: boxReg, kind: 'ClosureCell', fields,
+  }, loc);
+  return boxReg;
+}
+function emitReadBox(ctx, boxReg, loc) {
+  const dest = newRegister(ctx.module);
+  emit(ctx.module, ctx.currentBlock, {
+    op: OP.GET_PROP, dest, object: boxReg, propName: 'v',
+  }, loc);
+  return dest;
+}
+function emitWriteBox(ctx, boxReg, valReg, loc) {
+  emit(ctx.module, ctx.currentBlock, {
+    op: OP.SET_PROP, object: boxReg, propName: 'v', value: valReg,
+  }, loc);
+}
+function bindOrWriteBox(ctx, frameIdx, name, reg, kind, loc) {
+  const frame = ctx.scope.frames[frameIdx];
+  const existing = frame.bindings[name];
+  if (existing && existing.boxed) {
+    emitWriteBox(ctx, existing.reg, reg, loc);
+    frame.bindings[name] = { reg: existing.reg, kind, frameId: frame.id, boxed: true };
+    return existing.reg;
+  }
+  if (isBoxedSlot(ctx, frame, name)) {
+    const boxReg = emitAllocBox(ctx, reg, loc);
+    frame.bindings[name] = { reg: boxReg, kind, frameId: frame.id, boxed: true };
+    return boxReg;
+  }
+  frame.bindings[name] = { reg, kind, frameId: frame.id };
+  return reg;
+}
+
+// Compute which (scopeNode, varName) declarations are mutated inside a
+// nested function. Strictly iterative (explicit DFS stack, no recursion).
+function computeMutatedCaptures(roots, topScopeKey, isEsModuleGroup) {
+  const boxedByScope = new Map();
+  const markBoxed = (ownerNode, name) => {
+    if (!ownerNode || !name) return;
+    let s = boxedByScope.get(ownerNode);
+    if (!s) { s = new Set(); boxedByScope.set(ownerNode, s); }
+    s.add(name);
+  };
+
+  // Iterative helper: collect Identifier names written by an assignment/for-lhs target.
+  // Does NOT treat MemberExpression bases (`obj.x = 1`) as binding writes.
+  const collectWriteTargetNames = (target, out) => {
+    if (!target) return;
+    const st = [target];
+    while (st.length > 0) {
+      const p = st.pop();
+      if (!p) continue;
+      if (p.type === 'Identifier') { out.add(p.name); continue; }
+      if (p.type === 'AssignmentPattern') { st.push(p.left); continue; }
+      if (p.type === 'RestElement' || p.type === 'SpreadElement') { st.push(p.argument); continue; }
+      if (p.type === 'ObjectPattern' || p.type === 'ObjectExpression') {
+        const props = p.properties || [];
+        for (let i = props.length - 1; i >= 0; i--) {
+          const prop = props[i];
+          if (!prop) continue;
+          if (prop.type === 'RestElement' || prop.type === 'SpreadElement') st.push(prop.argument);
+          else if (prop.value) st.push(prop.value);
+        }
+        continue;
+      }
+      if (p.type === 'ArrayPattern' || p.type === 'ArrayExpression') {
+        const elems = p.elements || [];
+        for (let i = elems.length - 1; i >= 0; i--) {
+          if (elems[i]) st.push(elems[i]);
+        }
+        continue;
+      }
+    }
+  };
+
+  const scopeStack = [{
+    node: topScopeKey,
+    isFn: true,
+    fnDepth: 0,
+    bindings: new Map(),
+  }];
+
+  const nearestFnFrame = () => {
+    for (let i = scopeStack.length - 1; i >= 0; i--) {
+      if (scopeStack[i].isFn) return scopeStack[i];
+    }
+    return scopeStack[0];
+  };
+
+  const declareInFrame = (frame, name, kind) => {
+    if (!frame || !name) return;
+    if (!frame.bindings.has(name)) {
+      frame.bindings.set(name, { ownerNode: frame.node, fnDepth: frame.fnDepth, kind });
+    }
+  };
+
+  const hoistBodyIntoCurrent = (bodyNodes) => {
+    if (!bodyNodes || bodyNodes.length === 0) return;
+    const fnF = nearestFnFrame();
+    const curF = scopeStack[scopeStack.length - 1];
+    const vars = new Set();
+    collectHoistedVarNames(bodyNodes, vars);
+    for (const nm of vars) declareInFrame(fnF, nm, BIND.VAR);
+    const lex = [];
+    collectDirectLexicalNames(bodyNodes, lex);
+    for (const d of lex) declareInFrame(curF, d.name, d.kind);
+    const fns = [];
+    collectHoistedFunctionDecls(bodyNodes, fns);
+    for (const fnNode of fns) {
+      if (fnNode && fnNode.id && fnNode.id.name) {
+        declareInFrame(fnF, fnNode.id.name, BIND.FUNCTION);
+      }
+    }
+  };
+
+  const recordWrite = (name) => {
+    const curDepth = scopeStack[scopeStack.length - 1].fnDepth;
+    if (curDepth === 0) return;
+    for (let i = scopeStack.length - 1; i >= 0; i--) {
+      const b = scopeStack[i].bindings.get(name);
+      if (b) {
+        if (b.fnDepth < curDepth && b.kind !== BIND.CONST) {
+          markBoxed(b.ownerNode, name);
+        }
+        return;
+      }
+    }
+  };
+
+  // Pre-hoist all top-level scripts into the shared root frame when classic scripts.
+  if (!isEsModuleGroup) {
+    for (const ast of roots) {
+      if (ast && Array.isArray(ast.body)) hoistBodyIntoCurrent(ast.body);
+    }
+  }
+
+  const stack = [];
+  for (let i = roots.length - 1; i >= 0; i--) {
+    const ast = roots[i];
+    if (!ast) continue;
+    if (isEsModuleGroup) {
+      stack.push({ kind: 'pop_scope' });
+      if (Array.isArray(ast.body)) {
+        for (let j = ast.body.length - 1; j >= 0; j--) {
+          stack.push({ kind: 'node', node: ast.body[j] });
+        }
+      }
+      stack.push({ kind: 'push_module', node: ast });
+    } else if (Array.isArray(ast.body)) {
+      for (let j = ast.body.length - 1; j >= 0; j--) {
+        stack.push({ kind: 'node', node: ast.body[j] });
+      }
+    }
+  }
+
+  const SKIP_KEYS = new Set(['type', 'loc', 'start', 'end', 'range', 'raw', 'regex', 'comments', 'tokens']);
+
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (item.kind === 'pop_scope') {
+      scopeStack.pop();
+      continue;
+    }
+    if (item.kind === 'push_module') {
+      const ast = item.node;
+      const curDepth = scopeStack[scopeStack.length - 1].fnDepth;
+      scopeStack.push({ node: ast, isFn: true, fnDepth: curDepth, bindings: new Map() });
+      if (Array.isArray(ast.body)) hoistBodyIntoCurrent(ast.body);
+      continue;
+    }
+    if (item.kind === 'push_block_custom') {
+      const bf = { node: item.node, isFn: false, fnDepth: item.curDepth, bindings: new Map() };
+      const lex = [];
+      collectDirectLexicalNames(item.lexBody || [], lex);
+      for (const d of lex) declareInFrame(bf, d.name, d.kind);
+      scopeStack.push(bf);
+      continue;
+    }
+    if (item.kind === 'push_frame_direct') {
+      scopeStack.push(item.frame);
+      continue;
+    }
+    const n = item.node;
+    if (!n || typeof n !== 'object' || typeof n.type !== 'string') continue;
+
+    switch (n.type) {
+      case 'FunctionDeclaration':
+      case 'FunctionExpression':
+      case 'ArrowFunctionExpression': {
+        const nextDepth = scopeStack[scopeStack.length - 1].fnDepth + 1;
+        const fnFrame = { node: n, isFn: true, fnDepth: nextDepth, bindings: new Map() };
+        if (n.type === 'FunctionExpression' && n.id && n.id.name) {
+          declareInFrame(fnFrame, n.id.name, BIND.CONST);
+        }
+        const pNames = new Set();
+        for (const p of (n.params || [])) collectPatternIdentifiers(p, pNames);
+        for (const nm of pNames) declareInFrame(fnFrame, nm, BIND.PARAM);
+        scopeStack.push(fnFrame);
+        if (n.body && n.body.type === 'BlockStatement' && Array.isArray(n.body.body)) {
+          hoistBodyIntoCurrent(n.body.body);
+        }
+        stack.push({ kind: 'pop_scope' });
+        if (n.body) {
+          if (n.body.type === 'BlockStatement' && Array.isArray(n.body.body)) {
+            for (let i = n.body.body.length - 1; i >= 0; i--) {
+              stack.push({ kind: 'node', node: n.body.body[i] });
+            }
+          } else {
+            stack.push({ kind: 'node', node: n.body });
+          }
+        }
+        // Visit default parameter expressions inside the function scope!
+        for (let i = (n.params || []).length - 1; i >= 0; i--) {
+          stack.push({ kind: 'node', node: n.params[i] });
+        }
+        continue;
+      }
+      case 'StaticBlock': {
+        const nextDepth = scopeStack[scopeStack.length - 1].fnDepth + 1;
+        scopeStack.push({ node: n, isFn: true, fnDepth: nextDepth, bindings: new Map() });
+        if (Array.isArray(n.body)) hoistBodyIntoCurrent(n.body);
+        stack.push({ kind: 'pop_scope' });
+        for (let i = (n.body || []).length - 1; i >= 0; i--) {
+          stack.push({ kind: 'node', node: n.body[i] });
+        }
+        continue;
+      }
+      case 'BlockStatement': {
+        const curDepth = scopeStack[scopeStack.length - 1].fnDepth;
+        const bf = { node: n, isFn: false, fnDepth: curDepth, bindings: new Map() };
+        scopeStack.push(bf);
+        const lex = [];
+        collectDirectLexicalNames(n.body || [], lex);
+        for (const d of lex) declareInFrame(bf, d.name, d.kind);
+        stack.push({ kind: 'pop_scope' });
+        for (let i = (n.body || []).length - 1; i >= 0; i--) {
+          stack.push({ kind: 'node', node: n.body[i] });
+        }
+        continue;
+      }
+      case 'SwitchStatement': {
+        const curDepth = scopeStack[scopeStack.length - 1].fnDepth;
+        if (n.discriminant) {
+          // Discriminant runs in the enclosing scope before switch block.
+          const swBody = [];
+          for (const c of (n.cases || [])) {
+            if (c && Array.isArray(c.consequent)) {
+              for (const s of c.consequent) swBody.push(s);
+            }
+          }
+          stack.push({ kind: 'pop_scope' });
+          for (let i = (n.cases || []).length - 1; i >= 0; i--) {
+            stack.push({ kind: 'node', node: n.cases[i] });
+          }
+          stack.push({ kind: 'push_block_custom', node: n, lexBody: swBody, curDepth });
+          stack.push({ kind: 'node', node: n.discriminant });
+          continue;
+        }
+        break;
+      }
+      case 'ForStatement': {
+        const isLex = !!(n.init && n.init.type === 'VariableDeclaration' &&
+          (n.init.kind === 'let' || n.init.kind === 'const'));
+        if (isLex) {
+          const curDepth = scopeStack[scopeStack.length - 1].fnDepth;
+          const bf = { node: n, isFn: false, fnDepth: curDepth, bindings: new Map() };
+          const bindKind = n.init.kind === 'const' ? BIND.CONST : BIND.LET;
+          const names = new Set();
+          for (const d of (n.init.declarations || [])) {
+            if (d && d.id) collectPatternIdentifiers(d.id, names);
+          }
+          for (const nm of names) declareInFrame(bf, nm, bindKind);
+          scopeStack.push(bf);
+          stack.push({ kind: 'pop_scope' });
+        }
+        if (n.body) stack.push({ kind: 'node', node: n.body });
+        if (n.update) stack.push({ kind: 'node', node: n.update });
+        if (n.test) stack.push({ kind: 'node', node: n.test });
+        if (n.init) stack.push({ kind: 'node', node: n.init });
+        continue;
+      }
+      case 'ForInStatement':
+      case 'ForOfStatement': {
+        if (n.left && n.left.type !== 'VariableDeclaration') {
+          const written = new Set();
+          collectWriteTargetNames(n.left, written);
+          for (const nm of written) recordWrite(nm);
+        }
+        const isLex = !!(n.left && n.left.type === 'VariableDeclaration' &&
+          (n.left.kind === 'let' || n.left.kind === 'const'));
+        if (isLex) {
+          const curDepth = scopeStack[scopeStack.length - 1].fnDepth;
+          const bf = { node: n, isFn: false, fnDepth: curDepth, bindings: new Map() };
+          const bindKind = n.left.kind === 'const' ? BIND.CONST : BIND.LET;
+          const names = new Set();
+          for (const d of (n.left.declarations || [])) {
+            if (d && d.id) collectPatternIdentifiers(d.id, names);
+          }
+          for (const nm of names) declareInFrame(bf, nm, bindKind);
+          stack.push({ kind: 'pop_scope' });
+          if (n.body) stack.push({ kind: 'node', node: n.body });
+          if (n.left) stack.push({ kind: 'node', node: n.left });
+          stack.push({ kind: 'push_frame_direct', frame: bf });
+          if (n.right) stack.push({ kind: 'node', node: n.right });
+          continue;
+        }
+        if (n.body) stack.push({ kind: 'node', node: n.body });
+        if (n.left) stack.push({ kind: 'node', node: n.left });
+        if (n.right) stack.push({ kind: 'node', node: n.right });
+        continue;
+      }
+      case 'CatchClause': {
+        const curDepth = scopeStack[scopeStack.length - 1].fnDepth;
+        const bf = { node: n, isFn: false, fnDepth: curDepth, bindings: new Map() };
+        if (n.param) {
+          const names = new Set();
+          collectPatternIdentifiers(n.param, names);
+          for (const nm of names) declareInFrame(bf, nm, BIND.LET);
+        }
+        scopeStack.push(bf);
+        stack.push({ kind: 'pop_scope' });
+        if (n.body) stack.push({ kind: 'node', node: n.body });
+        if (n.param) stack.push({ kind: 'node', node: n.param });
+        continue;
+      }
+      case 'AssignmentExpression': {
+        const written = new Set();
+        collectWriteTargetNames(n.left, written);
+        for (const nm of written) recordWrite(nm);
+        if (n.right) stack.push({ kind: 'node', node: n.right });
+        if (n.left) stack.push({ kind: 'node', node: n.left });
+        continue;
+      }
+      case 'UpdateExpression': {
+        if (n.argument && n.argument.type === 'Identifier') {
+          recordWrite(n.argument.name);
+        }
+        if (n.argument) stack.push({ kind: 'node', node: n.argument });
+        continue;
+      }
+      default:
+        break;
+    }
+
+    // Generic AST child traversal.
+    const keys = Object.keys(n);
+    for (let i = keys.length - 1; i >= 0; i--) {
+      const k = keys[i];
+      if (SKIP_KEYS.has(k)) continue;
+      const v = n[k];
+      if (!v) continue;
+      if (Array.isArray(v)) {
+        for (let j = v.length - 1; j >= 0; j--) {
+          if (v[j] && typeof v[j] === 'object' && typeof v[j].type === 'string') {
+            stack.push({ kind: 'node', node: v[j] });
+          }
+        }
+      } else if (typeof v === 'object' && typeof v.type === 'string') {
+        stack.push({ kind: 'node', node: v });
+      }
+    }
+  }
+
+  return boxedByScope;
 }
 
 // Legacy catch-all. Defaults to var-style (function-scoped).
@@ -302,7 +689,9 @@ function updateName(scope, name, reg) {
     if (b) {
       f.bindings[name] = b.implicitGlobal
         ? { reg, kind: b.kind, frameId: f.id, implicitGlobal: true }
-        : { reg, kind: b.kind, frameId: f.id };
+        : (b.boxed
+          ? { reg, kind: b.kind, frameId: f.id, boxed: true }
+          : { reg, kind: b.kind, frameId: f.id });
       return { frameIndex: i, kind: b.kind, frameId: f.id };
     }
   }
@@ -334,7 +723,10 @@ function buildModule(source, filename) {
   const topFn = createFunction(module, '<top>', []);
   module.top = topFn;
 
-  const scope = createScopeMap(module);
+  const topScopeKey = { _topScope: true };
+  const boxedByScope = computeMutatedCaptures([ast], topScopeKey, false);
+
+  const scope = createScopeMap(module, topScopeKey);
   const entry = createBlock(module);
   topFn.cfg = { entry: entry.id, exit: null, blocks: new Map([[entry.id, entry]]) };
 
@@ -356,6 +748,7 @@ function buildModule(source, filename) {
     _hoistedFnNodes: new Map(),
     _callInstrs: [],
     _nextSuperId: 1,
+    _boxedByScope: boxedByScope,
   };
 
   lowerProgram(ctx, ast);
@@ -395,7 +788,8 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
   const topFn = createFunction(module, '<top>', []);
   module.top = topFn;
 
-  const scope = createScopeMap(module);
+  const topScopeKey = { _topScope: true };
+  const scope = createScopeMap(module, topScopeKey);
   const entry = createBlock(module);
   topFn.cfg = { entry: entry.id, exit: null, blocks: new Map([[entry.id, entry]]) };
 
@@ -415,7 +809,9 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
     _callInstrs: [],
     _nextSuperId: 1,
     _moduleExports: new Map(),
+    _moduleExportBoxed: new Map(),
     _projectFileSet: new Set(orderedNames),
+    _boxedByScope: null,
   };
 
   // Parse all files first so cross-file top-level declarations
@@ -429,6 +825,9 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
     const ast = parseModule(src, fname, { sourceType: 'script' });
     parsedFiles.push({ fname, ast });
   }
+  ctx._boxedByScope = computeMutatedCaptures(
+    parsedFiles.map(pf => pf.ast), topScopeKey, !!opts.isEsModuleGroup
+  );
 
   ctx._work = [];
   if (opts.isEsModuleGroup) {
@@ -439,7 +838,7 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
         ctx._work.push({ kind: 'prog_after_stmt' });
         ctx._work.push({ kind: 'lower_stmt', node: ast.body[i] });
       }
-      ctx._work.push({ kind: 'module_enter', fname, bodyNodes: ast.body });
+      ctx._work.push({ kind: 'module_enter', fname, bodyNodes: ast.body, astNode: ast });
     }
   } else {
     for (let fi = parsedFiles.length - 1; fi >= 0; fi--) {
@@ -686,7 +1085,7 @@ function stepStmtTask(ctx, task) {
   switch (task.kind) {
     case 'lower_stmt':           return lowerStatement(ctx, task.node);
     case 'block_enter': {
-      pushBlockFrame(ctx.scope, ctx.module);
+      pushBlockFrame(ctx.scope, ctx.module, task.scopeNode || null);
       if (task.bodyNodes) prebindDirectLexicals(ctx, task.bodyNodes);
       return;
     }
@@ -700,9 +1099,12 @@ function stepStmtTask(ctx, task) {
     case 'set_filename':         ctx.filename = task.filename; return;
     case 'module_enter': {
       ctx.filename = task.fname;
-      pushFunctionFrame(ctx.scope, ctx.module);
+      pushFunctionFrame(ctx.scope, ctx.module, task.astNode || null);
       if (ctx._moduleExports && !ctx._moduleExports.has(task.fname)) {
         ctx._moduleExports.set(task.fname, Object.create(null));
+      }
+      if (ctx._moduleExportBoxed && !ctx._moduleExportBoxed.has(task.fname)) {
+        ctx._moduleExportBoxed.set(task.fname, new Set());
       }
       hoistDeclarationsStep(ctx, { bodyNodes: task.bodyNodes });
       return;
@@ -716,27 +1118,38 @@ function stepStmtTask(ctx, task) {
     }
     case 'record_named_export_decl': {
       const exportsMap = ensureModuleExports(ctx, task.fname);
+      const boxedSet = ctx._moduleExportBoxed ? ctx._moduleExportBoxed.get(task.fname) : null;
       const decl = task.decl;
       if (decl && (decl.type === 'FunctionDeclaration' || decl.type === 'ClassDeclaration') &&
           decl.id && decl.id.name) {
-        const reg = lookupName(ctx.scope, decl.id.name);
-        if (reg != null) exportsMap[decl.id.name] = reg;
+        const b = lookupBinding(ctx.scope, decl.id.name);
+        if (b && b.reg != null) {
+          exportsMap[decl.id.name] = b.reg;
+          if (b.boxed && boxedSet) boxedSet.add(decl.id.name);
+        }
       } else if (decl && decl.type === 'VariableDeclaration') {
         const names = new Set();
         for (const d of decl.declarations || []) {
           if (d && d.id) collectPatternIdentifiers(d.id, names);
         }
         for (const nm of names) {
-          const reg = lookupName(ctx.scope, nm);
-          if (reg != null) exportsMap[nm] = reg;
+          const b = lookupBinding(ctx.scope, nm);
+          if (b && b.reg != null) {
+            exportsMap[nm] = b.reg;
+            if (b.boxed && boxedSet) boxedSet.add(nm);
+          }
         }
       }
       return;
     }
     case 'record_default_export_decl': {
       const exportsMap = ensureModuleExports(ctx, task.fname);
-      const reg = lookupName(ctx.scope, task.name);
-      if (reg != null) exportsMap['default'] = reg;
+      const boxedSet = ctx._moduleExportBoxed ? ctx._moduleExportBoxed.get(task.fname) : null;
+      const b = lookupBinding(ctx.scope, task.name);
+      if (b && b.reg != null) {
+        exportsMap['default'] = b.reg;
+        if (b.boxed && boxedSet) boxedSet.add('default');
+      }
       return;
     }
     case 'after_stmt':           return afterStmtStep(ctx);
@@ -802,7 +1215,7 @@ function hoistDeclarationsStep(ctx, task) {
     emit(ctx.module, ctx.currentBlock, {
       op: OP.CONST, dest: reg, value: undefined,
     }, null);
-    defineHoisted(ctx.scope, name, reg, BIND.VAR);
+    bindOrWriteBox(ctx, nearestFunctionFrame(ctx.scope), name, reg, BIND.VAR, null);
   }
   // Step 2: pre-bind direct lexical (let/const/class) names in the
   // current frame so earlier closures capture the lexical slot.
@@ -831,7 +1244,7 @@ function hoistProjectDeclarationsStep(ctx, task) {
     emit(ctx.module, ctx.currentBlock, {
       op: OP.CONST, dest: reg, value: undefined,
     }, null);
-    defineHoisted(ctx.scope, name, reg, BIND.VAR);
+    bindOrWriteBox(ctx, nearestFunctionFrame(ctx.scope), name, reg, BIND.VAR, null);
   }
   // Step 2: pre-bind direct top-level lexical declarations across all files.
   for (const pf of parsedFiles) {
@@ -867,7 +1280,7 @@ function hoistSingleFunctionDecl(ctx, fnNode, loc) {
   shell.fn._funcInstr = funcInstr;
   shell.fn._funcInstrs.push(funcInstr);
   if (fnNode.id) {
-    defineHoisted(ctx.scope, fnNode.id.name, shell.dest, BIND.FUNCTION);
+    bindOrWriteBox(ctx, nearestFunctionFrame(ctx.scope), fnNode.id.name, shell.dest, BIND.FUNCTION, loc);
   }
 }
 
@@ -877,9 +1290,19 @@ function prebindDirectLexicals(ctx, bodyNodes) {
   if (!bodyNodes || bodyNodes.length === 0) return;
   const lexDecls = [];
   collectDirectLexicalNames(bodyNodes, lexDecls);
+  const curFrame = ctx.scope.frames[ctx.scope.frames.length - 1];
   for (const d of lexDecls) {
-    const placeholderReg = newRegister(ctx.module);
-    defineLexicalTDZ(ctx.scope, d.name, placeholderReg, d.kind);
+    if (isBoxedSlot(ctx, curFrame, d.name)) {
+      const undefReg = newRegister(ctx.module);
+      emit(ctx.module, ctx.currentBlock, {
+        op: OP.CONST, dest: undefReg, value: undefined,
+      }, null);
+      const boxReg = emitAllocBox(ctx, undefReg, null);
+      defineLexicalTDZ(ctx.scope, d.name, boxReg, d.kind, true);
+    } else {
+      const placeholderReg = newRegister(ctx.module);
+      defineLexicalTDZ(ctx.scope, d.name, placeholderReg, d.kind);
+    }
   }
 }
 
@@ -1238,6 +1661,7 @@ function lowerImportDeclaration(ctx, node, loc) {
     }
     return;
   }
+  const depBoxed = (targetFile && ctx._moduleExportBoxed) ? ctx._moduleExportBoxed.get(targetFile) : null;
   for (const s of specs) {
     if (!s || !s.local || !s.local.name) continue;
     if (s.type === 'ImportNamespaceSpecifier') {
@@ -1245,23 +1669,25 @@ function lowerImportDeclaration(ctx, node, loc) {
       defineLexical(ctx.scope, s.local.name, nsReg, BIND.CONST);
     } else if (s.type === 'ImportDefaultSpecifier') {
       let reg = depExports['default'];
+      const isBoxed = !!(depBoxed && depBoxed.has('default'));
       if (reg == null) {
         reg = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
           op: OP.CONST, dest: reg, value: undefined,
         }, loc);
       }
-      defineLexical(ctx.scope, s.local.name, reg, BIND.CONST);
+      defineLexical(ctx.scope, s.local.name, reg, BIND.CONST, isBoxed);
     } else if (s.type === 'ImportSpecifier') {
       const impName = s.imported && s.imported.name ? s.imported.name : s.local.name;
       let reg = depExports[impName];
+      const isBoxed = !!(depBoxed && depBoxed.has(impName));
       if (reg == null) {
         reg = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
           op: OP.CONST, dest: reg, value: undefined,
         }, loc);
       }
-      defineLexical(ctx.scope, s.local.name, reg, BIND.CONST);
+      defineLexical(ctx.scope, s.local.name, reg, BIND.CONST, isBoxed);
     }
   }
 }
@@ -1299,10 +1725,14 @@ function lowerExportNamedDeclaration(ctx, node, loc) {
     }
     return;
   }
+  const boxedSet = ctx._moduleExportBoxed ? ctx._moduleExportBoxed.get(ctx.filename) : null;
   for (const s of specs) {
     if (!s || !s.local || !s.exported) continue;
-    const reg = lookupName(ctx.scope, s.local.name);
-    if (reg != null) exportsMap[s.exported.name] = reg;
+    const b = lookupBinding(ctx.scope, s.local.name);
+    if (b && b.reg != null) {
+      exportsMap[s.exported.name] = b.reg;
+      if (b.boxed && boxedSet) boxedSet.add(s.exported.name);
+    }
   }
 }
 
@@ -1358,7 +1788,7 @@ function enqueueBlock(ctx, node) {
     ctx._work.push({ kind: 'after_stmt' });
     ctx._work.push({ kind: 'lower_stmt', node: node.body[i] });
   }
-  ctx._work.push({ kind: 'block_enter', bodyNodes: node.body });
+  ctx._work.push({ kind: 'block_enter', bodyNodes: node.body, scopeNode: node });
 }
 
 // --- If statement -------------------------------------------------------
@@ -1697,7 +2127,7 @@ function emitClassFromParent(ctx, node, parentReg, loc) {
   let classExprSelf = null;
   if (className) {
     if (isDecl) {
-      defineLexical(ctx.scope, className, classObjReg, BIND.LET);
+      bindOrWriteBox(ctx, ctx.scope.frames.length - 1, className, classObjReg, BIND.LET, loc);
     } else {
       const hiddenName = '__class_expr_' + (ctx._nextSuperId++);
       defineLexical(ctx.scope, hiddenName, classObjReg, BIND.CONST);
@@ -1710,6 +2140,7 @@ function emitClassFromParent(ctx, node, parentReg, loc) {
     superBindingName,
     hasExplicitSuper: superInfo.hasSuper,
     classExprSelf,
+    origNode: ctorDef ? ctorDef.value : null,
   });
 
   emit(ctx.module, ctx.currentBlock, {
@@ -1772,6 +2203,7 @@ function emitClassFromParent(ctx, node, parentReg, loc) {
         bindOuter: false,
         superBindingName,
         classExprSelf,
+        origNode: m,
       });
       const callDest = newRegister(ctx.module);
       const callInstr = {
@@ -2037,8 +2469,9 @@ function beginWhile(ctx, node, loc) {
   // are appended in finishLoopBodyStep.
   const phis = [];  // { name, destReg, instr }
   for (const name of loopDefs) {
-    const currentReg = lookupName(ctx.scope, name);
-    if (currentReg == null) continue;
+    const b = lookupBinding(ctx.scope, name);
+    if (!b || b.reg == null || b.boxed) continue;
+    const currentReg = b.reg;
     const destReg = newRegister(ctx.module);
     const phiInstr = {
       op: OP.PHI,
@@ -2111,7 +2544,7 @@ function beginForInOf(ctx, node, loc) {
   const isLexicalDecl = !!(node.left && node.left.type === 'VariableDeclaration' &&
     (node.left.kind === 'let' || node.left.kind === 'const'));
   if (isLexicalDecl) {
-    pushBlockFrame(ctx.scope, ctx.module);
+    pushBlockFrame(ctx.scope, ctx.module, node);
   }
   const bodyScopeDepth = ctx.scope.frames.length;
 
@@ -2145,8 +2578,9 @@ function beginForInOf(ctx, node, loc) {
 
   const phis = [];
   for (const name of loopDefs) {
-    const currentReg = lookupName(ctx.scope, name);
-    if (currentReg == null) continue;
+    const b = lookupBinding(ctx.scope, name);
+    if (!b || b.reg == null || b.boxed) continue;
+    const currentReg = b.reg;
     const destReg = newRegister(ctx.module);
     const phiInstr = {
       op: OP.PHI,
@@ -2248,7 +2682,16 @@ function bindForTarget(ctx, left, valueReg, loc) {
     return;
   }
   if (left.type === 'Identifier') {
-    updateName(ctx.scope, left.name, valueReg);
+    let existing = lookupBinding(ctx.scope, left.name);
+    if (!existing) {
+      tryCaptureFromOuterScope(ctx, left.name, loc);
+      existing = lookupBinding(ctx.scope, left.name);
+    }
+    if (existing && existing.boxed) {
+      emitWriteBox(ctx, existing.reg, valueReg, loc);
+    } else {
+      updateName(ctx.scope, left.name, valueReg);
+    }
     return;
   }
   // ObjectPattern / ArrayPattern / MemberExpression in the bare form.
@@ -2285,8 +2728,9 @@ function beginDoWhile(ctx, node, loc) {
   // Phis at bodyBlock: pre-loop entry + back edge from condExitBlock.
   const phis = [];
   for (const name of loopDefs) {
-    const currentReg = lookupName(ctx.scope, name);
-    if (currentReg == null) continue;
+    const b = lookupBinding(ctx.scope, name);
+    if (!b || b.reg == null || b.boxed) continue;
+    const currentReg = b.reg;
     const destReg = newRegister(ctx.module);
     const phiInstr = {
       op: OP.PHI,
@@ -2334,7 +2778,7 @@ function beginFor(ctx, node, loc) {
   const isLexicalInit = !!(node.init && node.init.type === 'VariableDeclaration' &&
     (node.init.kind === 'let' || node.init.kind === 'const'));
   if (isLexicalInit) {
-    pushBlockFrame(ctx.scope, ctx.module);
+    pushBlockFrame(ctx.scope, ctx.module, node);
   }
   const bodyScopeDepth = ctx.scope.frames.length;
 
@@ -2377,8 +2821,9 @@ function beginFor(ctx, node, loc) {
   // Phis at header: incoming from init-exit + update-exit.
   const phis = [];
   for (const name of loopDefs) {
-    const currentReg = lookupName(ctx.scope, name);
-    if (currentReg == null) continue;
+    const b = lookupBinding(ctx.scope, name);
+    if (!b || b.reg == null || b.boxed) continue;
+    const currentReg = b.reg;
     const destReg = newRegister(ctx.module);
     const phiInstr = {
       op: OP.PHI,
@@ -3084,7 +3529,7 @@ function finishTryBodyStep(ctx, task) {
     }
 
     // Bind the catch parameter in its own lexical block frame.
-    pushBlockFrame(ctx.scope, ctx.module);
+    pushBlockFrame(ctx.scope, ctx.module, task.handler);
     if (task.handler.param) {
       let paramReg;
       if (throwSources.length === 0) {
@@ -3337,7 +3782,7 @@ function beginSwitch(ctx, node, loc) {
 
   // Push a block frame for the switch body so `let`/`const` declared
   // inside cases are scoped to the switch block.
-  pushBlockFrame(ctx.scope, ctx.module);
+  pushBlockFrame(ctx.scope, ctx.module, node);
   const switchBodyStmts = [];
   for (const c of node.cases) {
     if (c && c.consequent) {
@@ -3854,7 +4299,7 @@ function tryCaptureFromOuterScope(ctx, name, loc) {
     if (!levelFn._captureMap) levelFn._captureMap = Object.create(null);
     if (levelFn._captureMap[name] != null) {
       if (lookupBinding(levelScope, name) == null) {
-        defineHoisted(levelScope, name, levelFn._captureMap[name], BIND.VAR);
+        defineHoisted(levelScope, name, levelFn._captureMap[name], BIND.VAR, !!parentBinding.boxed);
       }
       continue;
     }
@@ -3870,8 +4315,9 @@ function tryCaptureFromOuterScope(ctx, name, loc) {
       innerReg,
       definingFn: parentFn,
       tdzAtCapture: !!parentBinding.tdz,
+      boxed: !!parentBinding.boxed,
     });
-    defineHoisted(levelScope, name, innerReg, BIND.VAR);
+    defineHoisted(levelScope, name, innerReg, BIND.VAR, !!parentBinding.boxed);
   }
 
   return lookupName(ctx.scope, name);
@@ -4044,8 +4490,14 @@ function destructureTargetIter(ctx, rootTarget, rootSrcReg, isAssign, bindKind, 
 
     if (target.type === 'Identifier') {
       if (isAssign) {
-        const existing = lookupBinding(ctx.scope, target.name);
-        if (!existing || existing.implicitGlobal) {
+        let existing = lookupBinding(ctx.scope, target.name);
+        if (!existing) {
+          tryCaptureFromOuterScope(ctx, target.name, loc);
+          existing = lookupBinding(ctx.scope, target.name);
+        }
+        if (existing && existing.boxed) {
+          emitWriteBox(ctx, existing.reg, srcReg, loc);
+        } else if (!existing || existing.implicitGlobal) {
           emit(ctx.module, ctx.currentBlock, {
             op: OP.SET_GLOBAL, name: target.name, value: srcReg,
           }, loc);
@@ -4056,9 +4508,9 @@ function destructureTargetIter(ctx, rootTarget, rootSrcReg, isAssign, bindKind, 
           updateName(ctx.scope, target.name, srcReg);
         }
       } else if (bindKind === BIND.VAR || bindKind === BIND.PARAM) {
-        defineHoisted(ctx.scope, target.name, srcReg, bindKind);
+        bindOrWriteBox(ctx, nearestFunctionFrame(ctx.scope), target.name, srcReg, bindKind, loc);
       } else {
-        defineLexical(ctx.scope, target.name, srcReg, bindKind);
+        bindOrWriteBox(ctx, ctx.scope.frames.length - 1, target.name, srcReg, bindKind, loc);
       }
       continue;
     }
@@ -4234,6 +4686,7 @@ function createHoistedFunctionShell(ctx, node, loc) {
   fn.isAsync = !!node.async;
   fn.isGenerator = !!node.generator;
   fn.location = loc;
+  fn._astNode = node;
   const fnEntry = createBlock(ctx.module);
   fn.cfg = { entry: fnEntry.id, exit: null, blocks: new Map([[fnEntry.id, fnEntry]]) };
   const dest = newRegister(ctx.module);
@@ -4279,7 +4732,9 @@ function lowerFunctionDecl(ctx, node, loc, opts) {
     emit(ctx.module, ctx.currentBlock, funcInstr, loc);
     fn._funcInstr = funcInstr;
     fn._funcInstrs.push(funcInstr);
-    if (node.id) defineHoisted(ctx.scope, node.id.name, dest, BIND.FUNCTION);
+    if (node.id) {
+      bindOrWriteBox(ctx, nearestFunctionFrame(ctx.scope), node.id.name, dest, BIND.FUNCTION, loc);
+    }
     if (!shell.bodyLowered) {
       shell.bodyLowered = true;
       enqueueFunctionBody(ctx, fn, node);
@@ -4291,6 +4746,7 @@ function lowerFunctionDecl(ctx, node, loc, opts) {
   fn = shell.fn;
   dest = shell.dest;
   if (opts) {
+    if (opts.origNode) fn._astNode = opts.origNode;
     if (opts.isArrow) fn.isArrow = true;
     if (opts.isNamedExpr) fn._isNamedExpr = true;
     if (opts.superBindingName) fn._superBindingName = opts.superBindingName;
@@ -4308,7 +4764,7 @@ function lowerFunctionDecl(ctx, node, loc, opts) {
   fn._funcInstr = funcInstr;
   fn._funcInstrs.push(funcInstr);
   if (node.id && (!opts || opts.bindOuter !== false)) {
-    defineHoisted(ctx.scope, node.id.name, dest, BIND.FUNCTION);
+    bindOrWriteBox(ctx, nearestFunctionFrame(ctx.scope), node.id.name, dest, BIND.FUNCTION, loc);
   }
   shell.bodyLowered = true;
   enqueueFunctionBody(ctx, fn, node);
@@ -4347,6 +4803,7 @@ function lowerFunctionExprNode(ctx, node, loc, extraOpts) {
     bindOuter: false,
     isArrow,
     isNamedExpr,
+    origNode: node,
   }, extraOpts || {});
   return lowerFunctionDecl(ctx, syntheticDecl, loc, opts);
 }
@@ -4368,7 +4825,7 @@ function enterFunctionStep(ctx, task) {
   });
   const fn = task.fn;
   ctx.fn = fn;
-  ctx.scope = createScopeMap(ctx.module);
+  ctx.scope = createScopeMap(ctx.module, fn._astNode || null);
   ctx.blocks = fn.cfg.blocks;
   ctx.currentBlock = fn.cfg.blocks.get(fn.cfg.entry);
   ctx._catchStack = [];
@@ -4401,7 +4858,7 @@ function enterFunctionStep(ctx, task) {
     fn.params.push(paramReg);
     if (!p) continue;
     if (p.type === 'Identifier') {
-      defineHoisted(ctx.scope, p.name, paramReg, BIND.PARAM);
+      bindOrWriteBox(ctx, nearestFunctionFrame(ctx.scope), p.name, paramReg, BIND.PARAM, fn.location);
       continue;
     }
     if (p.type === 'RestElement') {
@@ -4952,8 +5409,14 @@ function lowerExpressionIter(ctx, root) {
       }
       case 'emit_assign': {
         const rhsReg = results[results.length - 1];  // leave as final result
-        const existingBinding = lookupBinding(ctx.scope, task.name);
-        if (!existingBinding || existingBinding.implicitGlobal) {
+        let existingBinding = lookupBinding(ctx.scope, task.name);
+        if (!existingBinding) {
+          tryCaptureFromOuterScope(ctx, task.name, task.loc);
+          existingBinding = lookupBinding(ctx.scope, task.name);
+        }
+        if (existingBinding && existingBinding.boxed) {
+          emitWriteBox(ctx, existingBinding.reg, rhsReg, task.loc);
+        } else if (!existingBinding || existingBinding.implicitGlobal) {
           emit(ctx.module, ctx.currentBlock, {
             op: OP.SET_GLOBAL,
             name: task.name,
@@ -4969,8 +5432,16 @@ function lowerExpressionIter(ctx, root) {
       }
       case 'emit_assign_compound': {
         const rhsReg = results.pop();
-        let lhsReg = lookupName(ctx.scope, task.name);
-        if (lhsReg == null) {
+        let existingBinding = lookupBinding(ctx.scope, task.name);
+        if (!existingBinding) {
+          tryCaptureFromOuterScope(ctx, task.name, task.loc);
+          existingBinding = lookupBinding(ctx.scope, task.name);
+        }
+        let lhsReg = existingBinding ? existingBinding.reg : null;
+        const isBoxed = !!(existingBinding && existingBinding.boxed);
+        if (isBoxed) {
+          lhsReg = emitReadBox(ctx, existingBinding.reg, task.loc);
+        } else if (lhsReg == null) {
           lhsReg = newRegister(ctx.module);
           emit(ctx.module, ctx.currentBlock, {
             op: OP.CONST, dest: lhsReg, value: undefined,
@@ -4990,13 +5461,25 @@ function lowerExpressionIter(ctx, root) {
           left: lhsReg,
           right: rhsReg,
         }, task.loc);
-        updateName(ctx.scope, task.name, dest);
+        if (isBoxed) {
+          emitWriteBox(ctx, existingBinding.reg, dest, task.loc);
+        } else {
+          updateName(ctx.scope, task.name, dest);
+        }
         results.push(dest);
         break;
       }
       case 'emit_update_ident': {
-        let lhsReg = lookupName(ctx.scope, task.name);
-        if (lhsReg == null) {
+        let existingBinding = lookupBinding(ctx.scope, task.name);
+        if (!existingBinding) {
+          tryCaptureFromOuterScope(ctx, task.name, task.loc);
+          existingBinding = lookupBinding(ctx.scope, task.name);
+        }
+        let lhsReg = existingBinding ? existingBinding.reg : null;
+        const isBoxed = !!(existingBinding && existingBinding.boxed);
+        if (isBoxed) {
+          lhsReg = emitReadBox(ctx, existingBinding.reg, task.loc);
+        } else if (lhsReg == null) {
           lhsReg = newRegister(ctx.module);
           emit(ctx.module, ctx.currentBlock, {
             op: OP.CONST, dest: lhsReg, value: undefined,
@@ -5020,7 +5503,11 @@ function lowerExpressionIter(ctx, root) {
           left: lhsReg,
           right: oneReg,
         }, task.loc);
-        updateName(ctx.scope, task.name, newReg);
+        if (isBoxed) {
+          emitWriteBox(ctx, existingBinding.reg, newReg, task.loc);
+        } else {
+          updateName(ctx.scope, task.name, newReg);
+        }
         // Prefix returns the updated value; postfix returns the prior value.
         results.push(task.prefix ? newReg : lhsReg);
         break;
@@ -5247,8 +5734,11 @@ function visitNode(ctx, node, tasks, results) {
       return;
     }
     case 'Identifier': {
-      const existing = lookupName(ctx.scope, node.name);
-      if (existing != null) { results.push(existing); return; }
+      let binding = lookupBinding(ctx.scope, node.name);
+      if (binding && binding.reg != null) {
+        results.push(binding.boxed ? emitReadBox(ctx, binding.reg, loc) : binding.reg);
+        return;
+      }
       if (node.name === 'arguments' && ctx.fn && !ctx.fn.isArrow && ctx.fn !== ctx.module.top) {
         const dest = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, { op: OP.GET_ARGS, dest }, loc);
@@ -5256,7 +5746,11 @@ function visitNode(ctx, node, tasks, results) {
         return;
       }
       const captured = tryCaptureFromOuterScope(ctx, node.name, loc);
-      if (captured != null) { results.push(captured); return; }
+      if (captured != null) {
+        binding = lookupBinding(ctx.scope, node.name);
+        results.push(binding && binding.boxed ? emitReadBox(ctx, captured, loc) : captured);
+        return;
+      }
       const dest = newRegister(ctx.module);
       emit(ctx.module, ctx.currentBlock, {
         op: OP.GET_GLOBAL, dest, name: node.name,
@@ -5725,6 +6219,7 @@ function snapshotScope(scope) {
     frames: scope.frames.map(f => ({
       id: f.id,
       kind: f.kind,
+      scopeNode: f.scopeNode || null,
       bindings: Object.assign(Object.create(null), f.bindings),
     })),
   };
@@ -5733,6 +6228,7 @@ function restoreScope(scope, snap) {
   scope.frames = snap.frames.map(f => ({
     id: f.id,
     kind: f.kind,
+    scopeNode: f.scopeNode || null,
     bindings: Object.assign(Object.create(null), f.bindings),
   }));
 }

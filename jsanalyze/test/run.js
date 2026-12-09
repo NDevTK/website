@@ -80,6 +80,7 @@ const testFiles = [
   'js-oracle-dict-svg-reduce.test.js',
   'm29-spread-numeric-origin-regex.test.js',
   'm30-nested-dom-encoders-getall.test.js',
+  'm31-closures-blob-stringify-pushjoin.test.js',
 ];
 
 async function main() {

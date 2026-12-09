@@ -821,6 +821,9 @@ const DEFAULT_TYPE_DB = {
     GlobalBlobCtor: {
       construct: { returnType: 'Blob', preservesLabelsFromArg: 0 },
     },
+    GlobalFileCtor: {
+      construct: { returnType: 'File', preservesLabelsFromArg: 0 },
+    },
     GlobalImportScripts: {
       call: {
         args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }],
@@ -1172,6 +1175,7 @@ const DEFAULT_TYPE_DB = {
     Request:        'GlobalRequestCtor',
     Image:          'GlobalImageCtor',
     Blob:           'GlobalBlobCtor',
+    File:           'GlobalFileCtor',
     Document:       'GlobalDocumentCtor',
     XMLHttpRequest: 'GlobalXMLHttpRequestCtor',
     FileReader:     'GlobalFileReaderCtor',
@@ -1337,6 +1341,16 @@ const DEFAULT_TYPE_DB = {
         { name: 'comment-breakout',  trigger: 'contains', payload: '--><script>alert(1)</script>' },
         { name: 'iframe-js-url',     trigger: 'contains', payload: 'javascript:alert(1)' },
         { name: 'html-squote-arith', trigger: 'contains', payload: "'-alert(1)-'" },
+      ],
+    },
+    // Active SVG / XML documents (`image/svg+xml`, `application/xhtml+xml`,
+    // `text/xml`, `application/xml` Blobs). Must be well-formed XML so the
+    // XML parser executes the handler/script rather than aborting.
+    'svg-xml': {
+      attempts: [
+        { name: 'svg-onload-xml', trigger: 'contains', payload: '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>' },
+        { name: 'svg-script-xml', trigger: 'contains', payload: '<script xmlns="http://www.w3.org/1999/xhtml">alert(1)</script>' },
+        { name: 'script-tag',     trigger: 'contains', payload: '<script>alert(1)</script>' },
       ],
     },
     // URL-valued sinks (location.href, iframe.src, anchor.href,

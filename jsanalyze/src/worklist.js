@@ -745,7 +745,14 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     const prefix = !isTop && fn.name ? fn.name + '.' : '';
     for (const varName in fn._finalScope) {
       const reg = fn._finalScope[varName];
-      const val = D.getReg(exitState, reg);
+      let val = D.getReg(exitState, reg);
+      if (!val || val.kind === D.V.BOTTOM) continue;
+      if (val.kind === D.V.OBJECT && val.typeName === 'ClosureCell' && val.objId && exitState.heap) {
+        const cc = D.overlayGet(exitState.heap, val.objId);
+        if (cc && cc.kind === 'ClosureCell' && cc.fields && cc.fields.v !== undefined) {
+          val = cc.fields.v;
+        }
+      }
       if (!val || val.kind === D.V.BOTTOM) continue;
       const key = isTop ? varName : (prefix ? prefix + varName : null);
       if (!key) continue;
@@ -865,9 +872,8 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
     }
     break;
   }
-  // Narrow DISJUNCT condition register by branch truthiness (e.g. `RegExp.exec` /
-  // `String.match` returning `Array | null`: truthy branch keeps `Array`, falsy
-  // branch keeps `null`).
+  // Narrow DISJUNCT / ONE_OF condition register by branch truthiness
+  // (e.g. `RegExp.exec` returning `Array | null`, or boolean flag `OneOf(false, true)`).
   const curVal = D.getReg(state, curReg);
   if (curVal && curVal.kind === D.V.DISJUNCT && Array.isArray(curVal.variants)) {
     const kept = [];
@@ -880,6 +886,32 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
       let narrowed = kept.length === 0 ? D.bottom() : kept[0];
       for (let i = 1; i < kept.length; i++) narrowed = D.join(narrowed, kept[i]);
       state = D.setReg(state, curReg, narrowed);
+      state = refineClosureCellIfRead(state, defs, curReg, narrowed);
+    }
+  } else if (curVal && curVal.kind === D.V.ONE_OF && Array.isArray(curVal.values)) {
+    const kept = [];
+    for (let i = 0; i < curVal.values.length; i++) {
+      const v = curVal.values[i];
+      const truthy = Boolean(v);
+      if (curTaken ? truthy : !truthy) kept.push(v);
+    }
+    if (kept.length !== curVal.values.length) {
+      let narrowed = kept.length === 0
+        ? D.bottom()
+        : (kept.length === 1
+          ? D.concrete(kept[0], curVal.typeName, curVal.provenance, curVal.labels)
+          : D.oneOf(kept, curVal.typeName, curVal.provenance, curVal.labels));
+      if (narrowed.kind !== D.V.BOTTOM) {
+        if (curVal.formula) narrowed = D.withFormula(narrowed, curVal.formula);
+        if (curVal.assumptionIds && curVal.assumptionIds.length > 0) {
+          narrowed = D.withAssumptionIds(narrowed, curVal.assumptionIds);
+        }
+        if (curVal.sanitizedFor && narrowed.labels && narrowed.labels.size > 0) {
+          narrowed = D.withSanitizedFor(narrowed, curVal.sanitizedFor);
+        }
+      }
+      state = D.setReg(state, curReg, narrowed);
+      state = refineClosureCellIfRead(state, defs, curReg, narrowed);
     }
   }
   const def = defs.get(curReg);
@@ -924,7 +956,9 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
         if (targetVal && targetVal.labels && targetVal.labels.size > 0) {
           const merged = new Set(targetVal.sanitizedFor || []);
           for (let i = 0; i < sanClasses.length; i++) merged.add(sanClasses[i]);
-          return D.setReg(state, targetReg, D.withSanitizedFor(targetVal, merged));
+          const sanVal = D.withSanitizedFor(targetVal, merged);
+          state = D.setReg(state, targetReg, sanVal);
+          return refineClosureCellIfRead(state, defs, targetReg, sanVal);
         }
       }
     }
@@ -942,7 +976,9 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
             const merged = new Set(targetVal.sanitizedFor || []);
             merged.add('url');
             merged.add('navigation');
-            return D.setReg(state, def.thisArg, D.withSanitizedFor(targetVal, merged));
+            const sanVal = D.withSanitizedFor(targetVal, merged);
+            state = D.setReg(state, def.thisArg, sanVal);
+            return refineClosureCellIfRead(state, defs, def.thisArg, sanVal);
           }
         }
       }
@@ -1187,7 +1223,8 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
         : D.refineByType(innerValue, lit, db);
     }
     if (refined === innerValue) return state;
-    return D.setReg(state, innerReg, refined);
+    state = D.setReg(state, innerReg, refined);
+    return refineClosureCellIfRead(state, defs, innerReg, refined);
   }
 
   // --- URL.protocol / URL.origin safe-scheme refinement ---
@@ -1225,7 +1262,32 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
   }
   if (refined === varValue) return state;
 
-  return D.setReg(state, varReg, refined);
+  state = D.setReg(state, varReg, refined);
+  return refineClosureCellIfRead(state, defs, varReg, refined);
+}
+
+// When refining a register produced by `GET_PROP(closureCell, 'v')`,
+// also refine the backing ClosureCell's `.v` field on the branch heap
+// so subsequent reads of the same boxed variable inside the branch
+// observe the narrowed value (and contradictions collapse cleanly).
+function refineClosureCellIfRead(state, defs, reg, refinedVal) {
+  if (!state || !state.heap || !defs) return state;
+  const d = defs.get(reg);
+  if (!d || d.op !== OP.GET_PROP || d.propName !== 'v') return state;
+  const boxVal = D.getReg(state, d.object);
+  if (!boxVal || boxVal.kind !== D.V.OBJECT || !boxVal.objId) return state;
+  const cell = D.overlayGet(state.heap, boxVal.objId);
+  if (!cell || cell.kind !== 'ClosureCell' || !cell.fields) return state;
+  if (refinedVal && refinedVal.kind === D.V.BOTTOM) return state;
+  const nf = Object.assign(Object.create(null), cell.fields);
+  nf.v = refinedVal;
+  const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
+  const nextHeap = {
+    own: new Map([[boxVal.objId, nextCell]]),
+    parent: state.heap,
+    _ver: ((state.heap && state.heap._ver) || 0) + 1,
+  };
+  return Object.freeze(Object.assign({}, state, { heap: nextHeap }));
 }
 
 function resolveCtorName(state, defs, ctorReg) {
@@ -1477,6 +1539,7 @@ function refineByConcreteAllowlist(state, defs, targetReg, allowedVals) {
       narrowed = D.withSanitizedFor(narrowed, targetVal.sanitizedFor);
     }
     state = D.setReg(state, targetReg, narrowed);
+    state = refineClosureCellIfRead(state, defs, targetReg, narrowed);
   }
   const latestVal = D.getReg(state, targetReg);
   if (latestVal && latestVal.labels && latestVal.labels.size > 0) {
@@ -1484,7 +1547,9 @@ function refineByConcreteAllowlist(state, defs, targetReg, allowedVals) {
     if (sanClasses.length > 0) {
       const merged = new Set(latestVal.sanitizedFor || []);
       for (let i = 0; i < sanClasses.length; i++) merged.add(sanClasses[i]);
-      state = D.setReg(state, targetReg, D.withSanitizedFor(latestVal, merged));
+      const sanVal = D.withSanitizedFor(latestVal, merged);
+      state = D.setReg(state, targetReg, sanVal);
+      state = refineClosureCellIfRead(state, defs, targetReg, sanVal);
     }
   }
   return state;

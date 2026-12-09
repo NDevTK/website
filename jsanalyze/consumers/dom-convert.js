@@ -1288,9 +1288,11 @@ function emitFromTemplate(jsSource, ih) {
     loopSrc += jsSource.slice(sh.bodyEnd, sh.loopEnd);
 
     let bookkeeping = '';
-    if (tmpl.betweenRange) {
-      bookkeeping = jsSource.slice(tmpl.betweenRange.start, tmpl.betweenRange.end).trim();
-      if (bookkeeping) bookkeeping += '\n';
+    if (tmpl.betweenRange !== undefined) {
+      if (tmpl.betweenRange) {
+        bookkeeping = jsSource.slice(tmpl.betweenRange.start, tmpl.betweenRange.end).trim();
+        if (bookkeeping) bookkeeping += '\n';
+      }
     } else {
       const openStmtEnd = findOpenStmtEnd(jsSource, tmpl.rangeStart, sh.loopStart);
       bookkeeping = jsSource.slice(openStmtEnd, sh.loopStart).trimStart();
@@ -1318,6 +1320,10 @@ function emitFromTemplate(jsSource, ih) {
     } else if (tmpl.operator !== '+=') {
       pre.push(receiver + '.replaceChildren();');
     }
+    if (tmpl.betweenRange) {
+      const bk = jsSource.slice(tmpl.betweenRange.start, tmpl.betweenRange.end).trim();
+      if (bk) pre.push(bk);
+    }
     const mapBody = emitMapLoopBody(tmpl, targetRef, jsSource);
     if (mapBody === null) return null;
     if (mapBody) pre.push(mapBody);
@@ -1329,7 +1335,7 @@ function emitFromTemplate(jsSource, ih) {
       end: tmpl.rangeEnd,
       replacement: pre.join('\n'),
       isMultiStmt: true,
-      singleSite: true,
+      singleSite: !tmpl.multiStmt,
     };
   }
 

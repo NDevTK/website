@@ -499,6 +499,72 @@
           ].join('\n'),
         },
       },
+      'blob-closures-stringify': {
+        label: 'Demo: Blob MIME, Closure State, JSON.stringify & Push-Join',
+        primary: 'app.js',
+        files: {
+          'index.html': [
+            '<!DOCTYPE html>',
+            '<html>',
+            '<body>',
+            '  <a id="dl">Download</a>',
+            '  <iframe id="preview"></iframe>',
+            '  <div id="escaped"></div>',
+            '  <ul id="feed"></ul>',
+            '  <div id="cards"></div>',
+            '  <script src="app.js"></script>',
+            '</body>',
+            '</html>',
+          ].join('\n'),
+          'app.js': [
+            'const h = location.hash.slice(1);',
+            '',
+            '// 1. Safe Blob download (text/plain -> a.href): 0 false positives',
+            'document.getElementById("dl").href = URL.createObjectURL(new Blob([h], { type: "text/plain" }));',
+            '',
+            '// 2. Vulnerable Blob script execution (text/plain -> script.src): synthesizes #alert(1) + CSP blob:',
+            'const scr = document.createElement("script");',
+            'scr.src = URL.createObjectURL(new Blob([h], { type: "text/plain" }));',
+            '',
+            '// 3. Vulnerable SVG Blob (image/svg+xml -> iframe.src): synthesizes well-formed XML SVG payload',
+            'document.getElementById("preview").src = URL.createObjectURL(new Blob([h], { type: "image/svg+xml" }));',
+            '',
+            '// 4. Bare let cross-handler closure state machine (solves prerequisite "flip" + payload)',
+            'let armed = false;',
+            'window.addEventListener("message", (a) => {',
+            '  if (a.data === "flip") armed = true;',
+            '});',
+            'window.addEventListener("message", (b) => {',
+            '  if (armed && b.data.code) eval(b.data.code);',
+            '});',
+            '',
+            '// 5. JSON.stringify: inert in double-quoted eval (unsolvable), breakoutable in <script> tag!',
+            'eval("var safe = " + JSON.stringify(h));',
+            'document.write("<script>var cfg = " + JSON.stringify(h) + ";</script>");',
+            '',
+            '// 6. split("<").join("&lt;") HTML body escaper -> proven unsolvable',
+            'const bodySafe = h.split("<").join("&lt;").split(">").join("&gt;");',
+            'document.getElementById("escaped").innerHTML = "<div>" + bodySafe + "</div>";',
+            '',
+            '// 7. Array push + join("") and .forEach HTML accumulators -> safe DOM API conversion',
+            'function renderFeed(items) {',
+            '  const out = [];',
+            '  for (const it of items) {',
+            '    out.push("<li><a href=\\"" + it.url + "\\">" + it.title + "</a></li>");',
+            '  }',
+            '  document.getElementById("feed").innerHTML = out.join("");',
+            '}',
+            'function renderCards(cards) {',
+            '  let html = "<section>";',
+            '  cards.forEach((c) => {',
+            '    html += "<article><h4>" + c.name + "</h4></article>";',
+            '  });',
+            '  html += "</section>";',
+            '  document.getElementById("cards").innerHTML = html;',
+            '}',
+          ].join('\n'),
+        },
+      },
     };
 
     var editor = monaco.editor.create(document.getElementById('editor'), {
@@ -1801,7 +1867,7 @@
           typeof globalThis.Jsanalyze.consumers.cspDerive.format === 'function') {
         return globalThis.Jsanalyze.consumers.cspDerive.format(policy);
       }
-      var dirs = ['default-src','script-src','style-src','img-src','connect-src','frame-src','worker-src','font-src','media-src','object-src','base-uri','form-action','frame-ancestors','trusted-types'];
+      var dirs = ['default-src','script-src','style-src','img-src','connect-src','frame-src','worker-src','font-src','media-src','object-src','base-uri','form-action','frame-ancestors','trusted-types','require-trusted-types-for'];
       var out = [];
       dirs.forEach(function (d) {
         if (policy && Array.isArray(policy[d]) && policy[d].length) {
@@ -1842,9 +1908,24 @@
           });
         });
         bar.appendChild(copyCspBtn);
+        const metaTag = '<meta http-equiv="Content-Security-Policy" content="' +
+          headerStr.replace(/&/g, '&amp;').replace(/"/g, '&quot;') + '">';
+        const copyMetaBtn = document.createElement('button');
+        copyMetaBtn.className = 'copy-exploit';
+        copyMetaBtn.textContent = 'Copy <meta> Tag';
+        copyMetaBtn.title = 'Copy HTML <meta http-equiv="Content-Security-Policy"> tag';
+        copyMetaBtn.addEventListener('click', function () {
+          navigator.clipboard.writeText(metaTag).then(function () {
+            copyMetaBtn.textContent = 'Copied!';
+            setTimeout(function () { copyMetaBtn.textContent = 'Copy <meta> Tag'; }, 1200);
+          }, function () {
+            copyMetaBtn.textContent = 'Copy failed';
+          });
+        });
+        bar.appendChild(copyMetaBtn);
         container.appendChild(bar);
       }
-      var directives = ['default-src','script-src','style-src','img-src','connect-src','frame-src','worker-src','font-src','media-src','object-src','base-uri','form-action','frame-ancestors','trusted-types'];
+      var directives = ['default-src','script-src','style-src','img-src','connect-src','frame-src','worker-src','font-src','media-src','object-src','base-uri','form-action','frame-ancestors','trusted-types','require-trusted-types-for'];
       var hasAny = false;
       directives.forEach(function (d) {
         var vals = cspResults[d];

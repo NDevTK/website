@@ -1424,6 +1424,7 @@ const SYMBOLIC_DECODER_TAGS = [
   { tag: '(js.decodeURI ', op: 'decodeURI' },
   { tag: '(js.encodeURIComponent ', op: 'encodeURIComponent' },
   { tag: '(js.encodeURI ', op: 'encodeURI' },
+  { tag: '(js.jsonStringifyInner ', op: 'jsonStringifyInner' },
 ];
 
 function hasSymbolicDecoder(expr) {
@@ -1475,6 +1476,16 @@ function encodeDecoderCandidatesForPoc(op, decoded) {
         ? encodeURIComponent(raw)
         : encodeURI(raw);
       if (roundTrip !== decoded) return null;
+      return [raw];
+    } catch (_) {
+      return null;
+    }
+  }
+  if (op === 'jsonStringifyInner') {
+    try {
+      const raw = JSON.parse('"' + decoded + '"');
+      if (typeof raw !== 'string') return null;
+      if (JSON.stringify(raw).slice(1, -1) !== decoded) return null;
       return [raw];
     } catch (_) {
       return null;
@@ -2023,7 +2034,11 @@ async function solveWithDecoderReduction(formula, timeoutMs, depth) {
   const asciiGuards = [];
   for (const e of rep.entries) {
     step1Sorts[e.symName] = 'String';
-    asciiGuards.push('(str.in_re |' + e.symName + '| (re.* (re.range " " "~")))');
+    if (e.op === 'jsonStringifyInner') {
+      asciiGuards.push('(str.in_re |' + e.symName + '| (re.* (re.union (re.range " " "!") (re.range "#" "[") (re.range "]" "~"))))');
+    } else {
+      asciiGuards.push('(str.in_re |' + e.symName + '| (re.* (re.range " " "~")))');
+    }
   }
   let step1Res = await Z3.getModelWithStatus(
     { expr: rep.expr, sorts: step1Sorts, isBool: true },
