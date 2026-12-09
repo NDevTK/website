@@ -63,8 +63,7 @@
 
 'use strict';
 
-const { analyze } = require('../src/index.js');
-const TDB = require('../src/default-typedb.js');
+const { analyze, defaultTypeDB: TDB, smt: SMT } = require('../src/index.js');
 
 // Read the TypeDB-resolved network descriptor attached to `CallInfo.resolved`
 // by the engine. Never matches bare function/method names (so shadowed local
@@ -205,87 +204,6 @@ function concreteString(v) {
   return null;
 }
 
-function parseSmtStrConcatPattern(expr) {
-  if (typeof expr !== 'string' || !expr) return null;
-  let pos = 0;
-  const n = expr.length;
-  function skipWs() {
-    while (pos < n && (expr[pos] === ' ' || expr[pos] === '\t' || expr[pos] === '\n' || expr[pos] === '\r')) pos++;
-  }
-  function parseNode() {
-    skipWs();
-    if (pos >= n) return null;
-    if (expr[pos] === '"') {
-      pos++;
-      let out = '';
-      while (pos < n) {
-        if (expr[pos] === '"') {
-          if (pos + 1 < n && expr[pos + 1] === '"') {
-            out += '"';
-            pos += 2;
-          } else {
-            pos++;
-            break;
-          }
-        } else {
-          out += expr[pos++];
-        }
-      }
-      return { kind: 'str', value: out };
-    }
-    if (expr[pos] === '|') {
-      pos++;
-      const start = pos;
-      while (pos < n && expr[pos] !== '|') pos++;
-      const sym = expr.slice(start, pos);
-      if (pos < n) pos++;
-      return { kind: 'sym', value: sym };
-    }
-    if (expr[pos] === '(') {
-      pos++;
-      const items = [];
-      while (pos < n) {
-        skipWs();
-        if (pos >= n || expr[pos] === ')') {
-          if (pos < n) pos++;
-          break;
-        }
-        const child = parseNode();
-        if (child) items.push(child);
-      }
-      return { kind: 'list', items };
-    }
-    const start = pos;
-    while (pos < n && expr[pos] !== ' ' && expr[pos] !== '\t' && expr[pos] !== '\n' &&
-           expr[pos] !== '\r' && expr[pos] !== '(' && expr[pos] !== ')') {
-      pos++;
-    }
-    return { kind: 'sym', value: expr.slice(start, pos) };
-  }
-  const ast = parseNode();
-  if (!ast) return null;
-  const parts = [];
-  let hasLiteral = false;
-  function flatten(node) {
-    if (!node) return;
-    if (node.kind === 'str') {
-      if (node.value.length > 0) hasLiteral = true;
-      parts.push(node.value);
-      return;
-    }
-    if (node.kind === 'list' && node.items.length >= 2 &&
-        node.items[0].kind === 'sym' && node.items[0].value === 'str.++') {
-      for (let i = 1; i < node.items.length; i++) flatten(node.items[i]);
-      return;
-    }
-    if (parts.length === 0 || parts[parts.length - 1] !== '<*>') {
-      parts.push('<*>');
-    }
-  }
-  flatten(ast);
-  return hasLiteral ? parts.join('') : null;
-}
-
 function extractUrlPattern(v) {
   if (!v) return null;
   if (v.kind === 'strPattern') {
@@ -299,7 +217,7 @@ function extractUrlPattern(v) {
     if (strs.length > 0) return strs.join(' | ');
   }
   if (v.formula && typeof v.formula.expr === 'string') {
-    return parseSmtStrConcatPattern(v.formula.expr);
+    return SMT.extractConcatPattern(v.formula.expr);
   }
   return null;
 }
@@ -350,7 +268,7 @@ function extractQueryKeysForValue(url, urlValue) {
     return Array.from(all).sort();
   }
   if (urlValue.formula && typeof urlValue.formula.expr === 'string') {
-    const pat = parseSmtStrConcatPattern(urlValue.formula.expr);
+    const pat = SMT.extractConcatPattern(urlValue.formula.expr);
     if (pat) return extractQueryKeys(pat);
   }
   return [];

@@ -57,9 +57,7 @@
 
 'use strict';
 
-const { analyze } = require('../src/index.js');
-const TDB = require('../src/default-typedb.js');
-const HTML = require('../src/html.js');
+const { analyze, defaultTypeDB: TDB, html: HTML, smt: SMT } = require('../src/index.js');
 
 const JS_SCRIPT_TYPES = new Set([
   '',
@@ -564,78 +562,14 @@ function addOrigins(value, set, sources, site) {
   }
 }
 
-// Extract the leading concrete string prefix from an SMT-LIB `(str.++ ...)`
-// formula before the first symbolic operand. If that static prefix already
+// Extract the leading concrete string prefix from an SMT-LIB formula via the
+// engine's canonical `SMT.extractStaticPrefix`. If that static prefix already
 // locks the URL's origin (complete authority followed by `/`, `?`, or `#`,
 // or a non-protocol-relative path starting with `/x` where `x` is neither
 // `/` nor `\`, or `data:`/`blob:`), return the locked origin (`'self'` for
 // same-origin paths); otherwise return null so the caller falls back to `*`.
 function extractLockedOriginFromFormula(expr) {
-  if (typeof expr !== 'string' || !expr) return null;
-  let pos = 0;
-  const n = expr.length;
-  function skipWs() {
-    while (pos < n && (expr[pos] === ' ' || expr[pos] === '\t' || expr[pos] === '\n' || expr[pos] === '\r')) pos++;
-  }
-  function parseNode() {
-    skipWs();
-    if (pos >= n) return null;
-    if (expr[pos] === '"') {
-      pos++;
-      let out = '';
-      while (pos < n) {
-        if (expr[pos] === '"') {
-          if (pos + 1 < n && expr[pos + 1] === '"') { out += '"'; pos += 2; }
-          else { pos++; break; }
-        } else {
-          out += expr[pos++];
-        }
-      }
-      return { kind: 'str', value: out };
-    }
-    if (expr[pos] === '|') {
-      pos++;
-      while (pos < n && expr[pos] !== '|') pos++;
-      if (pos < n) pos++;
-      return { kind: 'sym' };
-    }
-    if (expr[pos] === '(') {
-      pos++;
-      const items = [];
-      while (pos < n) {
-        skipWs();
-        if (pos >= n || expr[pos] === ')') { if (pos < n) pos++; break; }
-        const child = parseNode();
-        if (child) items.push(child);
-      }
-      return { kind: 'list', items };
-    }
-    const start = pos;
-    while (pos < n && expr[pos] !== ' ' && expr[pos] !== '\t' && expr[pos] !== '\n' &&
-           expr[pos] !== '\r' && expr[pos] !== '(' && expr[pos] !== ')') pos++;
-    return { kind: 'sym', value: expr.slice(start, pos) };
-  }
-  const ast = parseNode();
-  if (!ast) return null;
-  let prefix = '';
-  let stopped = false;
-  function collectPrefix(node) {
-    if (stopped || !node) return;
-    if (node.kind === 'str') {
-      prefix += node.value;
-      return;
-    }
-    if (node.kind === 'list' && node.items.length >= 2 &&
-        node.items[0].kind === 'sym' && node.items[0].value === 'str.++') {
-      for (let i = 1; i < node.items.length; i++) {
-        collectPrefix(node.items[i]);
-        if (stopped) return;
-      }
-      return;
-    }
-    stopped = true;
-  }
-  collectPrefix(ast);
+  const prefix = SMT.extractStaticPrefix(expr);
   const trimmed = prefix.replace(/[\t\n\r]+/g, '').trim();
   if (!trimmed) return null;
   if (/^(?:data|blob|filesystem|mediastream):/i.test(trimmed)) {

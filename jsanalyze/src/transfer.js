@@ -9741,79 +9741,6 @@ function serializeConcreteHeapJson(state, rootVal) {
   return out.join('');
 }
 
-// Extract the leading static string literal prefix from an SMT-LIB `(str.++ ...)`
-// or quoted literal expression (strictly iterative).
-function extractFormulaStaticPrefix(expr) {
-  if (typeof expr !== 'string' || !expr) return '';
-  let cur = expr.trim();
-  let prefix = '';
-  let guard = 0;
-  while (cur && ++guard < 64) {
-    if (cur[0] === '"') {
-      let i = 1;
-      let lit = '';
-      while (i < cur.length) {
-        if (cur[i] === '"') {
-          if (i + 1 < cur.length && cur[i + 1] === '"') { lit += '"'; i += 2; continue; }
-          return prefix + lit;
-        }
-        lit += cur[i++];
-      }
-      return prefix;
-    }
-    if (!cur.startsWith('(str.++ ')) return prefix;
-    // Read the first argument of `(str.++ A B)`
-    let i = 8;
-    while (i < cur.length && cur[i] === ' ') i++;
-    if (i >= cur.length) return prefix;
-    if (cur[i] === '"') {
-      let j = i + 1;
-      let lit = '';
-      while (j < cur.length) {
-        if (cur[j] === '"') {
-          if (j + 1 < cur.length && cur[j + 1] === '"') { lit += '"'; j += 2; continue; }
-          j++;
-          break;
-        }
-        lit += cur[j++];
-      }
-      prefix += lit;
-      while (j < cur.length && cur[j] === ' ') j++;
-      if (j < cur.length && cur[j] !== ')') {
-        // Extract second arg up to matching ')'
-        const rest = cur.slice(j, cur.length - 1).trim();
-        cur = rest;
-        continue;
-      }
-      return prefix;
-    }
-    if (cur[i] === '(') {
-      let depth = 0;
-      let inStr = false;
-      let j = i;
-      while (j < cur.length) {
-        const ch = cur[j];
-        if (inStr) {
-          if (ch === '"') {
-            if (j + 1 < cur.length && cur[j + 1] === '"') { j += 2; continue; }
-            inStr = false;
-          }
-          j++;
-          continue;
-        }
-        if (ch === '"') { inStr = true; j++; continue; }
-        if (ch === '(') depth++;
-        else if (ch === ')') { depth--; if (depth === 0) { j++; break; } }
-        j++;
-      }
-      cur = cur.slice(i, j).trim();
-      continue;
-    }
-    return prefix;
-  }
-  return prefix;
-}
-
 function isSafeBaseUrlArg(ctx, baseArg) {
   if (!baseArg) return false;
   if (baseArg.kind === D.V.CONCRETE && typeof baseArg.value === 'string') {
@@ -9969,7 +9896,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
     //     with a safe `http:`/`https:` base) is guaranteed to inherit the base's
     //     `http:`/`https:` scheme and cannot ever produce `javascript:`/`data:`.
     //   - `new URL('https://...' + x)` is already `http:`/`https:`.
-    const staticPref = rawF && rawF.expr ? extractFormulaStaticPrefix(rawF.expr) : '';
+    const staticPref = rawF && rawF.expr ? SMT.extractStaticPrefix(rawF.expr) : '';
     const safePrefixScheme = /^https?:\/\//i.test(staticPref) ||
       ((/^\/[^/\\]/.test(staticPref) || /^[?#]/.test(staticPref)) && isSafeBaseUrlArg(ctx, baseArg));
     if (safePrefixScheme && urlLabels && urlLabels.size > 0) {

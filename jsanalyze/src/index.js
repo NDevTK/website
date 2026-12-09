@@ -71,6 +71,7 @@ const { analyseFunction } = require('./worklist.js');
 const { AssumptionTracker, REASONS, SEVERITIES, DEFAULT_ACCEPT } = require('./assumptions.js');
 const D = require('./domain.js');
 const { overlayEntries } = require('./domain.js');
+const SMT = require('./smt.js');
 const Z3 = require('./z3.js');
 const HTML = require('./html.js');
 const HtmlTemplates = require('./html-templates.js');
@@ -1187,6 +1188,10 @@ function resetCache() {
 module.exports = {
   analyze,
   query,
+  smt: SMT,
+  z3: Z3,
+  html: HTML,
+  defaultTypeDB: DEFAULT_TYPEDB,
   resetCache,
   // Re-exports for consumers that want direct access to the
   // assumption system (e.g. tests, browser UIs that need to

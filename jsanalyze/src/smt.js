@@ -879,12 +879,600 @@ function emitDeclarations(formula) {
   return lines.join('\n');
 }
 
+// --- Canonical SMT-LIB s-expression AST, codecs, prefix/pattern queries & evaluator ---
+//
+// Single source of truth shared by src/transfer.js, src/z3.js, and consumers
+// (eliminates duplicated s-expression parsers across poc-oracle, csp-derive,
+// and fetch-trace). Strictly iterative and catch-free.
+
+function decodeSmtEscapes(raw) {
+  if (raw.indexOf('\\u') < 0) return raw;
+  return raw.replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (m, hex) => {
+    const cp = parseInt(hex, 16);
+    return cp <= 0x10FFFF ? String.fromCodePoint(cp) : m;
+  });
+}
+
+function parseSmtStringLit(tok) {
+  if (typeof tok !== 'string' || tok.length < 2 || tok[0] !== '"' || tok[tok.length - 1] !== '"') {
+    return null;
+  }
+  let out = '';
+  for (let i = 1; i < tok.length - 1; i++) {
+    const ch = tok[i];
+    if (ch === '"' && i + 1 < tok.length - 1 && tok[i + 1] === '"') {
+      out += '"';
+      i++;
+      continue;
+    }
+    if (ch === '\\' && tok[i + 1] === 'u' && tok[i + 2] === '{') {
+      const end = tok.indexOf('}', i + 3);
+      if (end > i + 3 && end < tok.length - 1) {
+        const cp = parseInt(tok.slice(i + 3, end), 16);
+        if (Number.isFinite(cp) && cp >= 0 && cp <= 0x10FFFF) {
+          out += String.fromCodePoint(cp);
+          i = end;
+          continue;
+        }
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+// Read one balanced SMT-LIB s-expression starting at `start` (skipping leading
+// spaces, doubled quotes inside `"..."`, and `|...|` quoted symbols).
+function readSmtSexp(str, start) {
+  let i = start;
+  while (i < str.length && (str[i] === ' ' || str[i] === '\n' || str[i] === '\t' || str[i] === '\r')) i++;
+  if (i >= str.length) return null;
+  const s = i;
+  const ch = str[i];
+  if (ch === '"') {
+    i++;
+    while (i < str.length) {
+      if (str[i] === '"') {
+        if (i + 1 < str.length && str[i + 1] === '"') { i += 2; continue; }
+        i++;
+        return { expr: str.slice(s, i), next: i };
+      }
+      i++;
+    }
+    return null;
+  }
+  if (ch === '|') {
+    i++;
+    while (i < str.length && str[i] !== '|') i++;
+    if (i >= str.length) return null;
+    i++;
+    return { expr: str.slice(s, i), next: i };
+  }
+  if (ch === '(') {
+    let depth = 0;
+    while (i < str.length) {
+      const c = str[i];
+      if (c === '"') {
+        i++;
+        while (i < str.length) {
+          if (str[i] === '"') {
+            if (i + 1 < str.length && str[i + 1] === '"') { i += 2; continue; }
+            i++;
+            break;
+          }
+          i++;
+        }
+        continue;
+      }
+      if (c === '|') {
+        i++;
+        while (i < str.length && str[i] !== '|') i++;
+        if (i < str.length) i++;
+        continue;
+      }
+      if (c === '(') depth++;
+      else if (c === ')') {
+        depth--;
+        if (depth === 0) {
+          i++;
+          return { expr: str.slice(s, i), next: i };
+        }
+      }
+      i++;
+    }
+    return null;
+  }
+  while (i < str.length && str[i] !== ' ' && str[i] !== ')' && str[i] !== '(' &&
+         str[i] !== '\n' && str[i] !== '\t' && str[i] !== '\r') i++;
+  return { expr: str.slice(s, i), next: i };
+}
+
+const _smtTreeCache = new Map();
+
+// Strictly iterative SMT-LIB s-expression AST parser.
+// Returns `{ lit } | { int } | { bool } | { sym } | { op, args }` or null.
+function parseSmtExpr(expr) {
+  if (typeof expr !== 'string') return null;
+  if (_smtTreeCache.has(expr)) return _smtTreeCache.get(expr);
+
+  const n = expr.length;
+  let i = 0;
+  const skipWs = () => {
+    while (i < n && (expr[i] === ' ' || expr[i] === '\n' || expr[i] === '\t' || expr[i] === '\r')) i++;
+  };
+
+  const frames = [];
+  let root = null;
+  let ok = true;
+
+  const pushVal = (val) => {
+    if (frames.length === 0) {
+      if (root !== null) { ok = false; return; }
+      root = val;
+    } else {
+      frames[frames.length - 1].args.push(val);
+    }
+  };
+
+  while (ok) {
+    skipWs();
+    if (i >= n) break;
+    const ch = expr[i];
+    if (ch === ')') {
+      if (frames.length === 0) { ok = false; break; }
+      const done = frames.pop();
+      i++;
+      pushVal(done);
+      continue;
+    }
+    if (ch === '(') {
+      i++;
+      skipWs();
+      if (i >= n || expr[i] === '(' || expr[i] === ')') { ok = false; break; }
+      let op = '';
+      while (i < n && expr[i] !== ' ' && expr[i] !== ')' && expr[i] !== '(' &&
+             expr[i] !== '\n' && expr[i] !== '\t' && expr[i] !== '\r') {
+        op += expr[i++];
+      }
+      frames.push({ op, args: [] });
+      continue;
+    }
+    if (ch === '"') {
+      i++;
+      let out = '';
+      let closed = false;
+      while (i < n) {
+        if (expr[i] === '"') {
+          if (i + 1 < n && expr[i + 1] === '"') { out += '"'; i += 2; continue; }
+          i++;
+          closed = true;
+          break;
+        }
+        out += expr[i++];
+      }
+      if (!closed) { ok = false; break; }
+      pushVal({ lit: decodeSmtEscapes(out) });
+      continue;
+    }
+    if (ch === '|') {
+      const end = expr.indexOf('|', i + 1);
+      if (end < 0) { ok = false; break; }
+      pushVal({ sym: expr.slice(i + 1, end) });
+      i = end + 1;
+      continue;
+    }
+    let j = i;
+    while (j < n && expr[j] !== ' ' && expr[j] !== ')' && expr[j] !== '(' &&
+           expr[j] !== '\n' && expr[j] !== '\t' && expr[j] !== '\r') j++;
+    const atom = expr.slice(i, j);
+    i = j;
+    if (/^\d+$/.test(atom)) pushVal({ int: Number(atom) });
+    else if (atom === 'true' || atom === 'false') pushVal({ bool: atom === 'true' });
+    else pushVal({ sym: atom });
+  }
+
+  const parsed = (ok && frames.length === 0 && root !== null) ? root : null;
+  if (_smtTreeCache.size > 512) _smtTreeCache.clear();
+  _smtTreeCache.set(expr, parsed);
+  return parsed;
+}
+
+function nodeKey(root) {
+  if (!root) return '';
+  const stack = [root];
+  const out = [];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (typeof item === 'string') { out.push(item); continue; }
+    if (!item) continue;
+    if (item.lit !== undefined) { out.push(JSON.stringify(item.lit)); continue; }
+    if (item.int !== undefined) { out.push(String(item.int)); continue; }
+    if (item.bool !== undefined) { out.push(String(item.bool)); continue; }
+    if (item.sym !== undefined) { out.push('|' + item.sym + '|'); continue; }
+    out.push('(' + item.op);
+    stack.push(')');
+    for (let i = item.args.length - 1; i >= 0; i--) {
+      stack.push(item.args[i]);
+      stack.push(' ');
+    }
+  }
+  return out.join('');
+}
+
+// Extract the leading static string literal prefix of an SMT string expression
+// before the first symbolic operand (iteratively walking `str.++` trees).
+function extractStaticPrefix(expr) {
+  const root = parseSmtExpr(expr);
+  if (!root) return '';
+  const stack = [root];
+  let prefix = '';
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) break;
+    if (n.lit !== undefined) { prefix += n.lit; continue; }
+    if (n.op === 'str.++' && Array.isArray(n.args)) {
+      for (let i = n.args.length - 1; i >= 0; i--) stack.push(n.args[i]);
+      continue;
+    }
+    break;
+  }
+  return prefix;
+}
+
+// Render an SMT `str.++` tree as a human-readable URL/endpoint pattern with
+// `<*>` placeholders for symbolic segments (used by fetch-trace).
+function extractConcatPattern(expr) {
+  const root = parseSmtExpr(expr);
+  if (!root) return null;
+  const parts = [];
+  let hasLit = false;
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.lit !== undefined) {
+      if (n.lit.length > 0) {
+        hasLit = true;
+        parts.push(n.lit);
+      }
+      continue;
+    }
+    if (n.op === 'str.++' && Array.isArray(n.args)) {
+      for (let i = n.args.length - 1; i >= 0; i--) stack.push(n.args[i]);
+      continue;
+    }
+    if (parts.length === 0 || parts[parts.length - 1] !== '<*>') {
+      parts.push('<*>');
+    }
+  }
+  return hasLit ? parts.join('') : null;
+}
+
+// --- Catch-free JS string codecs (shared by evalSmtString & src/z3.js) ---
+
+const _B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const _B64_DEC = (() => {
+  const t = new Int8Array(128).fill(-1);
+  for (let i = 0; i < _B64_CHARS.length; i++) t[_B64_CHARS.charCodeAt(i)] = i;
+  return t;
+})();
+
+function encodeBase64Latin1(raw) {
+  if (typeof raw !== 'string') return null;
+  let out = '';
+  for (let i = 0; i < raw.length; i += 3) {
+    const b0 = raw.charCodeAt(i);
+    if (b0 > 255) return null;
+    const has1 = i + 1 < raw.length;
+    const has2 = i + 2 < raw.length;
+    const b1 = has1 ? raw.charCodeAt(i + 1) : 0;
+    const b2 = has2 ? raw.charCodeAt(i + 2) : 0;
+    if (b1 > 255 || b2 > 255) return null;
+    out += _B64_CHARS[b0 >> 2];
+    out += _B64_CHARS[((b0 & 3) << 4) | (b1 >> 4)];
+    out += has1 ? _B64_CHARS[((b1 & 15) << 2) | (b2 >> 6)] : '=';
+    out += has2 ? _B64_CHARS[b2 & 63] : '=';
+  }
+  return out;
+}
+
+function decodeBase64Latin1(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.replace(/[\t\n\f\r ]+/g, '');
+  if (s.length % 4 === 1) return null;
+  let clean = s;
+  if (clean.endsWith('==')) clean = clean.slice(0, -2);
+  else if (clean.endsWith('=')) clean = clean.slice(0, -1);
+  if (clean.indexOf('=') >= 0) return null;
+  let out = '';
+  let buf = 0;
+  let bits = 0;
+  for (let i = 0; i < clean.length; i++) {
+    const cc = clean.charCodeAt(i);
+    if (cc >= 128) return null;
+    const v = _B64_DEC[cc];
+    if (v < 0) return null;
+    buf = (buf << 6) | v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out += String.fromCharCode((buf >> bits) & 0xff);
+    }
+  }
+  return out;
+}
+
+function _hexVal(cc) {
+  if (cc >= 48 && cc <= 57) return cc - 48;
+  if (cc >= 65 && cc <= 70) return cc - 55;
+  if (cc >= 97 && cc <= 102) return cc - 87;
+  return -1;
+}
+
+function _hasLoneSurrogate(s) {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xD800 && c <= 0xDBFF) {
+      if (i + 1 >= s.length) return true;
+      const nx = s.charCodeAt(i + 1);
+      if (nx < 0xDC00 || nx > 0xDFFF) return true;
+      i++;
+    } else if (c >= 0xDC00 && c <= 0xDFFF) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function encodePercentUtf8(raw, isUri) {
+  if (typeof raw !== 'string' || _hasLoneSurrogate(raw)) return null;
+  return isUri ? encodeURI(raw) : encodeURIComponent(raw);
+}
+
+const _URI_RESERVED = ';/?:@&=+$,#';
+
+// Catch-free strict UTF-8 percent decoder (matches JS decodeURIComponent / decodeURI).
+function decodePercentUtf8(raw, isUri) {
+  if (typeof raw !== 'string') return null;
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    if (raw.charCodeAt(i) !== 37) {
+      out += raw[i];
+      continue;
+    }
+    if (i + 2 >= raw.length) return null;
+    const h1 = _hexVal(raw.charCodeAt(i + 1));
+    const h2 = _hexVal(raw.charCodeAt(i + 2));
+    if (h1 < 0 || h2 < 0) return null;
+    const b0 = (h1 << 4) | h2;
+    if (b0 < 0x80) {
+      const ch = String.fromCharCode(b0);
+      if (isUri && _URI_RESERVED.indexOf(ch) !== -1) {
+        out += raw.slice(i, i + 3);
+      } else {
+        out += ch;
+      }
+      i += 2;
+      continue;
+    }
+    let count = 0;
+    let cp = 0;
+    let minCp = 0;
+    if ((b0 & 0xE0) === 0xC0) { count = 2; cp = b0 & 0x1F; minCp = 0x80; }
+    else if ((b0 & 0xF0) === 0xE0) { count = 3; cp = b0 & 0x0F; minCp = 0x800; }
+    else if ((b0 & 0xF8) === 0xF0) { count = 4; cp = b0 & 0x07; minCp = 0x10000; }
+    else return null;
+    if (i + count * 3 - 1 >= raw.length) return null;
+    for (let k = 1; k < count; k++) {
+      const off = i + k * 3;
+      if (raw.charCodeAt(off) !== 37) return null;
+      const a = _hexVal(raw.charCodeAt(off + 1));
+      const b = _hexVal(raw.charCodeAt(off + 2));
+      if (a < 0 || b < 0) return null;
+      const bk = (a << 4) | b;
+      if ((bk & 0xC0) !== 0x80) return null;
+      cp = (cp << 6) | (bk & 0x3F);
+    }
+    if (cp < minCp || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return null;
+    out += String.fromCodePoint(cp);
+    i += count * 3 - 1;
+  }
+  return out;
+}
+
+// Catch-free JSON string body parser + exact round-trip check for `js.jsonStringifyInner`.
+function decodeJsonStringInner(raw) {
+  if (typeof raw !== 'string') return null;
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    const cc = raw.charCodeAt(i);
+    if (cc < 0x20 || cc === 0x22) return null; // unescaped control char or `"`
+    if (cc !== 0x5c) {
+      out += raw[i];
+      continue;
+    }
+    if (i + 1 >= raw.length) return null;
+    const nx = raw[++i];
+    if (nx === '"' || nx === '\\' || nx === '/') { out += nx; continue; }
+    if (nx === 'b') { out += '\b'; continue; }
+    if (nx === 'f') { out += '\f'; continue; }
+    if (nx === 'n') { out += '\n'; continue; }
+    if (nx === 'r') { out += '\r'; continue; }
+    if (nx === 't') { out += '\t'; continue; }
+    if (nx === 'u') {
+      if (i + 4 >= raw.length) return null;
+      let code = 0;
+      for (let k = 1; k <= 4; k++) {
+        const hv = _hexVal(raw.charCodeAt(i + k));
+        if (hv < 0) return null;
+        code = (code << 4) | hv;
+      }
+      out += String.fromCharCode(code);
+      i += 4;
+      continue;
+    }
+    return null;
+  }
+  if (JSON.stringify(out).slice(1, -1) !== raw) return null;
+  return out;
+}
+
+const _EVAL_UNSUPPORTED = Symbol('smt-eval-unsupported');
+
+// Strictly iterative concrete SMT expression evaluator under `witness`.
+function evalSmtString(expr, witness) {
+  if (!witness || typeof witness !== 'object') return null;
+  const root = parseSmtExpr(expr);
+  if (!root) return null;
+
+  const stack = [{ node: root, idx: 0, vals: null }];
+  let lastVal = _EVAL_UNSUPPORTED;
+
+  while (stack.length > 0) {
+    const f = stack[stack.length - 1];
+    const n = f.node;
+    if (!n) { lastVal = _EVAL_UNSUPPORTED; stack.pop(); continue; }
+    if (n.lit !== undefined) { lastVal = n.lit; stack.pop(); continue; }
+    if (n.int !== undefined) { lastVal = n.int; stack.pop(); continue; }
+    if (n.bool !== undefined) { lastVal = n.bool; stack.pop(); continue; }
+    if (n.sym !== undefined) {
+      lastVal = Object.prototype.hasOwnProperty.call(witness, n.sym) ? witness[n.sym] : _EVAL_UNSUPPORTED;
+      stack.pop();
+      continue;
+    }
+    if (!f.vals) f.vals = [];
+    if (f.idx > 0) {
+      if (lastVal === _EVAL_UNSUPPORTED) {
+        stack.pop();
+        continue;
+      }
+      f.vals.push(lastVal);
+    }
+    if (f.idx < n.args.length) {
+      const child = n.args[f.idx++];
+      stack.push({ node: child, idx: 0, vals: null });
+      continue;
+    }
+    stack.pop();
+    const args = f.vals;
+    const str = (k) => typeof args[k] === 'string';
+    const num = (k) => typeof args[k] === 'number';
+    let res = _EVAL_UNSUPPORTED;
+    switch (n.op) {
+      case 'str.++':
+        res = args.every(x => typeof x === 'string') ? args.join('') : _EVAL_UNSUPPORTED;
+        break;
+      case 'str.substr':
+        if (str(0) && num(1) && num(2)) {
+          res = (args[1] < 0 || args[2] <= 0 || args[1] >= args[0].length)
+            ? ''
+            : args[0].slice(args[1], args[1] + args[2]);
+        }
+        break;
+      case 'str.at':
+        if (str(0) && num(1)) {
+          res = (args[1] < 0 || args[1] >= args[0].length) ? '' : args[0][args[1]];
+        }
+        break;
+      case 'str.len':
+        res = str(0) ? args[0].length : _EVAL_UNSUPPORTED;
+        break;
+      case 'str.replace':
+        if (str(0) && str(1) && str(2)) {
+          if (args[1] === '') res = args[2] + args[0];
+          else {
+            const p = args[0].indexOf(args[1]);
+            res = p < 0 ? args[0] : args[0].slice(0, p) + args[2] + args[0].slice(p + args[1].length);
+          }
+        }
+        break;
+      case 'str.replace_all':
+        if (str(0) && str(1) && str(2)) {
+          res = args[1] === '' ? args[0] : args[0].split(args[1]).join(args[2]);
+        }
+        break;
+      case 'str.indexof':
+        if (str(0) && str(1) && num(2)) {
+          res = (args[2] < 0 || args[2] > args[0].length) ? -1 : args[0].indexOf(args[1], args[2]);
+        }
+        break;
+      case 'str.contains': res = (str(0) && str(1)) ? args[0].indexOf(args[1]) >= 0 : _EVAL_UNSUPPORTED; break;
+      case 'str.prefixof': res = (str(0) && str(1)) ? args[1].startsWith(args[0]) : _EVAL_UNSUPPORTED; break;
+      case 'str.suffixof': res = (str(0) && str(1)) ? args[1].endsWith(args[0]) : _EVAL_UNSUPPORTED; break;
+      case '+': res = args.every(x => typeof x === 'number') ? args.reduce((a, b) => a + b, 0) : _EVAL_UNSUPPORTED; break;
+      case '-':
+        if (args.length === 1 && num(0)) res = -args[0];
+        else if (args.length === 2 && num(0) && num(1)) res = args[0] - args[1];
+        break;
+      case '*': res = args.every(x => typeof x === 'number') ? args.reduce((a, b) => a * b, 1) : _EVAL_UNSUPPORTED; break;
+      case '=': res = args.length === 2 ? args[0] === args[1] : _EVAL_UNSUPPORTED; break;
+      case '<': res = (num(0) && num(1)) ? args[0] < args[1] : _EVAL_UNSUPPORTED; break;
+      case '<=': res = (num(0) && num(1)) ? args[0] <= args[1] : _EVAL_UNSUPPORTED; break;
+      case '>': res = (num(0) && num(1)) ? args[0] > args[1] : _EVAL_UNSUPPORTED; break;
+      case '>=': res = (num(0) && num(1)) ? args[0] >= args[1] : _EVAL_UNSUPPORTED; break;
+      case 'not': res = typeof args[0] === 'boolean' ? !args[0] : _EVAL_UNSUPPORTED; break;
+      case 'and': res = args.every(x => typeof x === 'boolean') ? args.every(Boolean) : _EVAL_UNSUPPORTED; break;
+      case 'or': res = args.every(x => typeof x === 'boolean') ? args.some(Boolean) : _EVAL_UNSUPPORTED; break;
+      case '=>': res = (typeof args[0] === 'boolean' && typeof args[1] === 'boolean') ? (!args[0] || args[1]) : _EVAL_UNSUPPORTED; break;
+      case 'ite': res = typeof args[0] === 'boolean' ? (args[0] ? args[1] : args[2]) : _EVAL_UNSUPPORTED; break;
+      case 'div': res = (num(0) && num(1) && args[1] !== 0) ? Math.floor(args[0] / args[1]) : _EVAL_UNSUPPORTED; break;
+      case 'mod': res = (num(0) && num(1) && args[1] !== 0) ? (((args[0] % args[1]) + Math.abs(args[1])) % Math.abs(args[1])) : _EVAL_UNSUPPORTED; break;
+      case 'str.to_lower':
+      case 'js.toLowerCase': res = str(0) ? args[0].toLowerCase() : _EVAL_UNSUPPORTED; break;
+      case 'str.to_upper':
+      case 'js.toUpperCase': res = str(0) ? args[0].toUpperCase() : _EVAL_UNSUPPORTED; break;
+      case 'js.trim': res = str(0) ? args[0].trim() : _EVAL_UNSUPPORTED; break;
+      case 'js.trimStart': res = str(0) ? args[0].trimStart() : _EVAL_UNSUPPORTED; break;
+      case 'js.trimEnd': res = str(0) ? args[0].trimEnd() : _EVAL_UNSUPPORTED; break;
+      case 'js.decodeURIComponent': {
+        const d = str(0) ? decodePercentUtf8(args[0], false) : null;
+        res = d !== null ? d : _EVAL_UNSUPPORTED;
+        break;
+      }
+      case 'js.decodeURI': {
+        const d = str(0) ? decodePercentUtf8(args[0], true) : null;
+        res = d !== null ? d : _EVAL_UNSUPPORTED;
+        break;
+      }
+      case 'js.encodeURIComponent': {
+        const e = str(0) ? encodePercentUtf8(args[0], false) : null;
+        res = e !== null ? e : _EVAL_UNSUPPORTED;
+        break;
+      }
+      case 'js.encodeURI': {
+        const e = str(0) ? encodePercentUtf8(args[0], true) : null;
+        res = e !== null ? e : _EVAL_UNSUPPORTED;
+        break;
+      }
+      case 'js.jsonStringifyInner':
+        res = str(0) ? JSON.stringify(args[0]).slice(1, -1) : _EVAL_UNSUPPORTED;
+        break;
+      case 'js.atob': {
+        const b = str(0) ? decodeBase64Latin1(args[0]) : null;
+        res = b !== null ? b : _EVAL_UNSUPPORTED;
+        break;
+      }
+      default:
+        res = _EVAL_UNSUPPORTED;
+        break;
+    }
+    lastVal = res;
+  }
+
+  return typeof lastVal === 'string' ? lastVal : null;
+}
+
 module.exports = {
   mkSym, mkConst, mkNot, mkAnd, mkOr, mkCmp,
   mkConcat, mkLength, mkContains, mkPrefixOf, mkSuffixOf, mkSubstr,
   mkAt, mkIndexOf, mkReplace, mkReplaceAll, mkToLower, mkToUpper,
   mkArith, mkIte,
   hasSym, emitDeclarations,
+  // Canonical SMT-LIB AST, prefix/pattern queries, catch-free codecs & evaluator
+  parseSmtExpr, nodeKey, readSmtSexp, parseSmtStringLit,
+  extractStaticPrefix, extractConcatPattern, evalSmtString,
+  encodeBase64Latin1, decodeBase64Latin1,
+  encodePercentUtf8, decodePercentUtf8, decodeJsonStringInner,
   // Internals exposed for tests
   _internals: { quoteName, unquoteName, quoteString, mergeSorts, toBool, isStringSide, sortOf },
 };

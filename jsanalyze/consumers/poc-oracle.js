@@ -27,93 +27,13 @@
 
 'use strict';
 
-const HTML = require('../src/html.js');
+const { html: HTML, smt: SMT } = require('../src/index.js');
 
-// --- S-expression tree parsing ---------------------------------------------
-
-function skipSpaces(s, i) {
-  while (i < s.length && (s[i] === ' ' || s[i] === '\n' || s[i] === '\t' || s[i] === '\r')) i++;
-  return i;
-}
-
-// Parse one SMT-LIB term starting at `i`. Returns { node, next } or null.
-// Nodes: { lit: string } | { int: number } | { sym: string } | { op, args }.
-function parseTerm(s, i) {
-  i = skipSpaces(s, i);
-  if (i >= s.length) return null;
-  const ch = s[i];
-  if (ch === '"') {
-    let j = i + 1;
-    let out = '';
-    while (j < s.length) {
-      if (s[j] === '"') {
-        if (s[j + 1] === '"') { out += '"'; j += 2; continue; }
-        return { node: { lit: decodeSmtEscapes(out) }, next: j + 1 };
-      }
-      out += s[j];
-      j++;
-    }
-    return null;
-  }
-  if (ch === '|') {
-    const end = s.indexOf('|', i + 1);
-    if (end < 0) return null;
-    return { node: { sym: s.slice(i + 1, end) }, next: end + 1 };
-  }
-  if (ch === '(') {
-    let j = skipSpaces(s, i + 1);
-    let op = '';
-    if (s[j] === '(') {
-      // Indexed / qualified heads like `((_ re.loop 1 2) ...)` — unsupported.
-      return null;
-    }
-    while (j < s.length && s[j] !== ' ' && s[j] !== ')' && s[j] !== '(') { op += s[j]; j++; }
-    const args = [];
-    while (true) {
-      j = skipSpaces(s, j);
-      if (j >= s.length) return null;
-      if (s[j] === ')') return { node: { op, args }, next: j + 1 };
-      const sub = parseTerm(s, j);
-      if (!sub) return null;
-      args.push(sub.node);
-      j = sub.next;
-    }
-  }
-  let j = i;
-  while (j < s.length && s[j] !== ' ' && s[j] !== ')' && s[j] !== '(') j++;
-  const atom = s.slice(i, j);
-  if (/^\d+$/.test(atom)) return { node: { int: Number(atom) }, next: j };
-  if (atom === 'true' || atom === 'false') return { node: { bool: atom === 'true' }, next: j };
-  return { node: { sym: atom }, next: j };
-}
-
-function decodeSmtEscapes(raw) {
-  if (raw.indexOf('\\u') < 0) return raw;
-  return raw.replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (m, hex) => {
-    const cp = parseInt(hex, 16);
-    return cp <= 0x10FFFF ? String.fromCodePoint(cp) : m;
-  });
-}
-
-const treeCache = new Map();
-function parseSmtTree(expr) {
-  if (typeof expr !== 'string') return null;
-  if (treeCache.has(expr)) return treeCache.get(expr);
-  const r = parseTerm(expr, 0);
-  const node = (r && skipSpaces(expr, r.next) === expr.length) ? r.node : null;
-  if (treeCache.size > 512) treeCache.clear();
-  treeCache.set(expr, node);
-  return node;
-}
-
-function nodeKey(n) {
-  if (!n) return '';
-  if (n.lit !== undefined) return JSON.stringify(n.lit);
-  if (n.int !== undefined) return String(n.int);
-  if (n.bool !== undefined) return String(n.bool);
-  if (n.sym !== undefined) return '|' + n.sym + '|';
-  return '(' + n.op + ' ' + n.args.map(nodeKey).join(' ') + ')';
-}
+// Delegate SMT-LIB s-expression AST parsing, canonical keying, and concrete
+// evaluation to the engine's canonical `SMT` module (zero parser duplication).
+const parseSmtTree = SMT.parseSmtExpr;
+const nodeKey = SMT.nodeKey;
+const evalSmtString = SMT.evalSmtString;
 
 // --- 1. Sound segment-alphabet infeasibility --------------------------------
 
@@ -527,111 +447,7 @@ function replaceAllSegments(valExpr) {
   return out;
 }
 
-// --- 2. Concrete SMT evaluation ---------------------------------------------
-
-const UNSUPPORTED = Symbol('unsupported');
-
-function smtSubstr(s, i, len) {
-  if (i < 0 || len <= 0 || i >= s.length) return '';
-  return s.slice(i, i + Math.min(len, s.length - i));
-}
-
-function safeDecode(fn, s) {
-  try {
-    return fn(s);
-  } catch (_) {
-    return UNSUPPORTED;
-  }
-}
-
-function evalNode(n, env) {
-  if (!n) return UNSUPPORTED;
-  if (n.lit !== undefined) return n.lit;
-  if (n.int !== undefined) return n.int;
-  if (n.bool !== undefined) return n.bool;
-  if (n.sym !== undefined) {
-    return Object.prototype.hasOwnProperty.call(env, n.sym) ? env[n.sym] : UNSUPPORTED;
-  }
-  const args = [];
-  for (const a of n.args) {
-    const v = evalNode(a, env);
-    if (v === UNSUPPORTED) return UNSUPPORTED;
-    args.push(v);
-  }
-  const str = (k) => typeof args[k] === 'string';
-  const num = (k) => typeof args[k] === 'number';
-  switch (n.op) {
-    case 'str.++':
-      return args.every(x => typeof x === 'string') ? args.join('') : UNSUPPORTED;
-    case 'str.len':
-      return str(0) ? args[0].length : UNSUPPORTED;
-    case 'str.substr':
-      return str(0) && num(1) && num(2) ? smtSubstr(args[0], args[1], args[2]) : UNSUPPORTED;
-    case 'str.at':
-      return str(0) && num(1) ? smtSubstr(args[0], args[1], 1) : UNSUPPORTED;
-    case 'str.replace':
-      if (!(str(0) && str(1) && str(2))) return UNSUPPORTED;
-      if (args[1] === '') return args[2] + args[0];
-      return args[0].indexOf(args[1]) < 0 ? args[0]
-        : args[0].slice(0, args[0].indexOf(args[1])) + args[2] +
-          args[0].slice(args[0].indexOf(args[1]) + args[1].length);
-    case 'str.replace_all':
-      if (!(str(0) && str(1) && str(2))) return UNSUPPORTED;
-      return args[1] === '' ? args[0] : args[0].split(args[1]).join(args[2]);
-    case 'str.indexof':
-      if (!(str(0) && str(1) && num(2))) return UNSUPPORTED;
-      if (args[2] < 0 || args[2] > args[0].length) return -1;
-      return args[0].indexOf(args[1], args[2]);
-    case 'str.contains': return str(0) && str(1) ? args[0].indexOf(args[1]) >= 0 : UNSUPPORTED;
-    case 'str.prefixof': return str(0) && str(1) ? args[1].startsWith(args[0]) : UNSUPPORTED;
-    case 'str.suffixof': return str(0) && str(1) ? args[1].endsWith(args[0]) : UNSUPPORTED;
-    case '+': return args.every(x => typeof x === 'number') ? args.reduce((p, q) => p + q, 0) : UNSUPPORTED;
-    case '-':
-      if (!args.every(x => typeof x === 'number')) return UNSUPPORTED;
-      return args.length === 1 ? -args[0] : args.slice(1).reduce((p, q) => p - q, args[0]);
-    case '*': return args.every(x => typeof x === 'number') ? args.reduce((p, q) => p * q, 1) : UNSUPPORTED;
-    case '=': return args.length === 2 ? args[0] === args[1] : UNSUPPORTED;
-    case '<': return num(0) && num(1) ? args[0] < args[1] : UNSUPPORTED;
-    case '<=': return num(0) && num(1) ? args[0] <= args[1] : UNSUPPORTED;
-    case '>': return num(0) && num(1) ? args[0] > args[1] : UNSUPPORTED;
-    case '>=': return num(0) && num(1) ? args[0] >= args[1] : UNSUPPORTED;
-    case 'not': return typeof args[0] === 'boolean' ? !args[0] : UNSUPPORTED;
-    case 'and': return args.every(x => typeof x === 'boolean') ? args.every(Boolean) : UNSUPPORTED;
-    case 'or': return args.every(x => typeof x === 'boolean') ? args.some(Boolean) : UNSUPPORTED;
-    case '=>': return typeof args[0] === 'boolean' && typeof args[1] === 'boolean' ? (!args[0] || args[1]) : UNSUPPORTED;
-    case 'ite': return typeof args[0] === 'boolean' ? (args[0] ? args[1] : args[2]) : UNSUPPORTED;
-    case 'div': return num(0) && num(1) && args[1] !== 0 ? Math.floor(args[0] / args[1]) : UNSUPPORTED;
-    case 'mod': return num(0) && num(1) && args[1] !== 0 ? ((args[0] % args[1]) + Math.abs(args[1])) % Math.abs(args[1]) : UNSUPPORTED;
-    case 'str.to_lower':
-    case 'js.toLowerCase': return str(0) ? args[0].toLowerCase() : UNSUPPORTED;
-    case 'str.to_upper':
-    case 'js.toUpperCase': return str(0) ? args[0].toUpperCase() : UNSUPPORTED;
-    case 'js.trim': return str(0) ? args[0].trim() : UNSUPPORTED;
-    case 'js.trimStart': return str(0) ? args[0].trimStart() : UNSUPPORTED;
-    case 'js.trimEnd': return str(0) ? args[0].trimEnd() : UNSUPPORTED;
-    case 'js.decodeURIComponent': return str(0) ? safeDecode(decodeURIComponent, args[0]) : UNSUPPORTED;
-    case 'js.decodeURI': return str(0) ? safeDecode(decodeURI, args[0]) : UNSUPPORTED;
-    case 'js.encodeURIComponent': return str(0) ? safeDecode(encodeURIComponent, args[0]) : UNSUPPORTED;
-    case 'js.encodeURI': return str(0) ? safeDecode(encodeURI, args[0]) : UNSUPPORTED;
-    case 'js.jsonStringifyInner': return str(0) ? JSON.stringify(args[0]).slice(1, -1) : UNSUPPORTED;
-    case 'js.atob':
-      return str(0) && typeof globalThis.atob === 'function'
-        ? safeDecode(globalThis.atob, args[0]) : UNSUPPORTED;
-    default:
-      return UNSUPPORTED;
-  }
-}
-
-// Evaluate a String-sorted SMT expression under a Z3 witness. Returns the
-// concrete string, or null when any operator/symbol is unsupported/missing
-// (callers MUST then skip the oracle rather than reject the PoC).
-function evalSmtString(expr, witness) {
-  if (!witness || typeof witness !== 'object') return null;
-  const node = parseSmtTree(expr);
-  if (!node) return null;
-  const v = evalNode(node, witness);
-  return typeof v === 'string' ? v : null;
-}
+// --- 2. Concrete SMT evaluation delegated to `SMT.evalSmtString` ------------
 
 // --- 3. HTML execution oracle -----------------------------------------------
 

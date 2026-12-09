@@ -183,17 +183,26 @@ const tests = [
         const s = location.hash.slice(1);
         if (s.toLowerCase() === 'ADMIN') document.body.innerHTML = s;
       `;
+      // Engine Layer 5 refutes the impossible branch natively (0 flows).
       const rImpLower = await taintReport.analyze(impLower, { contextUrl: 'https://example.com/' });
-      assertEqual(rImpLower.flows.length, 1);
-      assertEqual(rImpLower.flows[0].poc.verdict, 'infeasible', 'toLowerCase() === "ADMIN" must be proven infeasible');
+      assertEqual(rImpLower.flows.length, 0, 'Layer 5 must refute impossible toLowerCase() === "ADMIN" branch');
+
+      // Reachable normalizer allowlist (`s.toLowerCase() === 'admin'`) keeps the
+      // flow, and PoC synthesis proves XSS infeasible (`verdict: 'infeasible'`).
+      const safeLower = `
+        const s = location.hash.slice(1);
+        if (s.toLowerCase() === 'admin') document.body.innerHTML = s;
+      `;
+      const rSafeLower = await taintReport.analyze(safeLower, { contextUrl: 'https://example.com/' });
+      assertEqual(rSafeLower.flows.length, 1);
+      assertEqual(rSafeLower.flows[0].poc.verdict, 'infeasible', 'toLowerCase() === "admin" must prove XSS infeasible');
 
       const impTrim = `
         const s = location.hash.slice(1);
         if (s.trim().startsWith(' ')) document.body.innerHTML = s;
       `;
       const rImpTrim = await taintReport.analyze(impTrim, { contextUrl: 'https://example.com/' });
-      assertEqual(rImpTrim.flows.length, 1);
-      assertEqual(rImpTrim.flows[0].poc.verdict, 'infeasible', 'trim().startsWith(" ") must be proven infeasible');
+      assertEqual(rImpTrim.flows.length, 0, 'Layer 5 must refute impossible trim().startsWith(" ") branch');
 
       const atobGuard = `
         const d = atob(location.hash.slice(1));
