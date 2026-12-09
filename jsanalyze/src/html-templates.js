@@ -424,6 +424,17 @@ function extractTemplate(jsSource, assignStmtPos, filename, astCache) {
     };
   }
 
+  // ConditionalExpression RHS (`el.innerHTML = c ? '<b>' + x + '</b>' : '<i>y</i>'`).
+  if (rhs && rhs.type === 'ConditionalExpression') {
+    const condTpl = branchTemplateFromExpr(rhs, lhs.object, targetProp);
+    if (condTpl) {
+      condTpl.rangeStart = assignStmt.start;
+      condTpl.rangeEnd = assignStmt.end;
+      condTpl.singleSite = true;
+      return condTpl;
+    }
+  }
+
   // Non-literal RHS: `.map(...).join('')` / `.reduce(...)` (bare or wrapped),
   // array push-accumulator `out.join('')` (bare or wrapped), a concat chain,
   // or a template literal with ${…}.
@@ -649,9 +660,9 @@ function branchTemplateFromStmt(rootIfStmt, varName, receiverNode, targetProp) {
       stack.push({ node: node.consequent, target: tpl, key: 'consequent' });
       continue;
     }
-    const lit = getSingleStringWrite(node, varName);
-    if (lit != null) {
-      target[key] = concreteTemplate(lit, prop);
+    const writeTpl = getSingleHtmlWriteTemplate(node, varName, prop);
+    if (writeTpl) {
+      target[key] = writeTpl;
       continue;
     }
     if (node.type === 'BlockStatement' && node.body.length >= 2) {
@@ -814,6 +825,11 @@ function branchTemplateFromExpr(rootCondExpr, receiverNode, targetProp) {
       target[key] = concreteTemplate(lit, prop);
       continue;
     }
+    const dynChild = childTemplateFromExpr(node, prop);
+    if (dynChild) {
+      target[key] = dynChild;
+      continue;
+    }
     return null;
   }
   return rootHolder.slot;
@@ -868,10 +884,10 @@ function detectSwitchAccumulator(jsSource, stmts, assignIdx, varName, receiverNo
       continue;
     }
     if (stmtsInCase.length > 2) return null;
-    const write = getSingleStringWrite(
+    const writeTpl = getSingleHtmlWriteTemplate(
       { type: 'BlockStatement', body: [stmtsInCase[0]] },
-      varName);
-    if (write == null) return null;
+      varName, prop);
+    if (!writeTpl) return null;
     if (stmtsInCase.length === 2) {
       if (stmtsInCase[1].type !== 'BreakStatement' || stmtsInCase[1].label) return null;
     } else if (!isLast) {
@@ -883,7 +899,7 @@ function detectSwitchAccumulator(jsSource, stmts, assignIdx, varName, receiverNo
       testExpr: c.test
         ? { start: c.test.start, end: c.test.end }
         : null,
-      template: concreteTemplate(write, prop),
+      template: writeTpl,
       fallthrough: false,
     });
   }
@@ -929,6 +945,46 @@ function detectSwitchAccumulator(jsSource, stmts, assignIdx, varName, receiverNo
     rangeStart,
     rangeEnd: stmts[assignIdx].end,
   };
+}
+
+function childTemplateFromExpr(exprNode, targetProp) {
+  if (!exprNode) return null;
+  const frags = flattenConcat(exprNode);
+  if (!frags) return null;
+  const parsed = parseLoopBodyFragments(frags);
+  if (!parsed) return null;
+  return {
+    kind: 'child',
+    targetProp: targetProp || 'innerHTML',
+    child: {
+      tag: parsed.childTag,
+      attrs: parsed.childAttrs,
+      textExpr: parsed.textExpr
+        ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
+        : null,
+      textParts: parsed.textParts || null,
+      tree: parsed.tree || null,
+    },
+  };
+}
+
+// getSingleHtmlWriteTemplate — match `{ varName = <lit | dynamic-html-concat> }`
+// inside an IfStatement branch or SwitchCase.
+function getSingleHtmlWriteTemplate(branchNode, varName, targetProp) {
+  if (!branchNode) return null;
+  let stmt = branchNode;
+  if (branchNode.type === 'BlockStatement') {
+    if (branchNode.body.length !== 1) return null;
+    stmt = branchNode.body[0];
+  }
+  if (!stmt || stmt.type !== 'ExpressionStatement') return null;
+  const e = stmt.expression;
+  if (!e || e.type !== 'AssignmentExpression' || e.operator !== '=') return null;
+  if (!e.left || e.left.type !== 'Identifier' || e.left.name !== varName) return null;
+  if (referencesIdentifier(e.right, varName)) return null;
+  const lit = isPureStringLiteral(e.right);
+  if (lit !== null) return concreteTemplate(lit, targetProp);
+  return childTemplateFromExpr(e.right, targetProp);
 }
 
 // getSingleStringWrite — look inside an IfStatement branch
@@ -2360,7 +2416,28 @@ function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
   let targetCall = null;
   let callStmts = null;
   let callStmtIdx = -1;
-  const stack = [{ n: ast, stmts: null, idx: -1 }];
+  let declPrefixRange = null;
+  const matchCallInStmt = (st) => {
+    if (!st) return null;
+    if (st.type === 'ExpressionStatement' && st.expression) {
+      if (st.expression.type === 'CallExpression' && st.expression.start === callPos) {
+        return { prefix: null };
+      }
+      if (st.expression.type === 'AssignmentExpression' && st.expression.operator === '=' &&
+          st.expression.right && st.expression.right.type === 'CallExpression' &&
+          st.expression.right.start === callPos) {
+        return { prefix: { start: st.start, end: st.expression.right.start } };
+      }
+    }
+    if (st.type === 'VariableDeclaration' && Array.isArray(st.declarations) && st.declarations.length === 1) {
+      const d = st.declarations[0];
+      if (d && d.init && d.init.type === 'CallExpression' && d.init.start === callPos) {
+        return { prefix: { start: st.start, end: d.init.start } };
+      }
+    }
+    return null;
+  };
+  const stack = [{ n: ast, stmts: null, idx: -1, prefix: null }];
   while (stack.length > 0) {
     const item = stack.pop();
     const n = item.n;
@@ -2369,6 +2446,7 @@ function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
       targetCall = n;
       callStmts = item.stmts;
       callStmtIdx = item.idx;
+      declPrefixRange = item.prefix;
       break;
     }
     if (n.start != null && n.end != null && (callPos < n.start || callPos > n.end)) {
@@ -2377,12 +2455,12 @@ function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
     if ((n.type === 'Program' || n.type === 'BlockStatement') && Array.isArray(n.body)) {
       for (let i = n.body.length - 1; i >= 0; i--) {
         const st = n.body[i];
-        const isDirectCallStmt = st && st.type === 'ExpressionStatement' &&
-          st.expression && st.expression.type === 'CallExpression' && st.expression.start === callPos;
+        const hit = matchCallInStmt(st);
         stack.push({
           n: st,
-          stmts: isDirectCallStmt ? n.body : null,
-          idx: isDirectCallStmt ? i : -1,
+          stmts: hit ? n.body : null,
+          idx: hit ? i : -1,
+          prefix: hit ? hit.prefix : null,
         });
       }
       continue;
@@ -2390,12 +2468,12 @@ function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
     if (n.type === 'SwitchCase' && Array.isArray(n.consequent)) {
       for (let i = n.consequent.length - 1; i >= 0; i--) {
         const st = n.consequent[i];
-        const isDirectCallStmt = st && st.type === 'ExpressionStatement' &&
-          st.expression && st.expression.type === 'CallExpression' && st.expression.start === callPos;
+        const hit = matchCallInStmt(st);
         stack.push({
           n: st,
-          stmts: isDirectCallStmt ? n.consequent : null,
-          idx: isDirectCallStmt ? i : -1,
+          stmts: hit ? n.consequent : null,
+          idx: hit ? i : -1,
+          prefix: hit ? hit.prefix : null,
         });
       }
       continue;
@@ -2407,14 +2485,19 @@ function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
       if (Array.isArray(v)) {
         for (let i = v.length - 1; i >= 0; i--) {
           if (v[i] && typeof v[i] === 'object') {
-            stack.push({ n: v[i], stmts: null, idx: -1 });
+            const passDecl = (n.type === 'VariableDeclaration' && key === 'declarations' && item.stmts)
+              ? { stmts: item.stmts, idx: item.idx, prefix: item.prefix }
+              : { stmts: null, idx: -1, prefix: null };
+            stack.push({ n: v[i], stmts: passDecl.stmts, idx: passDecl.idx, prefix: passDecl.prefix });
           }
         }
       } else if (v.type) {
-        const passDown = (n.type === 'ExpressionStatement' && key === 'expression' && item.stmts)
-          ? { stmts: item.stmts, idx: item.idx }
-          : { stmts: null, idx: -1 };
-        stack.push({ n: v, stmts: passDown.stmts, idx: passDown.idx });
+        const passDown = (((n.type === 'ExpressionStatement' && key === 'expression') ||
+            (n.type === 'AssignmentExpression' && key === 'right') ||
+            (n.type === 'VariableDeclarator' && key === 'init')) && item.stmts)
+          ? { stmts: item.stmts, idx: item.idx, prefix: item.prefix }
+          : { stmts: null, idx: -1, prefix: null };
+        stack.push({ n: v, stmts: passDown.stmts, idx: passDown.idx, prefix: passDown.prefix });
       }
     }
   }
@@ -2443,6 +2526,7 @@ function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
         jsSource, callStmts, callStmtIdx, argNode.name, recvNode, 'call-arg'
       );
       if (accTpl && (accTpl.kind === 'loop' || accTpl.kind === 'map-loop')) {
+        if (declPrefixRange) accTpl.declPrefixRange = declPrefixRange;
         return accTpl;
       }
     }
@@ -2460,7 +2544,10 @@ function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
       const arrPushTpl = extractArrayPushLoop(
         jsSource, callStmts, callStmtIdx, argNode, recvNode, 'call-arg'
       );
-      if (arrPushTpl) return arrPushTpl;
+      if (arrPushTpl) {
+        if (declPrefixRange) arrPushTpl.declPrefixRange = declPrefixRange;
+        return arrPushTpl;
+      }
     }
   }
   const frags = flattenConcat(argNode);

@@ -1012,6 +1012,9 @@ function emitBranchBody(tmpl, receiver, jsSource) {
   if (tmpl.kind === 'concrete' && tmpl.nodes) {
     return emitDomCalls(tmpl.nodes, receiver);
   }
+  if (tmpl.kind === 'child' && tmpl.child) {
+    return emitChildBlock(tmpl.child, receiver, jsSource).join('\n');
+  }
   if (tmpl.kind === 'branch') {
     const testSrc = jsSource.slice(tmpl.testExpr.start, tmpl.testExpr.end);
     const lines = [];
@@ -1230,7 +1233,7 @@ function emitFromTemplate(jsSource, ih) {
       end: tmpl.rangeEnd,
       replacement: lines.join('\n'),
       isMultiStmt: true,
-      singleSite: false,
+      singleSite: !!tmpl.singleSite,
     };
   }
 
@@ -1988,6 +1991,7 @@ function convertJsFile(jsSource, trace, filename) {
     if (methodName === 'createContextualFragment') {
       const htmlArg = c.args[0];
       let body = null;
+      let multiTpl = null;
       if (htmlArg && htmlArg.kind === 'concrete' && typeof htmlArg.value === 'string') {
         const parsed = html.parse(htmlArg.value);
         body = emitDomCalls(parsed, '__f');
@@ -2000,10 +2004,28 @@ function convertJsFile(jsSource, trace, filename) {
         } else if (tpl && tpl.kind === 'child' && tpl.child) {
           body = emitChildBlock(tpl.child, '__f', jsSource).join('\n');
         } else if (tpl && tpl.kind === 'map-loop') {
-          body = emitMapLoopBody(tpl, '__f', jsSource);
+          const bk = tpl.betweenRange ? jsSource.slice(tpl.betweenRange.start, tpl.betweenRange.end).trim() : '';
+          const mb = emitMapLoopBody(tpl, '__f', jsSource);
+          body = mb === null ? null : (bk ? bk + '\n' + mb : mb);
+          if (tpl.multiStmt) multiTpl = tpl;
+        } else if (tpl && tpl.kind === 'loop') {
+          body = emitLoopBody(tpl, '__f', jsSource);
+          multiTpl = tpl;
         }
       }
       if (body === null) continue;
+      if (multiTpl && multiTpl.declPrefixRange) {
+        const declPrefix = jsSource.slice(multiTpl.declPrefixRange.start, multiTpl.declPrefixRange.end);
+        const lines = ['var __f = document.createDocumentFragment();'];
+        if (body) lines.push(body);
+        lines.push(declPrefix + '__f;');
+        replacements.push({
+          start: multiTpl.rangeStart,
+          end: multiTpl.rangeEnd,
+          replacement: lines.join('\n'),
+        });
+        continue;
+      }
       const lines = ['(function(){', '  var __f = document.createDocumentFragment();'];
       if (body) {
         for (const l of body.split('\n')) lines.push('  ' + l);

@@ -1266,28 +1266,54 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
   return refineClosureCellIfRead(state, defs, varReg, refined);
 }
 
-// When refining a register produced by `GET_PROP(closureCell, 'v')`,
-// also refine the backing ClosureCell's `.v` field on the branch heap
-// so subsequent reads of the same boxed variable inside the branch
-// observe the narrowed value (and contradictions collapse cleanly).
+// When refining a register produced by `GET_PROP(obj, prop)` (either a boxed
+// `ClosureCell.v`, a plain heap `Object` field, or a property on an `Opaque`
+// object like `JSON.parse(h).tab` / `ev.data.url`), propagate the refinement
+// onto the receiver so repeated property reads inside the guarded branch
+// (`if (ALLOWED.includes(d.tab)) el.innerHTML = d.tab;`) see the narrowed value.
 function refineClosureCellIfRead(state, defs, reg, refinedVal) {
-  if (!state || !state.heap || !defs) return state;
+  if (!state || !defs) return state;
   const d = defs.get(reg);
-  if (!d || d.op !== OP.GET_PROP || d.propName !== 'v') return state;
-  const boxVal = D.getReg(state, d.object);
-  if (!boxVal || boxVal.kind !== D.V.OBJECT || !boxVal.objId) return state;
-  const cell = D.overlayGet(state.heap, boxVal.objId);
-  if (!cell || cell.kind !== 'ClosureCell' || !cell.fields) return state;
+  if (!d || d.op !== OP.GET_PROP || typeof d.propName !== 'string') return state;
   if (refinedVal && refinedVal.kind === D.V.BOTTOM) return state;
-  const nf = Object.assign(Object.create(null), cell.fields);
-  nf.v = refinedVal;
-  const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
-  const nextHeap = {
-    own: new Map([[boxVal.objId, nextCell]]),
-    parent: state.heap,
-    _ver: ((state.heap && state.heap._ver) || 0) + 1,
-  };
-  return Object.freeze(Object.assign({}, state, { heap: nextHeap }));
+  const recvVal = D.getReg(state, d.object);
+  if (!recvVal) return state;
+  if (recvVal.kind === D.V.OBJECT && recvVal.objId && state.heap) {
+    const cell = D.overlayGet(state.heap, recvVal.objId);
+    if (!cell || !cell.fields) return state;
+    if (cell.kind === 'ClosureCell' && d.propName === 'v') {
+      const nf = Object.assign(Object.create(null), cell.fields);
+      nf.v = refinedVal;
+      const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
+      const nextHeap = {
+        own: new Map([[recvVal.objId, nextCell]]),
+        parent: state.heap,
+        _ver: ((state.heap && state.heap._ver) || 0) + 1,
+      };
+      return Object.freeze(Object.assign({}, state, { heap: nextHeap }));
+    }
+    if ((cell.kind === 'Object' || cell.kind === 'object') &&
+        !(d.propName.startsWith('__') && d.propName.endsWith('__'))) {
+      const nf = Object.assign(Object.create(null), cell.fields);
+      nf[d.propName] = refinedVal;
+      const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
+      const nextHeap = {
+        own: new Map([[recvVal.objId, nextCell]]),
+        parent: state.heap,
+        _ver: ((state.heap && state.heap._ver) || 0) + 1,
+      };
+      return Object.freeze(Object.assign({}, state, { heap: nextHeap }));
+    }
+    return state;
+  }
+  if (recvVal.kind === D.V.OPAQUE &&
+      !(d.propName.startsWith('__') && d.propName.endsWith('__'))) {
+    const nextMap = Object.assign(Object.create(null), recvVal.refinedProps || null);
+    nextMap[d.propName] = refinedVal;
+    const nextRecv = Object.freeze(Object.assign({}, recvVal, { refinedProps: Object.freeze(nextMap) }));
+    return D.setReg(state, d.object, nextRecv);
+  }
+  return state;
 }
 
 function resolveCtorName(state, defs, ctorReg) {

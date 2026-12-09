@@ -189,7 +189,7 @@ jsanalyze/
 │   └── build-bundle.js   builds jsanalyze/browser-bundle.js
 ├── browser-bundle.js     single-file bundle loaded by analyzer/index.html
 ├── test/
-│   └── *.test.js         681 tests across engine + consumers
+│   └── *.test.js         1070+ tests across engine + consumers
 ├── docs/
 │   ├── API.md            public API reference
 │   ├── DESIGN-DECISIONS.md  architectural decisions + library/
@@ -401,24 +401,22 @@ Layer 5 branch refutation, Z3 post-pass refutation, multi-file
 projects.
 
 **Language coverage** (each row is a case in
-`test/construct-coverage.test.js`): every loop form including
+`test/construct-coverage.test.js` and the milestone suites): every loop form including
 for-of / for-in and labelled break; classes with fields, private
-and static members, `extends`, and class expressions; getters and
+and static members, `extends`, static blocks, and class expressions; getters and
 setters, invoked on property read and write so a sink inside an
-accessor body is found; destructuring with defaults and
-string keys; async functions, async arrows, `await`, and
-`.then` / `.catch` callbacks with the promise's resolution value
-bound to the handler's parameter; generators (bodies walked —
-values are not tracked through `next()`); tagged templates;
-the comma operator; optional chaining and nullish operators;
-spread and rest; try/catch/finally; switch.
+accessor body is found; destructuring with defaults, rest omission, and
+string keys; mutable closure cell boxing across nested functions, escaped sibling
+closures, and bare-`let` cross-handler state machines; async functions, async
+arrows, `await`, `.then` / `.catch` / `.finally` return-value chaining, and
+generators (`yield` / `yield*` through `.next()` / `for-of`); tagged templates;
+the comma operator; optional chaining and nullish/logical assignment operators;
+spread and rest; try/catch/finally; switch; ES2023–2025 collections (`Set`
+algebra, `Object.groupBy`/`Map.groupBy`, `Promise.try`, `structuredClone`).
 
 **Known gaps**, all of which fail loudly rather than silently:
-a generator's yielded values are not observable through
-`.next().value`; a `.then` chain does not carry the callback's
-RETURN value into the next link (each callback body is still
-walked); and `for-of` trip counts are widened rather than
-unrolled, like every other loop.
+`for-of` / `for-in` trip counts are widened rather than unrolled, like every
+other loop, and `eval` / `with` with dynamic code emit explicit assumptions.
 
 See `docs/DESIGN-DECISIONS.md` for the full architectural
 rationale.

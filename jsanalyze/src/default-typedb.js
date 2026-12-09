@@ -271,7 +271,7 @@ const DEFAULT_TYPE_DB = {
         createElementNS: {
           returnType: { fromArg: 1, map: {}, default: 'HTMLElement' },
         },
-        createTextNode:    { returnType: 'Node' },
+        createTextNode:    { args: [{}], returnType: 'Node', preservesLabelsFromArg: 0, smtOp: 'identityArg0' },
         createDocumentFragment: { returnType: 'DocumentFragment' },
         createRange:       { returnType: 'Range' },
         getElementById:    { returnType: 'HTMLElement', domIdentity: 'arg:0' },
@@ -542,6 +542,14 @@ const DEFAULT_TYPE_DB = {
         text:        { sink: 'code', exploit: 'js-expression' },
         innerText:   { sink: 'code', exploit: 'js-expression' },
       },
+      methods: {
+        appendChild:     { args: [{ sink: 'code', exploit: 'js-expression' }], returnType: 'Node' },
+        insertBefore:    { args: [{ sink: 'code', exploit: 'js-expression' }, {}], returnType: 'Node' },
+        replaceChild:    { args: [{ sink: 'code', exploit: 'js-expression' }, {}], returnType: 'Node' },
+        append:          { args: [{ sink: 'code', exploit: 'js-expression' }], restSink: { sink: 'code', exploit: 'js-expression' } },
+        prepend:         { args: [{ sink: 'code', exploit: 'js-expression' }], restSink: { sink: 'code', exploit: 'js-expression' } },
+        replaceChildren: { args: [{ sink: 'code', exploit: 'js-expression' }], restSink: { sink: 'code', exploit: 'js-expression' } },
+      },
     },
     HTMLEmbedElement: {
       extends: 'HTMLElement',
@@ -603,6 +611,14 @@ const DEFAULT_TYPE_DB = {
       props: {
         textContent: { sink: 'css', exploit: 'css-injection' },
         innerText:   { sink: 'css', exploit: 'css-injection' },
+      },
+      methods: {
+        appendChild:     { args: [{ sink: 'css', exploit: 'css-injection' }], returnType: 'Node' },
+        insertBefore:    { args: [{ sink: 'css', exploit: 'css-injection' }, {}], returnType: 'Node' },
+        replaceChild:    { args: [{ sink: 'css', exploit: 'css-injection' }, {}], returnType: 'Node' },
+        append:          { args: [{ sink: 'css', exploit: 'css-injection' }], restSink: { sink: 'css', exploit: 'css-injection' } },
+        prepend:         { args: [{ sink: 'css', exploit: 'css-injection' }], restSink: { sink: 'css', exploit: 'css-injection' } },
+        replaceChildren: { args: [{ sink: 'css', exploit: 'css-injection' }], restSink: { sink: 'css', exploit: 'css-injection' } },
       },
     },
     HTMLImageElement:  { extends: 'HTMLElement', props: { src: { readType: 'String' } } },

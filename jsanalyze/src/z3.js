@@ -108,8 +108,18 @@ function _initZ3() {
 // through `_withSolverLock` so concurrent `analyze()` calls never
 // interleave `push()`/`fromString()`/`check()`/`pop()`.
 let _sharedSolver = null;
+let _sharedSolverUses = 0;
 const _declaredSorts = new Map();   // symName → 'Int' | 'String' | 'Bool'
 let _solverQueue = Promise.resolve();
+
+// Z3 4.16's incremental `seq` theory can leave dangling enodes after `pop()`
+// on `str.replace_all` / `str.in_re` / `str.replace` assertions, eventually
+// triggering `smt::context::propagate_bool_var_enode` WASM OOB memory faults.
+// Run those queries on a fresh one-shot Solver and recycle `_sharedSolver`
+// periodically so long Node/browser sessions stay rock-solid.
+const Z3_ISOLATED_OP_RE = /\((?:str\.replace_all|str\.replace|str\.in_re) /;
+const SHARED_SOLVER_RECYCLE_USES = 64;
+const SHARED_SOLVER_RECYCLE_DECLS = 128;
 
 async function _withSolverLock(fn) {
   const prev = _solverQueue;
@@ -125,6 +135,7 @@ async function _withSolverLock(fn) {
 
 function _invalidateSharedSolver() {
   _sharedSolver = null;
+  _sharedSolverUses = 0;
   _declaredSorts.clear();
 }
 
@@ -232,14 +243,30 @@ function _createSharedSolver(z3) {
   return s;
 }
 
+function _resetSharedSolver(z3) {
+  if (!_sharedSolver) {
+    _sharedSolver = _createSharedSolver(z3);
+  } else if (typeof _sharedSolver.reset === 'function') {
+    _sharedSolver.reset();
+    _sharedSolver.fromString(JS_UNARY_STR_PREAMBLE);
+  } else {
+    _sharedSolver = _createSharedSolver(z3);
+  }
+  _sharedSolverUses = 0;
+  _declaredSorts.clear();
+}
+
 // Install missing declarations and per-check timeout on
 // `_sharedSolver`. Must be called inside `_withSolverLock`.
-function _prepareSharedSolver(z3, formula, timeoutMs) {
-  if (!_sharedSolver) _sharedSolver = _createSharedSolver(z3);
+function _prepareSharedSolver(z3, formula, timeoutMs, forceReset) {
+  if (!_sharedSolver || forceReset ||
+      _sharedSolverUses >= SHARED_SOLVER_RECYCLE_USES ||
+      _declaredSorts.size >= SHARED_SOLVER_RECYCLE_DECLS) {
+    _resetSharedSolver(z3);
+  }
   let pending = computePendingDecls(formula);
   if (pending === null) {
-    _sharedSolver = _createSharedSolver(z3);
-    _declaredSorts.clear();
+    _resetSharedSolver(z3);
     pending = computePendingDecls(formula);
   }
   if (pending) {
@@ -289,15 +316,19 @@ async function checkPathSat(formula, timeoutMs) {
     const hit2 = _satCacheGet(cacheKey);
     if (hit2 !== undefined) return hit2;
 
+    const isolated = Z3_ISOLATED_OP_RE.test(asserted);
     let pushed = false;
     let completed = false;
     let result;
     try {
-      _prepareSharedSolver(z3, formula, timeoutMs);
-      _sharedSolver.push();
-      pushed = true;
+      _prepareSharedSolver(z3, formula, timeoutMs, isolated);
+      if (!isolated) {
+        _sharedSolver.push();
+        pushed = true;
+      }
       _sharedSolver.fromString(assertText);
       result = await _sharedSolver.check();
+      _sharedSolverUses++;
       completed = true;
     } finally {
       if (!completed) {
@@ -305,6 +336,8 @@ async function checkPathSat(formula, timeoutMs) {
         // push stack or parser decl table out of sync; discard
         // the solver so subsequent calls start clean.
         _invalidateSharedSolver();
+      } else if (isolated) {
+        _resetSharedSolver(z3);
       } else if (pushed && _sharedSolver) {
         _sharedSolver.pop();
       }
@@ -368,16 +401,20 @@ async function getModelWithStatus(formula, timeoutMs) {
   }
 
   return _withSolverLock(async () => {
+    const isolated = Z3_ISOLATED_OP_RE.test(asserted);
     let pushed = false;
     let completed = false;
     let status = 'unknown';
     let out = null;
     try {
-      _prepareSharedSolver(z3, formula, timeoutMs);
-      _sharedSolver.push();
-      pushed = true;
+      _prepareSharedSolver(z3, formula, timeoutMs, isolated);
+      if (!isolated) {
+        _sharedSolver.push();
+        pushed = true;
+      }
       _sharedSolver.fromString(assertText);
       const verdict = await _sharedSolver.check();
+      _sharedSolverUses++;
       if (verdict === 'sat') {
         status = 'sat';
         const model = _sharedSolver.model();
@@ -398,6 +435,8 @@ async function getModelWithStatus(formula, timeoutMs) {
     } finally {
       if (!completed) {
         _invalidateSharedSolver();
+      } else if (isolated) {
+        _resetSharedSolver(z3);
       } else if (pushed && _sharedSolver) {
         _sharedSolver.pop();
       }

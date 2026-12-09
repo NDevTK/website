@@ -2261,6 +2261,9 @@ function propLookupForVariant(ctx, state, obj, instr, loc) {
     // and symbolic reasoning flow through the DOM unbroken.
     const tracked = domCellRead(state, obj.domCell, instr.propName);
     if (tracked) return tracked;
+    if (obj.refinedProps && hasOwn(obj.refinedProps, instr.propName)) {
+      return obj.refinedProps[instr.propName];
+    }
     if (db && obj.typeName) {
       const desc = TDB.lookupProp(db, obj.typeName, instr.propName);
       if (desc) {
@@ -3085,6 +3088,39 @@ async function writePropCore(ctx, state, obj, propName, val, loc, forceWeak) {
         const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
         const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
         newState = writeHeapField(newState, variant.domCell, propName, writeVal);
+        // HTML5 text-node serialization (`el.textContent = s; return el.innerHTML`):
+        // escapes `&`, `<`, `>` ONLY — does NOT escape `"` or `'`, so using this
+        // idiom inside an HTML body is inert (`unsolvable`) while using it inside
+        // an HTML attribute (`<img title="${esc(s)}">`) remains exploitable XSS!
+        if ((propName === 'textContent' || propName === 'innerText') && val && val.kind !== D.V.BOTTOM) {
+          let htmlEscVal = null;
+          const vLabels = val.labels || D.EMPTY_LABELS;
+          const vChain = val.assumptionIds ? val.assumptionIds.slice() : [];
+          if (val.kind === D.V.CONCRETE && typeof val.value === 'string') {
+            const escStr = val.value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            htmlEscVal = D.concrete(escStr, 'string', loc, vLabels);
+            if (vChain.length > 0) htmlEscVal = D.withAssumptionIds(htmlEscVal, vChain);
+          } else {
+            htmlEscVal = D.opaque(vChain, 'String', loc, vLabels);
+            const vf = formulaForValue(ctx, val, loc);
+            if (vf && vf.expr && vf.stringResult) {
+              let ef = SMT.mkReplaceAll(vf, SMT.mkConst('&'), SMT.mkConst('&amp;'));
+              if (ef && !ef.incompatible) ef = SMT.mkReplaceAll(ef, SMT.mkConst('<'), SMT.mkConst('&lt;'));
+              if (ef && !ef.incompatible) ef = SMT.mkReplaceAll(ef, SMT.mkConst('>'), SMT.mkConst('&gt;'));
+              if (ef && !ef.incompatible) htmlEscVal = D.withFormula(htmlEscVal, ef);
+            }
+          }
+          if (val.sanitizedFor && vLabels.size > 0) {
+            htmlEscVal = D.withSanitizedFor(htmlEscVal, val.sanitizedFor);
+          }
+          const escSet = new Set(val.htmlEscaped || []);
+          escSet.add('<');
+          escSet.add('>');
+          htmlEscVal = Object.freeze(Object.assign({}, htmlEscVal, { htmlEscaped: Object.freeze(escSet) }));
+          const oldIh = (cell && cell.fields) ? cell.fields.innerHTML : undefined;
+          const nextIh = (useWeak && oldIh !== undefined) ? D.join(oldIh, htmlEscVal) : htmlEscVal;
+          newState = writeHeapField(newState, variant.domCell, 'innerHTML', nextIh);
+        }
       } else if (!registeredOnHandler) {
         ctx.assumptions.raise(
           REASONS.HEAP_ESCAPE,
@@ -6388,9 +6424,174 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
         }
         return { state, value: target };
       }
+      case 'groupBy': {
+        const itemsArg = unwrapPromiseValue(effectiveArgs[0]);
+        const cb = effectiveArgs[1];
+        const objId = siteObjId(ctx, state, instr, 'ogb');
+        const fields = Object.create(null);
+        const groupBuckets = new Map();
+        const addBucket = (kStr, elem) => {
+          let arr = groupBuckets.get(kStr);
+          if (!arr) { arr = []; groupBuckets.set(kStr, arr); }
+          arr.push(elem);
+        };
+        let dynamicElems = null;
+        if (itemsArg && itemsArg.kind === D.V.OBJECT && itemsArg.objId) {
+          const ic = D.overlayGet(state.heap, itemsArg.objId);
+          if (ic && isArrayCell(itemsArg, ic)) {
+            const info = inspectArrayCell(ic);
+            if (info.exactLen !== null) {
+              for (let i = 0; i < info.exactLen; i++) {
+                if (!hasOwn(info.fields, String(i))) continue;
+                const elem = info.fields[String(i)];
+                if (cb && cb.kind !== D.V.BOTTOM && isCallableValue(ctx, cb)) {
+                  const r = await invokeCalleeValue(ctx, state, instr, cb, D.concrete(undefined, undefined, loc), [elem, D.concrete(i, 'number', loc)], loc);
+                  state = r.state;
+                  const kc = extractStringCandidates(r.value);
+                  if (kc.length === 1) addBucket(kc[0], elem);
+                  else dynamicElems = dynamicElems ? D.join(dynamicElems, elem) : elem;
+                } else {
+                  dynamicElems = dynamicElems ? D.join(dynamicElems, elem) : elem;
+                }
+              }
+            } else if (info.joinedElems) {
+              if (cb && cb.kind !== D.V.BOTTOM && isCallableValue(ctx, cb)) {
+                const r = await invokeCalleeValue(ctx, state, instr, cb, D.concrete(undefined, undefined, loc), [info.joinedElems, D.interval(0, Infinity, loc, undefined, true)], loc);
+                state = r.state;
+                const kc = extractStringCandidates(r.value);
+                if (kc.length === 1) addBucket(kc[0], info.joinedElems);
+                else dynamicElems = info.joinedElems;
+              } else {
+                dynamicElems = info.joinedElems;
+              }
+            }
+          }
+        } else if (itemsArg && (itemsArg.kind === D.V.OPAQUE || itemsArg.kind === D.V.TOP)) {
+          const elem = (itemsArg.formula && itemsArg.formula.symName && itemsArg.labels && itemsArg.labels.size > 0)
+            ? propLookupForVariant(ctx, state, itemsArg, { propName: '0' }, loc)
+            : D.opaque(itemsArg.assumptionIds || [], null, loc, itemsArg.labels);
+          if (cb && cb.kind !== D.V.BOTTOM && isCallableValue(ctx, cb)) {
+            const r = await invokeCalleeValue(ctx, state, instr, cb, D.concrete(undefined, undefined, loc), [elem, D.interval(0, Infinity, loc, undefined, true)], loc);
+            state = r.state;
+            const kc = extractStringCandidates(r.value);
+            if (kc.length === 1) addBucket(kc[0], elem);
+            else dynamicElems = elem;
+          } else {
+            dynamicElems = elem;
+          }
+        }
+        let bIdx = 0;
+        for (const [kStr, elems] of groupBuckets.entries()) {
+          const arr = allocArrayFromValues(ctx, state, instr, 'ogba' + (bIdx++), elems, dynamicElems ? null : elems.length, loc);
+          state = arr.state;
+          fields[kStr] = arr.ref;
+        }
+        if (dynamicElems) {
+          const dArr = allocArrayFromValues(ctx, state, instr, 'ogbd', [dynamicElems], null, loc);
+          state = dArr.state;
+          fields.__any__ = dArr.ref;
+        }
+        state = writeHeapCell(state, objId, Object.freeze({
+          kind: 'Object', fields: Object.freeze(fields), typeName: null, origin: loc,
+        }));
+        const reached = collectReachableHeapTaint(state, itemsArg ? [itemsArg] : []);
+        let ref = D.objectRef(objId, null, loc);
+        if (reached.labels.size > 0) ref = D.withLabels(ref, reached.labels);
+        if (reached.chainIds.length > 0) ref = D.withAssumptionIds(ref, reached.chainIds);
+        return { state, value: ref };
+      }
       default:
         break;
     }
+  }
+
+  // --- 4a2. Map.groupBy (ES2024) & Proxy.revocable ---
+  if (tv.globalName === 'Map' && m === 'groupBy') {
+    const itemsArg = unwrapPromiseValue(effectiveArgs[0]);
+    const cb = effectiveArgs[1];
+    const mapId = siteObjId(ctx, state, instr, 'mgb');
+    const fields = Object.create(null);
+    const groupBuckets = new Map();
+    let dynamicElems = null;
+    const addBucket = (slotKey, kVal, elem) => {
+      let b = groupBuckets.get(slotKey);
+      if (!b) { b = { kVal, elems: [] }; groupBuckets.set(slotKey, b); }
+      b.elems.push(elem);
+    };
+    const processElem = async (elem, idxVal) => {
+      if (cb && cb.kind !== D.V.BOTTOM && isCallableValue(ctx, cb)) {
+        const r = await invokeCalleeValue(ctx, state, instr, cb, D.concrete(undefined, undefined, loc), [elem, idxVal], loc);
+        state = r.state;
+        const slot = mapKeyForValue(r.value);
+        if (slot) addBucket(slot, r.value, elem);
+        else dynamicElems = dynamicElems ? D.join(dynamicElems, elem) : elem;
+      } else {
+        dynamicElems = dynamicElems ? D.join(dynamicElems, elem) : elem;
+      }
+    };
+    if (itemsArg && itemsArg.kind === D.V.OBJECT && itemsArg.objId) {
+      const ic = D.overlayGet(state.heap, itemsArg.objId);
+      if (ic && isArrayCell(itemsArg, ic)) {
+        const info = inspectArrayCell(ic);
+        if (info.exactLen !== null) {
+          for (let i = 0; i < info.exactLen; i++) {
+            if (!hasOwn(info.fields, String(i))) continue;
+            await processElem(info.fields[String(i)], D.concrete(i, 'number', loc));
+          }
+        } else if (info.joinedElems) {
+          await processElem(info.joinedElems, D.interval(0, Infinity, loc, undefined, true));
+        }
+      }
+    } else if (itemsArg && (itemsArg.kind === D.V.OPAQUE || itemsArg.kind === D.V.TOP)) {
+      const elem = (itemsArg.formula && itemsArg.formula.symName && itemsArg.labels && itemsArg.labels.size > 0)
+        ? propLookupForVariant(ctx, state, itemsArg, { propName: '0' }, loc)
+        : D.opaque(itemsArg.assumptionIds || [], null, loc, itemsArg.labels);
+      await processElem(elem, D.interval(0, Infinity, loc, undefined, true));
+    }
+    let bIdx = 0;
+    let joinedKeys = null;
+    for (const [slot, b] of groupBuckets.entries()) {
+      const arr = allocArrayFromValues(ctx, state, instr, 'mgba' + (bIdx++), b.elems, dynamicElems ? null : b.elems.length, loc);
+      state = arr.state;
+      fields[slot] = arr.ref;
+      joinedKeys = joinedKeys ? D.join(joinedKeys, b.kVal) : b.kVal;
+    }
+    if (joinedKeys) fields.__keys__ = joinedKeys;
+    if (dynamicElems) {
+      const dArr = allocArrayFromValues(ctx, state, instr, 'mgbd', [dynamicElems], null, loc);
+      state = dArr.state;
+      fields.__any__ = dArr.ref;
+    }
+    fields.size = dynamicElems
+      ? D.interval(groupBuckets.size, Infinity, loc, undefined, true)
+      : D.concrete(groupBuckets.size, 'number', loc);
+    state = writeHeapCell(state, mapId, Object.freeze({
+      kind: 'Map', fields: Object.freeze(fields), typeName: 'Map', origin: loc,
+    }));
+    return { state, value: D.objectRef(mapId, 'Map', loc) };
+  }
+
+  if (tv.globalName === 'Proxy' && m === 'revocable') {
+    const pTarget = unwrapPromiseValue(effectiveArgs[0]) || D.concrete(undefined, undefined, loc);
+    const pHandler = unwrapPromiseValue(effectiveArgs[1]) || D.concrete(undefined, undefined, loc);
+    const proxyId = siteObjId(ctx, state, instr, 'prxp');
+    const pFields = Object.create(null);
+    pFields.__proxyTarget__ = pTarget;
+    pFields.__proxyHandler__ = pHandler;
+    state = writeHeapCell(state, proxyId, Object.freeze({
+      kind: 'Proxy', fields: Object.freeze(pFields), typeName: pTarget.typeName || null, origin: loc,
+    }));
+    let proxyRef = D.objectRef(proxyId, pTarget.typeName || null, loc);
+    if (pTarget.labels && pTarget.labels.size > 0) proxyRef = D.withLabels(proxyRef, pTarget.labels);
+    if (pTarget.assumptionIds && pTarget.assumptionIds.length > 0) proxyRef = D.withAssumptionIds(proxyRef, pTarget.assumptionIds);
+    const wrapId = siteObjId(ctx, state, instr, 'prxr');
+    const wFields = Object.create(null);
+    wFields.proxy = proxyRef;
+    wFields.revoke = D.opaque([], 'Function', loc);
+    state = writeHeapCell(state, wrapId, Object.freeze({
+      kind: 'Object', fields: Object.freeze(wFields), typeName: null, origin: loc,
+    }));
+    return { state, value: D.objectRef(wrapId, null, loc) };
   }
 
   // --- 4b. Reflect static methods ---
@@ -7722,8 +7923,78 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     }
   }
 
-  // --- 8. Concrete String.prototype.at / padStart / padEnd / repeat ---
+  // --- 8. Concrete String.prototype methods ---
   if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string') {
+    const wrapConcStr = (strVal, extraLabels, extraIds, dropSan) => {
+      const mergedLabels = extraLabels ? mergeLabelSets(tv.labels, extraLabels) : tv.labels;
+      let out = D.concrete(strVal, 'string', loc, mergedLabels);
+      const ids = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+      if (extraIds) for (const id of extraIds) ids.push(id);
+      if (ids.length > 0) out = D.withAssumptionIds(out, ids);
+      if (!dropSan && tv.sanitizedFor && mergedLabels && mergedLabels.size > 0) {
+        out = D.withSanitizedFor(out, tv.sanitizedFor);
+      }
+      return out;
+    };
+    if (m === 'trim' || m === 'trimStart' || m === 'trimEnd' ||
+        m === 'trimLeft' || m === 'trimRight' ||
+        m === 'toLowerCase' || m === 'toUpperCase') {
+      const resStr = tv.value[m]();
+      return { state, value: wrapConcStr(resStr) };
+    }
+    if (m === 'slice' || m === 'substring' || m === 'substr') {
+      const a0 = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+      const a1 = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+      const ok0 = !a0 || (a0.kind === D.V.CONCRETE && (a0.value === undefined || typeof a0.value === 'number'));
+      const ok1 = !a1 || (a1.kind === D.V.CONCRETE && (a1.value === undefined || typeof a1.value === 'number'));
+      if (ok0 && ok1) {
+        const s0 = a0 && typeof a0.value === 'number' ? a0.value : undefined;
+        const s1 = a1 && typeof a1.value === 'number' ? a1.value : undefined;
+        const resStr = s1 !== undefined ? tv.value[m](s0, s1) : (s0 !== undefined ? tv.value[m](s0) : tv.value[m]());
+        return { state, value: wrapConcStr(resStr) };
+      }
+    }
+    if (m === 'charAt' || m === 'charCodeAt' || m === 'codePointAt') {
+      const a0 = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+      if (!a0 || (a0.kind === D.V.CONCRETE && (a0.value === undefined || typeof a0.value === 'number'))) {
+        const idx = a0 && typeof a0.value === 'number' ? a0.value : 0;
+        const res = tv.value[m](idx);
+        if (m === 'charAt') return { state, value: wrapConcStr(res) };
+        return { state, value: D.concrete(res, res === undefined ? undefined : 'number', loc) };
+      }
+    }
+    if (m === 'includes' || m === 'startsWith' || m === 'endsWith' ||
+        m === 'indexOf' || m === 'lastIndexOf') {
+      const a0 = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+      const a1 = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+      const ok0 = a0 && a0.kind === D.V.CONCRETE && typeof a0.value === 'string';
+      const ok1 = !a1 || (a1.kind === D.V.CONCRETE && (a1.value === undefined || typeof a1.value === 'number'));
+      if (ok0 && ok1) {
+        const pos = a1 && typeof a1.value === 'number' ? a1.value : undefined;
+        const res = pos !== undefined ? tv.value[m](a0.value, pos) : tv.value[m](a0.value);
+        return { state, value: D.concrete(res, typeof res === 'boolean' ? 'boolean' : 'number', loc) };
+      }
+    }
+    if (m === 'concat') {
+      let allConc = true;
+      let acc = tv.value;
+      let extraLabels = null;
+      const extraIds = [];
+      let dropSan = false;
+      for (const a of effectiveArgs) {
+        const u = unwrapPromiseValue(a);
+        if (!u || u.kind !== D.V.CONCRETE) { allConc = false; break; }
+        acc += String(u.value);
+        if (u.labels && u.labels.size > 0) {
+          extraLabels = extraLabels ? mergeLabelSets(extraLabels, u.labels) : u.labels;
+          dropSan = true;
+        }
+        if (u.assumptionIds) for (const id of u.assumptionIds) extraIds.push(id);
+      }
+      if (allConc) {
+        return { state, value: wrapConcStr(acc, extraLabels, extraIds, dropSan) };
+      }
+    }
     if (m === 'at') {
       const idxArg = unwrapPromiseValue(effectiveArgs[0]);
       const idx = (idxArg && idxArg.kind === D.V.CONCRETE && typeof idxArg.value === 'number')
@@ -10868,6 +11139,9 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
       argStrings,
       thisValue && thisValue.domCell);
     if (cell) result = D.withDomCell(result, cell);
+  } else if ((instr.methodName === 'createElement' || instr.methodName === 'createElementNS') &&
+      thisValue && (thisValue.typeName === 'Document' || thisValue.typeName === 'HTMLDocument' || thisValue.typeName === 'XMLDocument')) {
+    result = D.withDomCell(result, 'cel:' + siteObjId(ctx, state, instr, 'cel'));
   }
 
   // SMT formula propagation. When the TypeDB descriptor names an
@@ -11123,11 +11397,18 @@ function maybeEmitSinkFlowForCall(ctx, instr, thisValue, argValues, loc, callee,
           if (severity !== 'safe') {
             const arg = argValues[i];
             if (arg && arg.labels && arg.labels.size > 0) {
+              let effExploit = argDesc.exploit || null;
+              if ((sinkProp === 'parseFromString' || sinkProp === 'DOMParser.parseFromString') &&
+                  targetType === 'DOMParser' && i === 0 && argValues[1] &&
+                  argValues[1].kind === D.V.CONCRETE && typeof argValues[1].value === 'string') {
+                const mimeCls = classifyBlobMime(argValues[1].value);
+                if (mimeCls === 'svg-xml') effExploit = 'svg-xml';
+              }
               const sinkInfo = {
                 type: argDesc.sink,
                 severity,
                 prop: sinkProp + '.arg' + i,
-                exploit: argDesc.exploit || null,
+                exploit: effExploit,
               };
               emitTaintFlow(ctx, sinkInfo, loc, arg, targetType);
             }

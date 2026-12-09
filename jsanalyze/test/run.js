@@ -82,6 +82,7 @@ const testFiles = [
   'm30-nested-dom-encoders-getall.test.js',
   'm31-closures-blob-stringify-pushjoin.test.js',
   'm32-regexp-matchall-multivariant-callloops.test.js',
+  'm33-dom-escaper-script-nodes-groupby-branches.test.js',
 ];
 
 async function main() {

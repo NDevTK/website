@@ -743,7 +743,7 @@ const DEFAULT_TYPE_DB = {
         createElementNS: {
           returnType: { fromArg: 1, map: {}, default: 'HTMLElement' },
         },
-        createTextNode:    { returnType: 'Node' },
+        createTextNode:    { args: [{}], returnType: 'Node', preservesLabelsFromArg: 0, smtOp: 'identityArg0' },
         createDocumentFragment: { returnType: 'DocumentFragment' },
         createRange:       { returnType: 'Range' },
         getElementById:    { returnType: 'HTMLElement', domIdentity: 'arg:0' },
@@ -1014,6 +1014,14 @@ const DEFAULT_TYPE_DB = {
         text:        { sink: 'code', exploit: 'js-expression' },
         innerText:   { sink: 'code', exploit: 'js-expression' },
       },
+      methods: {
+        appendChild:     { args: [{ sink: 'code', exploit: 'js-expression' }], returnType: 'Node' },
+        insertBefore:    { args: [{ sink: 'code', exploit: 'js-expression' }, {}], returnType: 'Node' },
+        replaceChild:    { args: [{ sink: 'code', exploit: 'js-expression' }, {}], returnType: 'Node' },
+        append:          { args: [{ sink: 'code', exploit: 'js-expression' }], restSink: { sink: 'code', exploit: 'js-expression' } },
+        prepend:         { args: [{ sink: 'code', exploit: 'js-expression' }], restSink: { sink: 'code', exploit: 'js-expression' } },
+        replaceChildren: { args: [{ sink: 'code', exploit: 'js-expression' }], restSink: { sink: 'code', exploit: 'js-expression' } },
+      },
     },
     HTMLEmbedElement: {
       extends: 'HTMLElement',
@@ -1075,6 +1083,14 @@ const DEFAULT_TYPE_DB = {
       props: {
         textContent: { sink: 'css', exploit: 'css-injection' },
         innerText:   { sink: 'css', exploit: 'css-injection' },
+      },
+      methods: {
+        appendChild:     { args: [{ sink: 'css', exploit: 'css-injection' }], returnType: 'Node' },
+        insertBefore:    { args: [{ sink: 'css', exploit: 'css-injection' }, {}], returnType: 'Node' },
+        replaceChild:    { args: [{ sink: 'css', exploit: 'css-injection' }, {}], returnType: 'Node' },
+        append:          { args: [{ sink: 'css', exploit: 'css-injection' }], restSink: { sink: 'css', exploit: 'css-injection' } },
+        prepend:         { args: [{ sink: 'css', exploit: 'css-injection' }], restSink: { sink: 'css', exploit: 'css-injection' } },
+        replaceChildren: { args: [{ sink: 'css', exploit: 'css-injection' }], restSink: { sink: 'css', exploit: 'css-injection' } },
       },
     },
     HTMLImageElement:  { extends: 'HTMLElement', props: { src: { readType: 'String' } } },
@@ -4942,6 +4958,17 @@ function extractTemplate(jsSource, assignStmtPos, filename, astCache) {
     };
   }
 
+  // ConditionalExpression RHS (`el.innerHTML = c ? '<b>' + x + '</b>' : '<i>y</i>'`).
+  if (rhs && rhs.type === 'ConditionalExpression') {
+    const condTpl = branchTemplateFromExpr(rhs, lhs.object, targetProp);
+    if (condTpl) {
+      condTpl.rangeStart = assignStmt.start;
+      condTpl.rangeEnd = assignStmt.end;
+      condTpl.singleSite = true;
+      return condTpl;
+    }
+  }
+
   // Non-literal RHS: `.map(...).join('')` / `.reduce(...)` (bare or wrapped),
   // array push-accumulator `out.join('')` (bare or wrapped), a concat chain,
   // or a template literal with ${…}.
@@ -5167,9 +5194,9 @@ function branchTemplateFromStmt(rootIfStmt, varName, receiverNode, targetProp) {
       stack.push({ node: node.consequent, target: tpl, key: 'consequent' });
       continue;
     }
-    const lit = getSingleStringWrite(node, varName);
-    if (lit != null) {
-      target[key] = concreteTemplate(lit, prop);
+    const writeTpl = getSingleHtmlWriteTemplate(node, varName, prop);
+    if (writeTpl) {
+      target[key] = writeTpl;
       continue;
     }
     if (node.type === 'BlockStatement' && node.body.length >= 2) {
@@ -5332,6 +5359,11 @@ function branchTemplateFromExpr(rootCondExpr, receiverNode, targetProp) {
       target[key] = concreteTemplate(lit, prop);
       continue;
     }
+    const dynChild = childTemplateFromExpr(node, prop);
+    if (dynChild) {
+      target[key] = dynChild;
+      continue;
+    }
     return null;
   }
   return rootHolder.slot;
@@ -5386,10 +5418,10 @@ function detectSwitchAccumulator(jsSource, stmts, assignIdx, varName, receiverNo
       continue;
     }
     if (stmtsInCase.length > 2) return null;
-    const write = getSingleStringWrite(
+    const writeTpl = getSingleHtmlWriteTemplate(
       { type: 'BlockStatement', body: [stmtsInCase[0]] },
-      varName);
-    if (write == null) return null;
+      varName, prop);
+    if (!writeTpl) return null;
     if (stmtsInCase.length === 2) {
       if (stmtsInCase[1].type !== 'BreakStatement' || stmtsInCase[1].label) return null;
     } else if (!isLast) {
@@ -5401,7 +5433,7 @@ function detectSwitchAccumulator(jsSource, stmts, assignIdx, varName, receiverNo
       testExpr: c.test
         ? { start: c.test.start, end: c.test.end }
         : null,
-      template: concreteTemplate(write, prop),
+      template: writeTpl,
       fallthrough: false,
     });
   }
@@ -5447,6 +5479,46 @@ function detectSwitchAccumulator(jsSource, stmts, assignIdx, varName, receiverNo
     rangeStart,
     rangeEnd: stmts[assignIdx].end,
   };
+}
+
+function childTemplateFromExpr(exprNode, targetProp) {
+  if (!exprNode) return null;
+  const frags = flattenConcat(exprNode);
+  if (!frags) return null;
+  const parsed = parseLoopBodyFragments(frags);
+  if (!parsed) return null;
+  return {
+    kind: 'child',
+    targetProp: targetProp || 'innerHTML',
+    child: {
+      tag: parsed.childTag,
+      attrs: parsed.childAttrs,
+      textExpr: parsed.textExpr
+        ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
+        : null,
+      textParts: parsed.textParts || null,
+      tree: parsed.tree || null,
+    },
+  };
+}
+
+// getSingleHtmlWriteTemplate — match `{ varName = <lit | dynamic-html-concat> }`
+// inside an IfStatement branch or SwitchCase.
+function getSingleHtmlWriteTemplate(branchNode, varName, targetProp) {
+  if (!branchNode) return null;
+  let stmt = branchNode;
+  if (branchNode.type === 'BlockStatement') {
+    if (branchNode.body.length !== 1) return null;
+    stmt = branchNode.body[0];
+  }
+  if (!stmt || stmt.type !== 'ExpressionStatement') return null;
+  const e = stmt.expression;
+  if (!e || e.type !== 'AssignmentExpression' || e.operator !== '=') return null;
+  if (!e.left || e.left.type !== 'Identifier' || e.left.name !== varName) return null;
+  if (referencesIdentifier(e.right, varName)) return null;
+  const lit = isPureStringLiteral(e.right);
+  if (lit !== null) return concreteTemplate(lit, targetProp);
+  return childTemplateFromExpr(e.right, targetProp);
 }
 
 // getSingleStringWrite — look inside an IfStatement branch
@@ -6878,7 +6950,28 @@ function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
   let targetCall = null;
   let callStmts = null;
   let callStmtIdx = -1;
-  const stack = [{ n: ast, stmts: null, idx: -1 }];
+  let declPrefixRange = null;
+  const matchCallInStmt = (st) => {
+    if (!st) return null;
+    if (st.type === 'ExpressionStatement' && st.expression) {
+      if (st.expression.type === 'CallExpression' && st.expression.start === callPos) {
+        return { prefix: null };
+      }
+      if (st.expression.type === 'AssignmentExpression' && st.expression.operator === '=' &&
+          st.expression.right && st.expression.right.type === 'CallExpression' &&
+          st.expression.right.start === callPos) {
+        return { prefix: { start: st.start, end: st.expression.right.start } };
+      }
+    }
+    if (st.type === 'VariableDeclaration' && Array.isArray(st.declarations) && st.declarations.length === 1) {
+      const d = st.declarations[0];
+      if (d && d.init && d.init.type === 'CallExpression' && d.init.start === callPos) {
+        return { prefix: { start: st.start, end: d.init.start } };
+      }
+    }
+    return null;
+  };
+  const stack = [{ n: ast, stmts: null, idx: -1, prefix: null }];
   while (stack.length > 0) {
     const item = stack.pop();
     const n = item.n;
@@ -6887,6 +6980,7 @@ function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
       targetCall = n;
       callStmts = item.stmts;
       callStmtIdx = item.idx;
+      declPrefixRange = item.prefix;
       break;
     }
     if (n.start != null && n.end != null && (callPos < n.start || callPos > n.end)) {
@@ -6895,12 +6989,12 @@ function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
     if ((n.type === 'Program' || n.type === 'BlockStatement') && Array.isArray(n.body)) {
       for (let i = n.body.length - 1; i >= 0; i--) {
         const st = n.body[i];
-        const isDirectCallStmt = st && st.type === 'ExpressionStatement' &&
-          st.expression && st.expression.type === 'CallExpression' && st.expression.start === callPos;
+        const hit = matchCallInStmt(st);
         stack.push({
           n: st,
-          stmts: isDirectCallStmt ? n.body : null,
-          idx: isDirectCallStmt ? i : -1,
+          stmts: hit ? n.body : null,
+          idx: hit ? i : -1,
+          prefix: hit ? hit.prefix : null,
         });
       }
       continue;
@@ -6908,12 +7002,12 @@ function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
     if (n.type === 'SwitchCase' && Array.isArray(n.consequent)) {
       for (let i = n.consequent.length - 1; i >= 0; i--) {
         const st = n.consequent[i];
-        const isDirectCallStmt = st && st.type === 'ExpressionStatement' &&
-          st.expression && st.expression.type === 'CallExpression' && st.expression.start === callPos;
+        const hit = matchCallInStmt(st);
         stack.push({
           n: st,
-          stmts: isDirectCallStmt ? n.consequent : null,
-          idx: isDirectCallStmt ? i : -1,
+          stmts: hit ? n.consequent : null,
+          idx: hit ? i : -1,
+          prefix: hit ? hit.prefix : null,
         });
       }
       continue;
@@ -6925,14 +7019,19 @@ function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
       if (Array.isArray(v)) {
         for (let i = v.length - 1; i >= 0; i--) {
           if (v[i] && typeof v[i] === 'object') {
-            stack.push({ n: v[i], stmts: null, idx: -1 });
+            const passDecl = (n.type === 'VariableDeclaration' && key === 'declarations' && item.stmts)
+              ? { stmts: item.stmts, idx: item.idx, prefix: item.prefix }
+              : { stmts: null, idx: -1, prefix: null };
+            stack.push({ n: v[i], stmts: passDecl.stmts, idx: passDecl.idx, prefix: passDecl.prefix });
           }
         }
       } else if (v.type) {
-        const passDown = (n.type === 'ExpressionStatement' && key === 'expression' && item.stmts)
-          ? { stmts: item.stmts, idx: item.idx }
-          : { stmts: null, idx: -1 };
-        stack.push({ n: v, stmts: passDown.stmts, idx: passDown.idx });
+        const passDown = (((n.type === 'ExpressionStatement' && key === 'expression') ||
+            (n.type === 'AssignmentExpression' && key === 'right') ||
+            (n.type === 'VariableDeclarator' && key === 'init')) && item.stmts)
+          ? { stmts: item.stmts, idx: item.idx, prefix: item.prefix }
+          : { stmts: null, idx: -1, prefix: null };
+        stack.push({ n: v, stmts: passDown.stmts, idx: passDown.idx, prefix: passDown.prefix });
       }
     }
   }
@@ -6961,6 +7060,7 @@ function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
         jsSource, callStmts, callStmtIdx, argNode.name, recvNode, 'call-arg'
       );
       if (accTpl && (accTpl.kind === 'loop' || accTpl.kind === 'map-loop')) {
+        if (declPrefixRange) accTpl.declPrefixRange = declPrefixRange;
         return accTpl;
       }
     }
@@ -6978,7 +7078,10 @@ function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
       const arrPushTpl = extractArrayPushLoop(
         jsSource, callStmts, callStmtIdx, argNode, recvNode, 'call-arg'
       );
-      if (arrPushTpl) return arrPushTpl;
+      if (arrPushTpl) {
+        if (declPrefixRange) arrPushTpl.declPrefixRange = declPrefixRange;
+        return arrPushTpl;
+      }
     }
   }
   const frags = flattenConcat(argNode);
@@ -22848,6 +22951,9 @@ function propLookupForVariant(ctx, state, obj, instr, loc) {
     // and symbolic reasoning flow through the DOM unbroken.
     const tracked = domCellRead(state, obj.domCell, instr.propName);
     if (tracked) return tracked;
+    if (obj.refinedProps && hasOwn(obj.refinedProps, instr.propName)) {
+      return obj.refinedProps[instr.propName];
+    }
     if (db && obj.typeName) {
       const desc = TDB.lookupProp(db, obj.typeName, instr.propName);
       if (desc) {
@@ -23672,6 +23778,39 @@ async function writePropCore(ctx, state, obj, propName, val, loc, forceWeak) {
         const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
         const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
         newState = writeHeapField(newState, variant.domCell, propName, writeVal);
+        // HTML5 text-node serialization (`el.textContent = s; return el.innerHTML`):
+        // escapes `&`, `<`, `>` ONLY — does NOT escape `"` or `'`, so using this
+        // idiom inside an HTML body is inert (`unsolvable`) while using it inside
+        // an HTML attribute (`<img title="${esc(s)}">`) remains exploitable XSS!
+        if ((propName === 'textContent' || propName === 'innerText') && val && val.kind !== D.V.BOTTOM) {
+          let htmlEscVal = null;
+          const vLabels = val.labels || D.EMPTY_LABELS;
+          const vChain = val.assumptionIds ? val.assumptionIds.slice() : [];
+          if (val.kind === D.V.CONCRETE && typeof val.value === 'string') {
+            const escStr = val.value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            htmlEscVal = D.concrete(escStr, 'string', loc, vLabels);
+            if (vChain.length > 0) htmlEscVal = D.withAssumptionIds(htmlEscVal, vChain);
+          } else {
+            htmlEscVal = D.opaque(vChain, 'String', loc, vLabels);
+            const vf = formulaForValue(ctx, val, loc);
+            if (vf && vf.expr && vf.stringResult) {
+              let ef = SMT.mkReplaceAll(vf, SMT.mkConst('&'), SMT.mkConst('&amp;'));
+              if (ef && !ef.incompatible) ef = SMT.mkReplaceAll(ef, SMT.mkConst('<'), SMT.mkConst('&lt;'));
+              if (ef && !ef.incompatible) ef = SMT.mkReplaceAll(ef, SMT.mkConst('>'), SMT.mkConst('&gt;'));
+              if (ef && !ef.incompatible) htmlEscVal = D.withFormula(htmlEscVal, ef);
+            }
+          }
+          if (val.sanitizedFor && vLabels.size > 0) {
+            htmlEscVal = D.withSanitizedFor(htmlEscVal, val.sanitizedFor);
+          }
+          const escSet = new Set(val.htmlEscaped || []);
+          escSet.add('<');
+          escSet.add('>');
+          htmlEscVal = Object.freeze(Object.assign({}, htmlEscVal, { htmlEscaped: Object.freeze(escSet) }));
+          const oldIh = (cell && cell.fields) ? cell.fields.innerHTML : undefined;
+          const nextIh = (useWeak && oldIh !== undefined) ? D.join(oldIh, htmlEscVal) : htmlEscVal;
+          newState = writeHeapField(newState, variant.domCell, 'innerHTML', nextIh);
+        }
       } else if (!registeredOnHandler) {
         ctx.assumptions.raise(
           REASONS.HEAP_ESCAPE,
@@ -26975,9 +27114,174 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
         }
         return { state, value: target };
       }
+      case 'groupBy': {
+        const itemsArg = unwrapPromiseValue(effectiveArgs[0]);
+        const cb = effectiveArgs[1];
+        const objId = siteObjId(ctx, state, instr, 'ogb');
+        const fields = Object.create(null);
+        const groupBuckets = new Map();
+        const addBucket = (kStr, elem) => {
+          let arr = groupBuckets.get(kStr);
+          if (!arr) { arr = []; groupBuckets.set(kStr, arr); }
+          arr.push(elem);
+        };
+        let dynamicElems = null;
+        if (itemsArg && itemsArg.kind === D.V.OBJECT && itemsArg.objId) {
+          const ic = D.overlayGet(state.heap, itemsArg.objId);
+          if (ic && isArrayCell(itemsArg, ic)) {
+            const info = inspectArrayCell(ic);
+            if (info.exactLen !== null) {
+              for (let i = 0; i < info.exactLen; i++) {
+                if (!hasOwn(info.fields, String(i))) continue;
+                const elem = info.fields[String(i)];
+                if (cb && cb.kind !== D.V.BOTTOM && isCallableValue(ctx, cb)) {
+                  const r = await invokeCalleeValue(ctx, state, instr, cb, D.concrete(undefined, undefined, loc), [elem, D.concrete(i, 'number', loc)], loc);
+                  state = r.state;
+                  const kc = extractStringCandidates(r.value);
+                  if (kc.length === 1) addBucket(kc[0], elem);
+                  else dynamicElems = dynamicElems ? D.join(dynamicElems, elem) : elem;
+                } else {
+                  dynamicElems = dynamicElems ? D.join(dynamicElems, elem) : elem;
+                }
+              }
+            } else if (info.joinedElems) {
+              if (cb && cb.kind !== D.V.BOTTOM && isCallableValue(ctx, cb)) {
+                const r = await invokeCalleeValue(ctx, state, instr, cb, D.concrete(undefined, undefined, loc), [info.joinedElems, D.interval(0, Infinity, loc, undefined, true)], loc);
+                state = r.state;
+                const kc = extractStringCandidates(r.value);
+                if (kc.length === 1) addBucket(kc[0], info.joinedElems);
+                else dynamicElems = info.joinedElems;
+              } else {
+                dynamicElems = info.joinedElems;
+              }
+            }
+          }
+        } else if (itemsArg && (itemsArg.kind === D.V.OPAQUE || itemsArg.kind === D.V.TOP)) {
+          const elem = (itemsArg.formula && itemsArg.formula.symName && itemsArg.labels && itemsArg.labels.size > 0)
+            ? propLookupForVariant(ctx, state, itemsArg, { propName: '0' }, loc)
+            : D.opaque(itemsArg.assumptionIds || [], null, loc, itemsArg.labels);
+          if (cb && cb.kind !== D.V.BOTTOM && isCallableValue(ctx, cb)) {
+            const r = await invokeCalleeValue(ctx, state, instr, cb, D.concrete(undefined, undefined, loc), [elem, D.interval(0, Infinity, loc, undefined, true)], loc);
+            state = r.state;
+            const kc = extractStringCandidates(r.value);
+            if (kc.length === 1) addBucket(kc[0], elem);
+            else dynamicElems = elem;
+          } else {
+            dynamicElems = elem;
+          }
+        }
+        let bIdx = 0;
+        for (const [kStr, elems] of groupBuckets.entries()) {
+          const arr = allocArrayFromValues(ctx, state, instr, 'ogba' + (bIdx++), elems, dynamicElems ? null : elems.length, loc);
+          state = arr.state;
+          fields[kStr] = arr.ref;
+        }
+        if (dynamicElems) {
+          const dArr = allocArrayFromValues(ctx, state, instr, 'ogbd', [dynamicElems], null, loc);
+          state = dArr.state;
+          fields.__any__ = dArr.ref;
+        }
+        state = writeHeapCell(state, objId, Object.freeze({
+          kind: 'Object', fields: Object.freeze(fields), typeName: null, origin: loc,
+        }));
+        const reached = collectReachableHeapTaint(state, itemsArg ? [itemsArg] : []);
+        let ref = D.objectRef(objId, null, loc);
+        if (reached.labels.size > 0) ref = D.withLabels(ref, reached.labels);
+        if (reached.chainIds.length > 0) ref = D.withAssumptionIds(ref, reached.chainIds);
+        return { state, value: ref };
+      }
       default:
         break;
     }
+  }
+
+  // --- 4a2. Map.groupBy (ES2024) & Proxy.revocable ---
+  if (tv.globalName === 'Map' && m === 'groupBy') {
+    const itemsArg = unwrapPromiseValue(effectiveArgs[0]);
+    const cb = effectiveArgs[1];
+    const mapId = siteObjId(ctx, state, instr, 'mgb');
+    const fields = Object.create(null);
+    const groupBuckets = new Map();
+    let dynamicElems = null;
+    const addBucket = (slotKey, kVal, elem) => {
+      let b = groupBuckets.get(slotKey);
+      if (!b) { b = { kVal, elems: [] }; groupBuckets.set(slotKey, b); }
+      b.elems.push(elem);
+    };
+    const processElem = async (elem, idxVal) => {
+      if (cb && cb.kind !== D.V.BOTTOM && isCallableValue(ctx, cb)) {
+        const r = await invokeCalleeValue(ctx, state, instr, cb, D.concrete(undefined, undefined, loc), [elem, idxVal], loc);
+        state = r.state;
+        const slot = mapKeyForValue(r.value);
+        if (slot) addBucket(slot, r.value, elem);
+        else dynamicElems = dynamicElems ? D.join(dynamicElems, elem) : elem;
+      } else {
+        dynamicElems = dynamicElems ? D.join(dynamicElems, elem) : elem;
+      }
+    };
+    if (itemsArg && itemsArg.kind === D.V.OBJECT && itemsArg.objId) {
+      const ic = D.overlayGet(state.heap, itemsArg.objId);
+      if (ic && isArrayCell(itemsArg, ic)) {
+        const info = inspectArrayCell(ic);
+        if (info.exactLen !== null) {
+          for (let i = 0; i < info.exactLen; i++) {
+            if (!hasOwn(info.fields, String(i))) continue;
+            await processElem(info.fields[String(i)], D.concrete(i, 'number', loc));
+          }
+        } else if (info.joinedElems) {
+          await processElem(info.joinedElems, D.interval(0, Infinity, loc, undefined, true));
+        }
+      }
+    } else if (itemsArg && (itemsArg.kind === D.V.OPAQUE || itemsArg.kind === D.V.TOP)) {
+      const elem = (itemsArg.formula && itemsArg.formula.symName && itemsArg.labels && itemsArg.labels.size > 0)
+        ? propLookupForVariant(ctx, state, itemsArg, { propName: '0' }, loc)
+        : D.opaque(itemsArg.assumptionIds || [], null, loc, itemsArg.labels);
+      await processElem(elem, D.interval(0, Infinity, loc, undefined, true));
+    }
+    let bIdx = 0;
+    let joinedKeys = null;
+    for (const [slot, b] of groupBuckets.entries()) {
+      const arr = allocArrayFromValues(ctx, state, instr, 'mgba' + (bIdx++), b.elems, dynamicElems ? null : b.elems.length, loc);
+      state = arr.state;
+      fields[slot] = arr.ref;
+      joinedKeys = joinedKeys ? D.join(joinedKeys, b.kVal) : b.kVal;
+    }
+    if (joinedKeys) fields.__keys__ = joinedKeys;
+    if (dynamicElems) {
+      const dArr = allocArrayFromValues(ctx, state, instr, 'mgbd', [dynamicElems], null, loc);
+      state = dArr.state;
+      fields.__any__ = dArr.ref;
+    }
+    fields.size = dynamicElems
+      ? D.interval(groupBuckets.size, Infinity, loc, undefined, true)
+      : D.concrete(groupBuckets.size, 'number', loc);
+    state = writeHeapCell(state, mapId, Object.freeze({
+      kind: 'Map', fields: Object.freeze(fields), typeName: 'Map', origin: loc,
+    }));
+    return { state, value: D.objectRef(mapId, 'Map', loc) };
+  }
+
+  if (tv.globalName === 'Proxy' && m === 'revocable') {
+    const pTarget = unwrapPromiseValue(effectiveArgs[0]) || D.concrete(undefined, undefined, loc);
+    const pHandler = unwrapPromiseValue(effectiveArgs[1]) || D.concrete(undefined, undefined, loc);
+    const proxyId = siteObjId(ctx, state, instr, 'prxp');
+    const pFields = Object.create(null);
+    pFields.__proxyTarget__ = pTarget;
+    pFields.__proxyHandler__ = pHandler;
+    state = writeHeapCell(state, proxyId, Object.freeze({
+      kind: 'Proxy', fields: Object.freeze(pFields), typeName: pTarget.typeName || null, origin: loc,
+    }));
+    let proxyRef = D.objectRef(proxyId, pTarget.typeName || null, loc);
+    if (pTarget.labels && pTarget.labels.size > 0) proxyRef = D.withLabels(proxyRef, pTarget.labels);
+    if (pTarget.assumptionIds && pTarget.assumptionIds.length > 0) proxyRef = D.withAssumptionIds(proxyRef, pTarget.assumptionIds);
+    const wrapId = siteObjId(ctx, state, instr, 'prxr');
+    const wFields = Object.create(null);
+    wFields.proxy = proxyRef;
+    wFields.revoke = D.opaque([], 'Function', loc);
+    state = writeHeapCell(state, wrapId, Object.freeze({
+      kind: 'Object', fields: Object.freeze(wFields), typeName: null, origin: loc,
+    }));
+    return { state, value: D.objectRef(wrapId, null, loc) };
   }
 
   // --- 4b. Reflect static methods ---
@@ -28309,8 +28613,78 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     }
   }
 
-  // --- 8. Concrete String.prototype.at / padStart / padEnd / repeat ---
+  // --- 8. Concrete String.prototype methods ---
   if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string') {
+    const wrapConcStr = (strVal, extraLabels, extraIds, dropSan) => {
+      const mergedLabels = extraLabels ? mergeLabelSets(tv.labels, extraLabels) : tv.labels;
+      let out = D.concrete(strVal, 'string', loc, mergedLabels);
+      const ids = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+      if (extraIds) for (const id of extraIds) ids.push(id);
+      if (ids.length > 0) out = D.withAssumptionIds(out, ids);
+      if (!dropSan && tv.sanitizedFor && mergedLabels && mergedLabels.size > 0) {
+        out = D.withSanitizedFor(out, tv.sanitizedFor);
+      }
+      return out;
+    };
+    if (m === 'trim' || m === 'trimStart' || m === 'trimEnd' ||
+        m === 'trimLeft' || m === 'trimRight' ||
+        m === 'toLowerCase' || m === 'toUpperCase') {
+      const resStr = tv.value[m]();
+      return { state, value: wrapConcStr(resStr) };
+    }
+    if (m === 'slice' || m === 'substring' || m === 'substr') {
+      const a0 = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+      const a1 = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+      const ok0 = !a0 || (a0.kind === D.V.CONCRETE && (a0.value === undefined || typeof a0.value === 'number'));
+      const ok1 = !a1 || (a1.kind === D.V.CONCRETE && (a1.value === undefined || typeof a1.value === 'number'));
+      if (ok0 && ok1) {
+        const s0 = a0 && typeof a0.value === 'number' ? a0.value : undefined;
+        const s1 = a1 && typeof a1.value === 'number' ? a1.value : undefined;
+        const resStr = s1 !== undefined ? tv.value[m](s0, s1) : (s0 !== undefined ? tv.value[m](s0) : tv.value[m]());
+        return { state, value: wrapConcStr(resStr) };
+      }
+    }
+    if (m === 'charAt' || m === 'charCodeAt' || m === 'codePointAt') {
+      const a0 = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+      if (!a0 || (a0.kind === D.V.CONCRETE && (a0.value === undefined || typeof a0.value === 'number'))) {
+        const idx = a0 && typeof a0.value === 'number' ? a0.value : 0;
+        const res = tv.value[m](idx);
+        if (m === 'charAt') return { state, value: wrapConcStr(res) };
+        return { state, value: D.concrete(res, res === undefined ? undefined : 'number', loc) };
+      }
+    }
+    if (m === 'includes' || m === 'startsWith' || m === 'endsWith' ||
+        m === 'indexOf' || m === 'lastIndexOf') {
+      const a0 = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+      const a1 = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+      const ok0 = a0 && a0.kind === D.V.CONCRETE && typeof a0.value === 'string';
+      const ok1 = !a1 || (a1.kind === D.V.CONCRETE && (a1.value === undefined || typeof a1.value === 'number'));
+      if (ok0 && ok1) {
+        const pos = a1 && typeof a1.value === 'number' ? a1.value : undefined;
+        const res = pos !== undefined ? tv.value[m](a0.value, pos) : tv.value[m](a0.value);
+        return { state, value: D.concrete(res, typeof res === 'boolean' ? 'boolean' : 'number', loc) };
+      }
+    }
+    if (m === 'concat') {
+      let allConc = true;
+      let acc = tv.value;
+      let extraLabels = null;
+      const extraIds = [];
+      let dropSan = false;
+      for (const a of effectiveArgs) {
+        const u = unwrapPromiseValue(a);
+        if (!u || u.kind !== D.V.CONCRETE) { allConc = false; break; }
+        acc += String(u.value);
+        if (u.labels && u.labels.size > 0) {
+          extraLabels = extraLabels ? mergeLabelSets(extraLabels, u.labels) : u.labels;
+          dropSan = true;
+        }
+        if (u.assumptionIds) for (const id of u.assumptionIds) extraIds.push(id);
+      }
+      if (allConc) {
+        return { state, value: wrapConcStr(acc, extraLabels, extraIds, dropSan) };
+      }
+    }
     if (m === 'at') {
       const idxArg = unwrapPromiseValue(effectiveArgs[0]);
       const idx = (idxArg && idxArg.kind === D.V.CONCRETE && typeof idxArg.value === 'number')
@@ -31455,6 +31829,9 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
       argStrings,
       thisValue && thisValue.domCell);
     if (cell) result = D.withDomCell(result, cell);
+  } else if ((instr.methodName === 'createElement' || instr.methodName === 'createElementNS') &&
+      thisValue && (thisValue.typeName === 'Document' || thisValue.typeName === 'HTMLDocument' || thisValue.typeName === 'XMLDocument')) {
+    result = D.withDomCell(result, 'cel:' + siteObjId(ctx, state, instr, 'cel'));
   }
 
   // SMT formula propagation. When the TypeDB descriptor names an
@@ -31710,11 +32087,18 @@ function maybeEmitSinkFlowForCall(ctx, instr, thisValue, argValues, loc, callee,
           if (severity !== 'safe') {
             const arg = argValues[i];
             if (arg && arg.labels && arg.labels.size > 0) {
+              let effExploit = argDesc.exploit || null;
+              if ((sinkProp === 'parseFromString' || sinkProp === 'DOMParser.parseFromString') &&
+                  targetType === 'DOMParser' && i === 0 && argValues[1] &&
+                  argValues[1].kind === D.V.CONCRETE && typeof argValues[1].value === 'string') {
+                const mimeCls = classifyBlobMime(argValues[1].value);
+                if (mimeCls === 'svg-xml') effExploit = 'svg-xml';
+              }
               const sinkInfo = {
                 type: argDesc.sink,
                 severity,
                 prop: sinkProp + '.arg' + i,
-                exploit: argDesc.exploit || null,
+                exploit: effExploit,
               };
               emitTaintFlow(ctx, sinkInfo, loc, arg, targetType);
             }
@@ -35009,28 +35393,54 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
   return refineClosureCellIfRead(state, defs, varReg, refined);
 }
 
-// When refining a register produced by `GET_PROP(closureCell, 'v')`,
-// also refine the backing ClosureCell's `.v` field on the branch heap
-// so subsequent reads of the same boxed variable inside the branch
-// observe the narrowed value (and contradictions collapse cleanly).
+// When refining a register produced by `GET_PROP(obj, prop)` (either a boxed
+// `ClosureCell.v`, a plain heap `Object` field, or a property on an `Opaque`
+// object like `JSON.parse(h).tab` / `ev.data.url`), propagate the refinement
+// onto the receiver so repeated property reads inside the guarded branch
+// (`if (ALLOWED.includes(d.tab)) el.innerHTML = d.tab;`) see the narrowed value.
 function refineClosureCellIfRead(state, defs, reg, refinedVal) {
-  if (!state || !state.heap || !defs) return state;
+  if (!state || !defs) return state;
   const d = defs.get(reg);
-  if (!d || d.op !== OP.GET_PROP || d.propName !== 'v') return state;
-  const boxVal = D.getReg(state, d.object);
-  if (!boxVal || boxVal.kind !== D.V.OBJECT || !boxVal.objId) return state;
-  const cell = D.overlayGet(state.heap, boxVal.objId);
-  if (!cell || cell.kind !== 'ClosureCell' || !cell.fields) return state;
+  if (!d || d.op !== OP.GET_PROP || typeof d.propName !== 'string') return state;
   if (refinedVal && refinedVal.kind === D.V.BOTTOM) return state;
-  const nf = Object.assign(Object.create(null), cell.fields);
-  nf.v = refinedVal;
-  const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
-  const nextHeap = {
-    own: new Map([[boxVal.objId, nextCell]]),
-    parent: state.heap,
-    _ver: ((state.heap && state.heap._ver) || 0) + 1,
-  };
-  return Object.freeze(Object.assign({}, state, { heap: nextHeap }));
+  const recvVal = D.getReg(state, d.object);
+  if (!recvVal) return state;
+  if (recvVal.kind === D.V.OBJECT && recvVal.objId && state.heap) {
+    const cell = D.overlayGet(state.heap, recvVal.objId);
+    if (!cell || !cell.fields) return state;
+    if (cell.kind === 'ClosureCell' && d.propName === 'v') {
+      const nf = Object.assign(Object.create(null), cell.fields);
+      nf.v = refinedVal;
+      const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
+      const nextHeap = {
+        own: new Map([[recvVal.objId, nextCell]]),
+        parent: state.heap,
+        _ver: ((state.heap && state.heap._ver) || 0) + 1,
+      };
+      return Object.freeze(Object.assign({}, state, { heap: nextHeap }));
+    }
+    if ((cell.kind === 'Object' || cell.kind === 'object') &&
+        !(d.propName.startsWith('__') && d.propName.endsWith('__'))) {
+      const nf = Object.assign(Object.create(null), cell.fields);
+      nf[d.propName] = refinedVal;
+      const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
+      const nextHeap = {
+        own: new Map([[recvVal.objId, nextCell]]),
+        parent: state.heap,
+        _ver: ((state.heap && state.heap._ver) || 0) + 1,
+      };
+      return Object.freeze(Object.assign({}, state, { heap: nextHeap }));
+    }
+    return state;
+  }
+  if (recvVal.kind === D.V.OPAQUE &&
+      !(d.propName.startsWith('__') && d.propName.endsWith('__'))) {
+    const nextMap = Object.assign(Object.create(null), recvVal.refinedProps || null);
+    nextMap[d.propName] = refinedVal;
+    const nextRecv = Object.freeze(Object.assign({}, recvVal, { refinedProps: Object.freeze(nextMap) }));
+    return D.setReg(state, d.object, nextRecv);
+  }
+  return state;
 }
 
 function resolveCtorName(state, defs, ctorReg) {
@@ -35675,8 +36085,18 @@ function _initZ3() {
 // through `_withSolverLock` so concurrent `analyze()` calls never
 // interleave `push()`/`fromString()`/`check()`/`pop()`.
 let _sharedSolver = null;
+let _sharedSolverUses = 0;
 const _declaredSorts = new Map();   // symName → 'Int' | 'String' | 'Bool'
 let _solverQueue = Promise.resolve();
+
+// Z3 4.16's incremental `seq` theory can leave dangling enodes after `pop()`
+// on `str.replace_all` / `str.in_re` / `str.replace` assertions, eventually
+// triggering `smt::context::propagate_bool_var_enode` WASM OOB memory faults.
+// Run those queries on a fresh one-shot Solver and recycle `_sharedSolver`
+// periodically so long Node/browser sessions stay rock-solid.
+const Z3_ISOLATED_OP_RE = /\((?:str\.replace_all|str\.replace|str\.in_re) /;
+const SHARED_SOLVER_RECYCLE_USES = 64;
+const SHARED_SOLVER_RECYCLE_DECLS = 128;
 
 async function _withSolverLock(fn) {
   const prev = _solverQueue;
@@ -35692,6 +36112,7 @@ async function _withSolverLock(fn) {
 
 function _invalidateSharedSolver() {
   _sharedSolver = null;
+  _sharedSolverUses = 0;
   _declaredSorts.clear();
 }
 
@@ -35799,14 +36220,30 @@ function _createSharedSolver(z3) {
   return s;
 }
 
+function _resetSharedSolver(z3) {
+  if (!_sharedSolver) {
+    _sharedSolver = _createSharedSolver(z3);
+  } else if (typeof _sharedSolver.reset === 'function') {
+    _sharedSolver.reset();
+    _sharedSolver.fromString(JS_UNARY_STR_PREAMBLE);
+  } else {
+    _sharedSolver = _createSharedSolver(z3);
+  }
+  _sharedSolverUses = 0;
+  _declaredSorts.clear();
+}
+
 // Install missing declarations and per-check timeout on
 // `_sharedSolver`. Must be called inside `_withSolverLock`.
-function _prepareSharedSolver(z3, formula, timeoutMs) {
-  if (!_sharedSolver) _sharedSolver = _createSharedSolver(z3);
+function _prepareSharedSolver(z3, formula, timeoutMs, forceReset) {
+  if (!_sharedSolver || forceReset ||
+      _sharedSolverUses >= SHARED_SOLVER_RECYCLE_USES ||
+      _declaredSorts.size >= SHARED_SOLVER_RECYCLE_DECLS) {
+    _resetSharedSolver(z3);
+  }
   let pending = computePendingDecls(formula);
   if (pending === null) {
-    _sharedSolver = _createSharedSolver(z3);
-    _declaredSorts.clear();
+    _resetSharedSolver(z3);
     pending = computePendingDecls(formula);
   }
   if (pending) {
@@ -35856,15 +36293,19 @@ async function checkPathSat(formula, timeoutMs) {
     const hit2 = _satCacheGet(cacheKey);
     if (hit2 !== undefined) return hit2;
 
+    const isolated = Z3_ISOLATED_OP_RE.test(asserted);
     let pushed = false;
     let completed = false;
     let result;
     try {
-      _prepareSharedSolver(z3, formula, timeoutMs);
-      _sharedSolver.push();
-      pushed = true;
+      _prepareSharedSolver(z3, formula, timeoutMs, isolated);
+      if (!isolated) {
+        _sharedSolver.push();
+        pushed = true;
+      }
       _sharedSolver.fromString(assertText);
       result = await _sharedSolver.check();
+      _sharedSolverUses++;
       completed = true;
     } finally {
       if (!completed) {
@@ -35872,6 +36313,8 @@ async function checkPathSat(formula, timeoutMs) {
         // push stack or parser decl table out of sync; discard
         // the solver so subsequent calls start clean.
         _invalidateSharedSolver();
+      } else if (isolated) {
+        _resetSharedSolver(z3);
       } else if (pushed && _sharedSolver) {
         _sharedSolver.pop();
       }
@@ -35935,16 +36378,20 @@ async function getModelWithStatus(formula, timeoutMs) {
   }
 
   return _withSolverLock(async () => {
+    const isolated = Z3_ISOLATED_OP_RE.test(asserted);
     let pushed = false;
     let completed = false;
     let status = 'unknown';
     let out = null;
     try {
-      _prepareSharedSolver(z3, formula, timeoutMs);
-      _sharedSolver.push();
-      pushed = true;
+      _prepareSharedSolver(z3, formula, timeoutMs, isolated);
+      if (!isolated) {
+        _sharedSolver.push();
+        pushed = true;
+      }
       _sharedSolver.fromString(assertText);
       const verdict = await _sharedSolver.check();
+      _sharedSolverUses++;
       if (verdict === 'sat') {
         status = 'sat';
         const model = _sharedSolver.model();
@@ -35965,6 +36412,8 @@ async function getModelWithStatus(formula, timeoutMs) {
     } finally {
       if (!completed) {
         _invalidateSharedSolver();
+      } else if (isolated) {
+        _resetSharedSolver(z3);
       } else if (pushed && _sharedSolver) {
         _sharedSolver.pop();
       }
@@ -37899,6 +38348,9 @@ function emitBranchBody(tmpl, receiver, jsSource) {
   if (tmpl.kind === 'concrete' && tmpl.nodes) {
     return emitDomCalls(tmpl.nodes, receiver);
   }
+  if (tmpl.kind === 'child' && tmpl.child) {
+    return emitChildBlock(tmpl.child, receiver, jsSource).join('\n');
+  }
   if (tmpl.kind === 'branch') {
     const testSrc = jsSource.slice(tmpl.testExpr.start, tmpl.testExpr.end);
     const lines = [];
@@ -38117,7 +38569,7 @@ function emitFromTemplate(jsSource, ih) {
       end: tmpl.rangeEnd,
       replacement: lines.join('\n'),
       isMultiStmt: true,
-      singleSite: false,
+      singleSite: !!tmpl.singleSite,
     };
   }
 
@@ -38875,6 +39327,7 @@ function convertJsFile(jsSource, trace, filename) {
     if (methodName === 'createContextualFragment') {
       const htmlArg = c.args[0];
       let body = null;
+      let multiTpl = null;
       if (htmlArg && htmlArg.kind === 'concrete' && typeof htmlArg.value === 'string') {
         const parsed = html.parse(htmlArg.value);
         body = emitDomCalls(parsed, '__f');
@@ -38887,10 +39340,28 @@ function convertJsFile(jsSource, trace, filename) {
         } else if (tpl && tpl.kind === 'child' && tpl.child) {
           body = emitChildBlock(tpl.child, '__f', jsSource).join('\n');
         } else if (tpl && tpl.kind === 'map-loop') {
-          body = emitMapLoopBody(tpl, '__f', jsSource);
+          const bk = tpl.betweenRange ? jsSource.slice(tpl.betweenRange.start, tpl.betweenRange.end).trim() : '';
+          const mb = emitMapLoopBody(tpl, '__f', jsSource);
+          body = mb === null ? null : (bk ? bk + '\n' + mb : mb);
+          if (tpl.multiStmt) multiTpl = tpl;
+        } else if (tpl && tpl.kind === 'loop') {
+          body = emitLoopBody(tpl, '__f', jsSource);
+          multiTpl = tpl;
         }
       }
       if (body === null) continue;
+      if (multiTpl && multiTpl.declPrefixRange) {
+        const declPrefix = jsSource.slice(multiTpl.declPrefixRange.start, multiTpl.declPrefixRange.end);
+        const lines = ['var __f = document.createDocumentFragment();'];
+        if (body) lines.push(body);
+        lines.push(declPrefix + '__f;');
+        replacements.push({
+          start: multiTpl.rangeStart,
+          end: multiTpl.rangeEnd,
+          replacement: lines.join('\n'),
+        });
+        continue;
+      }
       const lines = ['(function(){', '  var __f = document.createDocumentFragment();'];
       if (body) {
         for (const l of body.split('\n')) lines.push('  ' + l);
@@ -41330,6 +41801,53 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
               return { status: 'sat', model: clean };
             }
             return prefRes;
+          }
+          // Sound strengthening fallback when Z3 returns `unknown` on
+          // `str.prefixof(P, X) ∧ str.contains(X, A) ∧ str.contains(X, B)`:
+          // pin `X = P ++ tail` and strengthen `(str.contains X S)` to
+          // `(str.contains tail S)` so Z3 avoids prefix/substring overlap search.
+          if (prefRes && prefRes.status === 'unknown' && sl1Syms.length === 0 &&
+              typeof candFormula.expr === 'string' && candFormula.sorts && symbolTable) {
+            let stExpr = candFormula.expr;
+            const stSorts = Object.assign(Object.create(null), candFormula.sorts);
+            const pfxRewrites = [];
+            for (const symName of Object.keys(candFormula.sorts)) {
+              if (candFormula.sorts[symName] !== 'String') continue;
+              const meta = symbolTable[symName];
+              if (!meta) continue;
+              let pfx = null;
+              if (meta.prop === 'hash' && meta.delivery === 'location-fragment') pfx = '#';
+              else if (meta.prop === 'search' && meta.delivery === 'location-search' && !meta.queryParam) pfx = '?';
+              else if (meta.prop === 'pathname' && meta.delivery === 'location-pathname') pfx = '/';
+              else if (meta.delivery === 'postMessage:origin' || meta.delivery === 'referrer') pfx = 'https://';
+              if (!pfx) continue;
+              const qSym = SMT._internals.quoteName(symName);
+              const containsHead = '(str.contains ' + qSym + ' ';
+              if (stExpr.indexOf(containsHead) === -1) continue;
+              const tailName = '__pfx_' + pfxRewrites.length;
+              stSorts[tailName] = 'String';
+              stExpr = stExpr.split(containsHead).join('(str.contains |' + tailName + '| ');
+              pfxRewrites.push({ symName, tailName, pfx, qSym });
+            }
+            if (pfxRewrites.length > 0) {
+              const eqParts = pfxRewrites.map(rw =>
+                '(= ' + rw.qSym + ' (str.++ ' + SMT.mkConst(rw.pfx).expr + ' |' + rw.tailName + '|))'
+              );
+              const strongFormula = {
+                expr: '(and ' + stExpr + ' ' + eqParts.join(' ') + ')',
+                sorts: stSorts,
+                isBool: true,
+              };
+              const stRes = await solveCandidate(strongFormula);
+              if (stRes && stRes.status === 'sat' && stRes.model) {
+                const clean = Object.create(null);
+                for (const k of Object.keys(stRes.model)) {
+                  if (k.startsWith('__pfx_')) continue;
+                  clean[k] = stRes.model[k];
+                }
+                return { status: 'sat', model: clean };
+              }
+            }
           }
         }
       }

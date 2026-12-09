@@ -450,6 +450,53 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
             }
             return prefRes;
           }
+          // Sound strengthening fallback when Z3 returns `unknown` on
+          // `str.prefixof(P, X) ∧ str.contains(X, A) ∧ str.contains(X, B)`:
+          // pin `X = P ++ tail` and strengthen `(str.contains X S)` to
+          // `(str.contains tail S)` so Z3 avoids prefix/substring overlap search.
+          if (prefRes && prefRes.status === 'unknown' && sl1Syms.length === 0 &&
+              typeof candFormula.expr === 'string' && candFormula.sorts && symbolTable) {
+            let stExpr = candFormula.expr;
+            const stSorts = Object.assign(Object.create(null), candFormula.sorts);
+            const pfxRewrites = [];
+            for (const symName of Object.keys(candFormula.sorts)) {
+              if (candFormula.sorts[symName] !== 'String') continue;
+              const meta = symbolTable[symName];
+              if (!meta) continue;
+              let pfx = null;
+              if (meta.prop === 'hash' && meta.delivery === 'location-fragment') pfx = '#';
+              else if (meta.prop === 'search' && meta.delivery === 'location-search' && !meta.queryParam) pfx = '?';
+              else if (meta.prop === 'pathname' && meta.delivery === 'location-pathname') pfx = '/';
+              else if (meta.delivery === 'postMessage:origin' || meta.delivery === 'referrer') pfx = 'https://';
+              if (!pfx) continue;
+              const qSym = SMT._internals.quoteName(symName);
+              const containsHead = '(str.contains ' + qSym + ' ';
+              if (stExpr.indexOf(containsHead) === -1) continue;
+              const tailName = '__pfx_' + pfxRewrites.length;
+              stSorts[tailName] = 'String';
+              stExpr = stExpr.split(containsHead).join('(str.contains |' + tailName + '| ');
+              pfxRewrites.push({ symName, tailName, pfx, qSym });
+            }
+            if (pfxRewrites.length > 0) {
+              const eqParts = pfxRewrites.map(rw =>
+                '(= ' + rw.qSym + ' (str.++ ' + SMT.mkConst(rw.pfx).expr + ' |' + rw.tailName + '|))'
+              );
+              const strongFormula = {
+                expr: '(and ' + stExpr + ' ' + eqParts.join(' ') + ')',
+                sorts: stSorts,
+                isBool: true,
+              };
+              const stRes = await solveCandidate(strongFormula);
+              if (stRes && stRes.status === 'sat' && stRes.model) {
+                const clean = Object.create(null);
+                for (const k of Object.keys(stRes.model)) {
+                  if (k.startsWith('__pfx_')) continue;
+                  clean[k] = stRes.model[k];
+                }
+                return { status: 'sat', model: clean };
+              }
+            }
+          }
         }
       }
       return await solveCandidate(candFormula);
