@@ -373,6 +373,7 @@ const DEFAULT_TYPE_DB = {
         navigator:      { readType: 'Navigator' },
         history:        { readType: 'History' },
         navigation:     { readType: 'Navigation' },
+        trustedTypes:   { readType: 'TrustedTypePolicyFactory' },
         localStorage:   { readType: 'Storage' },
         sessionStorage: { readType: 'SessionStorage' },
         top:            { readType: 'Window' },
@@ -1049,6 +1050,44 @@ const DEFAULT_TYPE_DB = {
     GlobalTextEncoderCtor: { construct: { returnType: 'TextEncoder' } },
     GlobalTextDecoderCtor: { construct: { returnType: 'TextDecoder' } },
     Uint8Array: {},
+    TrustedTypePolicyFactory: {
+      props: {
+        emptyHTML:     { readType: 'TrustedHTML' },
+        emptyScript:   { readType: 'TrustedScript' },
+        defaultPolicy: { readType: 'TrustedTypePolicy' },
+      },
+      methods: {
+        createPolicy: { args: [{}, {}], returnType: 'TrustedTypePolicy' },
+        isHTML:       { args: [{}], returnType: 'Bool' },
+        isScript:     { args: [{}], returnType: 'Bool' },
+        isScriptURL:  { args: [{}], returnType: 'Bool' },
+      },
+    },
+    TrustedTypePolicy: {
+      props: {
+        name: { readType: 'String' },
+      },
+      methods: {
+        createHTML:      { args: [{}], returnType: 'TrustedHTML',      preservesLabelsFromArg: 0 },
+        createScript:    { args: [{}], returnType: 'TrustedScript',    preservesLabelsFromArg: 0 },
+        createScriptURL: { args: [{}], returnType: 'TrustedScriptURL', preservesLabelsFromArg: 0 },
+      },
+    },
+    TrustedHTML: {
+      methods: {
+        toString: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'identity' },
+      },
+    },
+    TrustedScript: {
+      methods: {
+        toString: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'identity' },
+      },
+    },
+    TrustedScriptURL: {
+      methods: {
+        toString: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'identity' },
+      },
+    },
   },
 
   // Root name → type. Applied when the name is not shadowed by an
@@ -1060,6 +1099,7 @@ const DEFAULT_TYPE_DB = {
     navigator:      'Navigator',
     history:        'History',
     navigation:     'Navigation',
+    trustedTypes:   'TrustedTypePolicyFactory',
     localStorage:   'Storage',
     sessionStorage: 'SessionStorage',
     top:            'Window',
@@ -1215,7 +1255,11 @@ const DEFAULT_TYPE_DB = {
         { name: 'attr-unquoted-autofocus', trigger: 'contains', payload: 'x autofocus tabindex=1 onfocus=alert(1) ' },
         { name: 'textarea-breakout',   trigger: 'contains', payload: '</textarea><img src=x onerror=alert(1)>' },
         { name: 'title-breakout',      trigger: 'contains', payload: '</title><img src=x onerror=alert(1)>' },
+        { name: 'style-breakout',      trigger: 'contains', payload: '</style><img src=x onerror=alert(1)>' },
+        { name: 'noscript-breakout',   trigger: 'contains', payload: '</noscript><img src=x onerror=alert(1)>' },
+        { name: 'iframe-breakout',     trigger: 'contains', payload: '</iframe><img src=x onerror=alert(1)>' },
         { name: 'comment-breakout',    trigger: 'contains', payload: '--><img src=x onerror=alert(1)>' },
+        { name: 'iframe-js-url',       trigger: 'contains', payload: 'javascript:alert(1)' },
       ],
     },
     // document.write / writeln: streaming parser; <script> DOES
@@ -1228,6 +1272,13 @@ const DEFAULT_TYPE_DB = {
         { name: 'attr-autofocus',    trigger: 'contains', payload: '" autofocus tabindex=1 onfocus="alert(1)' },
         { name: 'attr-sq-close-tag', trigger: 'contains', payload: '\'><img src=x onerror=alert(1)>' },
         { name: 'attr-sq-autofocus', trigger: 'contains', payload: '\' autofocus tabindex=1 onfocus=\'alert(1)' },
+        { name: 'attr-unquoted-autofocus', trigger: 'contains', payload: 'x autofocus tabindex=1 onfocus=alert(1) ' },
+        { name: 'textarea-breakout', trigger: 'contains', payload: '</textarea><script>alert(1)</script>' },
+        { name: 'title-breakout',    trigger: 'contains', payload: '</title><script>alert(1)</script>' },
+        { name: 'style-breakout',    trigger: 'contains', payload: '</style><script>alert(1)</script>' },
+        { name: 'script-breakout',   trigger: 'contains', payload: '</script><script>alert(1)</script>' },
+        { name: 'comment-breakout',  trigger: 'contains', payload: '--><script>alert(1)</script>' },
+        { name: 'iframe-js-url',     trigger: 'contains', payload: 'javascript:alert(1)' },
       ],
     },
     // URL-valued sinks (location.href, iframe.src, anchor.href,

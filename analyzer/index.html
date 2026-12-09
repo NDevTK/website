@@ -602,6 +602,30 @@ header .hint { color: #888; font-size: 0.78rem; }
 .filter-pill.sev-high.active     { background: #e74c3c33; color: #e74c3c; border-color: #e74c3c; }
 .filter-pill.sev-medium.active   { background: #f1c40f22; color: #f1c40f; border-color: #f1c40f; }
 .filter-pill.sev-low.active      { background: #317EFB33; color: #6ea8fe; border-color: #317EFB; }
+.filter-pill.poc-ready.active    { background: #e74c3c33; color: #ff8a7d; border-color: #e74c3c; }
+.filter-pill.refuted-pill        { border-color: #2ecc7155; color: #7ad9a1; }
+.filter-pill.refuted-pill.active { background: #2ecc7122; color: #2ecc71; border-color: #2ecc71; }
+.refuted-box {
+  border-bottom: 1px solid #2a2e33;
+  background: #171b1f;
+  padding: 0.3rem 0.9rem 0.45rem;
+}
+.refuted-box-head {
+  font-size: 0.68rem;
+  color: #2ecc71;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  margin-bottom: 0.25rem;
+}
+.refuted-row {
+  padding: 0.25rem 0.45rem;
+  border-left: 2px solid #2ecc7166;
+  margin-top: 0.25rem;
+  font-size: 0.74rem;
+  color: #aeb5bc;
+  cursor: pointer;
+  border-radius: 2px;
+}
+.refuted-row:hover { background: #22272c; }
 
 .fetch-meta {
   color: #9aa0a6;
@@ -687,6 +711,7 @@ body.drag-over::after {
     <option value="es-modules">Demo: ES Modules + Proxy + sessionStorage</option>
     <option value="jwt-decoder">Demo: JWT (split + atob + JSON) &amp; Cookie</option>
     <option value="security-guards">Demo: Regex Guards, URL Protocol &amp; Escapers</option>
+    <option value="trusted-types">Demo: Trusted Types, Allowlists &amp; Map-Join</option>
   </select>
   <button id="resetDemo" class="secondary" title="Restore the selected interactive demo">Reset Demo</button>
   <span id="folderName" class="status"></span>

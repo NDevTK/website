@@ -76,6 +76,7 @@ const testFiles = [
   'regex-guards-join-raw.test.js',
   'url-protocol-return-precision.test.js',
   'html-context-oracle.test.js',
+  'allowlists-trustedtypes-mapjoin.test.js',
 ];
 
 async function main() {

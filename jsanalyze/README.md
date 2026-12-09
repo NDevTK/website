@@ -163,7 +163,7 @@ jsanalyze/
 │   ├── html.js           HTML literal parser + serialiser
 │   ├── html-templates.js JS accumulator-pattern extractor
 │   │                     (concrete / append / branch / switch /
-│   │                     loop / block-loop templates)
+│   │                     loop / block-loop / map-loop templates)
 │   └── index.js          analyze() entry point
 ├── consumers/
 │   ├── dom-convert.js    innerHTML / outerHTML / document.write /

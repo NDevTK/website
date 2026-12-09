@@ -18,7 +18,7 @@
 //
 //   globalThis.__runAllConsumers(files, options?) → {
 //     convertedFiles: { path: content },   // dom-convert output
-//     taint:   { findings, summary },       // taint-report reshaped
+//     taint:   { findings, summary, refuted, refutedCount }, // taint-report reshaped
 //     csp:     { 'script-src': [...], ... },// csp-derive policy
 //     fetches: FetchCallSite[],             // fetch-trace
 //     accept:  string[],                    // echo of the accept set used
@@ -269,7 +269,44 @@
       var s = findings[k].severity;
       if (counts[s] != null) counts[s]++;
     }
-    return { findings: findings, summary: counts };
+    var refuted = [];
+    var rawRefuted = (trace && trace.refutedFlows) || [];
+    for (var ri = 0; ri < rawRefuted.length; ri++) {
+      var rf = rawRefuted[ri];
+      var rSources = [];
+      var seenRSrc = Object.create(null);
+      for (var rj = 0; rj < (rf.source || []).length; rj++) {
+        var rlbl = rf.source[rj].label;
+        if (rlbl && !seenRSrc[rlbl]) {
+          seenRSrc[rlbl] = true;
+          rSources.push(rlbl);
+        }
+      }
+      var rLoc = (rf.sink && rf.sink.location) || null;
+      var rConds = [];
+      if (rf.pathFormula && rf.pathFormula.expr) {
+        rConds.push(rf.pathFormula.expr);
+      }
+      refuted.push({
+        id: rf.id,
+        sources: rSources,
+        sink: {
+          prop: (rf.sink && rf.sink.prop) || null,
+          kind: (rf.sink && rf.sink.kind) || null,
+          targetType: (rf.sink && rf.sink.targetType) || null,
+          elementTag: (rf.sink && rf.sink.elementTag) || null,
+        },
+        file: rLoc ? rLoc.file : null,
+        location: rLoc ? { line: rLoc.line || 0, col: rLoc.col || 0 } : null,
+        conditions: rConds,
+      });
+    }
+    return {
+      findings: findings,
+      summary: counts,
+      refuted: refuted,
+      refutedCount: refuted.length,
+    };
   }
 
   // Kept for backwards compat — monaco-init.js historically
@@ -317,7 +354,7 @@
       }
       return {
         convertedFiles: fallbackConverted,
-        taint:   { findings: [], summary: { total: 0, critical: 0, high: 0, medium: 0, low: 0 } },
+        taint:   { findings: [], summary: { total: 0, critical: 0, high: 0, medium: 0, low: 0 }, refuted: [], refutedCount: 0 },
         csp:     null,
         fetches: [],
         accept:  options.accept || null,

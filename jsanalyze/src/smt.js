@@ -409,6 +409,38 @@ function mkCmp(op, l, r) {
     return mkConst(ok);
   }
 
+  // Exact SMT-LIB 2 algebraic identity for offset-0 `str.indexof`:
+  //   indexOf(s, t, 0) === -1 / < 0 / <= -1  <=>  not(str.contains(s, t))
+  //   indexOf(s, t, 0) !== -1 / >= 0 / > -1  <=>  str.contains(s, t)
+  // Rewriting directly to `str.contains` avoids Z3's existential offset
+  // encoding, which can time out when combined with `str.substr`.
+  if (!l.incompatible && !r.incompatible) {
+    let io = null;
+    let cmpOp = op;
+    let numVal = null;
+    if (l._indexOfZero && r.value && r.value.kind === 'int') {
+      io = l._indexOfZero;
+      numVal = r.value.val;
+    } else if (r._indexOfZero && l.value && l.value.kind === 'int') {
+      io = r._indexOfZero;
+      numVal = l.value.val;
+      if (op === '<') cmpOp = '>';
+      else if (op === '>') cmpOp = '<';
+      else if (op === '<=') cmpOp = '>=';
+      else if (op === '>=') cmpOp = '<=';
+    }
+    if (io !== null && numVal !== null) {
+      if (((cmpOp === '===' || cmpOp === '==' || cmpOp === '<=') && numVal === -1) ||
+          (cmpOp === '<' && numVal === 0)) {
+        return mkNot(mkContains(io.haystack, io.needle));
+      }
+      if (((cmpOp === '!==' || cmpOp === '!=' || cmpOp === '>') && numVal === -1) ||
+          (cmpOp === '>=' && numVal === 0)) {
+        return mkContains(io.haystack, io.needle);
+      }
+    }
+  }
+
   const isOrder = (op === '<' || op === '>' || op === '<=' || op === '>=');
   const isEq = (op === '==' || op === '===' || op === '!=' || op === '!==');
   if (!isOrder && !isEq) return null;
@@ -641,6 +673,9 @@ function mkIndexOf(haystack, needle, offset) {
     sorts,
     isBool: false,
   };
+  if (!incompatible && off.value && off.value.kind === 'int' && off.value.val === 0) {
+    out._indexOfZero = { haystack, needle };
+  }
   if (incompatible) out.incompatible = true;
   return out;
 }

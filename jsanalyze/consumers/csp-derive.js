@@ -215,6 +215,7 @@ async function derive(input, options) {
   const objectSrc  = new Set();
   const baseUri    = new Set(["'self'"]);
   const formAction = new Set(["'self'"]);
+  const trustedTypes = new Set();
 
   const sources = {
     'default-src': [],
@@ -229,6 +230,7 @@ async function derive(input, options) {
     'object-src':  [],
     'base-uri':    [],
     'form-action': [],
+    'trusted-types': [],
   };
 
   let needsUnsafeInline = (trace.innerHtmlAssignments || []).length > 0;
@@ -329,6 +331,16 @@ async function derive(input, options) {
         methodName === 'insertAdjacentHTML' ||
         methodName === 'setHTMLUnsafe') {
       needsUnsafeInline = true;
+    }
+
+    if (typeName === 'TrustedTypePolicyFactory' && methodName === 'createPolicy') {
+      const nameArg = c.args && c.args[0];
+      if (nameArg && nameArg.kind === 'concrete' && typeof nameArg.value === 'string' && nameArg.value.trim()) {
+        const pname = nameArg.value.trim();
+        trustedTypes.add(pname);
+        sources['trusted-types'].push({ origin: pname, site: c.site, source: 'trusted-types' });
+      }
+      continue;
     }
 
     if (typeName === 'CSSStyleSheet' &&
@@ -535,7 +547,7 @@ async function derive(input, options) {
   fontSrc.add("'self'");
   if (objectSrc.size === 0) objectSrc.add("'none'");
 
-  return {
+  const policy = {
     schemaVersion: '1',
     'default-src': Array.from(defaultSrc).sort(),
     'script-src':  Array.from(scriptSrc).sort(),
@@ -555,6 +567,10 @@ async function derive(input, options) {
     partial:  trace.partial,
     warnings: trace.warnings,
   };
+  if (trustedTypes.size > 0) {
+    policy['trusted-types'] = Array.from(trustedTypes).sort();
+  }
+  return policy;
 }
 
 function addOrigins(value, set, sources, site) {
@@ -766,7 +782,7 @@ function tryParseUrl(url) {
 const CSP_DIRECTIVE_ORDER = [
   'default-src', 'script-src', 'style-src', 'img-src', 'connect-src',
   'frame-src', 'worker-src', 'font-src', 'media-src', 'object-src',
-  'base-uri', 'form-action', 'frame-ancestors',
+  'base-uri', 'form-action', 'frame-ancestors', 'trusted-types',
 ];
 
 function format(policy) {

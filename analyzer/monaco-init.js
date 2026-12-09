@@ -290,6 +290,58 @@
           ].join('\n'),
         },
       },
+      'trusted-types': {
+        label: 'Demo: Trusted Types, Allowlists & Map-Join',
+        primary: 'app.js',
+        files: {
+          'index.html': [
+            '<!DOCTYPE html>',
+            '<html>',
+            '<body>',
+            '  <div id="safe"></div>',
+            '  <div id="card"></div>',
+            '  <div id="list"></div>',
+            '  <script src="app.js"></script>',
+            '</body>',
+            '</html>',
+          ].join('\n'),
+          'app.js': [
+            'const raw = location.hash.slice(1);',
+            '',
+            '// 1. Safe: Trusted Types policy with complete HTML escaper (derives CSP trusted-types)',
+            'const safePolicy = trustedTypes.createPolicy("app-html", {',
+            '  createHTML: s => s.replace(/[<>&"\']/g, c => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", "\\"": "&quot;", "\'": "&#39;" }[c]))',
+            '});',
+            'document.getElementById("safe").innerHTML = safePolicy.createHTML(raw);',
+            '',
+            '// 2. Safe: Set / Array allowlists and URL.origin check (0 false positives)',
+            'const allowedTabs = new Set(["overview", "settings", "billing"]);',
+            'if (allowedTabs.has(raw)) {',
+            '  document.getElementById("safe").innerHTML = "<b>" + raw + "</b>";',
+            '}',
+            'const target = new URL(raw, location.href);',
+            'if (target.origin === location.origin) {',
+            '  location.href = target.href;',
+            '}',
+            '',
+            '// 3. Dead branch proved infeasible by Z3 (0 false positives)',
+            'if (raw === "alpha" && raw === "beta") {',
+            '  document.getElementById("safe").innerHTML = raw;',
+            '}',
+            '',
+            '// 4. Vulnerable: partial-escaper Trusted Types policy inside attribute context',
+            'const partialPolicy = trustedTypes.createPolicy("legacy-card", {',
+            '  createHTML: s => \'<div title="\' + s.replace(/[<>]/g, "") + \'">card</div>\'',
+            '});',
+            'document.getElementById("card").innerHTML = partialPolicy.createHTML(raw);',
+            '',
+            '// 5. Safe DOM conversion of .map(...).join("") HTML list templates',
+            'function renderItems(items) {',
+            '  document.getElementById("list").innerHTML = "<ul>" + items.map(it => "<li>" + it.label + "</li>").join("") + "</ul>";',
+            '}',
+          ].join('\n'),
+        },
+      },
     };
 
     var editor = monaco.editor.create(document.getElementById('editor'), {
@@ -336,6 +388,8 @@
     var activeTab = 'taint';
     var activeSeverityFilter = 'all';
     var activeFileOnly = false;
+    var activePocOnly = false;
+    var showRefutedFlows = false;
     var fileFilterQuery = '';
     var contextUrl = '';  // forwarded to the taint-report consumer's PoC builder
     var initTimer = null;
@@ -891,6 +945,7 @@
         warnings: analysisWarnings,
         summary: taintResults ? taintResults.summary : { total: 0 },
         findings: taintResults ? taintResults.findings : [],
+        refuted: taintResults ? (taintResults.refuted || []) : [],
         csp: cspResults,
         cspHeader: cspResults ? formatCspHeader(cspResults) : '',
         fetches: fetchResults || [],
@@ -1072,9 +1127,66 @@
       container.appendChild(hint);
     }
 
+    function buildRefutedBox(refutedList) {
+      var box = document.createElement('div');
+      box.className = 'refuted-box';
+      var title = document.createElement('div');
+      title.className = 'refuted-box-head';
+      title.textContent = 'Z3 proved ' + refutedList.length + ' path' +
+        (refutedList.length === 1 ? '' : 's') +
+        ' mathematically infeasible (dead branch — zero false positives reported):';
+      box.appendChild(title);
+      for (var ri = 0; ri < refutedList.length; ri++) {
+        (function (rf) {
+          var row = document.createElement('div');
+          row.className = 'refuted-row';
+          var head = document.createElement('div');
+          head.className = 'row-head';
+          var badge = document.createElement('span');
+          badge.className = 'verdict infeasible';
+          badge.textContent = 'refuted';
+          head.appendChild(badge);
+          var srcText = (rf.sources && rf.sources.length) ? rf.sources.join(', ') : 'tainted input';
+          var sinkText = (rf.sink && rf.sink.prop) ? rf.sink.prop : 'sink';
+          if (rf.sink && rf.sink.elementTag) sinkText += ' on <' + rf.sink.elementTag + '>';
+          var flowSpan = document.createElement('span');
+          flowSpan.textContent = srcText + ' \u2192 ' + sinkText;
+          head.appendChild(flowSpan);
+          if (rf.file) {
+            var rLoc = document.createElement('span');
+            rLoc.className = 'row-loc';
+            rLoc.textContent = rf.file +
+              (rf.location && rf.location.line ? ':' + rf.location.line : '');
+            head.appendChild(rLoc);
+          }
+          row.appendChild(head);
+          if (rf.conditions && rf.conditions.length) {
+            var rCond = document.createElement('div');
+            rCond.className = 'row-sub';
+            rCond.textContent = 'unsat condition: ' + rf.conditions.join(' && ');
+            row.appendChild(rCond);
+          }
+          row.addEventListener('click', function () {
+            if (rf.file && folderFiles[rf.file]) {
+              selectFile(rf.file, 'input');
+              if (rf.location && rf.location.line) {
+                editor.revealLineInCenter(rf.location.line);
+              }
+            }
+          });
+          box.appendChild(row);
+        })(refutedList[ri]);
+      }
+      return box;
+    }
+
     function renderTaint() {
       var container = document.getElementById('panelTaint');
       var banner = buildPartialBanner();
+      var refutedList = (taintResults && Array.isArray(taintResults.refuted))
+        ? taintResults.refuted
+        : [];
+      if (!refutedList.length) showRefutedFlows = false;
       if (!taintResults || !taintResults.findings.length) {
         container.replaceChildren();
         if (banner) {
@@ -1084,12 +1196,26 @@
         if (taintResults) {
           var emptyBar = document.createElement('div');
           emptyBar.className = 'panel-toolbar';
+          if (refutedList.length > 0) {
+            var refEmptyBtn = document.createElement('button');
+            refEmptyBtn.className = 'filter-pill refuted-pill' + (showRefutedFlows ? ' active' : '');
+            refEmptyBtn.textContent = refutedList.length + ' refuted by Z3';
+            refEmptyBtn.title = 'Toggle unreachable dead-branch flows proved infeasible by Z3';
+            refEmptyBtn.addEventListener('click', function () {
+              showRefutedFlows = !showRefutedFlows;
+              renderTaint();
+            });
+            emptyBar.appendChild(refEmptyBtn);
+          }
           var sp0 = document.createElement('span');
           sp0.className = 'spacer';
           emptyBar.appendChild(sp0);
           emptyBar.appendChild(createExportJsonButton());
           emptyBar.appendChild(createExportSarifButton());
           container.appendChild(emptyBar);
+          if (showRefutedFlows && refutedList.length > 0) {
+            container.appendChild(buildRefutedBox(refutedList));
+          }
         }
         var hint = document.createElement('div');
         hint.className = 'empty-hint';
@@ -1103,15 +1229,22 @@
 
       var allFindings = taintResults.findings;
       var sevCounts = { critical: 0, high: 0, medium: 0, low: 0 };
+      var pocReadyCount = 0;
       for (var ci = 0; ci < allFindings.length; ci++) {
         var cs = allFindings[ci].severity || 'medium';
         if (sevCounts[cs] != null) sevCounts[cs]++;
+        if (allFindings[ci].poc && allFindings[ci].poc.verdict === 'synthesised') {
+          pocReadyCount++;
+        }
       }
       if (activeSeverityFilter !== 'all' && !sevCounts[activeSeverityFilter]) {
         activeSeverityFilter = 'all';
       }
+      if (pocReadyCount === 0 || pocReadyCount === allFindings.length) {
+        activePocOnly = false;
+      }
 
-      // Panel toolbar: severity filters (when >1 finding) + Export JSON / SARIF.
+      // Panel toolbar: severity / PoC-ready / file / Z3-refuted filters + Export JSON / SARIF.
       var bar = document.createElement('div');
       bar.className = 'panel-toolbar';
       if (allFindings.length > 1) {
@@ -1136,6 +1269,17 @@
           bar.appendChild(btn);
         });
       }
+      if (pocReadyCount > 0 && pocReadyCount < allFindings.length) {
+        var pocBtn = document.createElement('button');
+        pocBtn.className = 'filter-pill poc-ready' + (activePocOnly ? ' active' : '');
+        pocBtn.textContent = 'PoC Ready (' + pocReadyCount + ')';
+        pocBtn.title = 'Show only findings with a Z3-verified exploit PoC';
+        pocBtn.addEventListener('click', function () {
+          activePocOnly = !activePocOnly;
+          renderTaint();
+        });
+        bar.appendChild(pocBtn);
+      }
       var uniqueFiles = Object.create(null);
       var uniqueFileCount = 0;
       for (var fi = 0; fi < allFindings.length; fi++) {
@@ -1157,15 +1301,32 @@
         });
         bar.appendChild(fileBtn);
       }
+      if (refutedList.length > 0) {
+        var refBtn = document.createElement('button');
+        refBtn.className = 'filter-pill refuted-pill' + (showRefutedFlows ? ' active' : '');
+        refBtn.textContent = refutedList.length + ' refuted by Z3';
+        refBtn.title = 'Toggle unreachable dead-branch flows proved infeasible by Z3';
+        refBtn.addEventListener('click', function () {
+          showRefutedFlows = !showRefutedFlows;
+          renderTaint();
+        });
+        bar.appendChild(refBtn);
+      }
       var barSpacer = document.createElement('span');
       barSpacer.className = 'spacer';
       bar.appendChild(barSpacer);
       bar.appendChild(createExportJsonButton());
       bar.appendChild(createExportSarifButton());
       container.appendChild(bar);
+      if (showRefutedFlows && refutedList.length > 0) {
+        container.appendChild(buildRefutedBox(refutedList));
+      }
 
       var f = allFindings.filter(function (item) {
         if (activeSeverityFilter !== 'all' && (item.severity || 'medium') !== activeSeverityFilter) {
+          return false;
+        }
+        if (activePocOnly && !(item.poc && item.poc.verdict === 'synthesised')) {
           return false;
         }
         if (activeFileOnly && activeFile && activeFile.path && item.file !== activeFile.path) {
@@ -1417,7 +1578,7 @@
           typeof globalThis.Jsanalyze.consumers.cspDerive.format === 'function') {
         return globalThis.Jsanalyze.consumers.cspDerive.format(policy);
       }
-      var dirs = ['default-src','script-src','style-src','img-src','connect-src','frame-src','worker-src','font-src','media-src','object-src','base-uri','form-action','frame-ancestors'];
+      var dirs = ['default-src','script-src','style-src','img-src','connect-src','frame-src','worker-src','font-src','media-src','object-src','base-uri','form-action','frame-ancestors','trusted-types'];
       var out = [];
       dirs.forEach(function (d) {
         if (policy && Array.isArray(policy[d]) && policy[d].length) {
@@ -1460,7 +1621,7 @@
         bar.appendChild(copyCspBtn);
         container.appendChild(bar);
       }
-      var directives = ['default-src','script-src','style-src','img-src','connect-src','frame-src','worker-src','font-src','media-src','object-src','base-uri','form-action','frame-ancestors'];
+      var directives = ['default-src','script-src','style-src','img-src','connect-src','frame-src','worker-src','font-src','media-src','object-src','base-uri','form-action','frame-ancestors','trusted-types'];
       var hasAny = false;
       directives.forEach(function (d) {
         var vals = cspResults[d];
@@ -1578,10 +1739,15 @@
             cBtn.addEventListener('click', function (ev) {
               ev.stopPropagation();
               if (navigator.clipboard && navigator.clipboard.writeText) {
-                navigator.clipboard.writeText(cmd);
+                navigator.clipboard.writeText(cmd).then(function () {
+                  cBtn.textContent = 'Copied!';
+                  setTimeout(function () { cBtn.textContent = 'Copy cURL'; }, 1200);
+                }, function () {
+                  cBtn.textContent = 'Copy failed';
+                });
+              } else {
+                cBtn.textContent = 'Copy failed';
               }
-              cBtn.textContent = 'Copied';
-              setTimeout(function () { cBtn.textContent = 'Copy cURL'; }, 1200);
             });
             head.appendChild(cBtn);
           })(curlCmd);
@@ -1872,11 +2038,6 @@
     modal.addEventListener('click', function (e) {
       if (e.target === modal) closeCustomModal();
     });
-    document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape' && modal.style.display !== 'none') {
-        closeCustomModal();
-      }
-    });
     modalApply.addEventListener('click', function () {
       var checks = modalBody.querySelectorAll('input[type=checkbox]');
       var picked = [];
@@ -2102,6 +2263,9 @@
       folderFiles = filesMap;
       outputFiles = {};
       activeSeverityFilter = 'all';
+      activeFileOnly = false;
+      activePocOnly = false;
+      showRefutedFlows = false;
       nextFindingCursor = -1;
       fileFilterQuery = '';
       if (fileFilterInput) fileFilterInput.value = '';

@@ -845,6 +845,7 @@ const DEFAULT_TYPE_DB = {
         navigator:      { readType: 'Navigator' },
         history:        { readType: 'History' },
         navigation:     { readType: 'Navigation' },
+        trustedTypes:   { readType: 'TrustedTypePolicyFactory' },
         localStorage:   { readType: 'Storage' },
         sessionStorage: { readType: 'SessionStorage' },
         top:            { readType: 'Window' },
@@ -1521,6 +1522,44 @@ const DEFAULT_TYPE_DB = {
     GlobalTextEncoderCtor: { construct: { returnType: 'TextEncoder' } },
     GlobalTextDecoderCtor: { construct: { returnType: 'TextDecoder' } },
     Uint8Array: {},
+    TrustedTypePolicyFactory: {
+      props: {
+        emptyHTML:     { readType: 'TrustedHTML' },
+        emptyScript:   { readType: 'TrustedScript' },
+        defaultPolicy: { readType: 'TrustedTypePolicy' },
+      },
+      methods: {
+        createPolicy: { args: [{}, {}], returnType: 'TrustedTypePolicy' },
+        isHTML:       { args: [{}], returnType: 'Bool' },
+        isScript:     { args: [{}], returnType: 'Bool' },
+        isScriptURL:  { args: [{}], returnType: 'Bool' },
+      },
+    },
+    TrustedTypePolicy: {
+      props: {
+        name: { readType: 'String' },
+      },
+      methods: {
+        createHTML:      { args: [{}], returnType: 'TrustedHTML',      preservesLabelsFromArg: 0 },
+        createScript:    { args: [{}], returnType: 'TrustedScript',    preservesLabelsFromArg: 0 },
+        createScriptURL: { args: [{}], returnType: 'TrustedScriptURL', preservesLabelsFromArg: 0 },
+      },
+    },
+    TrustedHTML: {
+      methods: {
+        toString: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'identity' },
+      },
+    },
+    TrustedScript: {
+      methods: {
+        toString: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'identity' },
+      },
+    },
+    TrustedScriptURL: {
+      methods: {
+        toString: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'identity' },
+      },
+    },
   },
 
   // Root name → type. Applied when the name is not shadowed by an
@@ -1532,6 +1571,7 @@ const DEFAULT_TYPE_DB = {
     navigator:      'Navigator',
     history:        'History',
     navigation:     'Navigation',
+    trustedTypes:   'TrustedTypePolicyFactory',
     localStorage:   'Storage',
     sessionStorage: 'SessionStorage',
     top:            'Window',
@@ -1687,7 +1727,11 @@ const DEFAULT_TYPE_DB = {
         { name: 'attr-unquoted-autofocus', trigger: 'contains', payload: 'x autofocus tabindex=1 onfocus=alert(1) ' },
         { name: 'textarea-breakout',   trigger: 'contains', payload: '</textarea><img src=x onerror=alert(1)>' },
         { name: 'title-breakout',      trigger: 'contains', payload: '</title><img src=x onerror=alert(1)>' },
+        { name: 'style-breakout',      trigger: 'contains', payload: '</style><img src=x onerror=alert(1)>' },
+        { name: 'noscript-breakout',   trigger: 'contains', payload: '</noscript><img src=x onerror=alert(1)>' },
+        { name: 'iframe-breakout',     trigger: 'contains', payload: '</iframe><img src=x onerror=alert(1)>' },
         { name: 'comment-breakout',    trigger: 'contains', payload: '--><img src=x onerror=alert(1)>' },
+        { name: 'iframe-js-url',       trigger: 'contains', payload: 'javascript:alert(1)' },
       ],
     },
     // document.write / writeln: streaming parser; <script> DOES
@@ -1700,6 +1744,13 @@ const DEFAULT_TYPE_DB = {
         { name: 'attr-autofocus',    trigger: 'contains', payload: '" autofocus tabindex=1 onfocus="alert(1)' },
         { name: 'attr-sq-close-tag', trigger: 'contains', payload: '\'><img src=x onerror=alert(1)>' },
         { name: 'attr-sq-autofocus', trigger: 'contains', payload: '\' autofocus tabindex=1 onfocus=\'alert(1)' },
+        { name: 'attr-unquoted-autofocus', trigger: 'contains', payload: 'x autofocus tabindex=1 onfocus=alert(1) ' },
+        { name: 'textarea-breakout', trigger: 'contains', payload: '</textarea><script>alert(1)</script>' },
+        { name: 'title-breakout',    trigger: 'contains', payload: '</title><script>alert(1)</script>' },
+        { name: 'style-breakout',    trigger: 'contains', payload: '</style><script>alert(1)</script>' },
+        { name: 'script-breakout',   trigger: 'contains', payload: '</script><script>alert(1)</script>' },
+        { name: 'comment-breakout',  trigger: 'contains', payload: '--><script>alert(1)</script>' },
+        { name: 'iframe-js-url',     trigger: 'contains', payload: 'javascript:alert(1)' },
       ],
     },
     // URL-valued sinks (location.href, iframe.src, anchor.href,
@@ -4778,19 +4829,21 @@ function extractTemplate(jsSource, assignStmtPos, filename, astCache) {
     };
   }
 
-  // Non-literal RHS: a concat chain (BinaryExpression of `+`)
-  // or a template literal with ${…} interpolations. Both
-  // flatten to the same fragment list via flattenConcat and
-  // are recognised by parseLoopBodyFragments. The resulting
-  // template is an `append`-shape with operator '=' so the
-  // consumer prepends a replaceChildren() call (or builds a
-  // fragment for replaceWith on outerHTML) before the new nodes.
+  // Non-literal RHS: `.map(...).join('')` (bare or wrapped in an outer element),
+  // a concat chain (BinaryExpression of `+`), or a template literal with ${…}.
+  // Try map-loop FIRST so `'<ul>' + items.map(x => '<li>' + x + '</li>').join('') + '</ul>'`
+  // is not misclassified as a `<ul>` containing a text node!
   if (rhs && (
+      rhs.type === 'CallExpression' ||
       (rhs.type === 'BinaryExpression' && rhs.operator === '+') ||
       rhs.type === 'TemplateLiteral')) {
-    const t = extractAppend(jsSource, stmts, assignStmt, assignIdx,
-      lhs.object, rhs, '=', targetProp);
-    if (t && t.kind !== 'opaque') return t;
+    const mapTpl = extractMapLoop(jsSource, assignStmt, lhs.object, rhs, '=', targetProp);
+    if (mapTpl) return mapTpl;
+    if (rhs.type !== 'CallExpression') {
+      const t = extractAppend(jsSource, stmts, assignStmt, assignIdx,
+        lhs.object, rhs, '=', targetProp);
+      if (t && t.kind !== 'opaque') return t;
+    }
   }
 
   return { kind: 'opaque', targetProp, reason: 'unrecognised rhs shape' };
@@ -4804,6 +4857,8 @@ function extractTemplate(jsSource, assignStmtPos, filename, astCache) {
 function extractAppend(jsSource, stmts, assignStmt, assignIdx,
                        receiverNode, rhs, operator, targetProp) {
   const prop = targetProp || 'innerHTML';
+  const mapTpl = extractMapLoop(jsSource, assignStmt, receiverNode, rhs, operator, prop);
+  if (mapTpl) return mapTpl;
   const pureLit = isPureStringLiteral(rhs);
   if (pureLit !== null) {
     return {
@@ -4868,10 +4923,11 @@ function findEnclosingStmtList(root, pos) {
       listHere = n.body.body;
     }
 
-    if (n.type === 'ExpressionStatement' && currentStmts) {
+    if (n.type === 'ExpressionStatement') {
       if (n.start <= pos && n.end > pos) {
-        const idx = currentStmts.indexOf(n);
+        const idx = currentStmts ? currentStmts.indexOf(n) : -1;
         if (idx >= 0) bestMatch = { stmts: currentStmts, index: idx };
+        else bestMatch = { stmts: [n], index: 0 };
       }
     }
 
@@ -5546,6 +5602,191 @@ function isGuaranteedStringExpr(root) {
     }
   }
   return false;
+}
+
+// Iterative O(1)-stack flatten preserving raw AST expression nodes (used by
+// `extractMapLoop` to inspect `<open> + items.map(...).join('') + <close>`).
+function flattenConcatNodes(root) {
+  if (!root) return null;
+  const out = [];
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.type === 'BinaryExpression' && n.operator === '+') {
+      if (isGuaranteedStringExpr(n)) {
+        stack.push(n.right);
+        stack.push(n.left);
+        continue;
+      }
+      out.push({ kind: 'expr', node: n });
+      continue;
+    }
+    if (n.type === 'Literal' && typeof n.value === 'string') {
+      out.push({ kind: 'lit', value: n.value });
+      continue;
+    }
+    if (n.type === 'TemplateLiteral') {
+      const quasis = n.quasis || [];
+      const exprs = n.expressions || [];
+      for (let i = 0; i < quasis.length; i++) {
+        const q = quasis[i];
+        const cooked = q && q.value ? q.value.cooked : '';
+        if (cooked !== '') out.push({ kind: 'lit', value: cooked });
+        if (i < exprs.length) out.push({ kind: 'expr', node: exprs[i] });
+      }
+      continue;
+    }
+    out.push({ kind: 'expr', node: n });
+  }
+  return out;
+}
+
+// Match `arrayExpr.map(cb, thisArg?).join('')` where `cb` returns a static or
+// single-child dynamic HTML template.
+function parseMapJoinCall(callNode) {
+  if (!callNode || callNode.type !== 'CallExpression') return null;
+  const joinCallee = callNode.callee;
+  if (!joinCallee || joinCallee.type !== 'MemberExpression' || joinCallee.computed ||
+      !joinCallee.property || joinCallee.property.type !== 'Identifier' ||
+      joinCallee.property.name !== 'join') {
+    return null;
+  }
+  if (!Array.isArray(callNode.arguments) || callNode.arguments.length !== 1) return null;
+  if (isPureStringLiteral(callNode.arguments[0]) !== '') return null;
+
+  const mapCall = joinCallee.object;
+  if (!mapCall || mapCall.type !== 'CallExpression') return null;
+  const mapCallee = mapCall.callee;
+  if (!mapCallee || mapCallee.type !== 'MemberExpression' || mapCallee.computed ||
+      !mapCallee.property || mapCallee.property.type !== 'Identifier' ||
+      mapCallee.property.name !== 'map') {
+    return null;
+  }
+  if (!Array.isArray(mapCall.arguments) || mapCall.arguments.length < 1 || mapCall.arguments.length > 2) {
+    return null;
+  }
+  const cb = mapCall.arguments[0];
+  if (!cb || (cb.type !== 'ArrowFunctionExpression' && cb.type !== 'FunctionExpression')) return null;
+  if (cb.async || cb.generator) return null;
+
+  let retExpr = null;
+  let prefixRange = null;
+  if (cb.body && cb.body.type === 'BlockStatement') {
+    const body = cb.body.body || [];
+    if (body.length === 0) return null;
+    const last = body[body.length - 1];
+    if (!last || last.type !== 'ReturnStatement' || !last.argument) return null;
+    // Reject early returns inside prefix statements (would skip DOM append unevenly).
+    for (let i = 0; i < body.length - 1; i++) {
+      let hasReturn = false;
+      walkAll(body[i], (n) => {
+        if (n.type === 'ReturnStatement') hasReturn = true;
+      });
+      if (hasReturn) return null;
+    }
+    retExpr = last.argument;
+    if (body.length > 1) {
+      prefixRange = { start: body[0].start, end: last.start };
+    }
+  } else {
+    retExpr = cb.body;
+  }
+  if (!retExpr) return null;
+
+  let nodes = null;
+  let child = null;
+  const pureRet = isPureStringLiteral(retExpr);
+  if (pureRet !== null) {
+    nodes = html.parse(pureRet);
+  } else {
+    const frags = flattenConcat(retExpr);
+    if (!frags) return null;
+    const parsed = parseLoopBodyFragments(frags);
+    if (!parsed) return null;
+    child = {
+      tag: parsed.childTag,
+      attrs: parsed.childAttrs,
+      textExpr: parsed.textExpr ? { start: parsed.textExpr.start, end: parsed.textExpr.end } : null,
+      textParts: parsed.textParts || null,
+    };
+  }
+
+  return {
+    arrayExpr: { start: mapCallee.object.start, end: mapCallee.object.end },
+    thisArgExpr: mapCall.arguments.length === 2
+      ? { start: mapCall.arguments[1].start, end: mapCall.arguments[1].end }
+      : null,
+    params: (cb.params || []).map(p => ({ start: p.start, end: p.end })),
+    isArrow: cb.type === 'ArrowFunctionExpression',
+    prefixRange,
+    nodes,
+    child,
+  };
+}
+
+function extractMapLoop(jsSource, assignStmt, receiverNode, rhs, operator, targetProp) {
+  if (!rhs) return null;
+  const prop = targetProp || 'innerHTML';
+  let mapInfo = null;
+  let outer = null;
+
+  if (rhs.type === 'CallExpression') {
+    mapInfo = parseMapJoinCall(rhs);
+  } else if ((rhs.type === 'BinaryExpression' && rhs.operator === '+') ||
+             rhs.type === 'TemplateLiteral') {
+    const parts = flattenConcatNodes(rhs);
+    if (!parts) return null;
+    let exprIdx = -1;
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i].kind === 'expr') {
+        if (exprIdx >= 0) return null; // more than one dynamic slot
+        exprIdx = i;
+      }
+    }
+    if (exprIdx < 0) return null;
+    mapInfo = parseMapJoinCall(parts[exprIdx].node);
+    if (!mapInfo) return null;
+
+    let openLit = '';
+    for (let i = 0; i < exprIdx; i++) openLit += parts[i].value;
+    let closeLit = '';
+    for (let i = exprIdx + 1; i < parts.length; i++) closeLit += parts[i].value;
+    if (openLit.length > 0 || closeLit.length > 0) {
+      if (!openLit.length || !closeLit.length) return null;
+      const openTree = html.parse(openLit);
+      let outerElem = null;
+      for (const c of openTree.children) {
+        if (c.type === 'element') { outerElem = c; break; }
+      }
+      if (!outerElem) return null;
+      // Ensure openLit contains only a single outer start tag with no trailing sibling text/tags.
+      if (openTree.children.length !== 1 || (outerElem.children && outerElem.children.length > 0)) {
+        return null;
+      }
+      const closeMatch = closeLit.trim().match(/^<\/([a-z][a-z0-9-]*)\s*>$/i);
+      if (!closeMatch || closeMatch[1].toLowerCase() !== outerElem.tag) return null;
+      outer = { tag: outerElem.tag, attrList: outerElem.attrList || [] };
+    }
+  }
+
+  if (!mapInfo) return null;
+  return {
+    kind: 'map-loop',
+    targetProp: prop,
+    operator: operator || '=',
+    receiver: { start: receiverNode.start, end: receiverNode.end },
+    outer,
+    arrayExpr: mapInfo.arrayExpr,
+    thisArgExpr: mapInfo.thisArgExpr,
+    params: mapInfo.params,
+    isArrow: mapInfo.isArrow,
+    prefixRange: mapInfo.prefixRange,
+    nodes: mapInfo.nodes,
+    child: mapInfo.child,
+    rangeStart: assignStmt.start,
+    rangeEnd: assignStmt.end,
+  };
 }
 
 // Iterative O(1)-stack flatten of a string `+` chain OR TemplateLiteral into
@@ -18425,6 +18666,38 @@ function mkCmp(op, l, r) {
     return mkConst(ok);
   }
 
+  // Exact SMT-LIB 2 algebraic identity for offset-0 `str.indexof`:
+  //   indexOf(s, t, 0) === -1 / < 0 / <= -1  <=>  not(str.contains(s, t))
+  //   indexOf(s, t, 0) !== -1 / >= 0 / > -1  <=>  str.contains(s, t)
+  // Rewriting directly to `str.contains` avoids Z3's existential offset
+  // encoding, which can time out when combined with `str.substr`.
+  if (!l.incompatible && !r.incompatible) {
+    let io = null;
+    let cmpOp = op;
+    let numVal = null;
+    if (l._indexOfZero && r.value && r.value.kind === 'int') {
+      io = l._indexOfZero;
+      numVal = r.value.val;
+    } else if (r._indexOfZero && l.value && l.value.kind === 'int') {
+      io = r._indexOfZero;
+      numVal = l.value.val;
+      if (op === '<') cmpOp = '>';
+      else if (op === '>') cmpOp = '<';
+      else if (op === '<=') cmpOp = '>=';
+      else if (op === '>=') cmpOp = '<=';
+    }
+    if (io !== null && numVal !== null) {
+      if (((cmpOp === '===' || cmpOp === '==' || cmpOp === '<=') && numVal === -1) ||
+          (cmpOp === '<' && numVal === 0)) {
+        return mkNot(mkContains(io.haystack, io.needle));
+      }
+      if (((cmpOp === '!==' || cmpOp === '!=' || cmpOp === '>') && numVal === -1) ||
+          (cmpOp === '>=' && numVal === 0)) {
+        return mkContains(io.haystack, io.needle);
+      }
+    }
+  }
+
   const isOrder = (op === '<' || op === '>' || op === '<=' || op === '>=');
   const isEq = (op === '==' || op === '===' || op === '!=' || op === '!==');
   if (!isOrder && !isEq) return null;
@@ -18657,6 +18930,9 @@ function mkIndexOf(haystack, needle, offset) {
     sorts,
     isBool: false,
   };
+  if (!incompatible && off.value && off.value.kind === 'int' && off.value.val === 0) {
+    out._indexOfZero = { haystack, needle };
+  }
   if (incompatible) out.incompatible = true;
   return out;
 }
@@ -20079,7 +20355,26 @@ function computeBinOp(op, a, b, loc) {
   // must produce a string-valued result that still carries the
   // `url` label.
   const labels = D.unionLabels(a, b);
-  const mergedSan = D.mergeSanitizedFor(a, b);
+  let mergedSan = D.mergeSanitizedFor(a, b);
+  // HTML-metachar escaping (`<>"'`) neutralizes HTML body/text/quoted-attr
+  // breakout, NOT URL-scheme attributes (`<iframe src="`, `<a href="`,
+  // `<object data="`, etc.) or `<script>` bodies. When an untainted HTML
+  // prefix places a tainted operand directly at the start of an active URL
+  // attribute or `<script>` body, strip `'html'` from `mergedSan` unless the
+  // operand is ALSO sanitized for `'url'` (or `'code'` for `<script>`).
+  if (op === '+' && mergedSan && mergedSan.has('html') &&
+      a && a.kind === D.V.CONCRETE && typeof a.value === 'string' &&
+      b && b.labels && b.labels.size > 0) {
+    const aStr = a.value;
+    const isUrlAttrSlot = /(?:<(?:iframe|frame|embed)\b[^>]*\bsrc|<object\b[^>]*\bdata|<a\b[^>]*\bhref|<form\b[^>]*\baction)\s*=\s*["']?$/i.test(aStr);
+    const isScriptBodySlot = /<script\b[^>]*>$/i.test(aStr);
+    if ((isUrlAttrSlot && (!b.sanitizedFor || !b.sanitizedFor.has('url'))) ||
+        (isScriptBodySlot && (!b.sanitizedFor || !b.sanitizedFor.has('code')))) {
+      const nextSan = new Set(mergedSan);
+      nextSan.delete('html');
+      mergedSan = nextSan.size > 0 ? nextSan : null;
+    }
+  }
 
   // Assumption ids propagate from both operands. Previously
   // this only pulled from Opaque — but values of any kind may
@@ -24391,6 +24686,90 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
           }
           return { state, value: hasInit ? effectiveArgs[1] : D.concrete(undefined, undefined, loc) };
         }
+        case 'includes':
+        case 'indexOf': {
+          const searchVal = unwrapPromiseValue(effectiveArgs[0]);
+          const fromArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+          const hasValidFrom = !fromArg ||
+            (fromArg.kind === D.V.CONCRETE && (fromArg.value === undefined || typeof fromArg.value === 'number'));
+          if (info.exactLen !== null && hasValidFrom) {
+            const len = info.exactLen;
+            let start = (fromArg && typeof fromArg.value === 'number') ? Math.trunc(fromArg.value) : 0;
+            if (start < 0) start = Math.max(len + start, 0);
+            const elems = [];
+            let allConcretePrim = true;
+            for (let i = start; i < len; i++) {
+              const ev = hasOwn(info.fields, String(i))
+                ? info.fields[String(i)]
+                : D.concrete(undefined, undefined, loc);
+              elems.push({ idx: i, val: ev });
+              if (!ev || ev.kind !== D.V.CONCRETE || (typeof ev.value === 'object' && ev.value !== null)) {
+                allConcretePrim = false;
+              }
+            }
+            if (allConcretePrim) {
+              if (searchVal && searchVal.kind === D.V.CONCRETE) {
+                const sv = searchVal.value;
+                let foundIdx = -1;
+                for (let ei = 0; ei < elems.length; ei++) {
+                  const ev = elems[ei].val.value;
+                  const eq = (m === 'includes')
+                    ? (sv === ev || (Number.isNaN(sv) && Number.isNaN(ev)))
+                    : (sv === ev);
+                  if (eq) { foundIdx = elems[ei].idx; break; }
+                }
+                return {
+                  state,
+                  value: m === 'includes'
+                    ? D.concrete(foundIdx >= 0, 'boolean', loc)
+                    : D.concrete(foundIdx, 'number', loc),
+                };
+              }
+              const argF = searchVal ? formulaForValue(ctx, searchVal, loc) : null;
+              if (argF && argF.expr && !argF.incompatible) {
+                if (m === 'includes') {
+                  let disj = null;
+                  for (let ei = 0; ei < elems.length; ei++) {
+                    const cf = SMT.mkConst(elems[ei].val.value);
+                    const eqF = SMT.mkCmp('===', argF, cf);
+                    if (!eqF || eqF.incompatible) { disj = null; break; }
+                    disj = disj ? SMT.mkOr(disj, eqF) : eqF;
+                  }
+                  if (elems.length === 0) {
+                    return { state, value: D.concrete(false, 'boolean', loc) };
+                  }
+                  if (disj && !disj.incompatible) {
+                    return { state, value: D.withFormula(D.opaque([], 'Bool', loc), disj) };
+                  }
+                } else {
+                  if (elems.length === 0) {
+                    return { state, value: D.concrete(-1, 'number', loc) };
+                  }
+                  let iteF = SMT.mkConst(-1);
+                  for (let ei = elems.length - 1; ei >= 0; ei--) {
+                    const cf = SMT.mkConst(elems[ei].val.value);
+                    const eqF = SMT.mkCmp('===', argF, cf);
+                    if (!eqF || eqF.incompatible) { iteF = null; break; }
+                    iteF = SMT.mkIte(eqF, SMT.mkConst(elems[ei].idx), iteF);
+                    if (!iteF || iteF.incompatible) { iteF = null; break; }
+                  }
+                  if (iteF && !iteF.incompatible) {
+                    return {
+                      state,
+                      value: D.withFormula(D.interval(-1, Math.max(-1, len - 1), loc, undefined, true), iteF),
+                    };
+                  }
+                }
+              }
+            }
+          }
+          return {
+            state,
+            value: m === 'includes'
+              ? D.opaque([], 'Bool', loc)
+              : D.interval(-1, Infinity, loc, undefined, true),
+          };
+        }
         default:
           break;
       }
@@ -24882,6 +25261,29 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
           if (slot && !fields.__any__) {
             return { state, value: D.concrete(hasOwn(fields, slot), 'boolean', loc) };
           }
+          if (!fields.__any__) {
+            const argF = keyVal ? formulaForValue(ctx, keyVal, loc) : null;
+            if (argF && argF.expr && !argF.incompatible) {
+              const info = collectMapEntries(mCell, loc);
+              const allConcreteKeys = info.entries.every(e =>
+                e.key && e.key.kind === D.V.CONCRETE && (typeof e.key.value !== 'object' || e.key.value === null)
+              );
+              if (allConcreteKeys) {
+                if (info.entries.length === 0) {
+                  return { state, value: D.concrete(false, 'boolean', loc) };
+                }
+                let disj = null;
+                for (let ei = 0; ei < info.entries.length; ei++) {
+                  const eqF = SMT.mkCmp('===', argF, SMT.mkConst(info.entries[ei].key.value));
+                  if (!eqF || eqF.incompatible) { disj = null; break; }
+                  disj = disj ? SMT.mkOr(disj, eqF) : eqF;
+                }
+                if (disj && !disj.incompatible) {
+                  return { state, value: D.withFormula(D.opaque([], 'Bool', loc), disj) };
+                }
+              }
+            }
+          }
           return { state, value: D.opaque([], 'Bool', loc) };
         }
         case 'delete': {
@@ -24958,7 +25360,38 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
           state = replaceHeapCell(state, tv.objId, nc, weak);
           return { state, value: tv };
         }
-        case 'has':
+        case 'has': {
+          const arg = unwrapPromiseValue(effectiveArgs[0]);
+          const se = collectSetElements(mCell);
+          const allConcretePrim = se.exact && se.items.every(it =>
+            it && it.kind === D.V.CONCRETE && (typeof it.value !== 'object' || it.value === null)
+          );
+          if (allConcretePrim) {
+            if (arg && arg.kind === D.V.CONCRETE) {
+              const av = arg.value;
+              const found = se.items.some(it =>
+                it.value === av || (Number.isNaN(it.value) && Number.isNaN(av))
+              );
+              return { state, value: D.concrete(found, 'boolean', loc) };
+            }
+            const argF = arg ? formulaForValue(ctx, arg, loc) : null;
+            if (argF && argF.expr && !argF.incompatible) {
+              if (se.items.length === 0) {
+                return { state, value: D.concrete(false, 'boolean', loc) };
+              }
+              let disj = null;
+              for (let si = 0; si < se.items.length; si++) {
+                const eqF = SMT.mkCmp('===', argF, SMT.mkConst(se.items[si].value));
+                if (!eqF || eqF.incompatible) { disj = null; break; }
+                disj = disj ? SMT.mkOr(disj, eqF) : eqF;
+              }
+              if (disj && !disj.incompatible) {
+                return { state, value: D.withFormula(D.opaque([], 'Bool', loc), disj) };
+              }
+            }
+          }
+          return { state, value: D.opaque([], 'Bool', loc) };
+        }
         case 'delete':
           return { state, value: D.opaque([], 'Bool', loc) };
         case 'clear': {
@@ -25120,6 +25553,20 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     if (mCell && (mCell.kind === 'URL' || tv.typeName === 'URL') && (m === 'toString' || m === 'toJSON')) {
       const hrefVal = (mCell.fields && mCell.fields.href) || D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels);
       return { state, value: hrefVal };
+    }
+
+    // --- 4d3b. Live TrustedTypePolicy instance methods (`createHTML`, `createScript`, `createScriptURL`) ---
+    if (mCell && (mCell.kind === 'TrustedTypePolicy' || tv.typeName === 'TrustedTypePolicy') &&
+        (m === 'createHTML' || m === 'createScript' || m === 'createScriptURL')) {
+      const cbKey = '__' + m + '__';
+      const cb = mCell.fields && mCell.fields[cbKey];
+      if (cb && isCallableValue(ctx, cb)) {
+        const r = await invokeCalleeValue(ctx, state, instr, cb, tv, effectiveArgs, loc);
+        return { state: r.state, value: r.value };
+      }
+      if (mCell.fields && mCell.fields.__hasRules__) {
+        return { state, value: D.concrete(undefined, undefined, loc) };
+      }
     }
 
     // --- 4d4. Live URLSearchParams instance mutations (`set`, `append`, `delete`, `toString`) ---
@@ -25660,6 +26107,48 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     }
   }
 
+  // --- 7b. TrustedTypePolicyFactory (`trustedTypes.createPolicy`, `isHTML`/`isScript`/`isScriptURL`) ---
+  if (tv.typeName === 'TrustedTypePolicyFactory' || tv.globalName === 'trustedTypes') {
+    if (m === 'createPolicy') {
+      const nameArg = unwrapPromiseValue(effectiveArgs[0]);
+      const rulesArg = unwrapPromiseValue(effectiveArgs[1]);
+      const polId = siteObjId(ctx, state, instr, 'ttp');
+      const polFields = Object.create(null);
+      polFields.name = nameArg || D.concrete('', 'string', loc);
+      if (rulesArg && rulesArg.kind === D.V.OBJECT && rulesArg.objId) {
+        const rCell = D.overlayGet(state.heap, rulesArg.objId);
+        if (rCell && rCell.fields) {
+          polFields.__hasRules__ = D.concrete(true, 'boolean', loc);
+          for (const k of ['createHTML', 'createScript', 'createScriptURL']) {
+            if (hasOwn(rCell.fields, k) && rCell.fields[k]) {
+              polFields['__' + k + '__'] = rCell.fields[k];
+            }
+          }
+        }
+      }
+      const polCell = Object.freeze({
+        kind: 'TrustedTypePolicy',
+        fields: Object.freeze(polFields),
+        typeName: 'TrustedTypePolicy',
+        origin: loc,
+      });
+      state = writeHeapCell(state, polId, polCell);
+      return { state, value: D.objectRef(polId, 'TrustedTypePolicy', loc) };
+    }
+    if (m === 'isHTML' || m === 'isScript' || m === 'isScriptURL') {
+      const arg = unwrapPromiseValue(effectiveArgs[0]);
+      const expected = m === 'isHTML' ? 'TrustedHTML'
+        : (m === 'isScript' ? 'TrustedScript' : 'TrustedScriptURL');
+      if (arg && arg.typeName === expected) {
+        return { state, value: D.concrete(true, 'boolean', loc) };
+      }
+      if (arg && arg.kind === D.V.CONCRETE && arg.typeName !== expected) {
+        return { state, value: D.concrete(false, 'boolean', loc) };
+      }
+      return { state, value: D.opaque([], 'Bool', loc) };
+    }
+  }
+
   // --- 7. URL static methods (`URL.parse`, `URL.canParse`) ---
   if (tv.typeName === 'GlobalURLCtor' || tv.globalName === 'URL') {
     if (m === 'parse') {
@@ -25901,41 +26390,113 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
         const coveredNow = [];
         let replTaint = D.EMPTY_LABELS;
         let allSafe = false;
+        const replByChar = new Map();
+        let allCharsConcrete = true;
         if (replIsConcreteSafeStr && isSafeHtmlReplStr(replArg.value)) {
           allSafe = true;
-          for (const mc of HTML_META_CHARS) {
-            if (classChars.has(mc)) coveredNow.push(mc);
+          for (const ch of classChars) {
+            replByChar.set(ch, replArg.value);
+            if (HTML_META_CHARS.indexOf(ch) !== -1) coveredNow.push(ch);
           }
         } else if (replArg.kind === D.V.CLOSURE) {
           allSafe = true;
           let curState = state;
-          for (const mc of HTML_META_CHARS) {
-            if (!classChars.has(mc)) continue;
+          for (const ch of classChars) {
+            const isHtmlMeta = HTML_META_CHARS.indexOf(ch) !== -1;
             const r = await invokeCalleeValue(
               ctx, curState, instr, replArg, D.concrete(undefined, undefined, loc),
-              [D.concrete(mc, 'string', loc)], loc
+              [D.concrete(ch, 'string', loc)], loc
             );
             curState = r.state;
             const rv = r.value;
-            if (!rv || rv.kind === D.V.BOTTOM) { allSafe = false; break; }
+            if (!rv || rv.kind === D.V.BOTTOM) {
+              allCharsConcrete = false;
+              if (isHtmlMeta) { allSafe = false; break; }
+              continue;
+            }
             if (rv.labels && rv.labels.size > 0) {
               replTaint = mergeLabelSets(replTaint, rv.labels);
-              allSafe = false;
-              break;
+              allCharsConcrete = false;
+              if (isHtmlMeta) { allSafe = false; break; }
+              continue;
             }
             const variants = D.disjunctVariants(rv);
-            const charSafe = variants.length > 0 && variants.every(v =>
-              v && v.kind === D.V.CONCRETE && typeof v.value === 'string' && isSafeHtmlReplStr(v.value)
+            const allConcreteStr = variants.length > 0 && variants.every(v =>
+              v && v.kind === D.V.CONCRETE && typeof v.value === 'string'
             );
-            if (!charSafe) { allSafe = false; break; }
-            coveredNow.push(mc);
+            if (allConcreteStr && variants.every(v => v.value === variants[0].value) &&
+                variants[0].value.indexOf('$') === -1) {
+              replByChar.set(ch, variants[0].value);
+            } else {
+              allCharsConcrete = false;
+            }
+            if (isHtmlMeta) {
+              const charSafe = allConcreteStr && variants.every(v => isSafeHtmlReplStr(v.value));
+              if (!charSafe) { allSafe = false; break; }
+              coveredNow.push(ch);
+            }
           }
           state = curState;
         }
         if (allSafe && coveredNow.length > 0) {
           const labels = mergeLabelSets(tv.labels || D.EMPTY_LABELS, replTaint);
           const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
-          let outVal = D.opaque(chainIds, 'String', loc, labels);
+          let outVal = null;
+          if (allCharsConcrete && replByChar.size === classChars.size &&
+              tv.kind === D.V.CONCRETE && typeof tv.value === 'string') {
+            let replaced = '';
+            for (let si = 0; si < tv.value.length; si++) {
+              const ch = tv.value[si];
+              replaced += replByChar.has(ch) ? replByChar.get(ch) : ch;
+            }
+            outVal = D.concrete(replaced, 'string', loc, labels);
+            if (chainIds.length > 0) outVal = D.withAssumptionIds(outVal, chainIds);
+          } else {
+            outVal = D.opaque(chainIds, 'String', loc, labels);
+            // Attach an exact sequential `str.replace_all` chain when all class
+            // chars have concrete replacements forming a DAG (e.g. `&` before
+            // `< > " '` so entity ampersands are never double-escaped).
+            if (allCharsConcrete && replByChar.size === classChars.size &&
+                replTaint.size === 0 && isCaseSensitiveOrAsciiPunct) {
+              const recvF = formulaForValue(ctx, tv, loc);
+              if (recvF && recvF.expr && recvF.stringResult) {
+                const chars = Array.from(classChars);
+                const inDeg = new Map();
+                const adj = new Map();
+                for (const c of chars) { inDeg.set(c, 0); adj.set(c, []); }
+                for (const b of chars) {
+                  const rb = replByChar.get(b);
+                  for (const a of chars) {
+                    if (a !== b && rb.indexOf(a) !== -1) {
+                      adj.get(a).push(b);
+                      inDeg.set(b, inDeg.get(b) + 1);
+                    }
+                  }
+                }
+                const queue = [];
+                for (const c of chars) if (inDeg.get(c) === 0) queue.push(c);
+                const topo = [];
+                for (let qi = 0; qi < queue.length; qi++) {
+                  const u = queue[qi];
+                  topo.push(u);
+                  for (const v of adj.get(u)) {
+                    const nd = inDeg.get(v) - 1;
+                    inDeg.set(v, nd);
+                    if (nd === 0) queue.push(v);
+                  }
+                }
+                if (topo.length === chars.length) {
+                  let curF = recvF;
+                  for (const ch of topo) {
+                    const nextF = SMT.mkReplaceAll(curF, SMT.mkConst(ch), SMT.mkConst(replByChar.get(ch)));
+                    if (!nextF || nextF.incompatible) { curF = null; break; }
+                    curF = nextF;
+                  }
+                  if (curF) outVal = D.withFormula(outVal, curF);
+                }
+              }
+            }
+          }
           const escaped = new Set(tv.htmlEscaped || []);
           for (const mc of coveredNow) escaped.add(mc);
           if (tv.sanitizedFor && labels.size > 0) {
@@ -26142,7 +26703,7 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
         if (!predF && rePat.startsWith('^') && rePat.endsWith('$') && rePat.length >= 3) {
           const alts = expandLiteralAlts(rePat.slice(1, -1));
           if (alts) {
-            predF = mkOrList(alts.map(a => SMT.mkEq(targetF, SMT.mkConst(a))));
+            predF = mkOrList(alts.map(a => SMT.mkCmp('===', targetF, SMT.mkConst(a))));
           }
         }
         // 3. Anchored prefix `/^https?:\/\//i` or `/^http:\/\/|^https:\/\//i`
@@ -26420,6 +26981,14 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
   const spId = siteObjId(ctx, state, instr, 'nusp');
   const spFields = Object.create(null);
   spFields.__ownerUrl__ = D.concrete(urlId, 'string', loc);
+  if (isConcreteUrl && parsedUrl && parsedUrl.searchParams) {
+    for (const [pk, pv] of parsedUrl.searchParams) {
+      const slot = 'p:' + pk;
+      if (!hasOwn(spFields, slot)) {
+        spFields[slot] = D.concrete(pv, 'string', loc);
+      }
+    }
+  }
   if (isInputTainted || !isConcreteUrl) {
     spFields.__tainted__ = D.concrete(true, 'boolean', loc);
   }
@@ -26456,6 +27025,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
     const rawF = urlArg ? formulaForValue(ctx, urlArg, loc) : null;
     let hrefVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
     let protoVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
+    let originVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
     if (rawF && rawF.expr && rawF.stringResult) {
       hrefVal = D.withFormula(hrefVal, rawF);
       protoVal = D.withFormula(protoVal, {
@@ -26464,9 +27034,16 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         isBool: false,
         stringResult: true,
       });
+      originVal = D.withFormula(originVal, {
+        expr: '(js.urlOrigin ' + rawF.expr + ')',
+        sorts: rawF.sorts || Object.create(null),
+        isBool: false,
+        stringResult: true,
+      });
     }
     urlFields.href = hrefVal;
     urlFields.protocol = protoVal;
+    urlFields.origin = originVal;
     urlFields.search = D.opaque(reached.chainIds, 'String', loc, urlLabels);
     urlFields.hash = D.opaque(reached.chainIds, 'String', loc, urlLabels);
     urlFields.pathname = D.opaque(reached.chainIds, 'String', loc, urlLabels);
@@ -30703,13 +31280,10 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
   const def = defs.get(curReg);
   if (!def) return state;
 
-  // --- Anchored validation regex refinement (`re.test(s)` / `s.match(re)`) ---
-  // On the true branch of a single-line fully anchored validation regex
-  // (e.g. `/^[a-z0-9_-]+$/i.test(s)`, `/^\d+$/.test(s)`, `/^[^<>"']+$/`),
-  // narrow `s.sanitizedFor` to the sink classes whose metacharacters are
-  // provably excluded. Rejects `m` (multiline) flag so newline bypasses
-  // are never suppressed.
+  // --- Anchored validation regex refinement (`re.test(s)` / `s.match(re)`)
+  //     and collection allowlist refinement (`arr.includes(x)` / `set.has(x)` / `map.has(x)`) ---
   if (def.op === OP.CALL && curTaken === true) {
+    // 1. Anchored regex validation (`re.test(s)` / `s.match(re)`):
     let reVal = null;
     let targetReg = null;
     if (def.methodName === 'test' && def.thisArg != null && def.args && def.args.length >= 1) {
@@ -30720,6 +31294,12 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
       targetReg = def.thisArg;
     }
     if (reVal && targetReg != null) {
+      const tDef = defs.get(targetReg);
+      if (tDef && tDef.op === OP.GET_PROP && tDef.propName === 'protocol' &&
+          isSafeUrlProtocolRegex(reVal)) {
+        const uState = refineUrlObjectSafeProtocol(state, defs, tDef.object, null);
+        if (uState !== state) return uState;
+      }
       const sanClasses = sanitizesForAnchoredRegex(reVal);
       if (sanClasses && sanClasses.length > 0) {
         const targetVal = D.getReg(state, targetReg);
@@ -30728,6 +31308,15 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
           for (let i = 0; i < sanClasses.length; i++) merged.add(sanClasses[i]);
           return D.setReg(state, targetReg, D.withSanitizedFor(targetVal, merged));
         }
+      }
+    }
+    // 2. Collection membership allowlist (`arr.includes(x)` / `set.has(x)` / `map.has(x)`):
+    if ((def.methodName === 'includes' || def.methodName === 'has') &&
+        def.thisArg != null && def.args && def.args.length >= 1) {
+      const recvVal = D.getReg(state, def.thisArg);
+      const allowed = extractExactConcreteCollectionValues(state, recvVal);
+      if (allowed !== null) {
+        return refineByConcreteAllowlist(state, defs, def.args[0], allowed);
       }
     }
   }
@@ -30792,6 +31381,21 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
     }
     const varValue = D.getReg(state, varReg);
     if (!varValue) return state;
+    // Collection allowlist via `arr.indexOf(x) >= 0` / `> -1` / `!(< 0)` / `!(<= -1)`.
+    const idxDef = defs.get(varReg);
+    const indexInAllowlist =
+      (effOp === '>=' && lit === 0 && taken) ||
+      (effOp === '>' && lit === -1 && taken) ||
+      (effOp === '<' && lit === 0 && !taken) ||
+      (effOp === '<=' && lit === -1 && !taken);
+    if (indexInAllowlist && idxDef && idxDef.op === OP.CALL &&
+        idxDef.methodName === 'indexOf' && idxDef.thisArg != null &&
+        idxDef.args && idxDef.args.length >= 1) {
+      const allowed = extractExactConcreteCollectionValues(state, D.getReg(state, idxDef.thisArg));
+      if (allowed !== null) {
+        state = refineByConcreteAllowlist(state, defs, idxDef.args[0], allowed);
+      }
+    }
     const refined = D.refineNumericRange(varValue, effOp, lit, !taken);
     if (refined === varValue) return state;
     return D.setReg(state, varReg, refined);
@@ -30804,6 +31408,24 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
 
   const lv = D.getReg(state, def.left);
   const rv = D.getReg(state, def.right);
+  // Same-origin check: `u.origin === location.origin` (neither side is a concrete literal).
+  if ((isEq && taken) || (isNeq && !taken)) {
+    const lDef = defs.get(def.left);
+    const rDef = defs.get(def.right);
+    const checkSameOriginPair = (uSideDef, locSideDef) => {
+      if (!uSideDef || uSideDef.op !== OP.GET_PROP || uSideDef.propName !== 'origin') return null;
+      if (!locSideDef || locSideDef.op !== OP.GET_PROP || locSideDef.propName !== 'origin') return null;
+      const uVal = D.getReg(state, uSideDef.object);
+      const locVal = D.getReg(state, locSideDef.object);
+      if (uVal && uVal.typeName === 'URL' && locVal && locVal.typeName === 'Location') {
+        return refineUrlObjectSafeProtocol(state, defs, uSideDef.object, null);
+      }
+      return null;
+    };
+    const so = checkSameOriginPair(lDef, rDef) || checkSameOriginPair(rDef, lDef);
+    if (so && so !== state) return so;
+  }
+
   let varReg = null;
   let lit = undefined;
   if (lv && lv.kind === D.V.CONCRETE && isPrimitive(lv.value)) {
@@ -30823,6 +31445,15 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
   // `typeof x` always produces a string, so `==` and `===` against
   // a string literal are identical.
   const varDef = defs.get(varReg);
+  // Collection allowlist via `arr.indexOf(x) !== -1` (or `!(arr.indexOf(x) === -1)`).
+  if (varDef && varDef.op === OP.CALL && varDef.methodName === 'indexOf' &&
+      varDef.thisArg != null && varDef.args && varDef.args.length >= 1 &&
+      lit === -1 && ((isNeq && taken) || (isEq && !taken))) {
+    const allowed = extractExactConcreteCollectionValues(state, D.getReg(state, varDef.thisArg));
+    if (allowed !== null) {
+      state = refineByConcreteAllowlist(state, defs, varDef.args[0], allowed);
+    }
+  }
   if (varDef && varDef.op === OP.UN_OP && varDef.operator === 'typeof' &&
       typeof lit === 'string') {
     const innerReg = varDef.operand;
@@ -30842,57 +31473,13 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
     return D.setReg(state, innerReg, refined);
   }
 
-  // --- URL.protocol safe-scheme refinement (`u.protocol === "https:"` / `"http:"`) ---
-  // When `u = new URL(raw, base?)` is validated to have an `http:` or `https:`
-  // protocol, both `u.href` and `raw` (plus any `String(orig)` wrapper) are
-  // guaranteed free of `javascript:` / `data:` / `vbscript:` schemes (still NOT
-  // sanitized for `html` or `code` sinks).
-  if (varDef && varDef.op === OP.GET_PROP && varDef.propName === 'protocol' &&
-      typeof lit === 'string' && (lit === 'https:' || lit === 'http:') &&
-      ((isEq && taken) || (isNeq && !taken))) {
-    const uReg = varDef.object;
-    const uVal = D.getReg(state, uReg);
-    if (uVal && uVal.typeName === 'URL') {
-      const addUrlSan = (val) => {
-        if (!val || !val.labels || val.labels.size === 0) return val;
-        const merged = new Set(val.sanitizedFor || []);
-        merged.add('url');
-        merged.add('navigation');
-        return D.withSanitizedFor(val, merged);
-      };
-      if (uVal.kind === D.V.OBJECT && uVal.objId && state.heap) {
-        const cell = D.overlayGet(state.heap, uVal.objId);
-        if (cell && cell.fields) {
-          const nf = Object.assign(Object.create(null), cell.fields);
-          if (nf.href) nf.href = addUrlSan(nf.href);
-          nf.protocol = D.concrete(lit, 'string', cell.origin);
-          const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
-          const nextHeap = {
-            own: new Map([[uVal.objId, nextCell]]),
-            parent: state.heap,
-            _ver: ((state.heap && state.heap._ver) || 0) + 1,
-          };
-          state = Object.freeze(Object.assign({}, state, { heap: nextHeap }));
-        }
-      }
-      const uDef = defs.get(uReg);
-      if (uDef && (uDef.op === OP.NEW || uDef.op === OP.CALL) && uDef.args && uDef.args.length >= 1) {
-        let curRawReg = uDef.args[0];
-        const rawSeen = new Set();
-        while (curRawReg != null && !rawSeen.has(curRawReg)) {
-          rawSeen.add(curRawReg);
-          const rvNow = D.getReg(state, curRawReg);
-          const rvSan = addUrlSan(rvNow);
-          if (rvSan !== rvNow) state = D.setReg(state, curRawReg, rvSan);
-          const rDef = defs.get(curRawReg);
-          if (rDef && rDef.op === OP.CALL && rDef.calleeName === 'String' &&
-              rDef.args && rDef.args.length >= 1) {
-            curRawReg = rDef.args[0];
-            continue;
-          }
-          break;
-        }
-      }
+  // --- URL.protocol / URL.origin safe-scheme refinement ---
+  if (varDef && varDef.op === OP.GET_PROP &&
+      typeof lit === 'string' && ((isEq && taken) || (isNeq && !taken))) {
+    if (varDef.propName === 'protocol' && (lit === 'https:' || lit === 'http:')) {
+      state = refineUrlObjectSafeProtocol(state, defs, varDef.object, lit);
+    } else if (varDef.propName === 'origin' && /^https?:\/\/[^/?#]+$/i.test(lit)) {
+      state = refineUrlObjectSafeProtocol(state, defs, varDef.object, null);
     }
   }
 
@@ -30920,6 +31507,269 @@ function resolveCtorName(state, defs, ctorReg) {
   return null;
 }
 
+// Mark a `URL` object's `href` and its constructor's raw input argument (plus
+// any `String(...)` wrapper) as sanitized for `url` and `navigation` sinks.
+function refineUrlObjectSafeProtocol(state, defs, uReg, litProtocol) {
+  const uVal = D.getReg(state, uReg);
+  if (!uVal || uVal.typeName !== 'URL') return state;
+  const addUrlSan = (val) => {
+    if (!val || !val.labels || val.labels.size === 0) return val;
+    const merged = new Set(val.sanitizedFor || []);
+    merged.add('url');
+    merged.add('navigation');
+    return D.withSanitizedFor(val, merged);
+  };
+  if (uVal.kind === D.V.OBJECT && uVal.objId && state.heap) {
+    const cell = D.overlayGet(state.heap, uVal.objId);
+    if (cell && cell.fields) {
+      const nf = Object.assign(Object.create(null), cell.fields);
+      if (nf.href) nf.href = addUrlSan(nf.href);
+      if (litProtocol) nf.protocol = D.concrete(litProtocol, 'string', cell.origin);
+      const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
+      const nextHeap = {
+        own: new Map([[uVal.objId, nextCell]]),
+        parent: state.heap,
+        _ver: ((state.heap && state.heap._ver) || 0) + 1,
+      };
+      state = Object.freeze(Object.assign({}, state, { heap: nextHeap }));
+    }
+  }
+  const uDef = defs.get(uReg);
+  if (uDef && (uDef.op === OP.NEW || uDef.op === OP.CALL) && uDef.args && uDef.args.length >= 1) {
+    let curRawReg = uDef.args[0];
+    const rawSeen = new Set();
+    while (curRawReg != null && !rawSeen.has(curRawReg)) {
+      rawSeen.add(curRawReg);
+      const rvNow = D.getReg(state, curRawReg);
+      const rvSan = addUrlSan(rvNow);
+      if (rvSan !== rvNow) state = D.setReg(state, curRawReg, rvSan);
+      const rDef = defs.get(curRawReg);
+      if (rDef && rDef.op === OP.CALL && rDef.calleeName === 'String' &&
+          rDef.args && rDef.args.length >= 1) {
+        curRawReg = rDef.args[0];
+        continue;
+      }
+      break;
+    }
+  }
+  return state;
+}
+
+// True iff `reVal` is a single-line anchored regex matching only `http:` and/or `https:`.
+function isSafeUrlProtocolRegex(reVal) {
+  if (!reVal || reVal.kind !== D.V.CONCRETE || !reVal.value) return false;
+  let pattern = null;
+  let flags = '';
+  if (reVal.value instanceof RegExp) {
+    pattern = reVal.value.source;
+    flags = reVal.value.flags;
+  } else if (typeof reVal.value.pattern === 'string') {
+    pattern = reVal.value.pattern;
+    flags = typeof reVal.value.flags === 'string' ? reVal.value.flags : '';
+  } else if (reVal.value.value instanceof RegExp) {
+    pattern = reVal.value.value.source;
+    flags = reVal.value.value.flags;
+  }
+  if (!pattern || flags.indexOf('m') !== -1) return false;
+  const norm = pattern.replace(/^\^/, '^').replace(/\$$/, '$');
+  return norm === '^https?:$' || norm === '^https:$' || norm === '^http:$' ||
+    norm === '^(?:http|https):$' || norm === '^(?:https|http):$' ||
+    norm === '^(http|https):$' || norm === '^(https|http):$' ||
+    norm === '^(?:http:|https:)$' || norm === '^(?:https:|http:)$' ||
+    norm === '^(http:|https:)$' || norm === '^(https:|http:)$';
+}
+
+// Extract the exact finite list of concrete untainted primitive values from an
+// exact Array, Set, or Map (keys) heap cell. Returns null if the collection is
+// widened, imprecise, or contains any non-concrete or tainted entry.
+function extractExactConcreteCollectionValues(state, recvVal) {
+  if (!recvVal || recvVal.kind !== D.V.OBJECT || !recvVal.objId || !state.heap) return null;
+  const cell = D.overlayGet(state.heap, recvVal.objId);
+  if (!cell || !cell.fields) return null;
+  const fields = cell.fields;
+  const isCleanPrim = (v) =>
+    v && v.kind === D.V.CONCRETE &&
+    (!v.labels || v.labels.size === 0) &&
+    (typeof v.value !== 'object' || v.value === null);
+
+  if (cell.kind === 'Array' || recvVal.typeName === 'Array') {
+    const lenV = fields.length;
+    if (!lenV || lenV.kind !== D.V.CONCRETE || typeof lenV.value !== 'number' ||
+        !Number.isInteger(lenV.value) || lenV.value < 0) return null;
+    const out = [];
+    for (let i = 0; i < lenV.value; i++) {
+      const k = String(i);
+      if (!Object.prototype.hasOwnProperty.call(fields, k)) return null;
+      if (!isCleanPrim(fields[k])) return null;
+      out.push(fields[k].value);
+    }
+    return out;
+  }
+  if (cell.kind === 'Set' || recvVal.typeName === 'Set') {
+    if (fields.__any__ || fields.__widened__) return null;
+    const numKeys = [];
+    for (const k in fields) {
+      if (k === 'size') continue;
+      if (!/^\d+$/.test(k)) return null;
+      numKeys.push(Number(k));
+    }
+    numKeys.sort((a, b) => a - b);
+    const out = [];
+    for (let i = 0; i < numKeys.length; i++) {
+      const v = fields[String(numKeys[i])];
+      if (!isCleanPrim(v)) return null;
+      out.push(v.value);
+    }
+    return out;
+  }
+  if (cell.kind === 'Map' || recvVal.typeName === 'Map') {
+    if (fields.__any__) return null;
+    if (fields.__keys__ && fields.__keys__.labels && fields.__keys__.labels.size > 0) return null;
+    const out = [];
+    for (const k in fields) {
+      if (k === 'size' || k === '__keys__') continue;
+      if (k.startsWith('k:string:')) out.push(k.slice('k:string:'.length));
+      else if (k.startsWith('k:number:')) out.push(Number(k.slice('k:number:'.length)));
+      else if (k.startsWith('k:boolean:')) out.push(k.slice('k:boolean:'.length) === 'true');
+      else return null;
+    }
+    return out;
+  }
+  return null;
+}
+
+function sanitizesForConcreteAllowlist(allowedVals) {
+  if (!Array.isArray(allowedVals) || allowedVals.length === 0) return [];
+  let safeHtml = true;
+  let safeUrl = true;
+  let safeCode = true;
+  for (let i = 0; i < allowedVals.length; i++) {
+    const v = allowedVals[i];
+    const s = String(v);
+    if (/[<>"']/.test(s)) safeHtml = false;
+    const isHttpUrl = /^https?:\/\/[^\t\n\r]+$/i.test(s);
+    if (!isHttpUrl && /[:/\\\t\n\r]/.test(s)) safeUrl = false;
+    if (!(typeof v === 'number' && Number.isFinite(v)) &&
+        typeof v !== 'boolean' &&
+        !/^\d+$/.test(s)) {
+      safeCode = false;
+    }
+  }
+  const out = [];
+  if (safeHtml) out.push('html');
+  if (safeUrl) { out.push('url'); out.push('navigation'); }
+  if (safeCode) out.push('code');
+  return out;
+}
+
+function refineByConcreteAllowlist(state, defs, targetReg, allowedVals) {
+  if (targetReg == null || !Array.isArray(allowedVals)) return state;
+  const targetVal = D.getReg(state, targetReg);
+  if (!targetVal) return state;
+  if (allowedVals.length === 0) {
+    return D.setReg(state, targetReg, D.bottom());
+  }
+  const tDef = defs.get(targetReg);
+  if (tDef && tDef.op === OP.GET_PROP && tDef.propName === 'protocol') {
+    const allSafeProto = allowedVals.every(v => v === 'http:' || v === 'https:');
+    if (allSafeProto) {
+      state = refineUrlObjectSafeProtocol(
+        state, defs, tDef.object, allowedVals.length === 1 ? allowedVals[0] : null
+      );
+    }
+  } else if (tDef && tDef.op === OP.GET_PROP && tDef.propName === 'origin') {
+    const allSafeOrigin = allowedVals.every(v => typeof v === 'string' && /^https?:\/\/[^/?#]+$/i.test(v));
+    if (allSafeOrigin) {
+      state = refineUrlObjectSafeProtocol(state, defs, tDef.object, null);
+    }
+  }
+  if (targetVal.kind === D.V.CONCRETE) {
+    const match = allowedVals.some(v => v === targetVal.value || (Number.isNaN(v) && Number.isNaN(targetVal.value)));
+    return match ? state : D.setReg(state, targetReg, D.bottom());
+  }
+  if (targetVal.kind === D.V.ONE_OF) {
+    const kept = targetVal.values.filter(val =>
+      allowedVals.some(a => a === val || (Number.isNaN(a) && Number.isNaN(val)))
+    );
+    if (kept.length === 0) return D.setReg(state, targetReg, D.bottom());
+    let narrowed = kept.length === 1
+      ? D.concrete(kept[0], targetVal.typeName, targetVal.provenance, targetVal.labels)
+      : D.oneOf(kept, targetVal.typeName, targetVal.provenance, targetVal.labels);
+    if (targetVal.formula) narrowed = D.withFormula(narrowed, targetVal.formula);
+    if (targetVal.assumptionIds && targetVal.assumptionIds.length > 0) {
+      narrowed = D.withAssumptionIds(narrowed, targetVal.assumptionIds);
+    }
+    if (targetVal.sanitizedFor && narrowed.labels && narrowed.labels.size > 0) {
+      narrowed = D.withSanitizedFor(narrowed, targetVal.sanitizedFor);
+    }
+    state = D.setReg(state, targetReg, narrowed);
+  }
+  const latestVal = D.getReg(state, targetReg);
+  if (latestVal && latestVal.labels && latestVal.labels.size > 0) {
+    const sanClasses = sanitizesForConcreteAllowlist(allowedVals);
+    if (sanClasses.length > 0) {
+      const merged = new Set(latestVal.sanitizedFor || []);
+      for (let i = 0; i < sanClasses.length; i++) merged.add(sanClasses[i]);
+      state = D.setReg(state, targetReg, D.withSanitizedFor(latestVal, merged));
+    }
+  }
+  return state;
+}
+
+// Parse a fully anchored regex body (between `^` and `$`) that consists solely
+// of plain literal alternatives such as `go|run`, `(?:go|run)`, `(home|about)`,
+// or a single literal `ok`. Returns the literal strings, or null if any regex
+// metacharacter or character-class escape is present.
+function extractAnchoredLiteralAlts(body) {
+  if (typeof body !== 'string' || body.length === 0) return null;
+  let inner = body;
+  if (inner.startsWith('(?:') && inner.endsWith(')')) {
+    let depth = 0;
+    let spansAll = true;
+    for (let i = 0; i < inner.length; i++) {
+      if (inner[i] === '\\') { i++; continue; }
+      if (inner[i] === '(') depth++;
+      else if (inner[i] === ')') {
+        depth--;
+        if (depth === 0 && i < inner.length - 1) { spansAll = false; break; }
+      }
+    }
+    if (spansAll && depth === 0) inner = inner.slice(3, -1);
+  } else if (inner.startsWith('(') && inner.endsWith(')') && !inner.startsWith('(?')) {
+    let depth = 0;
+    let spansAll = true;
+    for (let i = 0; i < inner.length; i++) {
+      if (inner[i] === '\\') { i++; continue; }
+      if (inner[i] === '(') depth++;
+      else if (inner[i] === ')') {
+        depth--;
+        if (depth === 0 && i < inner.length - 1) { spansAll = false; break; }
+      }
+    }
+    if (spansAll && depth === 0) inner = inner.slice(1, -1);
+  }
+  const alts = [];
+  let cur = '';
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === '\\') {
+      if (i + 1 >= inner.length) return null;
+      const nx = inner[++i];
+      if ('dDwWsSbBpPk0123456789cux'.indexOf(nx) !== -1) return null;
+      cur += nx;
+    } else if (ch === '|') {
+      alts.push(cur);
+      cur = '';
+    } else if ('^$*+?()[]{}.'.indexOf(ch) !== -1) {
+      return null;
+    } else {
+      cur += ch;
+    }
+  }
+  alts.push(cur);
+  return alts.length > 0 ? alts : null;
+}
+
 // Inspect a regex literal value for single-line fully anchored (`^...$`, no `m`)
 // character-class validation (e.g. `/^[a-z0-9_-]+$/i`, `/^\d+$/`, `/^[a-f0-9]{8,64}$/`,
 // `/^[^<>"']+$/`). Returns the sink classes provably neutralized, or null.
@@ -30939,9 +31789,20 @@ function sanitizesForAnchoredRegex(reVal) {
   }
   if (!pattern || flags.indexOf('m') !== -1) return null;
   if (pattern.length < 3 || pattern[0] !== '^' || pattern[pattern.length - 1] !== '$') return null;
-  let body = pattern.slice(1, -1);
+  const rawBody = pattern.slice(1, -1);
+
+  // Finite anchored literal / literal alternation: e.g. `/^(?:go|run)$/`,
+  // `/^(home|about)$/`, `/^ok$/i`. Every matched string is in the finite
+  // literal set (up to ASCII case when `i` is set, which preserves the
+  // absence of HTML/URL/code metacharacters).
+  const literalAlts = extractAnchoredLiteralAlts(rawBody);
+  if (literalAlts && literalAlts.length > 0) {
+    const altSan = sanitizesForConcreteAllowlist(literalAlts);
+    if (altSan.length > 0) return altSan;
+  }
+
   // Strip single trailing quantifier: `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}` (optional lazy `?`).
-  body = body.replace(/(?:[*+?]|(?:\{\d+(?:,\d*)?\}))\??$/, '');
+  let body = rawBody.replace(/(?:[*+?]|(?:\{\d+(?:,\d*)?\}))\??$/, '');
   if (!body) return null;
 
   const HTML_META = ['<', '>', '"', "'"];
@@ -31338,11 +32199,12 @@ const JS_UNARY_STR_OPS = [
   'js.toLowerCase',
   'js.toUpperCase',
   'js.urlProtocol',
+  'js.urlOrigin',
 ];
 const JS_UNARY_STR_PREAMBLE = JS_UNARY_STR_OPS
   .map(op => '(declare-fun ' + op + ' (String) String)\n')
   .join('');
-const JS_CUSTOM_OP_RE = /\(js\.(?:atob|decodeURIComponent|decodeURI|trim|trimStart|trimEnd|toLowerCase|toUpperCase|urlProtocol) /;
+const JS_CUSTOM_OP_RE = /\(js\.(?:atob|decodeURIComponent|decodeURI|trim|trimStart|trimEnd|toLowerCase|toUpperCase|urlProtocol|urlOrigin) /;
 
 function _createSharedSolver(z3) {
   const s = new z3.Solver();
@@ -31845,6 +32707,7 @@ async function derive(input, options) {
   const objectSrc  = new Set();
   const baseUri    = new Set(["'self'"]);
   const formAction = new Set(["'self'"]);
+  const trustedTypes = new Set();
 
   const sources = {
     'default-src': [],
@@ -31859,6 +32722,7 @@ async function derive(input, options) {
     'object-src':  [],
     'base-uri':    [],
     'form-action': [],
+    'trusted-types': [],
   };
 
   let needsUnsafeInline = (trace.innerHtmlAssignments || []).length > 0;
@@ -31959,6 +32823,16 @@ async function derive(input, options) {
         methodName === 'insertAdjacentHTML' ||
         methodName === 'setHTMLUnsafe') {
       needsUnsafeInline = true;
+    }
+
+    if (typeName === 'TrustedTypePolicyFactory' && methodName === 'createPolicy') {
+      const nameArg = c.args && c.args[0];
+      if (nameArg && nameArg.kind === 'concrete' && typeof nameArg.value === 'string' && nameArg.value.trim()) {
+        const pname = nameArg.value.trim();
+        trustedTypes.add(pname);
+        sources['trusted-types'].push({ origin: pname, site: c.site, source: 'trusted-types' });
+      }
+      continue;
     }
 
     if (typeName === 'CSSStyleSheet' &&
@@ -32165,7 +33039,7 @@ async function derive(input, options) {
   fontSrc.add("'self'");
   if (objectSrc.size === 0) objectSrc.add("'none'");
 
-  return {
+  const policy = {
     schemaVersion: '1',
     'default-src': Array.from(defaultSrc).sort(),
     'script-src':  Array.from(scriptSrc).sort(),
@@ -32185,6 +33059,10 @@ async function derive(input, options) {
     partial:  trace.partial,
     warnings: trace.warnings,
   };
+  if (trustedTypes.size > 0) {
+    policy['trusted-types'] = Array.from(trustedTypes).sort();
+  }
+  return policy;
 }
 
 function addOrigins(value, set, sources, site) {
@@ -32396,7 +33274,7 @@ function tryParseUrl(url) {
 const CSP_DIRECTIVE_ORDER = [
   'default-src', 'script-src', 'style-src', 'img-src', 'connect-src',
   'frame-src', 'worker-src', 'font-src', 'media-src', 'object-src',
-  'base-uri', 'form-action', 'frame-ancestors',
+  'base-uri', 'form-action', 'frame-ancestors', 'trusted-types',
 ];
 
 function format(policy) {
@@ -33614,6 +34492,83 @@ function emitFromTemplate(jsSource, ih) {
       replacement: pre.join('\n') + '\n' + bookkeeping + loopSrc + post,
       isMultiStmt: true,
       singleSite: false,
+    };
+  }
+
+  if (tmpl.kind === 'map-loop') {
+    const receiver = jsSource.slice(tmpl.receiver.start, tmpl.receiver.end);
+    const targetRef = isOuter ? '__f' : receiver;
+    const pre = [];
+    if (isOuter) {
+      pre.push('var __f = document.createDocumentFragment();');
+    } else if (tmpl.operator !== '+=') {
+      pre.push(receiver + '.replaceChildren();');
+    }
+    let parentRef;
+    if (tmpl.outer) {
+      if (tmpl.outer.tag === 'script') {
+        pre.push(targetRef + '.appendChild(document.createComment("[inert script removed]"));');
+        if (isOuter) pre.push(receiver + '.parentNode.replaceChild(__f, ' + receiver + ');');
+        return {
+          start: tmpl.rangeStart,
+          end: tmpl.rangeEnd,
+          replacement: pre.join('\n'),
+          isMultiStmt: true,
+          singleSite: true,
+        };
+      }
+      pre.push('var __p = document.createElement(' + JSON.stringify(tmpl.outer.tag) + ');');
+      const seenAttrs = new Set();
+      for (const a of tmpl.outer.attrList || []) {
+        if (seenAttrs.has(a.name)) continue;
+        seenAttrs.add(a.name);
+        emitStaticAttrLines('__p', a, pre);
+      }
+      pre.push(targetRef + '.appendChild(__p);');
+      parentRef = '__p';
+    } else {
+      parentRef = targetRef;
+    }
+
+    const arraySrc = jsSource.slice(tmpl.arrayExpr.start, tmpl.arrayExpr.end);
+    const paramList = (tmpl.params || []).map(p => jsSource.slice(p.start, p.end)).join(', ');
+    const cbOpen = tmpl.isArrow
+      ? ('(' + paramList + ') => {')
+      : ('function(' + paramList + ') {');
+    const bodyLines = [];
+    if (tmpl.prefixRange) {
+      const prefixSrc = jsSource.slice(tmpl.prefixRange.start, tmpl.prefixRange.end).trim();
+      if (prefixSrc) {
+        for (const l of prefixSrc.split('\n')) bodyLines.push('  ' + l);
+      }
+    }
+    if (tmpl.nodes) {
+      const domBody = emitDomCalls(tmpl.nodes, parentRef);
+      if (domBody) {
+        for (const l of domBody.split('\n')) bodyLines.push('  ' + l);
+      }
+    } else if (tmpl.child) {
+      for (const l of emitChildBlock(tmpl.child, parentRef, jsSource)) {
+        bodyLines.push('  ' + l);
+      }
+    } else {
+      return null;
+    }
+    const thisArgSuffix = tmpl.thisArgExpr
+      ? ', ' + jsSource.slice(tmpl.thisArgExpr.start, tmpl.thisArgExpr.end)
+      : '';
+    const forEachStmt = arraySrc + '.forEach(' + cbOpen + '\n' +
+      bodyLines.join('\n') + '\n}' + thisArgSuffix + ');';
+    const lines = pre.concat([forEachStmt]);
+    if (isOuter) {
+      lines.push(receiver + '.parentNode.replaceChild(__f, ' + receiver + ');');
+    }
+    return {
+      start: tmpl.rangeStart,
+      end: tmpl.rangeEnd,
+      replacement: lines.join('\n'),
+      isMultiStmt: true,
+      singleSite: true,
     };
   }
 
@@ -34926,27 +35881,106 @@ function nodeKey(n) {
 // --- 1. Sound segment-alphabet infeasibility --------------------------------
 
 // Collect single-character non-occurrence guards from top-level path conjuncts:
-// `(not (str.contains T "c"))` and De Morgan `(not (or ... (str.contains T "c") ...))`.
+//   - `(not (str.contains T "c"))`
+//   - `(not (or ... (str.contains T "c") ...))` (De Morgan)
+//   - `(= (str.contains T "c") false)` / `(= false (str.contains T "c"))`
+//   - `(= (str.indexof T "c" 0) (- 1))` / `(< (str.indexof T "c" 0) 0)` /
+//     `(<= (str.indexof T "c" 0) (- 1))` / `(not (>= (str.indexof T "c" 0) 0))` /
+//     `(not (> (str.indexof T "c" 0) (- 1)))`
+function smtIntVal(n) {
+  if (!n) return null;
+  if (n.int !== undefined) return n.int;
+  if (n.op === '-' && n.args.length === 1 && n.args[0].int !== undefined) {
+    return -n.args[0].int;
+  }
+  return null;
+}
+
+function indexOfZeroSingleChar(t) {
+  if (!t || t.op !== 'str.indexof' || t.args.length !== 3) return null;
+  if (t.args[1].lit === undefined || t.args[1].lit.length !== 1) return null;
+  if (smtIntVal(t.args[2]) !== 0) return null;
+  return { target: t.args[0], ch: t.args[1].lit };
+}
+
+function addForbiddenChar(out, targetNode, ch) {
+  const k = nodeKey(targetNode);
+  if (!out.has(k)) out.set(k, new Set());
+  out.get(k).add(ch);
+}
+
 function collectCharGuards(pathNode, out) {
   if (!pathNode || !pathNode.op) return;
   if (pathNode.op === 'and') {
     for (const a of pathNode.args) collectCharGuards(a, out);
     return;
   }
+  if (pathNode.op === '=' && pathNode.args.length === 2) {
+    const [a0, a1] = pathNode.args;
+    // `(= (str.contains T "c") false)` or symmetric
+    const cNode = (a0.op === 'str.contains' && a1.bool === false) ? a0
+      : ((a1.op === 'str.contains' && a0.bool === false) ? a1 : null);
+    if (cNode && cNode.args.length === 2 &&
+        cNode.args[1].lit !== undefined && cNode.args[1].lit.length === 1) {
+      addForbiddenChar(out, cNode.args[0], cNode.args[1].lit);
+      return;
+    }
+    // `(= (str.indexof T "c" 0) (- 1))` or symmetric
+    const io0 = indexOfZeroSingleChar(a0);
+    if (io0 && smtIntVal(a1) === -1) { addForbiddenChar(out, io0.target, io0.ch); return; }
+    const io1 = indexOfZeroSingleChar(a1);
+    if (io1 && smtIntVal(a0) === -1) { addForbiddenChar(out, io1.target, io1.ch); return; }
+    return;
+  }
+  if ((pathNode.op === '<' || pathNode.op === '<=' || pathNode.op === '>' || pathNode.op === '>=') &&
+      pathNode.args.length === 2) {
+    const [a0, a1] = pathNode.args;
+    const io0 = indexOfZeroSingleChar(a0);
+    const io1 = indexOfZeroSingleChar(a1);
+    const v0 = smtIntVal(a0);
+    const v1 = smtIntVal(a1);
+    if (io0 && v1 !== null &&
+        ((pathNode.op === '<' && v1 <= 0) || (pathNode.op === '<=' && v1 < 0))) {
+      addForbiddenChar(out, io0.target, io0.ch);
+      return;
+    }
+    if (io1 && v0 !== null &&
+        ((pathNode.op === '>' && v0 <= 0) || (pathNode.op === '>=' && v0 < 0))) {
+      addForbiddenChar(out, io1.target, io1.ch);
+      return;
+    }
+    return;
+  }
   if (pathNode.op === 'not' && pathNode.args.length === 1) {
     const inner = pathNode.args[0];
-    const addContains = (t) => {
-      if (t && t.op === 'str.contains' && t.args.length === 2 &&
+    const addNegated = (t) => {
+      if (!t || !t.op) return;
+      if (t.op === 'str.contains' && t.args.length === 2 &&
           t.args[1].lit !== undefined && t.args[1].lit.length === 1) {
-        const k = nodeKey(t.args[0]);
-        if (!out.has(k)) out.set(k, new Set());
-        out.get(k).add(t.args[1].lit);
+        addForbiddenChar(out, t.args[0], t.args[1].lit);
+        return;
+      }
+      if ((t.op === '>=' || t.op === '>' || t.op === '<=' || t.op === '<') && t.args.length === 2) {
+        const io0 = indexOfZeroSingleChar(t.args[0]);
+        const io1 = indexOfZeroSingleChar(t.args[1]);
+        const v0 = smtIntVal(t.args[0]);
+        const v1 = smtIntVal(t.args[1]);
+        if (io0 && v1 !== null &&
+            ((t.op === '>=' && v1 <= 0) || (t.op === '>' && v1 < 0))) {
+          addForbiddenChar(out, io0.target, io0.ch);
+          return;
+        }
+        if (io1 && v0 !== null &&
+            ((t.op === '<=' && v0 <= 0) || (t.op === '<' && v0 < 0))) {
+          addForbiddenChar(out, io1.target, io1.ch);
+          return;
+        }
       }
     };
     if (inner.op === 'or') {
-      for (const d of inner.args) addContains(d);
+      for (const d of inner.args) addNegated(d);
     } else {
-      addContains(inner);
+      addNegated(inner);
     }
   }
 }
@@ -34979,7 +36013,9 @@ function forbiddenChars(n, guards) {
         base = forbiddenChars(a[0], guards);
         break;
       case 'js.toLowerCase':
-      case 'js.toUpperCase': {
+      case 'js.toUpperCase':
+      case 'str.to_lower':
+      case 'str.to_upper': {
         // Case mapping never produces a caseless character from a cased one,
         // so caseless forbidden characters stay forbidden.
         for (const ch of forbiddenChars(a[0], guards)) {
@@ -35162,6 +36198,42 @@ function viableOpaqueSegments(valExpr, payload, pathExpr) {
   return out;
 }
 
+// Extract top-level opaque `(str.replace INNER NEEDLE REPL)` segments from
+// `valExpr` where NEEDLE and REPL are concrete strings and NEEDLE is non-empty.
+// Used for sound single-replace bypass strengthening (decoy prefix when NEEDLE
+// appears in `payload`, or no-op guard when NEEDLE does not).
+function singleReplaceSegments(valExpr) {
+  if (typeof valExpr !== 'string' || valExpr.indexOf('(str.replace ') < 0) return [];
+  const valNode = parseSmtTree(valExpr);
+  if (!valNode) return [];
+  const out = [];
+  const seen = new Set();
+  const walk = (n) => {
+    if (!n) return;
+    if (n.op === 'str.++') {
+      for (const p of n.args) walk(p);
+      return;
+    }
+    if (n.op === 'str.replace' && n.args.length === 3 &&
+        n.args[1].lit !== undefined && n.args[1].lit.length > 0 &&
+        n.args[2].lit !== undefined) {
+      const innerExpr = nodeToSmt(n.args[0]);
+      const key = innerExpr + '\0' + n.args[1].lit + '\0' + n.args[2].lit;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push({
+          segExpr: nodeToSmt(n),
+          innerExpr,
+          needle: n.args[1].lit,
+          repl: n.args[2].lit,
+        });
+      }
+    }
+  };
+  walk(valNode);
+  return out;
+}
+
 // --- 2. Concrete SMT evaluation ---------------------------------------------
 
 const UNSUPPORTED = Symbol('unsupported');
@@ -35233,8 +36305,13 @@ function evalNode(n, env) {
     case 'not': return typeof args[0] === 'boolean' ? !args[0] : UNSUPPORTED;
     case 'and': return args.every(x => typeof x === 'boolean') ? args.every(Boolean) : UNSUPPORTED;
     case 'or': return args.every(x => typeof x === 'boolean') ? args.some(Boolean) : UNSUPPORTED;
+    case '=>': return typeof args[0] === 'boolean' && typeof args[1] === 'boolean' ? (!args[0] || args[1]) : UNSUPPORTED;
     case 'ite': return typeof args[0] === 'boolean' ? (args[0] ? args[1] : args[2]) : UNSUPPORTED;
+    case 'div': return num(0) && num(1) && args[1] !== 0 ? Math.floor(args[0] / args[1]) : UNSUPPORTED;
+    case 'mod': return num(0) && num(1) && args[1] !== 0 ? ((args[0] % args[1]) + Math.abs(args[1])) % Math.abs(args[1]) : UNSUPPORTED;
+    case 'str.to_lower':
     case 'js.toLowerCase': return str(0) ? args[0].toLowerCase() : UNSUPPORTED;
+    case 'str.to_upper':
     case 'js.toUpperCase': return str(0) ? args[0].toUpperCase() : UNSUPPORTED;
     case 'js.trim': return str(0) ? args[0].trim() : UNSUPPORTED;
     case 'js.trimStart': return str(0) ? args[0].trimStart() : UNSUPPORTED;
@@ -35279,7 +36356,14 @@ function attrMap(tok) {
 
 function handlerAutoFires(tag, event, attrs) {
   if ((event === 'onfocus' || event === 'onfocusin') && 'autofocus' in attrs) return true;
-  if (event === 'onerror' && AUTO_ERROR_TAGS.has(tag)) return true;
+  if (event === 'onerror') {
+    if (tag === 'img') return 'src' in attrs || 'srcset' in attrs;
+    if (tag === 'image') return 'href' in attrs || 'xlink:href' in attrs || 'src' in attrs;
+    if (tag === 'input') return String(attrs.type || '').toLowerCase() === 'image' && 'src' in attrs;
+    if (tag === 'object') return 'data' in attrs;
+    if (tag === 'video' || tag === 'audio' || tag === 'source' || tag === 'track') return 'src' in attrs;
+    return false;
+  }
   if (event === 'onload' && AUTO_LOAD_TAGS.has(tag)) return true;
   if (event === 'onbegin' && ANIMATION_TAGS.has(tag)) return true;
   if (event === 'ontoggle' && tag === 'details' && 'open' in attrs) return true;
@@ -35329,13 +36413,220 @@ function htmlPocExecutes(html, exploitName, depth) {
 
 const HTML_ORACLE_EXPLOITS = new Set(['html-innerHTML', 'html-document-write']);
 
+// --- 4. Static HTML slot context classification & attempt ordering ----------
+//
+// Substitutes unique sentinel markers for opaque segments of `valExpr` and
+// tokenizes with the project HTML tokenizer to identify which HTML context(s)
+// the attacker-controlled slot lands in (body text, double/single/unquoted
+// attribute, URL attribute on iframe/embed/object, raw-text element, comment).
+// Used ONLY to reorder TypeDB exploit attempts so context-appropriate shapes
+// are tried on the first Z3 call (100% sound — no attempt is ever dropped).
+
+const RAW_HTML_TAGS = new Set(['script', 'style', 'textarea', 'title', 'iframe', 'noscript', 'xmp', 'noembed', 'noframes', 'plaintext']);
+const SLOT_MARKER_PREFIX = 'jsanalyzeslot';
+const SLOT_MARKER_RE = /jsanalyzeslot(\d+)end/g;
+
+function buildTemplateWithSlots(valNode) {
+  const parts = [];
+  const slotNodes = [];
+  let hasLit = false;
+  const walk = (n) => {
+    if (n.lit !== undefined) {
+      if (n.lit.length) hasLit = true;
+      parts.push(n.lit);
+      return;
+    }
+    if (n.op === 'str.++') {
+      for (const p of n.args) walk(p);
+      return;
+    }
+    const idx = slotNodes.length;
+    slotNodes.push(n);
+    parts.push(SLOT_MARKER_PREFIX + idx + 'end');
+  };
+  walk(valNode);
+  return { templateStr: parts.join(''), slotNodes, hasLit };
+}
+
+function classifyHtmlContexts(valExpr) {
+  if (typeof valExpr !== 'string') return [];
+  const valNode = parseSmtTree(valExpr);
+  if (!valNode) return [];
+  const { templateStr, slotNodes, hasLit } = buildTemplateWithSlots(valNode);
+  if (!hasLit || slotNodes.length === 0) return [{ kind: 'body' }];
+
+  const tokens = HTML.tokenize(templateStr);
+  const contexts = [];
+  for (let k = 0; k < tokens.length; k++) {
+    const tok = tokens[k];
+    if (tok.type === 'text' && String(tok.value).indexOf(SLOT_MARKER_PREFIX) >= 0) {
+      const prev = k > 0 ? tokens[k - 1] : null;
+      if (prev && prev.type === 'start' && RAW_HTML_TAGS.has(prev.tagName)) {
+        contexts.push({ kind: 'raw', tag: prev.tagName });
+      } else {
+        contexts.push({ kind: 'body' });
+      }
+    } else if (tok.type === 'comment' && String(tok.value).indexOf(SLOT_MARKER_PREFIX) >= 0) {
+      contexts.push({ kind: 'comment' });
+    } else if (tok.type === 'start' || tok.type === 'self') {
+      if (String(tok.tagName || '').indexOf(SLOT_MARKER_PREFIX) >= 0) {
+        contexts.push({ kind: 'tag-name' });
+      }
+      const attrs = attrMap(tok);
+      for (const a of tok.attrs || []) {
+        if (String(a.name || '').indexOf(SLOT_MARKER_PREFIX) >= 0) {
+          contexts.push({ kind: 'attr-name', tag: tok.tagName });
+        }
+        if (String(a.value == null ? '' : a.value).indexOf(SLOT_MARKER_PREFIX) >= 0) {
+          const isJsUrlAttr =
+            ((tok.tagName === 'iframe' || tok.tagName === 'frame' || tok.tagName === 'embed') && a.name === 'src') ||
+            (tok.tagName === 'object' && a.name === 'data');
+          contexts.push({
+            kind: 'attr',
+            tag: tok.tagName,
+            attr: a.name,
+            quoted: a.quoted || null,
+            hasAutoErrorSrc: handlerAutoFires(tok.tagName, 'onerror', attrs),
+            isJsUrlAttr,
+          });
+        }
+      }
+    }
+  }
+  return contexts;
+}
+
+// Sound fast-path proof: returns true ONLY when
+//   (1) every symbolic slot in `valExpr` sits strictly in HTML body Data state
+//       (not inside any open tag, attribute, tag/attr name, comment, or raw/script tag),
+//   (2) every symbolic slot provably cannot emit `<` (via `str.replace_all` or
+//       path guards such as `not(contains(T, "<"))` / `indexOf("<") === -1`), and
+//   (3) the surrounding literal markup itself does not already execute.
+// Under these conditions, NO HTML payload (tag-based or attribute-breakout) can
+// ever execute in the rendered markup — avoiding pointless Z3 solver calls.
+function htmlSlotsProvablyInert(valExpr, pathExpr, exploitName) {
+  if (!HTML_ORACLE_EXPLOITS.has(exploitName)) return false;
+  const valNode = parseSmtTree(valExpr);
+  if (!valNode) return false;
+  const { templateStr, slotNodes } = buildTemplateWithSlots(valNode);
+  if (slotNodes.length === 0) return false;
+  const guards = new Map();
+  if (pathExpr) collectCharGuards(parseSmtTree(pathExpr), guards);
+  for (let i = 0; i < slotNodes.length; i++) {
+    if (!forbiddenChars(slotNodes[i], guards).has('<')) return false;
+  }
+  if (htmlPocExecutes(templateStr, exploitName) !== false) return false;
+  const tokens = HTML.tokenize(templateStr);
+  let openRawTag = null;
+  const safeSlots = new Set();
+  for (let k = 0; k < tokens.length; k++) {
+    const tok = tokens[k];
+    if (tok.type === 'start') {
+      if (String(tok.tagName || '').indexOf(SLOT_MARKER_PREFIX) >= 0) return false;
+      for (const a of tok.attrs || []) {
+        if (String(a.name || '').indexOf(SLOT_MARKER_PREFIX) >= 0) return false;
+        if (String(a.value == null ? '' : a.value).indexOf(SLOT_MARKER_PREFIX) >= 0) return false;
+      }
+      if (!openRawTag && RAW_HTML_TAGS.has(tok.tagName)) openRawTag = tok.tagName;
+      continue;
+    }
+    if (tok.type === 'self') {
+      if (String(tok.tagName || '').indexOf(SLOT_MARKER_PREFIX) >= 0) return false;
+      for (const a of tok.attrs || []) {
+        if (String(a.name || '').indexOf(SLOT_MARKER_PREFIX) >= 0) return false;
+        if (String(a.value == null ? '' : a.value).indexOf(SLOT_MARKER_PREFIX) >= 0) return false;
+      }
+      continue;
+    }
+    if (tok.type === 'end') {
+      if (String(tok.tagName || '').indexOf(SLOT_MARKER_PREFIX) >= 0) return false;
+      if (openRawTag && tok.tagName === openRawTag) openRawTag = null;
+      continue;
+    }
+    if (tok.type === 'comment' || tok.type === 'doctype') {
+      if (String(tok.value || '').indexOf(SLOT_MARKER_PREFIX) >= 0) return false;
+      continue;
+    }
+    if (tok.type === 'text') {
+      const txt = String(tok.value || '');
+      if (txt.indexOf(SLOT_MARKER_PREFIX) < 0) continue;
+      if (tok.raw || openRawTag) return false;
+      const prev = k > 0 ? tokens[k - 1] : null;
+      if (prev && prev.type === 'start' && RAW_HTML_TAGS.has(prev.tagName)) return false;
+      if (prev && prev.type === 'text' && /<[!/?]?$/.test(String(prev.value || ''))) return false;
+      SLOT_MARKER_RE.lastIndex = 0;
+      let m;
+      while ((m = SLOT_MARKER_RE.exec(txt)) !== null) {
+        const before = txt.slice(0, m.index);
+        if (/<[!/?]?$/.test(before)) return false;
+        safeSlots.add(Number(m[1]));
+      }
+    }
+  }
+  return safeSlots.size === slotNodes.length;
+}
+
+function attemptPriorityForContexts(attempt, contexts) {
+  if (!contexts || contexts.length === 0) return 5;
+  const p = String(attempt.payload || '');
+  let best = 5;
+  for (const c of contexts) {
+    if (c.kind === 'body') {
+      if (p.startsWith('<') && !p.startsWith('</')) best = Math.min(best, 0);
+      else best = Math.min(best, 4);
+    } else if (c.kind === 'comment') {
+      if (p.startsWith('-->')) best = Math.min(best, 0);
+    } else if (c.kind === 'raw') {
+      if (p.toLowerCase().startsWith('</' + c.tag + '>')) best = Math.min(best, 0);
+    } else if (c.kind === 'attr') {
+      if (c.isJsUrlAttr && p.toLowerCase().startsWith('javascript:')) {
+        best = Math.min(best, 0);
+      }
+      if (c.quoted === '"') {
+        if (p.startsWith('">')) best = Math.min(best, 0);
+        else if (p.startsWith('" ') && p.indexOf('onerror') >= 0) {
+          best = Math.min(best, c.hasAutoErrorSrc ? 0 : 3);
+        } else if (p.startsWith('" ')) {
+          best = Math.min(best, 1);
+        }
+      } else if (c.quoted === "'") {
+        if (p.startsWith("'>")) best = Math.min(best, 0);
+        else if (p.startsWith("' ")) best = Math.min(best, 1);
+      } else {
+        if (p.indexOf('autofocus') >= 0 && !p.startsWith('"') && !p.startsWith("'")) {
+          best = Math.min(best, 0);
+        } else if (p.startsWith('<')) {
+          best = Math.min(best, 2);
+        }
+      }
+    }
+  }
+  return best;
+}
+
+function prioritizeHtmlAttempts(attempts, valExpr) {
+  if (!Array.isArray(attempts) || attempts.length <= 1 || typeof valExpr !== 'string') {
+    return attempts;
+  }
+  const contexts = classifyHtmlContexts(valExpr);
+  if (contexts.length === 0) return attempts;
+  return attempts
+    .map((a, idx) => ({ a, idx, prio: attemptPriorityForContexts(a, contexts) }))
+    .sort((x, y) => (x.prio - y.prio) || (x.idx - y.idx))
+    .map(x => x.a);
+}
+
 module.exports = {
   parseSmtTree,
   segmentAlphabetForbidsPayload,
   payloadCanOccur,
   viableOpaqueSegments,
+  singleReplaceSegments,
   evalSmtString,
   htmlPocExecutes,
+  classifyHtmlContexts,
+  htmlSlotsProvablyInert,
+  prioritizeHtmlAttempts,
   HTML_ORACLE_EXPLOITS,
 };
 
@@ -35593,7 +36884,32 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
   const notes = [];
   let hadUnknownOrIncompatible = false;
   let hadContextRejection = false;
-  for (const attempt of attempts) {
+  if (val && val.expr && PocOracle.HTML_ORACLE_EXPLOITS.has(exploitName) &&
+      PocOracle.htmlSlotsProvablyInert(val.expr, basePath ? basePath.expr : null, exploitName)) {
+    return {
+      verdict: 'unsolvable',
+      payload: null,
+      bindings: null,
+      deliveries: [],
+      prerequisites: [],
+      attempt: null,
+      witness: null,
+      note: 'HTML context oracle proved every symbolic body slot cannot open a tag (< is eliminated/forbidden)',
+    };
+  }
+  const orderedAttempts = (PocOracle.HTML_ORACLE_EXPLOITS.has(exploitName) && val && val.expr)
+    ? PocOracle.prioritizeHtmlAttempts(attempts, val.expr)
+    : attempts;
+  const stripSynthHelperSyms = (model) => {
+    if (!model) return model;
+    const out = Object.create(null);
+    for (const k of Object.keys(model)) {
+      if (k.startsWith('__rpre_') || k.startsWith('__cpre_')) continue;
+      out[k] = model[k];
+    }
+    return out;
+  };
+  for (const attempt of orderedAttempts) {
     const trig = TRIGGERS[attempt.trigger];
     if (!trig) {
       notes.push(attempt.name + ': unknown trigger `' + attempt.trigger + '`');
@@ -35669,10 +36985,15 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       return await solveCandidate(candFormula);
     };
     let res = null;
+    let triedCleanStrengthen = false;
     const hasNegContainsGuard = !!(splitGuards ||
-      (solveFormula.expr && solveFormula.expr.indexOf('(not ') !== -1 &&
-       solveFormula.expr.indexOf('(str.contains ') !== -1));
+      (solveFormula.expr && (
+        (solveFormula.expr.indexOf('(not ') !== -1 &&
+         solveFormula.expr.indexOf('(str.contains ') !== -1) ||
+        solveFormula.expr.indexOf('(str.indexof ') !== -1
+      )));
     if (hasNegContainsGuard && val && attempt.trigger === 'contains') {
+      triedCleanStrengthen = true;
       const eqC = TRIGGERS.equals(val, attempt.payload);
       if (eqC) {
         let eqFormula = basePath ? SMT.mkAnd(basePath, eqC) : eqC;
@@ -35688,7 +37009,76 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       }
     }
     if (!res && val && val.expr && attempt.trigger === 'contains' &&
+        val.expr.indexOf('(str.replace ') !== -1) {
+      // Sound strengthening for single non-global `str.replace(INNER, NEEDLE, REPL)`:
+      //   - When NEEDLE occurs in `payload`, `INNER = __rpre + NEEDLE + payload`
+      //     with `not(contains(__rpre, NEEDLE))` replaces only the decoy NEEDLE
+      //     and leaves `payload` intact — solving in ~2ms without Z3 `str.replace`
+      //     backtracking or broken-tag noise prefixes.
+      //   - When NEEDLE does not occur in `payload`, `INNER = payload` with
+      //     `not(contains(INNER, NEEDLE))` is a sound no-op reduction.
+      const repSegs = PocOracle.singleReplaceSegments(val.expr);
+      const isHtmlExploit = PocOracle.HTML_ORACLE_EXPLOITS.has(exploitName);
+      for (let ri = 0; ri < repSegs.length && !res; ri++) {
+        const rs = repSegs[ri];
+        const innerF = { expr: rs.innerExpr, sorts: val.sorts || Object.create(null), isBool: false, stringResult: true };
+        const needleLit = SMT.mkConst(rs.needle);
+        const payloadLit = SMT.mkConst(attempt.payload);
+        if (attempt.payload.indexOf(rs.needle) >= 0) {
+          // Try minimal zero-prefix decoy `INNER = NEEDLE + payload` first:
+          // avoids unconstrained prefix symbols and keeps Z3 fast & deterministic.
+          let minCand = SMT.mkCmp('===', innerF, SMT.mkConst(rs.needle + attempt.payload));
+          if (basePath) minCand = SMT.mkAnd(basePath, minCand);
+          if (splitGuards) minCand = SMT.mkAnd(minCand, splitGuards);
+          if (minCand && !minCand.incompatible) {
+            const minRes = await solveWithPreferredBrowserInv(minCand);
+            if (minRes && minRes.status === 'sat' && minRes.model) {
+              res = minRes;
+              triedCleanStrengthen = true;
+              continue;
+            }
+          }
+          const preSymName = '__rpre_' + ri;
+          const preSym = SMT.mkSym(preSymName, 'String');
+          const eqInner = SMT.mkCmp('===', innerF, SMT.mkConcat(preSym, SMT.mkConcat(needleLit, payloadLit)));
+          let guard = SMT.mkNot(SMT.mkContains(preSym, needleLit));
+          if (isHtmlExploit) {
+            for (const mc of ['<', '>', '"', "'"]) {
+              if (mc !== rs.needle) {
+                guard = SMT.mkAnd(guard, SMT.mkNot(SMT.mkContains(preSym, SMT.mkConst(mc))));
+              }
+            }
+          }
+          let cand = SMT.mkAnd(eqInner, guard);
+          if (basePath) cand = SMT.mkAnd(basePath, cand);
+          if (splitGuards) cand = SMT.mkAnd(cand, splitGuards);
+          if (cand && !cand.incompatible) {
+            const repRes = await solveWithPreferredBrowserInv(cand);
+            if (repRes && repRes.status === 'sat' && repRes.model) {
+              res = { status: 'sat', model: stripSynthHelperSyms(repRes.model) };
+              triedCleanStrengthen = true;
+            }
+          }
+        } else {
+          let cand = SMT.mkAnd(
+            SMT.mkCmp('===', innerF, payloadLit),
+            SMT.mkNot(SMT.mkContains(innerF, needleLit))
+          );
+          if (basePath) cand = SMT.mkAnd(basePath, cand);
+          if (splitGuards) cand = SMT.mkAnd(cand, splitGuards);
+          if (cand && !cand.incompatible) {
+            const repRes = await solveWithPreferredBrowserInv(cand);
+            if (repRes && repRes.status === 'sat' && repRes.model) {
+              res = repRes;
+              triedCleanStrengthen = true;
+            }
+          }
+        }
+      }
+    }
+    if (!res && val && val.expr && attempt.trigger === 'contains' &&
         (hasNegContainsGuard || solveFormula.expr.indexOf('(str.replace_all ') !== -1)) {
+      triedCleanStrengthen = true;
       // Sound strengthening: `opaqueSegment = payload` implies
       // `contains(value, payload)`. Replace_all inside the segment is reduced
       // to its argument under the sound no-occurrence guards.
@@ -35754,7 +37144,53 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     if (witness !== null && PocOracle.HTML_ORACLE_EXPLOITS.has(exploitName) && val && val.expr) {
       // Concrete post-solve verification: `contains` only proves the payload
       // reaches the sink string, not that it executes in the parsed markup.
-      const concrete = PocOracle.evalSmtString(val.expr, witness);
+      let concrete = PocOracle.evalSmtString(val.expr, witness);
+      if (concrete !== null && PocOracle.htmlPocExecutes(concrete, exploitName) === false &&
+          attempt.trigger === 'contains' && !triedCleanStrengthen) {
+        // Z3 is free to pad `contains` with HTML-breaking noise (`<a`, `<!--`).
+        // Retry once with clean segment equality / noise-free prefix before
+        // rejecting this attempt as inert in the surrounding HTML context.
+        const segs = PocOracle.viableOpaqueSegments(val.expr, attempt.payload, basePath ? basePath.expr : null);
+        const retryTargets = segs.length > 0 ? segs : [val.expr];
+        let recovered = null;
+        for (let si = 0; si < retryTargets.length && !recovered; si++) {
+          const segF = { expr: retryTargets[si], sorts: val.sorts || Object.create(null), isBool: false, stringResult: true };
+          const preSym = SMT.mkSym('__cpre_' + si, 'String');
+          const cleanPre = SMT.mkAnd(
+            SMT.mkNot(SMT.mkContains(preSym, SMT.mkConst('<'))),
+            SMT.mkAnd(
+              SMT.mkNot(SMT.mkContains(preSym, SMT.mkConst('>'))),
+              SMT.mkAnd(
+                SMT.mkNot(SMT.mkContains(preSym, SMT.mkConst('"'))),
+                SMT.mkNot(SMT.mkContains(preSym, SMT.mkConst("'")))
+              )
+            )
+          );
+          const shapes = [
+            TRIGGERS.equals(segF, attempt.payload),
+            SMT.mkAnd(SMT.mkCmp('===', segF, SMT.mkConcat(preSym, SMT.mkConst(attempt.payload))), cleanPre),
+          ];
+          for (const sh of shapes) {
+            if (!sh || sh.incompatible) continue;
+            let rf = basePath ? SMT.mkAnd(basePath, sh) : sh;
+            if (splitGuards) rf = SMT.mkAnd(rf, splitGuards);
+            if (!rf || rf.incompatible) continue;
+            const rr = await solveWithPreferredBrowserInv(rf);
+            if (rr && rr.status === 'sat' && rr.model) {
+              const cleaned = stripSynthHelperSyms(rr.model);
+              const c2 = PocOracle.evalSmtString(val.expr, cleaned);
+              if (c2 === null || PocOracle.htmlPocExecutes(c2, exploitName) !== false) {
+                recovered = cleaned;
+                concrete = c2;
+                break;
+              }
+            }
+          }
+        }
+        if (recovered) {
+          witness = recovered;
+        }
+      }
       if (concrete !== null && PocOracle.htmlPocExecutes(concrete, exploitName) === false) {
         hadContextRejection = true;
         notes.push(attempt.name + ': REJECTED by HTML context oracle (inert in rendered markup ' +
@@ -36068,20 +37504,25 @@ function pathForbidsPayloadSubstr(basePath, valExpr, payload) {
 }
 
 function hasUrlProtocolOp(expr) {
-  return typeof expr === 'string' && expr.indexOf('(js.urlProtocol ') !== -1;
+  return typeof expr === 'string' &&
+    (expr.indexOf('(js.urlProtocol ') !== -1 || expr.indexOf('(js.urlOrigin ') !== -1);
 }
 
-// Replace every `(js.urlProtocol INNER)` with a fresh string symbol
-// `|__uproto_k|` constrained by exact WHATWG URL Standard scheme axioms for
-// dangerous schemes (`javascript:`, `data:`, `vbscript:`) plus `http:`/`https:`
-// prefix consistency, then delegate to `solveInner` and strip `__uproto_*`.
+// Replace every `(js.urlProtocol INNER)` and `(js.urlOrigin INNER)` with fresh
+// string symbols constrained by exact WHATWG URL Standard scheme/origin axioms
+// (`javascript:`, `data:`, `vbscript:` -> origin `"null"` and exact scheme;
+// `http:`/`https:` prefix consistency), then delegate to `solveInner` and strip
+// the synthetic symbols.
 async function solveWithUrlProtocolAxioms(formula, solveInner) {
-  const TAG = '(js.urlProtocol ';
+  const TAGS = [
+    { tag: '(js.urlProtocol ', kind: 'protocol', prefix: '__uproto_' },
+    { tag: '(js.urlOrigin ', kind: 'origin', prefix: '__uorig_' },
+  ];
   let cur = formula.expr;
   const keyToSym = new Map();
   const entries = [];
   while (true) {
-    let idx = -1;
+    let hit = null;
     let i = 0;
     while (i < cur.length) {
       const ch = cur[i];
@@ -36103,22 +37544,30 @@ async function solveWithUrlProtocolAxioms(formula, solveInner) {
         if (i < cur.length) i++;
         continue;
       }
-      if (cur.startsWith(TAG, i)) idx = i;
+      if (ch === '(') {
+        for (let ti = 0; ti < TAGS.length; ti++) {
+          if (cur.startsWith(TAGS[ti].tag, i)) {
+            hit = { idx: i, spec: TAGS[ti] };
+            break;
+          }
+        }
+      }
       i++;
     }
-    if (idx === -1) break;
-    const arg = readSmtSexp(cur, idx + TAG.length);
+    if (!hit) break;
+    const arg = readSmtSexp(cur, hit.idx + hit.spec.tag.length);
     if (!arg) break;
     let close = arg.next;
     while (close < cur.length && cur[close] === ' ') close++;
     if (close >= cur.length || cur[close] !== ')') break;
-    let symName = keyToSym.get(arg.expr);
+    const dedupKey = hit.spec.kind + '\0' + arg.expr;
+    let symName = keyToSym.get(dedupKey);
     if (!symName) {
-      symName = '__uproto_' + entries.length;
-      keyToSym.set(arg.expr, symName);
-      entries.push({ symName, innerExpr: arg.expr });
+      symName = hit.spec.prefix + entries.length;
+      keyToSym.set(dedupKey, symName);
+      entries.push({ symName, kind: hit.spec.kind, innerExpr: arg.expr });
     }
-    cur = cur.slice(0, idx) + '|' + symName + '|' + cur.slice(close + 1);
+    cur = cur.slice(0, hit.idx) + '|' + symName + '|' + cur.slice(close + 1);
   }
   if (entries.length === 0) {
     return await solveInner(formula);
@@ -36129,18 +37578,26 @@ async function solveWithUrlProtocolAxioms(formula, solveInner) {
     sorts[e.symName] = 'String';
     const symTok = '|' + e.symName + '|';
     const lowerInner = '(js.toLowerCase ' + e.innerExpr + ')';
-    axioms.push('(=> (str.prefixof "javascript:" ' + lowerInner + ') (= ' + symTok + ' "javascript:"))');
-    axioms.push('(=> (str.prefixof "data:" ' + lowerInner + ') (= ' + symTok + ' "data:"))');
-    axioms.push('(=> (str.prefixof "vbscript:" ' + lowerInner + ') (= ' + symTok + ' "vbscript:"))');
-    axioms.push('(=> (str.prefixof "https://" ' + lowerInner + ') (= ' + symTok + ' "https:"))');
-    axioms.push('(=> (str.prefixof "http://" ' + lowerInner + ') (= ' + symTok + ' "http:"))');
+    if (e.kind === 'protocol') {
+      axioms.push('(=> (str.prefixof "javascript:" ' + lowerInner + ') (= ' + symTok + ' "javascript:"))');
+      axioms.push('(=> (str.prefixof "data:" ' + lowerInner + ') (= ' + symTok + ' "data:"))');
+      axioms.push('(=> (str.prefixof "vbscript:" ' + lowerInner + ') (= ' + symTok + ' "vbscript:"))');
+      axioms.push('(=> (str.prefixof "https://" ' + lowerInner + ') (= ' + symTok + ' "https:"))');
+      axioms.push('(=> (str.prefixof "http://" ' + lowerInner + ') (= ' + symTok + ' "http:"))');
+    } else {
+      axioms.push('(=> (str.prefixof "javascript:" ' + lowerInner + ') (= ' + symTok + ' "null"))');
+      axioms.push('(=> (str.prefixof "data:" ' + lowerInner + ') (= ' + symTok + ' "null"))');
+      axioms.push('(=> (str.prefixof "vbscript:" ' + lowerInner + ') (= ' + symTok + ' "null"))');
+      axioms.push('(=> (str.prefixof "https://" ' + lowerInner + ') (str.prefixof "https://" ' + symTok + '))');
+      axioms.push('(=> (str.prefixof "http://" ' + lowerInner + ') (str.prefixof "http://" ' + symTok + '))');
+    }
   }
   const nextExpr = '(and ' + cur + ' ' + axioms.join(' ') + ')';
   const res = await solveInner({ expr: nextExpr, sorts, isBool: true });
   if (res && res.status === 'sat' && res.model) {
     const clean = Object.create(null);
     for (const k of Object.keys(res.model)) {
-      if (k.startsWith('__uproto_')) continue;
+      if (k.startsWith('__uproto_') || k.startsWith('__uorig_')) continue;
       clean[k] = res.model[k];
     }
     return { status: 'sat', model: clean };

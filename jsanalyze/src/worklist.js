@@ -868,13 +868,10 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
   const def = defs.get(curReg);
   if (!def) return state;
 
-  // --- Anchored validation regex refinement (`re.test(s)` / `s.match(re)`) ---
-  // On the true branch of a single-line fully anchored validation regex
-  // (e.g. `/^[a-z0-9_-]+$/i.test(s)`, `/^\d+$/.test(s)`, `/^[^<>"']+$/`),
-  // narrow `s.sanitizedFor` to the sink classes whose metacharacters are
-  // provably excluded. Rejects `m` (multiline) flag so newline bypasses
-  // are never suppressed.
+  // --- Anchored validation regex refinement (`re.test(s)` / `s.match(re)`)
+  //     and collection allowlist refinement (`arr.includes(x)` / `set.has(x)` / `map.has(x)`) ---
   if (def.op === OP.CALL && curTaken === true) {
+    // 1. Anchored regex validation (`re.test(s)` / `s.match(re)`):
     let reVal = null;
     let targetReg = null;
     if (def.methodName === 'test' && def.thisArg != null && def.args && def.args.length >= 1) {
@@ -885,6 +882,12 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
       targetReg = def.thisArg;
     }
     if (reVal && targetReg != null) {
+      const tDef = defs.get(targetReg);
+      if (tDef && tDef.op === OP.GET_PROP && tDef.propName === 'protocol' &&
+          isSafeUrlProtocolRegex(reVal)) {
+        const uState = refineUrlObjectSafeProtocol(state, defs, tDef.object, null);
+        if (uState !== state) return uState;
+      }
       const sanClasses = sanitizesForAnchoredRegex(reVal);
       if (sanClasses && sanClasses.length > 0) {
         const targetVal = D.getReg(state, targetReg);
@@ -893,6 +896,15 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
           for (let i = 0; i < sanClasses.length; i++) merged.add(sanClasses[i]);
           return D.setReg(state, targetReg, D.withSanitizedFor(targetVal, merged));
         }
+      }
+    }
+    // 2. Collection membership allowlist (`arr.includes(x)` / `set.has(x)` / `map.has(x)`):
+    if ((def.methodName === 'includes' || def.methodName === 'has') &&
+        def.thisArg != null && def.args && def.args.length >= 1) {
+      const recvVal = D.getReg(state, def.thisArg);
+      const allowed = extractExactConcreteCollectionValues(state, recvVal);
+      if (allowed !== null) {
+        return refineByConcreteAllowlist(state, defs, def.args[0], allowed);
       }
     }
   }
@@ -957,6 +969,21 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
     }
     const varValue = D.getReg(state, varReg);
     if (!varValue) return state;
+    // Collection allowlist via `arr.indexOf(x) >= 0` / `> -1` / `!(< 0)` / `!(<= -1)`.
+    const idxDef = defs.get(varReg);
+    const indexInAllowlist =
+      (effOp === '>=' && lit === 0 && taken) ||
+      (effOp === '>' && lit === -1 && taken) ||
+      (effOp === '<' && lit === 0 && !taken) ||
+      (effOp === '<=' && lit === -1 && !taken);
+    if (indexInAllowlist && idxDef && idxDef.op === OP.CALL &&
+        idxDef.methodName === 'indexOf' && idxDef.thisArg != null &&
+        idxDef.args && idxDef.args.length >= 1) {
+      const allowed = extractExactConcreteCollectionValues(state, D.getReg(state, idxDef.thisArg));
+      if (allowed !== null) {
+        state = refineByConcreteAllowlist(state, defs, idxDef.args[0], allowed);
+      }
+    }
     const refined = D.refineNumericRange(varValue, effOp, lit, !taken);
     if (refined === varValue) return state;
     return D.setReg(state, varReg, refined);
@@ -969,6 +996,24 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
 
   const lv = D.getReg(state, def.left);
   const rv = D.getReg(state, def.right);
+  // Same-origin check: `u.origin === location.origin` (neither side is a concrete literal).
+  if ((isEq && taken) || (isNeq && !taken)) {
+    const lDef = defs.get(def.left);
+    const rDef = defs.get(def.right);
+    const checkSameOriginPair = (uSideDef, locSideDef) => {
+      if (!uSideDef || uSideDef.op !== OP.GET_PROP || uSideDef.propName !== 'origin') return null;
+      if (!locSideDef || locSideDef.op !== OP.GET_PROP || locSideDef.propName !== 'origin') return null;
+      const uVal = D.getReg(state, uSideDef.object);
+      const locVal = D.getReg(state, locSideDef.object);
+      if (uVal && uVal.typeName === 'URL' && locVal && locVal.typeName === 'Location') {
+        return refineUrlObjectSafeProtocol(state, defs, uSideDef.object, null);
+      }
+      return null;
+    };
+    const so = checkSameOriginPair(lDef, rDef) || checkSameOriginPair(rDef, lDef);
+    if (so && so !== state) return so;
+  }
+
   let varReg = null;
   let lit = undefined;
   if (lv && lv.kind === D.V.CONCRETE && isPrimitive(lv.value)) {
@@ -988,6 +1033,15 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
   // `typeof x` always produces a string, so `==` and `===` against
   // a string literal are identical.
   const varDef = defs.get(varReg);
+  // Collection allowlist via `arr.indexOf(x) !== -1` (or `!(arr.indexOf(x) === -1)`).
+  if (varDef && varDef.op === OP.CALL && varDef.methodName === 'indexOf' &&
+      varDef.thisArg != null && varDef.args && varDef.args.length >= 1 &&
+      lit === -1 && ((isNeq && taken) || (isEq && !taken))) {
+    const allowed = extractExactConcreteCollectionValues(state, D.getReg(state, varDef.thisArg));
+    if (allowed !== null) {
+      state = refineByConcreteAllowlist(state, defs, varDef.args[0], allowed);
+    }
+  }
   if (varDef && varDef.op === OP.UN_OP && varDef.operator === 'typeof' &&
       typeof lit === 'string') {
     const innerReg = varDef.operand;
@@ -1007,57 +1061,13 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
     return D.setReg(state, innerReg, refined);
   }
 
-  // --- URL.protocol safe-scheme refinement (`u.protocol === "https:"` / `"http:"`) ---
-  // When `u = new URL(raw, base?)` is validated to have an `http:` or `https:`
-  // protocol, both `u.href` and `raw` (plus any `String(orig)` wrapper) are
-  // guaranteed free of `javascript:` / `data:` / `vbscript:` schemes (still NOT
-  // sanitized for `html` or `code` sinks).
-  if (varDef && varDef.op === OP.GET_PROP && varDef.propName === 'protocol' &&
-      typeof lit === 'string' && (lit === 'https:' || lit === 'http:') &&
-      ((isEq && taken) || (isNeq && !taken))) {
-    const uReg = varDef.object;
-    const uVal = D.getReg(state, uReg);
-    if (uVal && uVal.typeName === 'URL') {
-      const addUrlSan = (val) => {
-        if (!val || !val.labels || val.labels.size === 0) return val;
-        const merged = new Set(val.sanitizedFor || []);
-        merged.add('url');
-        merged.add('navigation');
-        return D.withSanitizedFor(val, merged);
-      };
-      if (uVal.kind === D.V.OBJECT && uVal.objId && state.heap) {
-        const cell = D.overlayGet(state.heap, uVal.objId);
-        if (cell && cell.fields) {
-          const nf = Object.assign(Object.create(null), cell.fields);
-          if (nf.href) nf.href = addUrlSan(nf.href);
-          nf.protocol = D.concrete(lit, 'string', cell.origin);
-          const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
-          const nextHeap = {
-            own: new Map([[uVal.objId, nextCell]]),
-            parent: state.heap,
-            _ver: ((state.heap && state.heap._ver) || 0) + 1,
-          };
-          state = Object.freeze(Object.assign({}, state, { heap: nextHeap }));
-        }
-      }
-      const uDef = defs.get(uReg);
-      if (uDef && (uDef.op === OP.NEW || uDef.op === OP.CALL) && uDef.args && uDef.args.length >= 1) {
-        let curRawReg = uDef.args[0];
-        const rawSeen = new Set();
-        while (curRawReg != null && !rawSeen.has(curRawReg)) {
-          rawSeen.add(curRawReg);
-          const rvNow = D.getReg(state, curRawReg);
-          const rvSan = addUrlSan(rvNow);
-          if (rvSan !== rvNow) state = D.setReg(state, curRawReg, rvSan);
-          const rDef = defs.get(curRawReg);
-          if (rDef && rDef.op === OP.CALL && rDef.calleeName === 'String' &&
-              rDef.args && rDef.args.length >= 1) {
-            curRawReg = rDef.args[0];
-            continue;
-          }
-          break;
-        }
-      }
+  // --- URL.protocol / URL.origin safe-scheme refinement ---
+  if (varDef && varDef.op === OP.GET_PROP &&
+      typeof lit === 'string' && ((isEq && taken) || (isNeq && !taken))) {
+    if (varDef.propName === 'protocol' && (lit === 'https:' || lit === 'http:')) {
+      state = refineUrlObjectSafeProtocol(state, defs, varDef.object, lit);
+    } else if (varDef.propName === 'origin' && /^https?:\/\/[^/?#]+$/i.test(lit)) {
+      state = refineUrlObjectSafeProtocol(state, defs, varDef.object, null);
     }
   }
 
@@ -1085,6 +1095,269 @@ function resolveCtorName(state, defs, ctorReg) {
   return null;
 }
 
+// Mark a `URL` object's `href` and its constructor's raw input argument (plus
+// any `String(...)` wrapper) as sanitized for `url` and `navigation` sinks.
+function refineUrlObjectSafeProtocol(state, defs, uReg, litProtocol) {
+  const uVal = D.getReg(state, uReg);
+  if (!uVal || uVal.typeName !== 'URL') return state;
+  const addUrlSan = (val) => {
+    if (!val || !val.labels || val.labels.size === 0) return val;
+    const merged = new Set(val.sanitizedFor || []);
+    merged.add('url');
+    merged.add('navigation');
+    return D.withSanitizedFor(val, merged);
+  };
+  if (uVal.kind === D.V.OBJECT && uVal.objId && state.heap) {
+    const cell = D.overlayGet(state.heap, uVal.objId);
+    if (cell && cell.fields) {
+      const nf = Object.assign(Object.create(null), cell.fields);
+      if (nf.href) nf.href = addUrlSan(nf.href);
+      if (litProtocol) nf.protocol = D.concrete(litProtocol, 'string', cell.origin);
+      const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
+      const nextHeap = {
+        own: new Map([[uVal.objId, nextCell]]),
+        parent: state.heap,
+        _ver: ((state.heap && state.heap._ver) || 0) + 1,
+      };
+      state = Object.freeze(Object.assign({}, state, { heap: nextHeap }));
+    }
+  }
+  const uDef = defs.get(uReg);
+  if (uDef && (uDef.op === OP.NEW || uDef.op === OP.CALL) && uDef.args && uDef.args.length >= 1) {
+    let curRawReg = uDef.args[0];
+    const rawSeen = new Set();
+    while (curRawReg != null && !rawSeen.has(curRawReg)) {
+      rawSeen.add(curRawReg);
+      const rvNow = D.getReg(state, curRawReg);
+      const rvSan = addUrlSan(rvNow);
+      if (rvSan !== rvNow) state = D.setReg(state, curRawReg, rvSan);
+      const rDef = defs.get(curRawReg);
+      if (rDef && rDef.op === OP.CALL && rDef.calleeName === 'String' &&
+          rDef.args && rDef.args.length >= 1) {
+        curRawReg = rDef.args[0];
+        continue;
+      }
+      break;
+    }
+  }
+  return state;
+}
+
+// True iff `reVal` is a single-line anchored regex matching only `http:` and/or `https:`.
+function isSafeUrlProtocolRegex(reVal) {
+  if (!reVal || reVal.kind !== D.V.CONCRETE || !reVal.value) return false;
+  let pattern = null;
+  let flags = '';
+  if (reVal.value instanceof RegExp) {
+    pattern = reVal.value.source;
+    flags = reVal.value.flags;
+  } else if (typeof reVal.value.pattern === 'string') {
+    pattern = reVal.value.pattern;
+    flags = typeof reVal.value.flags === 'string' ? reVal.value.flags : '';
+  } else if (reVal.value.value instanceof RegExp) {
+    pattern = reVal.value.value.source;
+    flags = reVal.value.value.flags;
+  }
+  if (!pattern || flags.indexOf('m') !== -1) return false;
+  const norm = pattern.replace(/^\^/, '^').replace(/\$$/, '$');
+  return norm === '^https?:$' || norm === '^https:$' || norm === '^http:$' ||
+    norm === '^(?:http|https):$' || norm === '^(?:https|http):$' ||
+    norm === '^(http|https):$' || norm === '^(https|http):$' ||
+    norm === '^(?:http:|https:)$' || norm === '^(?:https:|http:)$' ||
+    norm === '^(http:|https:)$' || norm === '^(https:|http:)$';
+}
+
+// Extract the exact finite list of concrete untainted primitive values from an
+// exact Array, Set, or Map (keys) heap cell. Returns null if the collection is
+// widened, imprecise, or contains any non-concrete or tainted entry.
+function extractExactConcreteCollectionValues(state, recvVal) {
+  if (!recvVal || recvVal.kind !== D.V.OBJECT || !recvVal.objId || !state.heap) return null;
+  const cell = D.overlayGet(state.heap, recvVal.objId);
+  if (!cell || !cell.fields) return null;
+  const fields = cell.fields;
+  const isCleanPrim = (v) =>
+    v && v.kind === D.V.CONCRETE &&
+    (!v.labels || v.labels.size === 0) &&
+    (typeof v.value !== 'object' || v.value === null);
+
+  if (cell.kind === 'Array' || recvVal.typeName === 'Array') {
+    const lenV = fields.length;
+    if (!lenV || lenV.kind !== D.V.CONCRETE || typeof lenV.value !== 'number' ||
+        !Number.isInteger(lenV.value) || lenV.value < 0) return null;
+    const out = [];
+    for (let i = 0; i < lenV.value; i++) {
+      const k = String(i);
+      if (!Object.prototype.hasOwnProperty.call(fields, k)) return null;
+      if (!isCleanPrim(fields[k])) return null;
+      out.push(fields[k].value);
+    }
+    return out;
+  }
+  if (cell.kind === 'Set' || recvVal.typeName === 'Set') {
+    if (fields.__any__ || fields.__widened__) return null;
+    const numKeys = [];
+    for (const k in fields) {
+      if (k === 'size') continue;
+      if (!/^\d+$/.test(k)) return null;
+      numKeys.push(Number(k));
+    }
+    numKeys.sort((a, b) => a - b);
+    const out = [];
+    for (let i = 0; i < numKeys.length; i++) {
+      const v = fields[String(numKeys[i])];
+      if (!isCleanPrim(v)) return null;
+      out.push(v.value);
+    }
+    return out;
+  }
+  if (cell.kind === 'Map' || recvVal.typeName === 'Map') {
+    if (fields.__any__) return null;
+    if (fields.__keys__ && fields.__keys__.labels && fields.__keys__.labels.size > 0) return null;
+    const out = [];
+    for (const k in fields) {
+      if (k === 'size' || k === '__keys__') continue;
+      if (k.startsWith('k:string:')) out.push(k.slice('k:string:'.length));
+      else if (k.startsWith('k:number:')) out.push(Number(k.slice('k:number:'.length)));
+      else if (k.startsWith('k:boolean:')) out.push(k.slice('k:boolean:'.length) === 'true');
+      else return null;
+    }
+    return out;
+  }
+  return null;
+}
+
+function sanitizesForConcreteAllowlist(allowedVals) {
+  if (!Array.isArray(allowedVals) || allowedVals.length === 0) return [];
+  let safeHtml = true;
+  let safeUrl = true;
+  let safeCode = true;
+  for (let i = 0; i < allowedVals.length; i++) {
+    const v = allowedVals[i];
+    const s = String(v);
+    if (/[<>"']/.test(s)) safeHtml = false;
+    const isHttpUrl = /^https?:\/\/[^\t\n\r]+$/i.test(s);
+    if (!isHttpUrl && /[:/\\\t\n\r]/.test(s)) safeUrl = false;
+    if (!(typeof v === 'number' && Number.isFinite(v)) &&
+        typeof v !== 'boolean' &&
+        !/^\d+$/.test(s)) {
+      safeCode = false;
+    }
+  }
+  const out = [];
+  if (safeHtml) out.push('html');
+  if (safeUrl) { out.push('url'); out.push('navigation'); }
+  if (safeCode) out.push('code');
+  return out;
+}
+
+function refineByConcreteAllowlist(state, defs, targetReg, allowedVals) {
+  if (targetReg == null || !Array.isArray(allowedVals)) return state;
+  const targetVal = D.getReg(state, targetReg);
+  if (!targetVal) return state;
+  if (allowedVals.length === 0) {
+    return D.setReg(state, targetReg, D.bottom());
+  }
+  const tDef = defs.get(targetReg);
+  if (tDef && tDef.op === OP.GET_PROP && tDef.propName === 'protocol') {
+    const allSafeProto = allowedVals.every(v => v === 'http:' || v === 'https:');
+    if (allSafeProto) {
+      state = refineUrlObjectSafeProtocol(
+        state, defs, tDef.object, allowedVals.length === 1 ? allowedVals[0] : null
+      );
+    }
+  } else if (tDef && tDef.op === OP.GET_PROP && tDef.propName === 'origin') {
+    const allSafeOrigin = allowedVals.every(v => typeof v === 'string' && /^https?:\/\/[^/?#]+$/i.test(v));
+    if (allSafeOrigin) {
+      state = refineUrlObjectSafeProtocol(state, defs, tDef.object, null);
+    }
+  }
+  if (targetVal.kind === D.V.CONCRETE) {
+    const match = allowedVals.some(v => v === targetVal.value || (Number.isNaN(v) && Number.isNaN(targetVal.value)));
+    return match ? state : D.setReg(state, targetReg, D.bottom());
+  }
+  if (targetVal.kind === D.V.ONE_OF) {
+    const kept = targetVal.values.filter(val =>
+      allowedVals.some(a => a === val || (Number.isNaN(a) && Number.isNaN(val)))
+    );
+    if (kept.length === 0) return D.setReg(state, targetReg, D.bottom());
+    let narrowed = kept.length === 1
+      ? D.concrete(kept[0], targetVal.typeName, targetVal.provenance, targetVal.labels)
+      : D.oneOf(kept, targetVal.typeName, targetVal.provenance, targetVal.labels);
+    if (targetVal.formula) narrowed = D.withFormula(narrowed, targetVal.formula);
+    if (targetVal.assumptionIds && targetVal.assumptionIds.length > 0) {
+      narrowed = D.withAssumptionIds(narrowed, targetVal.assumptionIds);
+    }
+    if (targetVal.sanitizedFor && narrowed.labels && narrowed.labels.size > 0) {
+      narrowed = D.withSanitizedFor(narrowed, targetVal.sanitizedFor);
+    }
+    state = D.setReg(state, targetReg, narrowed);
+  }
+  const latestVal = D.getReg(state, targetReg);
+  if (latestVal && latestVal.labels && latestVal.labels.size > 0) {
+    const sanClasses = sanitizesForConcreteAllowlist(allowedVals);
+    if (sanClasses.length > 0) {
+      const merged = new Set(latestVal.sanitizedFor || []);
+      for (let i = 0; i < sanClasses.length; i++) merged.add(sanClasses[i]);
+      state = D.setReg(state, targetReg, D.withSanitizedFor(latestVal, merged));
+    }
+  }
+  return state;
+}
+
+// Parse a fully anchored regex body (between `^` and `$`) that consists solely
+// of plain literal alternatives such as `go|run`, `(?:go|run)`, `(home|about)`,
+// or a single literal `ok`. Returns the literal strings, or null if any regex
+// metacharacter or character-class escape is present.
+function extractAnchoredLiteralAlts(body) {
+  if (typeof body !== 'string' || body.length === 0) return null;
+  let inner = body;
+  if (inner.startsWith('(?:') && inner.endsWith(')')) {
+    let depth = 0;
+    let spansAll = true;
+    for (let i = 0; i < inner.length; i++) {
+      if (inner[i] === '\\') { i++; continue; }
+      if (inner[i] === '(') depth++;
+      else if (inner[i] === ')') {
+        depth--;
+        if (depth === 0 && i < inner.length - 1) { spansAll = false; break; }
+      }
+    }
+    if (spansAll && depth === 0) inner = inner.slice(3, -1);
+  } else if (inner.startsWith('(') && inner.endsWith(')') && !inner.startsWith('(?')) {
+    let depth = 0;
+    let spansAll = true;
+    for (let i = 0; i < inner.length; i++) {
+      if (inner[i] === '\\') { i++; continue; }
+      if (inner[i] === '(') depth++;
+      else if (inner[i] === ')') {
+        depth--;
+        if (depth === 0 && i < inner.length - 1) { spansAll = false; break; }
+      }
+    }
+    if (spansAll && depth === 0) inner = inner.slice(1, -1);
+  }
+  const alts = [];
+  let cur = '';
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === '\\') {
+      if (i + 1 >= inner.length) return null;
+      const nx = inner[++i];
+      if ('dDwWsSbBpPk0123456789cux'.indexOf(nx) !== -1) return null;
+      cur += nx;
+    } else if (ch === '|') {
+      alts.push(cur);
+      cur = '';
+    } else if ('^$*+?()[]{}.'.indexOf(ch) !== -1) {
+      return null;
+    } else {
+      cur += ch;
+    }
+  }
+  alts.push(cur);
+  return alts.length > 0 ? alts : null;
+}
+
 // Inspect a regex literal value for single-line fully anchored (`^...$`, no `m`)
 // character-class validation (e.g. `/^[a-z0-9_-]+$/i`, `/^\d+$/`, `/^[a-f0-9]{8,64}$/`,
 // `/^[^<>"']+$/`). Returns the sink classes provably neutralized, or null.
@@ -1104,9 +1377,20 @@ function sanitizesForAnchoredRegex(reVal) {
   }
   if (!pattern || flags.indexOf('m') !== -1) return null;
   if (pattern.length < 3 || pattern[0] !== '^' || pattern[pattern.length - 1] !== '$') return null;
-  let body = pattern.slice(1, -1);
+  const rawBody = pattern.slice(1, -1);
+
+  // Finite anchored literal / literal alternation: e.g. `/^(?:go|run)$/`,
+  // `/^(home|about)$/`, `/^ok$/i`. Every matched string is in the finite
+  // literal set (up to ASCII case when `i` is set, which preserves the
+  // absence of HTML/URL/code metacharacters).
+  const literalAlts = extractAnchoredLiteralAlts(rawBody);
+  if (literalAlts && literalAlts.length > 0) {
+    const altSan = sanitizesForConcreteAllowlist(literalAlts);
+    if (altSan.length > 0) return altSan;
+  }
+
   // Strip single trailing quantifier: `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}` (optional lazy `?`).
-  body = body.replace(/(?:[*+?]|(?:\{\d+(?:,\d*)?\}))\??$/, '');
+  let body = rawBody.replace(/(?:[*+?]|(?:\{\d+(?:,\d*)?\}))\??$/, '');
   if (!body) return null;
 
   const HTML_META = ['<', '>', '"', "'"];

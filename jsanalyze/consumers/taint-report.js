@@ -249,7 +249,32 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
   const notes = [];
   let hadUnknownOrIncompatible = false;
   let hadContextRejection = false;
-  for (const attempt of attempts) {
+  if (val && val.expr && PocOracle.HTML_ORACLE_EXPLOITS.has(exploitName) &&
+      PocOracle.htmlSlotsProvablyInert(val.expr, basePath ? basePath.expr : null, exploitName)) {
+    return {
+      verdict: 'unsolvable',
+      payload: null,
+      bindings: null,
+      deliveries: [],
+      prerequisites: [],
+      attempt: null,
+      witness: null,
+      note: 'HTML context oracle proved every symbolic body slot cannot open a tag (< is eliminated/forbidden)',
+    };
+  }
+  const orderedAttempts = (PocOracle.HTML_ORACLE_EXPLOITS.has(exploitName) && val && val.expr)
+    ? PocOracle.prioritizeHtmlAttempts(attempts, val.expr)
+    : attempts;
+  const stripSynthHelperSyms = (model) => {
+    if (!model) return model;
+    const out = Object.create(null);
+    for (const k of Object.keys(model)) {
+      if (k.startsWith('__rpre_') || k.startsWith('__cpre_')) continue;
+      out[k] = model[k];
+    }
+    return out;
+  };
+  for (const attempt of orderedAttempts) {
     const trig = TRIGGERS[attempt.trigger];
     if (!trig) {
       notes.push(attempt.name + ': unknown trigger `' + attempt.trigger + '`');
@@ -325,10 +350,15 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       return await solveCandidate(candFormula);
     };
     let res = null;
+    let triedCleanStrengthen = false;
     const hasNegContainsGuard = !!(splitGuards ||
-      (solveFormula.expr && solveFormula.expr.indexOf('(not ') !== -1 &&
-       solveFormula.expr.indexOf('(str.contains ') !== -1));
+      (solveFormula.expr && (
+        (solveFormula.expr.indexOf('(not ') !== -1 &&
+         solveFormula.expr.indexOf('(str.contains ') !== -1) ||
+        solveFormula.expr.indexOf('(str.indexof ') !== -1
+      )));
     if (hasNegContainsGuard && val && attempt.trigger === 'contains') {
+      triedCleanStrengthen = true;
       const eqC = TRIGGERS.equals(val, attempt.payload);
       if (eqC) {
         let eqFormula = basePath ? SMT.mkAnd(basePath, eqC) : eqC;
@@ -344,7 +374,76 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       }
     }
     if (!res && val && val.expr && attempt.trigger === 'contains' &&
+        val.expr.indexOf('(str.replace ') !== -1) {
+      // Sound strengthening for single non-global `str.replace(INNER, NEEDLE, REPL)`:
+      //   - When NEEDLE occurs in `payload`, `INNER = __rpre + NEEDLE + payload`
+      //     with `not(contains(__rpre, NEEDLE))` replaces only the decoy NEEDLE
+      //     and leaves `payload` intact — solving in ~2ms without Z3 `str.replace`
+      //     backtracking or broken-tag noise prefixes.
+      //   - When NEEDLE does not occur in `payload`, `INNER = payload` with
+      //     `not(contains(INNER, NEEDLE))` is a sound no-op reduction.
+      const repSegs = PocOracle.singleReplaceSegments(val.expr);
+      const isHtmlExploit = PocOracle.HTML_ORACLE_EXPLOITS.has(exploitName);
+      for (let ri = 0; ri < repSegs.length && !res; ri++) {
+        const rs = repSegs[ri];
+        const innerF = { expr: rs.innerExpr, sorts: val.sorts || Object.create(null), isBool: false, stringResult: true };
+        const needleLit = SMT.mkConst(rs.needle);
+        const payloadLit = SMT.mkConst(attempt.payload);
+        if (attempt.payload.indexOf(rs.needle) >= 0) {
+          // Try minimal zero-prefix decoy `INNER = NEEDLE + payload` first:
+          // avoids unconstrained prefix symbols and keeps Z3 fast & deterministic.
+          let minCand = SMT.mkCmp('===', innerF, SMT.mkConst(rs.needle + attempt.payload));
+          if (basePath) minCand = SMT.mkAnd(basePath, minCand);
+          if (splitGuards) minCand = SMT.mkAnd(minCand, splitGuards);
+          if (minCand && !minCand.incompatible) {
+            const minRes = await solveWithPreferredBrowserInv(minCand);
+            if (minRes && minRes.status === 'sat' && minRes.model) {
+              res = minRes;
+              triedCleanStrengthen = true;
+              continue;
+            }
+          }
+          const preSymName = '__rpre_' + ri;
+          const preSym = SMT.mkSym(preSymName, 'String');
+          const eqInner = SMT.mkCmp('===', innerF, SMT.mkConcat(preSym, SMT.mkConcat(needleLit, payloadLit)));
+          let guard = SMT.mkNot(SMT.mkContains(preSym, needleLit));
+          if (isHtmlExploit) {
+            for (const mc of ['<', '>', '"', "'"]) {
+              if (mc !== rs.needle) {
+                guard = SMT.mkAnd(guard, SMT.mkNot(SMT.mkContains(preSym, SMT.mkConst(mc))));
+              }
+            }
+          }
+          let cand = SMT.mkAnd(eqInner, guard);
+          if (basePath) cand = SMT.mkAnd(basePath, cand);
+          if (splitGuards) cand = SMT.mkAnd(cand, splitGuards);
+          if (cand && !cand.incompatible) {
+            const repRes = await solveWithPreferredBrowserInv(cand);
+            if (repRes && repRes.status === 'sat' && repRes.model) {
+              res = { status: 'sat', model: stripSynthHelperSyms(repRes.model) };
+              triedCleanStrengthen = true;
+            }
+          }
+        } else {
+          let cand = SMT.mkAnd(
+            SMT.mkCmp('===', innerF, payloadLit),
+            SMT.mkNot(SMT.mkContains(innerF, needleLit))
+          );
+          if (basePath) cand = SMT.mkAnd(basePath, cand);
+          if (splitGuards) cand = SMT.mkAnd(cand, splitGuards);
+          if (cand && !cand.incompatible) {
+            const repRes = await solveWithPreferredBrowserInv(cand);
+            if (repRes && repRes.status === 'sat' && repRes.model) {
+              res = repRes;
+              triedCleanStrengthen = true;
+            }
+          }
+        }
+      }
+    }
+    if (!res && val && val.expr && attempt.trigger === 'contains' &&
         (hasNegContainsGuard || solveFormula.expr.indexOf('(str.replace_all ') !== -1)) {
+      triedCleanStrengthen = true;
       // Sound strengthening: `opaqueSegment = payload` implies
       // `contains(value, payload)`. Replace_all inside the segment is reduced
       // to its argument under the sound no-occurrence guards.
@@ -410,7 +509,53 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     if (witness !== null && PocOracle.HTML_ORACLE_EXPLOITS.has(exploitName) && val && val.expr) {
       // Concrete post-solve verification: `contains` only proves the payload
       // reaches the sink string, not that it executes in the parsed markup.
-      const concrete = PocOracle.evalSmtString(val.expr, witness);
+      let concrete = PocOracle.evalSmtString(val.expr, witness);
+      if (concrete !== null && PocOracle.htmlPocExecutes(concrete, exploitName) === false &&
+          attempt.trigger === 'contains' && !triedCleanStrengthen) {
+        // Z3 is free to pad `contains` with HTML-breaking noise (`<a`, `<!--`).
+        // Retry once with clean segment equality / noise-free prefix before
+        // rejecting this attempt as inert in the surrounding HTML context.
+        const segs = PocOracle.viableOpaqueSegments(val.expr, attempt.payload, basePath ? basePath.expr : null);
+        const retryTargets = segs.length > 0 ? segs : [val.expr];
+        let recovered = null;
+        for (let si = 0; si < retryTargets.length && !recovered; si++) {
+          const segF = { expr: retryTargets[si], sorts: val.sorts || Object.create(null), isBool: false, stringResult: true };
+          const preSym = SMT.mkSym('__cpre_' + si, 'String');
+          const cleanPre = SMT.mkAnd(
+            SMT.mkNot(SMT.mkContains(preSym, SMT.mkConst('<'))),
+            SMT.mkAnd(
+              SMT.mkNot(SMT.mkContains(preSym, SMT.mkConst('>'))),
+              SMT.mkAnd(
+                SMT.mkNot(SMT.mkContains(preSym, SMT.mkConst('"'))),
+                SMT.mkNot(SMT.mkContains(preSym, SMT.mkConst("'")))
+              )
+            )
+          );
+          const shapes = [
+            TRIGGERS.equals(segF, attempt.payload),
+            SMT.mkAnd(SMT.mkCmp('===', segF, SMT.mkConcat(preSym, SMT.mkConst(attempt.payload))), cleanPre),
+          ];
+          for (const sh of shapes) {
+            if (!sh || sh.incompatible) continue;
+            let rf = basePath ? SMT.mkAnd(basePath, sh) : sh;
+            if (splitGuards) rf = SMT.mkAnd(rf, splitGuards);
+            if (!rf || rf.incompatible) continue;
+            const rr = await solveWithPreferredBrowserInv(rf);
+            if (rr && rr.status === 'sat' && rr.model) {
+              const cleaned = stripSynthHelperSyms(rr.model);
+              const c2 = PocOracle.evalSmtString(val.expr, cleaned);
+              if (c2 === null || PocOracle.htmlPocExecutes(c2, exploitName) !== false) {
+                recovered = cleaned;
+                concrete = c2;
+                break;
+              }
+            }
+          }
+        }
+        if (recovered) {
+          witness = recovered;
+        }
+      }
       if (concrete !== null && PocOracle.htmlPocExecutes(concrete, exploitName) === false) {
         hadContextRejection = true;
         notes.push(attempt.name + ': REJECTED by HTML context oracle (inert in rendered markup ' +
@@ -724,20 +869,25 @@ function pathForbidsPayloadSubstr(basePath, valExpr, payload) {
 }
 
 function hasUrlProtocolOp(expr) {
-  return typeof expr === 'string' && expr.indexOf('(js.urlProtocol ') !== -1;
+  return typeof expr === 'string' &&
+    (expr.indexOf('(js.urlProtocol ') !== -1 || expr.indexOf('(js.urlOrigin ') !== -1);
 }
 
-// Replace every `(js.urlProtocol INNER)` with a fresh string symbol
-// `|__uproto_k|` constrained by exact WHATWG URL Standard scheme axioms for
-// dangerous schemes (`javascript:`, `data:`, `vbscript:`) plus `http:`/`https:`
-// prefix consistency, then delegate to `solveInner` and strip `__uproto_*`.
+// Replace every `(js.urlProtocol INNER)` and `(js.urlOrigin INNER)` with fresh
+// string symbols constrained by exact WHATWG URL Standard scheme/origin axioms
+// (`javascript:`, `data:`, `vbscript:` -> origin `"null"` and exact scheme;
+// `http:`/`https:` prefix consistency), then delegate to `solveInner` and strip
+// the synthetic symbols.
 async function solveWithUrlProtocolAxioms(formula, solveInner) {
-  const TAG = '(js.urlProtocol ';
+  const TAGS = [
+    { tag: '(js.urlProtocol ', kind: 'protocol', prefix: '__uproto_' },
+    { tag: '(js.urlOrigin ', kind: 'origin', prefix: '__uorig_' },
+  ];
   let cur = formula.expr;
   const keyToSym = new Map();
   const entries = [];
   while (true) {
-    let idx = -1;
+    let hit = null;
     let i = 0;
     while (i < cur.length) {
       const ch = cur[i];
@@ -759,22 +909,30 @@ async function solveWithUrlProtocolAxioms(formula, solveInner) {
         if (i < cur.length) i++;
         continue;
       }
-      if (cur.startsWith(TAG, i)) idx = i;
+      if (ch === '(') {
+        for (let ti = 0; ti < TAGS.length; ti++) {
+          if (cur.startsWith(TAGS[ti].tag, i)) {
+            hit = { idx: i, spec: TAGS[ti] };
+            break;
+          }
+        }
+      }
       i++;
     }
-    if (idx === -1) break;
-    const arg = readSmtSexp(cur, idx + TAG.length);
+    if (!hit) break;
+    const arg = readSmtSexp(cur, hit.idx + hit.spec.tag.length);
     if (!arg) break;
     let close = arg.next;
     while (close < cur.length && cur[close] === ' ') close++;
     if (close >= cur.length || cur[close] !== ')') break;
-    let symName = keyToSym.get(arg.expr);
+    const dedupKey = hit.spec.kind + '\0' + arg.expr;
+    let symName = keyToSym.get(dedupKey);
     if (!symName) {
-      symName = '__uproto_' + entries.length;
-      keyToSym.set(arg.expr, symName);
-      entries.push({ symName, innerExpr: arg.expr });
+      symName = hit.spec.prefix + entries.length;
+      keyToSym.set(dedupKey, symName);
+      entries.push({ symName, kind: hit.spec.kind, innerExpr: arg.expr });
     }
-    cur = cur.slice(0, idx) + '|' + symName + '|' + cur.slice(close + 1);
+    cur = cur.slice(0, hit.idx) + '|' + symName + '|' + cur.slice(close + 1);
   }
   if (entries.length === 0) {
     return await solveInner(formula);
@@ -785,18 +943,26 @@ async function solveWithUrlProtocolAxioms(formula, solveInner) {
     sorts[e.symName] = 'String';
     const symTok = '|' + e.symName + '|';
     const lowerInner = '(js.toLowerCase ' + e.innerExpr + ')';
-    axioms.push('(=> (str.prefixof "javascript:" ' + lowerInner + ') (= ' + symTok + ' "javascript:"))');
-    axioms.push('(=> (str.prefixof "data:" ' + lowerInner + ') (= ' + symTok + ' "data:"))');
-    axioms.push('(=> (str.prefixof "vbscript:" ' + lowerInner + ') (= ' + symTok + ' "vbscript:"))');
-    axioms.push('(=> (str.prefixof "https://" ' + lowerInner + ') (= ' + symTok + ' "https:"))');
-    axioms.push('(=> (str.prefixof "http://" ' + lowerInner + ') (= ' + symTok + ' "http:"))');
+    if (e.kind === 'protocol') {
+      axioms.push('(=> (str.prefixof "javascript:" ' + lowerInner + ') (= ' + symTok + ' "javascript:"))');
+      axioms.push('(=> (str.prefixof "data:" ' + lowerInner + ') (= ' + symTok + ' "data:"))');
+      axioms.push('(=> (str.prefixof "vbscript:" ' + lowerInner + ') (= ' + symTok + ' "vbscript:"))');
+      axioms.push('(=> (str.prefixof "https://" ' + lowerInner + ') (= ' + symTok + ' "https:"))');
+      axioms.push('(=> (str.prefixof "http://" ' + lowerInner + ') (= ' + symTok + ' "http:"))');
+    } else {
+      axioms.push('(=> (str.prefixof "javascript:" ' + lowerInner + ') (= ' + symTok + ' "null"))');
+      axioms.push('(=> (str.prefixof "data:" ' + lowerInner + ') (= ' + symTok + ' "null"))');
+      axioms.push('(=> (str.prefixof "vbscript:" ' + lowerInner + ') (= ' + symTok + ' "null"))');
+      axioms.push('(=> (str.prefixof "https://" ' + lowerInner + ') (str.prefixof "https://" ' + symTok + '))');
+      axioms.push('(=> (str.prefixof "http://" ' + lowerInner + ') (str.prefixof "http://" ' + symTok + '))');
+    }
   }
   const nextExpr = '(and ' + cur + ' ' + axioms.join(' ') + ')';
   const res = await solveInner({ expr: nextExpr, sorts, isBool: true });
   if (res && res.status === 'sat' && res.model) {
     const clean = Object.create(null);
     for (const k of Object.keys(res.model)) {
-      if (k.startsWith('__uproto_')) continue;
+      if (k.startsWith('__uproto_') || k.startsWith('__uorig_')) continue;
       clean[k] = res.model[k];
     }
     return { status: 'sat', model: clean };

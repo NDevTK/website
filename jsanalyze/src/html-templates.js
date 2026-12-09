@@ -424,19 +424,21 @@ function extractTemplate(jsSource, assignStmtPos, filename, astCache) {
     };
   }
 
-  // Non-literal RHS: a concat chain (BinaryExpression of `+`)
-  // or a template literal with ${…} interpolations. Both
-  // flatten to the same fragment list via flattenConcat and
-  // are recognised by parseLoopBodyFragments. The resulting
-  // template is an `append`-shape with operator '=' so the
-  // consumer prepends a replaceChildren() call (or builds a
-  // fragment for replaceWith on outerHTML) before the new nodes.
+  // Non-literal RHS: `.map(...).join('')` (bare or wrapped in an outer element),
+  // a concat chain (BinaryExpression of `+`), or a template literal with ${…}.
+  // Try map-loop FIRST so `'<ul>' + items.map(x => '<li>' + x + '</li>').join('') + '</ul>'`
+  // is not misclassified as a `<ul>` containing a text node!
   if (rhs && (
+      rhs.type === 'CallExpression' ||
       (rhs.type === 'BinaryExpression' && rhs.operator === '+') ||
       rhs.type === 'TemplateLiteral')) {
-    const t = extractAppend(jsSource, stmts, assignStmt, assignIdx,
-      lhs.object, rhs, '=', targetProp);
-    if (t && t.kind !== 'opaque') return t;
+    const mapTpl = extractMapLoop(jsSource, assignStmt, lhs.object, rhs, '=', targetProp);
+    if (mapTpl) return mapTpl;
+    if (rhs.type !== 'CallExpression') {
+      const t = extractAppend(jsSource, stmts, assignStmt, assignIdx,
+        lhs.object, rhs, '=', targetProp);
+      if (t && t.kind !== 'opaque') return t;
+    }
   }
 
   return { kind: 'opaque', targetProp, reason: 'unrecognised rhs shape' };
@@ -450,6 +452,8 @@ function extractTemplate(jsSource, assignStmtPos, filename, astCache) {
 function extractAppend(jsSource, stmts, assignStmt, assignIdx,
                        receiverNode, rhs, operator, targetProp) {
   const prop = targetProp || 'innerHTML';
+  const mapTpl = extractMapLoop(jsSource, assignStmt, receiverNode, rhs, operator, prop);
+  if (mapTpl) return mapTpl;
   const pureLit = isPureStringLiteral(rhs);
   if (pureLit !== null) {
     return {
@@ -514,10 +518,11 @@ function findEnclosingStmtList(root, pos) {
       listHere = n.body.body;
     }
 
-    if (n.type === 'ExpressionStatement' && currentStmts) {
+    if (n.type === 'ExpressionStatement') {
       if (n.start <= pos && n.end > pos) {
-        const idx = currentStmts.indexOf(n);
+        const idx = currentStmts ? currentStmts.indexOf(n) : -1;
         if (idx >= 0) bestMatch = { stmts: currentStmts, index: idx };
+        else bestMatch = { stmts: [n], index: 0 };
       }
     }
 
@@ -1192,6 +1197,191 @@ function isGuaranteedStringExpr(root) {
     }
   }
   return false;
+}
+
+// Iterative O(1)-stack flatten preserving raw AST expression nodes (used by
+// `extractMapLoop` to inspect `<open> + items.map(...).join('') + <close>`).
+function flattenConcatNodes(root) {
+  if (!root) return null;
+  const out = [];
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.type === 'BinaryExpression' && n.operator === '+') {
+      if (isGuaranteedStringExpr(n)) {
+        stack.push(n.right);
+        stack.push(n.left);
+        continue;
+      }
+      out.push({ kind: 'expr', node: n });
+      continue;
+    }
+    if (n.type === 'Literal' && typeof n.value === 'string') {
+      out.push({ kind: 'lit', value: n.value });
+      continue;
+    }
+    if (n.type === 'TemplateLiteral') {
+      const quasis = n.quasis || [];
+      const exprs = n.expressions || [];
+      for (let i = 0; i < quasis.length; i++) {
+        const q = quasis[i];
+        const cooked = q && q.value ? q.value.cooked : '';
+        if (cooked !== '') out.push({ kind: 'lit', value: cooked });
+        if (i < exprs.length) out.push({ kind: 'expr', node: exprs[i] });
+      }
+      continue;
+    }
+    out.push({ kind: 'expr', node: n });
+  }
+  return out;
+}
+
+// Match `arrayExpr.map(cb, thisArg?).join('')` where `cb` returns a static or
+// single-child dynamic HTML template.
+function parseMapJoinCall(callNode) {
+  if (!callNode || callNode.type !== 'CallExpression') return null;
+  const joinCallee = callNode.callee;
+  if (!joinCallee || joinCallee.type !== 'MemberExpression' || joinCallee.computed ||
+      !joinCallee.property || joinCallee.property.type !== 'Identifier' ||
+      joinCallee.property.name !== 'join') {
+    return null;
+  }
+  if (!Array.isArray(callNode.arguments) || callNode.arguments.length !== 1) return null;
+  if (isPureStringLiteral(callNode.arguments[0]) !== '') return null;
+
+  const mapCall = joinCallee.object;
+  if (!mapCall || mapCall.type !== 'CallExpression') return null;
+  const mapCallee = mapCall.callee;
+  if (!mapCallee || mapCallee.type !== 'MemberExpression' || mapCallee.computed ||
+      !mapCallee.property || mapCallee.property.type !== 'Identifier' ||
+      mapCallee.property.name !== 'map') {
+    return null;
+  }
+  if (!Array.isArray(mapCall.arguments) || mapCall.arguments.length < 1 || mapCall.arguments.length > 2) {
+    return null;
+  }
+  const cb = mapCall.arguments[0];
+  if (!cb || (cb.type !== 'ArrowFunctionExpression' && cb.type !== 'FunctionExpression')) return null;
+  if (cb.async || cb.generator) return null;
+
+  let retExpr = null;
+  let prefixRange = null;
+  if (cb.body && cb.body.type === 'BlockStatement') {
+    const body = cb.body.body || [];
+    if (body.length === 0) return null;
+    const last = body[body.length - 1];
+    if (!last || last.type !== 'ReturnStatement' || !last.argument) return null;
+    // Reject early returns inside prefix statements (would skip DOM append unevenly).
+    for (let i = 0; i < body.length - 1; i++) {
+      let hasReturn = false;
+      walkAll(body[i], (n) => {
+        if (n.type === 'ReturnStatement') hasReturn = true;
+      });
+      if (hasReturn) return null;
+    }
+    retExpr = last.argument;
+    if (body.length > 1) {
+      prefixRange = { start: body[0].start, end: last.start };
+    }
+  } else {
+    retExpr = cb.body;
+  }
+  if (!retExpr) return null;
+
+  let nodes = null;
+  let child = null;
+  const pureRet = isPureStringLiteral(retExpr);
+  if (pureRet !== null) {
+    nodes = html.parse(pureRet);
+  } else {
+    const frags = flattenConcat(retExpr);
+    if (!frags) return null;
+    const parsed = parseLoopBodyFragments(frags);
+    if (!parsed) return null;
+    child = {
+      tag: parsed.childTag,
+      attrs: parsed.childAttrs,
+      textExpr: parsed.textExpr ? { start: parsed.textExpr.start, end: parsed.textExpr.end } : null,
+      textParts: parsed.textParts || null,
+    };
+  }
+
+  return {
+    arrayExpr: { start: mapCallee.object.start, end: mapCallee.object.end },
+    thisArgExpr: mapCall.arguments.length === 2
+      ? { start: mapCall.arguments[1].start, end: mapCall.arguments[1].end }
+      : null,
+    params: (cb.params || []).map(p => ({ start: p.start, end: p.end })),
+    isArrow: cb.type === 'ArrowFunctionExpression',
+    prefixRange,
+    nodes,
+    child,
+  };
+}
+
+function extractMapLoop(jsSource, assignStmt, receiverNode, rhs, operator, targetProp) {
+  if (!rhs) return null;
+  const prop = targetProp || 'innerHTML';
+  let mapInfo = null;
+  let outer = null;
+
+  if (rhs.type === 'CallExpression') {
+    mapInfo = parseMapJoinCall(rhs);
+  } else if ((rhs.type === 'BinaryExpression' && rhs.operator === '+') ||
+             rhs.type === 'TemplateLiteral') {
+    const parts = flattenConcatNodes(rhs);
+    if (!parts) return null;
+    let exprIdx = -1;
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i].kind === 'expr') {
+        if (exprIdx >= 0) return null; // more than one dynamic slot
+        exprIdx = i;
+      }
+    }
+    if (exprIdx < 0) return null;
+    mapInfo = parseMapJoinCall(parts[exprIdx].node);
+    if (!mapInfo) return null;
+
+    let openLit = '';
+    for (let i = 0; i < exprIdx; i++) openLit += parts[i].value;
+    let closeLit = '';
+    for (let i = exprIdx + 1; i < parts.length; i++) closeLit += parts[i].value;
+    if (openLit.length > 0 || closeLit.length > 0) {
+      if (!openLit.length || !closeLit.length) return null;
+      const openTree = html.parse(openLit);
+      let outerElem = null;
+      for (const c of openTree.children) {
+        if (c.type === 'element') { outerElem = c; break; }
+      }
+      if (!outerElem) return null;
+      // Ensure openLit contains only a single outer start tag with no trailing sibling text/tags.
+      if (openTree.children.length !== 1 || (outerElem.children && outerElem.children.length > 0)) {
+        return null;
+      }
+      const closeMatch = closeLit.trim().match(/^<\/([a-z][a-z0-9-]*)\s*>$/i);
+      if (!closeMatch || closeMatch[1].toLowerCase() !== outerElem.tag) return null;
+      outer = { tag: outerElem.tag, attrList: outerElem.attrList || [] };
+    }
+  }
+
+  if (!mapInfo) return null;
+  return {
+    kind: 'map-loop',
+    targetProp: prop,
+    operator: operator || '=',
+    receiver: { start: receiverNode.start, end: receiverNode.end },
+    outer,
+    arrayExpr: mapInfo.arrayExpr,
+    thisArgExpr: mapInfo.thisArgExpr,
+    params: mapInfo.params,
+    isArrow: mapInfo.isArrow,
+    prefixRange: mapInfo.prefixRange,
+    nodes: mapInfo.nodes,
+    child: mapInfo.child,
+    rangeStart: assignStmt.start,
+    rangeEnd: assignStmt.end,
+  };
 }
 
 // Iterative O(1)-stack flatten of a string `+` chain OR TemplateLiteral into

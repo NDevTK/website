@@ -1204,7 +1204,26 @@ function computeBinOp(op, a, b, loc) {
   // must produce a string-valued result that still carries the
   // `url` label.
   const labels = D.unionLabels(a, b);
-  const mergedSan = D.mergeSanitizedFor(a, b);
+  let mergedSan = D.mergeSanitizedFor(a, b);
+  // HTML-metachar escaping (`<>"'`) neutralizes HTML body/text/quoted-attr
+  // breakout, NOT URL-scheme attributes (`<iframe src="`, `<a href="`,
+  // `<object data="`, etc.) or `<script>` bodies. When an untainted HTML
+  // prefix places a tainted operand directly at the start of an active URL
+  // attribute or `<script>` body, strip `'html'` from `mergedSan` unless the
+  // operand is ALSO sanitized for `'url'` (or `'code'` for `<script>`).
+  if (op === '+' && mergedSan && mergedSan.has('html') &&
+      a && a.kind === D.V.CONCRETE && typeof a.value === 'string' &&
+      b && b.labels && b.labels.size > 0) {
+    const aStr = a.value;
+    const isUrlAttrSlot = /(?:<(?:iframe|frame|embed)\b[^>]*\bsrc|<object\b[^>]*\bdata|<a\b[^>]*\bhref|<form\b[^>]*\baction)\s*=\s*["']?$/i.test(aStr);
+    const isScriptBodySlot = /<script\b[^>]*>$/i.test(aStr);
+    if ((isUrlAttrSlot && (!b.sanitizedFor || !b.sanitizedFor.has('url'))) ||
+        (isScriptBodySlot && (!b.sanitizedFor || !b.sanitizedFor.has('code')))) {
+      const nextSan = new Set(mergedSan);
+      nextSan.delete('html');
+      mergedSan = nextSan.size > 0 ? nextSan : null;
+    }
+  }
 
   // Assumption ids propagate from both operands. Previously
   // this only pulled from Opaque — but values of any kind may
@@ -5516,6 +5535,90 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
           }
           return { state, value: hasInit ? effectiveArgs[1] : D.concrete(undefined, undefined, loc) };
         }
+        case 'includes':
+        case 'indexOf': {
+          const searchVal = unwrapPromiseValue(effectiveArgs[0]);
+          const fromArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+          const hasValidFrom = !fromArg ||
+            (fromArg.kind === D.V.CONCRETE && (fromArg.value === undefined || typeof fromArg.value === 'number'));
+          if (info.exactLen !== null && hasValidFrom) {
+            const len = info.exactLen;
+            let start = (fromArg && typeof fromArg.value === 'number') ? Math.trunc(fromArg.value) : 0;
+            if (start < 0) start = Math.max(len + start, 0);
+            const elems = [];
+            let allConcretePrim = true;
+            for (let i = start; i < len; i++) {
+              const ev = hasOwn(info.fields, String(i))
+                ? info.fields[String(i)]
+                : D.concrete(undefined, undefined, loc);
+              elems.push({ idx: i, val: ev });
+              if (!ev || ev.kind !== D.V.CONCRETE || (typeof ev.value === 'object' && ev.value !== null)) {
+                allConcretePrim = false;
+              }
+            }
+            if (allConcretePrim) {
+              if (searchVal && searchVal.kind === D.V.CONCRETE) {
+                const sv = searchVal.value;
+                let foundIdx = -1;
+                for (let ei = 0; ei < elems.length; ei++) {
+                  const ev = elems[ei].val.value;
+                  const eq = (m === 'includes')
+                    ? (sv === ev || (Number.isNaN(sv) && Number.isNaN(ev)))
+                    : (sv === ev);
+                  if (eq) { foundIdx = elems[ei].idx; break; }
+                }
+                return {
+                  state,
+                  value: m === 'includes'
+                    ? D.concrete(foundIdx >= 0, 'boolean', loc)
+                    : D.concrete(foundIdx, 'number', loc),
+                };
+              }
+              const argF = searchVal ? formulaForValue(ctx, searchVal, loc) : null;
+              if (argF && argF.expr && !argF.incompatible) {
+                if (m === 'includes') {
+                  let disj = null;
+                  for (let ei = 0; ei < elems.length; ei++) {
+                    const cf = SMT.mkConst(elems[ei].val.value);
+                    const eqF = SMT.mkCmp('===', argF, cf);
+                    if (!eqF || eqF.incompatible) { disj = null; break; }
+                    disj = disj ? SMT.mkOr(disj, eqF) : eqF;
+                  }
+                  if (elems.length === 0) {
+                    return { state, value: D.concrete(false, 'boolean', loc) };
+                  }
+                  if (disj && !disj.incompatible) {
+                    return { state, value: D.withFormula(D.opaque([], 'Bool', loc), disj) };
+                  }
+                } else {
+                  if (elems.length === 0) {
+                    return { state, value: D.concrete(-1, 'number', loc) };
+                  }
+                  let iteF = SMT.mkConst(-1);
+                  for (let ei = elems.length - 1; ei >= 0; ei--) {
+                    const cf = SMT.mkConst(elems[ei].val.value);
+                    const eqF = SMT.mkCmp('===', argF, cf);
+                    if (!eqF || eqF.incompatible) { iteF = null; break; }
+                    iteF = SMT.mkIte(eqF, SMT.mkConst(elems[ei].idx), iteF);
+                    if (!iteF || iteF.incompatible) { iteF = null; break; }
+                  }
+                  if (iteF && !iteF.incompatible) {
+                    return {
+                      state,
+                      value: D.withFormula(D.interval(-1, Math.max(-1, len - 1), loc, undefined, true), iteF),
+                    };
+                  }
+                }
+              }
+            }
+          }
+          return {
+            state,
+            value: m === 'includes'
+              ? D.opaque([], 'Bool', loc)
+              : D.interval(-1, Infinity, loc, undefined, true),
+          };
+        }
         default:
           break;
       }
@@ -6007,6 +6110,29 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
           if (slot && !fields.__any__) {
             return { state, value: D.concrete(hasOwn(fields, slot), 'boolean', loc) };
           }
+          if (!fields.__any__) {
+            const argF = keyVal ? formulaForValue(ctx, keyVal, loc) : null;
+            if (argF && argF.expr && !argF.incompatible) {
+              const info = collectMapEntries(mCell, loc);
+              const allConcreteKeys = info.entries.every(e =>
+                e.key && e.key.kind === D.V.CONCRETE && (typeof e.key.value !== 'object' || e.key.value === null)
+              );
+              if (allConcreteKeys) {
+                if (info.entries.length === 0) {
+                  return { state, value: D.concrete(false, 'boolean', loc) };
+                }
+                let disj = null;
+                for (let ei = 0; ei < info.entries.length; ei++) {
+                  const eqF = SMT.mkCmp('===', argF, SMT.mkConst(info.entries[ei].key.value));
+                  if (!eqF || eqF.incompatible) { disj = null; break; }
+                  disj = disj ? SMT.mkOr(disj, eqF) : eqF;
+                }
+                if (disj && !disj.incompatible) {
+                  return { state, value: D.withFormula(D.opaque([], 'Bool', loc), disj) };
+                }
+              }
+            }
+          }
           return { state, value: D.opaque([], 'Bool', loc) };
         }
         case 'delete': {
@@ -6083,7 +6209,38 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
           state = replaceHeapCell(state, tv.objId, nc, weak);
           return { state, value: tv };
         }
-        case 'has':
+        case 'has': {
+          const arg = unwrapPromiseValue(effectiveArgs[0]);
+          const se = collectSetElements(mCell);
+          const allConcretePrim = se.exact && se.items.every(it =>
+            it && it.kind === D.V.CONCRETE && (typeof it.value !== 'object' || it.value === null)
+          );
+          if (allConcretePrim) {
+            if (arg && arg.kind === D.V.CONCRETE) {
+              const av = arg.value;
+              const found = se.items.some(it =>
+                it.value === av || (Number.isNaN(it.value) && Number.isNaN(av))
+              );
+              return { state, value: D.concrete(found, 'boolean', loc) };
+            }
+            const argF = arg ? formulaForValue(ctx, arg, loc) : null;
+            if (argF && argF.expr && !argF.incompatible) {
+              if (se.items.length === 0) {
+                return { state, value: D.concrete(false, 'boolean', loc) };
+              }
+              let disj = null;
+              for (let si = 0; si < se.items.length; si++) {
+                const eqF = SMT.mkCmp('===', argF, SMT.mkConst(se.items[si].value));
+                if (!eqF || eqF.incompatible) { disj = null; break; }
+                disj = disj ? SMT.mkOr(disj, eqF) : eqF;
+              }
+              if (disj && !disj.incompatible) {
+                return { state, value: D.withFormula(D.opaque([], 'Bool', loc), disj) };
+              }
+            }
+          }
+          return { state, value: D.opaque([], 'Bool', loc) };
+        }
         case 'delete':
           return { state, value: D.opaque([], 'Bool', loc) };
         case 'clear': {
@@ -6245,6 +6402,20 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     if (mCell && (mCell.kind === 'URL' || tv.typeName === 'URL') && (m === 'toString' || m === 'toJSON')) {
       const hrefVal = (mCell.fields && mCell.fields.href) || D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels);
       return { state, value: hrefVal };
+    }
+
+    // --- 4d3b. Live TrustedTypePolicy instance methods (`createHTML`, `createScript`, `createScriptURL`) ---
+    if (mCell && (mCell.kind === 'TrustedTypePolicy' || tv.typeName === 'TrustedTypePolicy') &&
+        (m === 'createHTML' || m === 'createScript' || m === 'createScriptURL')) {
+      const cbKey = '__' + m + '__';
+      const cb = mCell.fields && mCell.fields[cbKey];
+      if (cb && isCallableValue(ctx, cb)) {
+        const r = await invokeCalleeValue(ctx, state, instr, cb, tv, effectiveArgs, loc);
+        return { state: r.state, value: r.value };
+      }
+      if (mCell.fields && mCell.fields.__hasRules__) {
+        return { state, value: D.concrete(undefined, undefined, loc) };
+      }
     }
 
     // --- 4d4. Live URLSearchParams instance mutations (`set`, `append`, `delete`, `toString`) ---
@@ -6785,6 +6956,48 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     }
   }
 
+  // --- 7b. TrustedTypePolicyFactory (`trustedTypes.createPolicy`, `isHTML`/`isScript`/`isScriptURL`) ---
+  if (tv.typeName === 'TrustedTypePolicyFactory' || tv.globalName === 'trustedTypes') {
+    if (m === 'createPolicy') {
+      const nameArg = unwrapPromiseValue(effectiveArgs[0]);
+      const rulesArg = unwrapPromiseValue(effectiveArgs[1]);
+      const polId = siteObjId(ctx, state, instr, 'ttp');
+      const polFields = Object.create(null);
+      polFields.name = nameArg || D.concrete('', 'string', loc);
+      if (rulesArg && rulesArg.kind === D.V.OBJECT && rulesArg.objId) {
+        const rCell = D.overlayGet(state.heap, rulesArg.objId);
+        if (rCell && rCell.fields) {
+          polFields.__hasRules__ = D.concrete(true, 'boolean', loc);
+          for (const k of ['createHTML', 'createScript', 'createScriptURL']) {
+            if (hasOwn(rCell.fields, k) && rCell.fields[k]) {
+              polFields['__' + k + '__'] = rCell.fields[k];
+            }
+          }
+        }
+      }
+      const polCell = Object.freeze({
+        kind: 'TrustedTypePolicy',
+        fields: Object.freeze(polFields),
+        typeName: 'TrustedTypePolicy',
+        origin: loc,
+      });
+      state = writeHeapCell(state, polId, polCell);
+      return { state, value: D.objectRef(polId, 'TrustedTypePolicy', loc) };
+    }
+    if (m === 'isHTML' || m === 'isScript' || m === 'isScriptURL') {
+      const arg = unwrapPromiseValue(effectiveArgs[0]);
+      const expected = m === 'isHTML' ? 'TrustedHTML'
+        : (m === 'isScript' ? 'TrustedScript' : 'TrustedScriptURL');
+      if (arg && arg.typeName === expected) {
+        return { state, value: D.concrete(true, 'boolean', loc) };
+      }
+      if (arg && arg.kind === D.V.CONCRETE && arg.typeName !== expected) {
+        return { state, value: D.concrete(false, 'boolean', loc) };
+      }
+      return { state, value: D.opaque([], 'Bool', loc) };
+    }
+  }
+
   // --- 7. URL static methods (`URL.parse`, `URL.canParse`) ---
   if (tv.typeName === 'GlobalURLCtor' || tv.globalName === 'URL') {
     if (m === 'parse') {
@@ -7026,41 +7239,113 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
         const coveredNow = [];
         let replTaint = D.EMPTY_LABELS;
         let allSafe = false;
+        const replByChar = new Map();
+        let allCharsConcrete = true;
         if (replIsConcreteSafeStr && isSafeHtmlReplStr(replArg.value)) {
           allSafe = true;
-          for (const mc of HTML_META_CHARS) {
-            if (classChars.has(mc)) coveredNow.push(mc);
+          for (const ch of classChars) {
+            replByChar.set(ch, replArg.value);
+            if (HTML_META_CHARS.indexOf(ch) !== -1) coveredNow.push(ch);
           }
         } else if (replArg.kind === D.V.CLOSURE) {
           allSafe = true;
           let curState = state;
-          for (const mc of HTML_META_CHARS) {
-            if (!classChars.has(mc)) continue;
+          for (const ch of classChars) {
+            const isHtmlMeta = HTML_META_CHARS.indexOf(ch) !== -1;
             const r = await invokeCalleeValue(
               ctx, curState, instr, replArg, D.concrete(undefined, undefined, loc),
-              [D.concrete(mc, 'string', loc)], loc
+              [D.concrete(ch, 'string', loc)], loc
             );
             curState = r.state;
             const rv = r.value;
-            if (!rv || rv.kind === D.V.BOTTOM) { allSafe = false; break; }
+            if (!rv || rv.kind === D.V.BOTTOM) {
+              allCharsConcrete = false;
+              if (isHtmlMeta) { allSafe = false; break; }
+              continue;
+            }
             if (rv.labels && rv.labels.size > 0) {
               replTaint = mergeLabelSets(replTaint, rv.labels);
-              allSafe = false;
-              break;
+              allCharsConcrete = false;
+              if (isHtmlMeta) { allSafe = false; break; }
+              continue;
             }
             const variants = D.disjunctVariants(rv);
-            const charSafe = variants.length > 0 && variants.every(v =>
-              v && v.kind === D.V.CONCRETE && typeof v.value === 'string' && isSafeHtmlReplStr(v.value)
+            const allConcreteStr = variants.length > 0 && variants.every(v =>
+              v && v.kind === D.V.CONCRETE && typeof v.value === 'string'
             );
-            if (!charSafe) { allSafe = false; break; }
-            coveredNow.push(mc);
+            if (allConcreteStr && variants.every(v => v.value === variants[0].value) &&
+                variants[0].value.indexOf('$') === -1) {
+              replByChar.set(ch, variants[0].value);
+            } else {
+              allCharsConcrete = false;
+            }
+            if (isHtmlMeta) {
+              const charSafe = allConcreteStr && variants.every(v => isSafeHtmlReplStr(v.value));
+              if (!charSafe) { allSafe = false; break; }
+              coveredNow.push(ch);
+            }
           }
           state = curState;
         }
         if (allSafe && coveredNow.length > 0) {
           const labels = mergeLabelSets(tv.labels || D.EMPTY_LABELS, replTaint);
           const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
-          let outVal = D.opaque(chainIds, 'String', loc, labels);
+          let outVal = null;
+          if (allCharsConcrete && replByChar.size === classChars.size &&
+              tv.kind === D.V.CONCRETE && typeof tv.value === 'string') {
+            let replaced = '';
+            for (let si = 0; si < tv.value.length; si++) {
+              const ch = tv.value[si];
+              replaced += replByChar.has(ch) ? replByChar.get(ch) : ch;
+            }
+            outVal = D.concrete(replaced, 'string', loc, labels);
+            if (chainIds.length > 0) outVal = D.withAssumptionIds(outVal, chainIds);
+          } else {
+            outVal = D.opaque(chainIds, 'String', loc, labels);
+            // Attach an exact sequential `str.replace_all` chain when all class
+            // chars have concrete replacements forming a DAG (e.g. `&` before
+            // `< > " '` so entity ampersands are never double-escaped).
+            if (allCharsConcrete && replByChar.size === classChars.size &&
+                replTaint.size === 0 && isCaseSensitiveOrAsciiPunct) {
+              const recvF = formulaForValue(ctx, tv, loc);
+              if (recvF && recvF.expr && recvF.stringResult) {
+                const chars = Array.from(classChars);
+                const inDeg = new Map();
+                const adj = new Map();
+                for (const c of chars) { inDeg.set(c, 0); adj.set(c, []); }
+                for (const b of chars) {
+                  const rb = replByChar.get(b);
+                  for (const a of chars) {
+                    if (a !== b && rb.indexOf(a) !== -1) {
+                      adj.get(a).push(b);
+                      inDeg.set(b, inDeg.get(b) + 1);
+                    }
+                  }
+                }
+                const queue = [];
+                for (const c of chars) if (inDeg.get(c) === 0) queue.push(c);
+                const topo = [];
+                for (let qi = 0; qi < queue.length; qi++) {
+                  const u = queue[qi];
+                  topo.push(u);
+                  for (const v of adj.get(u)) {
+                    const nd = inDeg.get(v) - 1;
+                    inDeg.set(v, nd);
+                    if (nd === 0) queue.push(v);
+                  }
+                }
+                if (topo.length === chars.length) {
+                  let curF = recvF;
+                  for (const ch of topo) {
+                    const nextF = SMT.mkReplaceAll(curF, SMT.mkConst(ch), SMT.mkConst(replByChar.get(ch)));
+                    if (!nextF || nextF.incompatible) { curF = null; break; }
+                    curF = nextF;
+                  }
+                  if (curF) outVal = D.withFormula(outVal, curF);
+                }
+              }
+            }
+          }
           const escaped = new Set(tv.htmlEscaped || []);
           for (const mc of coveredNow) escaped.add(mc);
           if (tv.sanitizedFor && labels.size > 0) {
@@ -7267,7 +7552,7 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
         if (!predF && rePat.startsWith('^') && rePat.endsWith('$') && rePat.length >= 3) {
           const alts = expandLiteralAlts(rePat.slice(1, -1));
           if (alts) {
-            predF = mkOrList(alts.map(a => SMT.mkEq(targetF, SMT.mkConst(a))));
+            predF = mkOrList(alts.map(a => SMT.mkCmp('===', targetF, SMT.mkConst(a))));
           }
         }
         // 3. Anchored prefix `/^https?:\/\//i` or `/^http:\/\/|^https:\/\//i`
@@ -7545,6 +7830,14 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
   const spId = siteObjId(ctx, state, instr, 'nusp');
   const spFields = Object.create(null);
   spFields.__ownerUrl__ = D.concrete(urlId, 'string', loc);
+  if (isConcreteUrl && parsedUrl && parsedUrl.searchParams) {
+    for (const [pk, pv] of parsedUrl.searchParams) {
+      const slot = 'p:' + pk;
+      if (!hasOwn(spFields, slot)) {
+        spFields[slot] = D.concrete(pv, 'string', loc);
+      }
+    }
+  }
   if (isInputTainted || !isConcreteUrl) {
     spFields.__tainted__ = D.concrete(true, 'boolean', loc);
   }
@@ -7581,6 +7874,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
     const rawF = urlArg ? formulaForValue(ctx, urlArg, loc) : null;
     let hrefVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
     let protoVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
+    let originVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
     if (rawF && rawF.expr && rawF.stringResult) {
       hrefVal = D.withFormula(hrefVal, rawF);
       protoVal = D.withFormula(protoVal, {
@@ -7589,9 +7883,16 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         isBool: false,
         stringResult: true,
       });
+      originVal = D.withFormula(originVal, {
+        expr: '(js.urlOrigin ' + rawF.expr + ')',
+        sorts: rawF.sorts || Object.create(null),
+        isBool: false,
+        stringResult: true,
+      });
     }
     urlFields.href = hrefVal;
     urlFields.protocol = protoVal;
+    urlFields.origin = originVal;
     urlFields.search = D.opaque(reached.chainIds, 'String', loc, urlLabels);
     urlFields.hash = D.opaque(reached.chainIds, 'String', loc, urlLabels);
     urlFields.pathname = D.opaque(reached.chainIds, 'String', loc, urlLabels);

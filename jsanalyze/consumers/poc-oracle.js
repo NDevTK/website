@@ -118,27 +118,106 @@ function nodeKey(n) {
 // --- 1. Sound segment-alphabet infeasibility --------------------------------
 
 // Collect single-character non-occurrence guards from top-level path conjuncts:
-// `(not (str.contains T "c"))` and De Morgan `(not (or ... (str.contains T "c") ...))`.
+//   - `(not (str.contains T "c"))`
+//   - `(not (or ... (str.contains T "c") ...))` (De Morgan)
+//   - `(= (str.contains T "c") false)` / `(= false (str.contains T "c"))`
+//   - `(= (str.indexof T "c" 0) (- 1))` / `(< (str.indexof T "c" 0) 0)` /
+//     `(<= (str.indexof T "c" 0) (- 1))` / `(not (>= (str.indexof T "c" 0) 0))` /
+//     `(not (> (str.indexof T "c" 0) (- 1)))`
+function smtIntVal(n) {
+  if (!n) return null;
+  if (n.int !== undefined) return n.int;
+  if (n.op === '-' && n.args.length === 1 && n.args[0].int !== undefined) {
+    return -n.args[0].int;
+  }
+  return null;
+}
+
+function indexOfZeroSingleChar(t) {
+  if (!t || t.op !== 'str.indexof' || t.args.length !== 3) return null;
+  if (t.args[1].lit === undefined || t.args[1].lit.length !== 1) return null;
+  if (smtIntVal(t.args[2]) !== 0) return null;
+  return { target: t.args[0], ch: t.args[1].lit };
+}
+
+function addForbiddenChar(out, targetNode, ch) {
+  const k = nodeKey(targetNode);
+  if (!out.has(k)) out.set(k, new Set());
+  out.get(k).add(ch);
+}
+
 function collectCharGuards(pathNode, out) {
   if (!pathNode || !pathNode.op) return;
   if (pathNode.op === 'and') {
     for (const a of pathNode.args) collectCharGuards(a, out);
     return;
   }
+  if (pathNode.op === '=' && pathNode.args.length === 2) {
+    const [a0, a1] = pathNode.args;
+    // `(= (str.contains T "c") false)` or symmetric
+    const cNode = (a0.op === 'str.contains' && a1.bool === false) ? a0
+      : ((a1.op === 'str.contains' && a0.bool === false) ? a1 : null);
+    if (cNode && cNode.args.length === 2 &&
+        cNode.args[1].lit !== undefined && cNode.args[1].lit.length === 1) {
+      addForbiddenChar(out, cNode.args[0], cNode.args[1].lit);
+      return;
+    }
+    // `(= (str.indexof T "c" 0) (- 1))` or symmetric
+    const io0 = indexOfZeroSingleChar(a0);
+    if (io0 && smtIntVal(a1) === -1) { addForbiddenChar(out, io0.target, io0.ch); return; }
+    const io1 = indexOfZeroSingleChar(a1);
+    if (io1 && smtIntVal(a0) === -1) { addForbiddenChar(out, io1.target, io1.ch); return; }
+    return;
+  }
+  if ((pathNode.op === '<' || pathNode.op === '<=' || pathNode.op === '>' || pathNode.op === '>=') &&
+      pathNode.args.length === 2) {
+    const [a0, a1] = pathNode.args;
+    const io0 = indexOfZeroSingleChar(a0);
+    const io1 = indexOfZeroSingleChar(a1);
+    const v0 = smtIntVal(a0);
+    const v1 = smtIntVal(a1);
+    if (io0 && v1 !== null &&
+        ((pathNode.op === '<' && v1 <= 0) || (pathNode.op === '<=' && v1 < 0))) {
+      addForbiddenChar(out, io0.target, io0.ch);
+      return;
+    }
+    if (io1 && v0 !== null &&
+        ((pathNode.op === '>' && v0 <= 0) || (pathNode.op === '>=' && v0 < 0))) {
+      addForbiddenChar(out, io1.target, io1.ch);
+      return;
+    }
+    return;
+  }
   if (pathNode.op === 'not' && pathNode.args.length === 1) {
     const inner = pathNode.args[0];
-    const addContains = (t) => {
-      if (t && t.op === 'str.contains' && t.args.length === 2 &&
+    const addNegated = (t) => {
+      if (!t || !t.op) return;
+      if (t.op === 'str.contains' && t.args.length === 2 &&
           t.args[1].lit !== undefined && t.args[1].lit.length === 1) {
-        const k = nodeKey(t.args[0]);
-        if (!out.has(k)) out.set(k, new Set());
-        out.get(k).add(t.args[1].lit);
+        addForbiddenChar(out, t.args[0], t.args[1].lit);
+        return;
+      }
+      if ((t.op === '>=' || t.op === '>' || t.op === '<=' || t.op === '<') && t.args.length === 2) {
+        const io0 = indexOfZeroSingleChar(t.args[0]);
+        const io1 = indexOfZeroSingleChar(t.args[1]);
+        const v0 = smtIntVal(t.args[0]);
+        const v1 = smtIntVal(t.args[1]);
+        if (io0 && v1 !== null &&
+            ((t.op === '>=' && v1 <= 0) || (t.op === '>' && v1 < 0))) {
+          addForbiddenChar(out, io0.target, io0.ch);
+          return;
+        }
+        if (io1 && v0 !== null &&
+            ((t.op === '<=' && v0 <= 0) || (t.op === '<' && v0 < 0))) {
+          addForbiddenChar(out, io1.target, io1.ch);
+          return;
+        }
       }
     };
     if (inner.op === 'or') {
-      for (const d of inner.args) addContains(d);
+      for (const d of inner.args) addNegated(d);
     } else {
-      addContains(inner);
+      addNegated(inner);
     }
   }
 }
@@ -171,7 +250,9 @@ function forbiddenChars(n, guards) {
         base = forbiddenChars(a[0], guards);
         break;
       case 'js.toLowerCase':
-      case 'js.toUpperCase': {
+      case 'js.toUpperCase':
+      case 'str.to_lower':
+      case 'str.to_upper': {
         // Case mapping never produces a caseless character from a cased one,
         // so caseless forbidden characters stay forbidden.
         for (const ch of forbiddenChars(a[0], guards)) {
@@ -354,6 +435,42 @@ function viableOpaqueSegments(valExpr, payload, pathExpr) {
   return out;
 }
 
+// Extract top-level opaque `(str.replace INNER NEEDLE REPL)` segments from
+// `valExpr` where NEEDLE and REPL are concrete strings and NEEDLE is non-empty.
+// Used for sound single-replace bypass strengthening (decoy prefix when NEEDLE
+// appears in `payload`, or no-op guard when NEEDLE does not).
+function singleReplaceSegments(valExpr) {
+  if (typeof valExpr !== 'string' || valExpr.indexOf('(str.replace ') < 0) return [];
+  const valNode = parseSmtTree(valExpr);
+  if (!valNode) return [];
+  const out = [];
+  const seen = new Set();
+  const walk = (n) => {
+    if (!n) return;
+    if (n.op === 'str.++') {
+      for (const p of n.args) walk(p);
+      return;
+    }
+    if (n.op === 'str.replace' && n.args.length === 3 &&
+        n.args[1].lit !== undefined && n.args[1].lit.length > 0 &&
+        n.args[2].lit !== undefined) {
+      const innerExpr = nodeToSmt(n.args[0]);
+      const key = innerExpr + '\0' + n.args[1].lit + '\0' + n.args[2].lit;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push({
+          segExpr: nodeToSmt(n),
+          innerExpr,
+          needle: n.args[1].lit,
+          repl: n.args[2].lit,
+        });
+      }
+    }
+  };
+  walk(valNode);
+  return out;
+}
+
 // --- 2. Concrete SMT evaluation ---------------------------------------------
 
 const UNSUPPORTED = Symbol('unsupported');
@@ -425,8 +542,13 @@ function evalNode(n, env) {
     case 'not': return typeof args[0] === 'boolean' ? !args[0] : UNSUPPORTED;
     case 'and': return args.every(x => typeof x === 'boolean') ? args.every(Boolean) : UNSUPPORTED;
     case 'or': return args.every(x => typeof x === 'boolean') ? args.some(Boolean) : UNSUPPORTED;
+    case '=>': return typeof args[0] === 'boolean' && typeof args[1] === 'boolean' ? (!args[0] || args[1]) : UNSUPPORTED;
     case 'ite': return typeof args[0] === 'boolean' ? (args[0] ? args[1] : args[2]) : UNSUPPORTED;
+    case 'div': return num(0) && num(1) && args[1] !== 0 ? Math.floor(args[0] / args[1]) : UNSUPPORTED;
+    case 'mod': return num(0) && num(1) && args[1] !== 0 ? ((args[0] % args[1]) + Math.abs(args[1])) % Math.abs(args[1]) : UNSUPPORTED;
+    case 'str.to_lower':
     case 'js.toLowerCase': return str(0) ? args[0].toLowerCase() : UNSUPPORTED;
+    case 'str.to_upper':
     case 'js.toUpperCase': return str(0) ? args[0].toUpperCase() : UNSUPPORTED;
     case 'js.trim': return str(0) ? args[0].trim() : UNSUPPORTED;
     case 'js.trimStart': return str(0) ? args[0].trimStart() : UNSUPPORTED;
@@ -471,7 +593,14 @@ function attrMap(tok) {
 
 function handlerAutoFires(tag, event, attrs) {
   if ((event === 'onfocus' || event === 'onfocusin') && 'autofocus' in attrs) return true;
-  if (event === 'onerror' && AUTO_ERROR_TAGS.has(tag)) return true;
+  if (event === 'onerror') {
+    if (tag === 'img') return 'src' in attrs || 'srcset' in attrs;
+    if (tag === 'image') return 'href' in attrs || 'xlink:href' in attrs || 'src' in attrs;
+    if (tag === 'input') return String(attrs.type || '').toLowerCase() === 'image' && 'src' in attrs;
+    if (tag === 'object') return 'data' in attrs;
+    if (tag === 'video' || tag === 'audio' || tag === 'source' || tag === 'track') return 'src' in attrs;
+    return false;
+  }
   if (event === 'onload' && AUTO_LOAD_TAGS.has(tag)) return true;
   if (event === 'onbegin' && ANIMATION_TAGS.has(tag)) return true;
   if (event === 'ontoggle' && tag === 'details' && 'open' in attrs) return true;
@@ -521,12 +650,219 @@ function htmlPocExecutes(html, exploitName, depth) {
 
 const HTML_ORACLE_EXPLOITS = new Set(['html-innerHTML', 'html-document-write']);
 
+// --- 4. Static HTML slot context classification & attempt ordering ----------
+//
+// Substitutes unique sentinel markers for opaque segments of `valExpr` and
+// tokenizes with the project HTML tokenizer to identify which HTML context(s)
+// the attacker-controlled slot lands in (body text, double/single/unquoted
+// attribute, URL attribute on iframe/embed/object, raw-text element, comment).
+// Used ONLY to reorder TypeDB exploit attempts so context-appropriate shapes
+// are tried on the first Z3 call (100% sound — no attempt is ever dropped).
+
+const RAW_HTML_TAGS = new Set(['script', 'style', 'textarea', 'title', 'iframe', 'noscript', 'xmp', 'noembed', 'noframes', 'plaintext']);
+const SLOT_MARKER_PREFIX = 'jsanalyzeslot';
+const SLOT_MARKER_RE = /jsanalyzeslot(\d+)end/g;
+
+function buildTemplateWithSlots(valNode) {
+  const parts = [];
+  const slotNodes = [];
+  let hasLit = false;
+  const walk = (n) => {
+    if (n.lit !== undefined) {
+      if (n.lit.length) hasLit = true;
+      parts.push(n.lit);
+      return;
+    }
+    if (n.op === 'str.++') {
+      for (const p of n.args) walk(p);
+      return;
+    }
+    const idx = slotNodes.length;
+    slotNodes.push(n);
+    parts.push(SLOT_MARKER_PREFIX + idx + 'end');
+  };
+  walk(valNode);
+  return { templateStr: parts.join(''), slotNodes, hasLit };
+}
+
+function classifyHtmlContexts(valExpr) {
+  if (typeof valExpr !== 'string') return [];
+  const valNode = parseSmtTree(valExpr);
+  if (!valNode) return [];
+  const { templateStr, slotNodes, hasLit } = buildTemplateWithSlots(valNode);
+  if (!hasLit || slotNodes.length === 0) return [{ kind: 'body' }];
+
+  const tokens = HTML.tokenize(templateStr);
+  const contexts = [];
+  for (let k = 0; k < tokens.length; k++) {
+    const tok = tokens[k];
+    if (tok.type === 'text' && String(tok.value).indexOf(SLOT_MARKER_PREFIX) >= 0) {
+      const prev = k > 0 ? tokens[k - 1] : null;
+      if (prev && prev.type === 'start' && RAW_HTML_TAGS.has(prev.tagName)) {
+        contexts.push({ kind: 'raw', tag: prev.tagName });
+      } else {
+        contexts.push({ kind: 'body' });
+      }
+    } else if (tok.type === 'comment' && String(tok.value).indexOf(SLOT_MARKER_PREFIX) >= 0) {
+      contexts.push({ kind: 'comment' });
+    } else if (tok.type === 'start' || tok.type === 'self') {
+      if (String(tok.tagName || '').indexOf(SLOT_MARKER_PREFIX) >= 0) {
+        contexts.push({ kind: 'tag-name' });
+      }
+      const attrs = attrMap(tok);
+      for (const a of tok.attrs || []) {
+        if (String(a.name || '').indexOf(SLOT_MARKER_PREFIX) >= 0) {
+          contexts.push({ kind: 'attr-name', tag: tok.tagName });
+        }
+        if (String(a.value == null ? '' : a.value).indexOf(SLOT_MARKER_PREFIX) >= 0) {
+          const isJsUrlAttr =
+            ((tok.tagName === 'iframe' || tok.tagName === 'frame' || tok.tagName === 'embed') && a.name === 'src') ||
+            (tok.tagName === 'object' && a.name === 'data');
+          contexts.push({
+            kind: 'attr',
+            tag: tok.tagName,
+            attr: a.name,
+            quoted: a.quoted || null,
+            hasAutoErrorSrc: handlerAutoFires(tok.tagName, 'onerror', attrs),
+            isJsUrlAttr,
+          });
+        }
+      }
+    }
+  }
+  return contexts;
+}
+
+// Sound fast-path proof: returns true ONLY when
+//   (1) every symbolic slot in `valExpr` sits strictly in HTML body Data state
+//       (not inside any open tag, attribute, tag/attr name, comment, or raw/script tag),
+//   (2) every symbolic slot provably cannot emit `<` (via `str.replace_all` or
+//       path guards such as `not(contains(T, "<"))` / `indexOf("<") === -1`), and
+//   (3) the surrounding literal markup itself does not already execute.
+// Under these conditions, NO HTML payload (tag-based or attribute-breakout) can
+// ever execute in the rendered markup — avoiding pointless Z3 solver calls.
+function htmlSlotsProvablyInert(valExpr, pathExpr, exploitName) {
+  if (!HTML_ORACLE_EXPLOITS.has(exploitName)) return false;
+  const valNode = parseSmtTree(valExpr);
+  if (!valNode) return false;
+  const { templateStr, slotNodes } = buildTemplateWithSlots(valNode);
+  if (slotNodes.length === 0) return false;
+  const guards = new Map();
+  if (pathExpr) collectCharGuards(parseSmtTree(pathExpr), guards);
+  for (let i = 0; i < slotNodes.length; i++) {
+    if (!forbiddenChars(slotNodes[i], guards).has('<')) return false;
+  }
+  if (htmlPocExecutes(templateStr, exploitName) !== false) return false;
+  const tokens = HTML.tokenize(templateStr);
+  let openRawTag = null;
+  const safeSlots = new Set();
+  for (let k = 0; k < tokens.length; k++) {
+    const tok = tokens[k];
+    if (tok.type === 'start') {
+      if (String(tok.tagName || '').indexOf(SLOT_MARKER_PREFIX) >= 0) return false;
+      for (const a of tok.attrs || []) {
+        if (String(a.name || '').indexOf(SLOT_MARKER_PREFIX) >= 0) return false;
+        if (String(a.value == null ? '' : a.value).indexOf(SLOT_MARKER_PREFIX) >= 0) return false;
+      }
+      if (!openRawTag && RAW_HTML_TAGS.has(tok.tagName)) openRawTag = tok.tagName;
+      continue;
+    }
+    if (tok.type === 'self') {
+      if (String(tok.tagName || '').indexOf(SLOT_MARKER_PREFIX) >= 0) return false;
+      for (const a of tok.attrs || []) {
+        if (String(a.name || '').indexOf(SLOT_MARKER_PREFIX) >= 0) return false;
+        if (String(a.value == null ? '' : a.value).indexOf(SLOT_MARKER_PREFIX) >= 0) return false;
+      }
+      continue;
+    }
+    if (tok.type === 'end') {
+      if (String(tok.tagName || '').indexOf(SLOT_MARKER_PREFIX) >= 0) return false;
+      if (openRawTag && tok.tagName === openRawTag) openRawTag = null;
+      continue;
+    }
+    if (tok.type === 'comment' || tok.type === 'doctype') {
+      if (String(tok.value || '').indexOf(SLOT_MARKER_PREFIX) >= 0) return false;
+      continue;
+    }
+    if (tok.type === 'text') {
+      const txt = String(tok.value || '');
+      if (txt.indexOf(SLOT_MARKER_PREFIX) < 0) continue;
+      if (tok.raw || openRawTag) return false;
+      const prev = k > 0 ? tokens[k - 1] : null;
+      if (prev && prev.type === 'start' && RAW_HTML_TAGS.has(prev.tagName)) return false;
+      if (prev && prev.type === 'text' && /<[!/?]?$/.test(String(prev.value || ''))) return false;
+      SLOT_MARKER_RE.lastIndex = 0;
+      let m;
+      while ((m = SLOT_MARKER_RE.exec(txt)) !== null) {
+        const before = txt.slice(0, m.index);
+        if (/<[!/?]?$/.test(before)) return false;
+        safeSlots.add(Number(m[1]));
+      }
+    }
+  }
+  return safeSlots.size === slotNodes.length;
+}
+
+function attemptPriorityForContexts(attempt, contexts) {
+  if (!contexts || contexts.length === 0) return 5;
+  const p = String(attempt.payload || '');
+  let best = 5;
+  for (const c of contexts) {
+    if (c.kind === 'body') {
+      if (p.startsWith('<') && !p.startsWith('</')) best = Math.min(best, 0);
+      else best = Math.min(best, 4);
+    } else if (c.kind === 'comment') {
+      if (p.startsWith('-->')) best = Math.min(best, 0);
+    } else if (c.kind === 'raw') {
+      if (p.toLowerCase().startsWith('</' + c.tag + '>')) best = Math.min(best, 0);
+    } else if (c.kind === 'attr') {
+      if (c.isJsUrlAttr && p.toLowerCase().startsWith('javascript:')) {
+        best = Math.min(best, 0);
+      }
+      if (c.quoted === '"') {
+        if (p.startsWith('">')) best = Math.min(best, 0);
+        else if (p.startsWith('" ') && p.indexOf('onerror') >= 0) {
+          best = Math.min(best, c.hasAutoErrorSrc ? 0 : 3);
+        } else if (p.startsWith('" ')) {
+          best = Math.min(best, 1);
+        }
+      } else if (c.quoted === "'") {
+        if (p.startsWith("'>")) best = Math.min(best, 0);
+        else if (p.startsWith("' ")) best = Math.min(best, 1);
+      } else {
+        if (p.indexOf('autofocus') >= 0 && !p.startsWith('"') && !p.startsWith("'")) {
+          best = Math.min(best, 0);
+        } else if (p.startsWith('<')) {
+          best = Math.min(best, 2);
+        }
+      }
+    }
+  }
+  return best;
+}
+
+function prioritizeHtmlAttempts(attempts, valExpr) {
+  if (!Array.isArray(attempts) || attempts.length <= 1 || typeof valExpr !== 'string') {
+    return attempts;
+  }
+  const contexts = classifyHtmlContexts(valExpr);
+  if (contexts.length === 0) return attempts;
+  return attempts
+    .map((a, idx) => ({ a, idx, prio: attemptPriorityForContexts(a, contexts) }))
+    .sort((x, y) => (x.prio - y.prio) || (x.idx - y.idx))
+    .map(x => x.a);
+}
+
 module.exports = {
   parseSmtTree,
   segmentAlphabetForbidsPayload,
   payloadCanOccur,
   viableOpaqueSegments,
+  singleReplaceSegments,
   evalSmtString,
   htmlPocExecutes,
+  classifyHtmlContexts,
+  htmlSlotsProvablyInert,
+  prioritizeHtmlAttempts,
   HTML_ORACLE_EXPLOITS,
 };

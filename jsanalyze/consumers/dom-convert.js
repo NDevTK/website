@@ -1195,6 +1195,83 @@ function emitFromTemplate(jsSource, ih) {
     };
   }
 
+  if (tmpl.kind === 'map-loop') {
+    const receiver = jsSource.slice(tmpl.receiver.start, tmpl.receiver.end);
+    const targetRef = isOuter ? '__f' : receiver;
+    const pre = [];
+    if (isOuter) {
+      pre.push('var __f = document.createDocumentFragment();');
+    } else if (tmpl.operator !== '+=') {
+      pre.push(receiver + '.replaceChildren();');
+    }
+    let parentRef;
+    if (tmpl.outer) {
+      if (tmpl.outer.tag === 'script') {
+        pre.push(targetRef + '.appendChild(document.createComment("[inert script removed]"));');
+        if (isOuter) pre.push(receiver + '.parentNode.replaceChild(__f, ' + receiver + ');');
+        return {
+          start: tmpl.rangeStart,
+          end: tmpl.rangeEnd,
+          replacement: pre.join('\n'),
+          isMultiStmt: true,
+          singleSite: true,
+        };
+      }
+      pre.push('var __p = document.createElement(' + JSON.stringify(tmpl.outer.tag) + ');');
+      const seenAttrs = new Set();
+      for (const a of tmpl.outer.attrList || []) {
+        if (seenAttrs.has(a.name)) continue;
+        seenAttrs.add(a.name);
+        emitStaticAttrLines('__p', a, pre);
+      }
+      pre.push(targetRef + '.appendChild(__p);');
+      parentRef = '__p';
+    } else {
+      parentRef = targetRef;
+    }
+
+    const arraySrc = jsSource.slice(tmpl.arrayExpr.start, tmpl.arrayExpr.end);
+    const paramList = (tmpl.params || []).map(p => jsSource.slice(p.start, p.end)).join(', ');
+    const cbOpen = tmpl.isArrow
+      ? ('(' + paramList + ') => {')
+      : ('function(' + paramList + ') {');
+    const bodyLines = [];
+    if (tmpl.prefixRange) {
+      const prefixSrc = jsSource.slice(tmpl.prefixRange.start, tmpl.prefixRange.end).trim();
+      if (prefixSrc) {
+        for (const l of prefixSrc.split('\n')) bodyLines.push('  ' + l);
+      }
+    }
+    if (tmpl.nodes) {
+      const domBody = emitDomCalls(tmpl.nodes, parentRef);
+      if (domBody) {
+        for (const l of domBody.split('\n')) bodyLines.push('  ' + l);
+      }
+    } else if (tmpl.child) {
+      for (const l of emitChildBlock(tmpl.child, parentRef, jsSource)) {
+        bodyLines.push('  ' + l);
+      }
+    } else {
+      return null;
+    }
+    const thisArgSuffix = tmpl.thisArgExpr
+      ? ', ' + jsSource.slice(tmpl.thisArgExpr.start, tmpl.thisArgExpr.end)
+      : '';
+    const forEachStmt = arraySrc + '.forEach(' + cbOpen + '\n' +
+      bodyLines.join('\n') + '\n}' + thisArgSuffix + ');';
+    const lines = pre.concat([forEachStmt]);
+    if (isOuter) {
+      lines.push(receiver + '.parentNode.replaceChild(__f, ' + receiver + ');');
+    }
+    return {
+      start: tmpl.rangeStart,
+      end: tmpl.rangeEnd,
+      replacement: lines.join('\n'),
+      isMultiStmt: true,
+      singleSite: true,
+    };
+  }
+
   return null;
 }
 
