@@ -4628,2815 +4628,6 @@ module.exports = {
 
   };
 
-  __modules["src/html-templates.js"] = function (module, exports, require, __id) {
-// html-templates.js — structured HTML-template extraction
-// from JS accumulator patterns (Wave 12d / D11.1).
-//
-// Observation: a lot of real-world code builds HTML by
-// concatenating strings at runtime — `var H = '<nav>'; for
-// (...) { H += '<a>'+item+'</a>'; } ...; el.innerHTML = H;`
-// is the canonical shape. The value that reaches the
-// innerHTML sink is not a compile-time constant, but the
-// STRUCTURE of the HTML being built IS static: the engine
-// can recognise the accumulator pattern and record what the
-// final DOM tree will look like.
-//
-// This module is the engine's template-extraction pass. For
-// each concrete assignment site on the trace, it walks the
-// enclosing JS AST looking for one of a set of known
-// accumulator patterns and returns an `HtmlTemplate` record
-// describing what the assignment builds. Consumers read the
-// template off the trace's innerHtmlAssignment records and
-// emit code without re-parsing the source themselves.
-//
-// This is the knowledge half of D11.1. Emitting code from
-// the template is consumer work (consumers/dom-convert.js).
-//
-// HtmlTemplate shape:
-//
-//   type HtmlTemplate =
-//     | { kind: 'concrete'; html: string; nodes: HtmlNode[] }
-//         -- fully static; nodes is the parsed tree.
-//     | { kind: 'loop';
-//         receiver: { start, end };    -- the `elem.innerHTML` LHS
-//         outer: null | {               -- optional wrapper element
-//           tag: string;
-//           attrList: HtmlAttr[];       -- static attributes from the open literal
-//         };
-//         loopShape: {
-//           initSrc: string;            -- verbatim init clause
-//           testSrc: string;            -- verbatim test clause
-//           updateSrc: string;          -- verbatim update clause
-//           bodyStart: number;          -- body block start
-//           bodyEnd: number;            -- body block end
-//         };
-//         child: {                      -- per-iteration child element
-//           tag: string;
-//           attrs: HtmlAttrTemplate[];
-//           textExpr: { start, end } | null;  -- source range of the text expression
-//         };
-//         rangeStart: number;           -- source range to replace
-//         rangeEnd: number;
-//       }
-//     | { kind: 'branch';
-//         // Conditional HTML assignment:
-//         //
-//         //   var H; if (cond) H = '<a>'; else H = '<b>'; elem.innerHTML = H;
-//         //   var H = cond ? '<a>' : '<b>'; elem.innerHTML = H;
-//         //
-//         // emitFromTemplate emits `receiver.replaceChildren()`
-//         // followed by `if (cond) { consequent } else
-//         // { alternate }` where each branch recursively
-//         // emits its own HtmlTemplate.
-//         receiver: { start, end };
-//         testExpr: { start, end };     -- source range of the if test
-//         consequent: HtmlTemplate;      -- recursive template for the if branch
-//         alternate: HtmlTemplate;       -- recursive template for the else branch
-//         rangeStart: number;            -- full source range to replace
-//         rangeEnd: number;
-//       }
-//     | { kind: 'switch';
-//         // Switch-built HTML assignment:
-//         //
-//         //   var H;
-//         //   switch (x) {
-//         //     case 'a': H = '<a>'; break;
-//         //     case 'b': H = '<b>'; break;
-//         //     default:  H = '<c>';
-//         //   }
-//         //   elem.innerHTML = H;
-//         //
-//         // Each case branch must contain a single
-//         // `H = <string literal>;` assignment (optionally
-//         // followed by a `break`). Fall-through between
-//         // cases isn't supported yet.
-//         receiver: { start, end };
-//         discriminant: { start, end }; -- the switch value
-//         cases: Array<{
-//           testExpr: { start, end } | null;  -- null for `default`
-//           template: HtmlTemplate;
-//         }>;
-//         rangeStart: number;
-//         rangeEnd: number;
-//       }
-//     | { kind: 'opaque'; reason: string };
-//
-//   type HtmlAttrTemplate = {
-//     name: string;
-//     parts: Array<
-//       | { kind: 'literal'; value: string }
-//       | { kind: 'expr'; start: number; end: number }
-//     >;
-//   };
-//
-// `start` / `end` are absolute source positions into the JS
-// source. Consumers slice the source at those positions to
-// get the exact expression text to re-emit.
-//
-// Each file's AST is cached on ctx so the detector doesn't
-// re-parse the source for every innerHtmlAssignment.
-
-'use strict';
-
-const html = require('./html.js');
-const { parseModule } = require('./parse.js');
-
-// --- AST source resolution ---
-//
-// Uses the engine's own iterative `src/parse.js` (zero external parser
-// dependency; exact `start`/`end` byte offsets on every ESTree node).
-function parseAst(source, filename, cache) {
-  if (cache && cache.ast) return cache.ast;
-  const ast = parseModule(source, filename || '<input>.js');
-  if (cache) cache.ast = ast;
-  return ast;
-}
-
-// findAllAssignments(jsSource, filename, astCache?) →
-//   Array<{ kind, pos, endPos, line, col, file }>
-//
-// Walks the AST for `jsSource` and returns every
-// syntactically-present innerHTML / outerHTML /
-// insertAdjacentHTML / document.write / document.writeln
-// site, INCLUDING ones inside:
-//
-//   * dead branches (`if (false) { el.innerHTML = … }`)
-//   * never-called functions
-//   * nested closures / class methods
-//
-// This is the "completeness" half of the completeness /
-// precision split: DOM conversion is a source-to-source
-// rewrite and must handle every syntactic sink regardless
-// of the engine's reachability verdict, because the
-// rewrite preserves runtime behaviour and the engine's
-// reachability may disagree with what the runtime actually
-// executes (refutation is sound w.r.t. a specific model;
-// a real execution may take a path the model excluded).
-//
-// Taint-flow emission, by contrast, is reachability-gated:
-// flows behind an SMT-refuted branch are dropped at Layer 5
-// or by the post-pass (refuteTrace). That's the precision
-// half — false positives matter.
-//
-// Each record's `pos` / `endPos` match the location the
-// transfer function records on innerHtmlAssignments when
-// the block IS walked, so the consumer can match records
-// by position and merge taint / template info from the
-// trace when available.
-// True iff `initNode` definitely evaluates to a plain non-DOM JS object/array/primitive.
-function isPlainNonDomInit(initNode) {
-  if (!initNode) return false;
-  if (initNode.type === 'ObjectExpression' || initNode.type === 'ArrayExpression' ||
-      initNode.type === 'Literal' || initNode.type === 'TemplateLiteral' ||
-      initNode.type === 'ArrowFunctionExpression' || initNode.type === 'FunctionExpression') {
-    return true;
-  }
-  if (initNode.type === 'CallExpression' && initNode.callee &&
-      initNode.callee.type === 'MemberExpression' && !initNode.callee.computed &&
-      initNode.callee.object && initNode.callee.object.type === 'Identifier' &&
-      initNode.callee.object.name === 'Object' &&
-      initNode.callee.property && initNode.callee.property.type === 'Identifier' &&
-      (initNode.callee.property.name === 'create' || initNode.callee.property.name === 'fromEntries')) {
-    return true;
-  }
-  return false;
-}
-
-// Check whether a receiver expression is statically known to be a plain non-DOM
-// object in the current lexical scope stack (used for uncalled helper functions
-// that the abstract walker did not execute).
-function isKnownNonDomReceiver(recvNode, scopeStack) {
-  if (!recvNode) return false;
-  if (isPlainNonDomInit(recvNode)) return true;
-  if (recvNode.type !== 'Identifier') return false;
-  const name = recvNode.name;
-  for (let i = scopeStack.length - 1; i >= 0; i--) {
-    if (scopeStack[i].has(name)) {
-      return scopeStack[i].get(name) === 'non-dom';
-    }
-  }
-  return false;
-}
-
-function findAllAssignments(jsSource, filename, astCache) {
-  const ast = getAst(jsSource, filename, astCache);
-  if (!ast) return [];
-  const sites = [];
-  const scopeStack = [new Map()];
-  const stack = [{ node: ast, parent: null, grandparent: null }];
-  while (stack.length > 0) {
-    const item = stack.pop();
-    if (item.kind === 'pop_scope') {
-      scopeStack.pop();
-      continue;
-    }
-    const { node, parent, grandparent } = item;
-    if (!node || typeof node.type !== 'string') continue;
-
-    if (node.type === 'VariableDeclarator' && node.id && node.id.type === 'Identifier') {
-      const curScope = scopeStack[scopeStack.length - 1];
-      curScope.set(node.id.name, isPlainNonDomInit(node.init) ? 'non-dom' : 'unknown');
-    } else if (node.type === 'AssignmentExpression' && node.operator === '=' &&
-               node.left && node.left.type === 'Identifier') {
-      // Reassignment may change a previously non-DOM binding to a DOM element.
-      for (let si = scopeStack.length - 1; si >= 0; si--) {
-        if (scopeStack[si].has(node.left.name)) {
-          if (!isPlainNonDomInit(node.right)) scopeStack[si].set(node.left.name, 'unknown');
-          break;
-        }
-      }
-    }
-
-    const context = (parent && parent.type === 'ExpressionStatement')
-      ? {
-          parentType: 'ExpressionStatement',
-          enclosingStmtType: grandparent ? grandparent.type : null,
-          stmtStart: parent.start,
-          stmtEnd: parent.end,
-        }
-      : {
-          parentType: parent ? parent.type : null,
-          enclosingStmtType: null,
-          stmtStart: node.start,
-          stmtEnd: node.end,
-        };
-    if (node.type === 'AssignmentExpression' &&
-        (node.operator === '=' || node.operator === '+=')) {
-      const lhs = node.left;
-      if (lhs && lhs.type === 'MemberExpression' &&
-          !lhs.computed && lhs.property && lhs.property.type === 'Identifier') {
-        const name = lhs.property.name;
-        if (name === 'innerHTML' || name === 'outerHTML') {
-          if (!isKnownNonDomReceiver(lhs.object, scopeStack)) {
-            sites.push(Object.assign(locOf(node, name, filename), context, {
-              receiver: { start: lhs.object.start, end: lhs.object.end },
-            }));
-          }
-        }
-      }
-    }
-    if (node.type === 'CallExpression') {
-      const callee = node.callee;
-      if (callee && callee.type === 'MemberExpression' &&
-          !callee.computed && callee.property &&
-          callee.property.type === 'Identifier') {
-        const m = callee.property.name;
-        if (m === 'insertAdjacentHTML' || m === 'setHTMLUnsafe' || m === 'write' || m === 'writeln') {
-          if (!isKnownNonDomReceiver(callee.object, scopeStack)) {
-            sites.push(Object.assign(locOf(node, m, filename), context));
-          }
-        }
-      }
-    }
-
-    const pushesScope = node.type === 'BlockStatement' ||
-      node.type === 'FunctionDeclaration' ||
-      node.type === 'FunctionExpression' ||
-      node.type === 'ArrowFunctionExpression';
-    if (pushesScope) {
-      scopeStack.push(new Map());
-      if (Array.isArray(node.params)) {
-        const sc = scopeStack[scopeStack.length - 1];
-        for (const p of node.params) {
-          if (p && p.type === 'Identifier') sc.set(p.name, 'unknown');
-        }
-      }
-      stack.push({ kind: 'pop_scope' });
-    }
-    const keys = Object.keys(node);
-    for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const key = keys[ki];
-      if (key === 'type' || key === 'start' || key === 'end' ||
-          key === 'loc' || key === 'range' || key === 'parent') continue;
-      const child = node[key];
-      if (!child) continue;
-      if (Array.isArray(child)) {
-        for (let ci = child.length - 1; ci >= 0; ci--) {
-          const c = child[ci];
-          if (c && typeof c === 'object' && typeof c.type === 'string') {
-            stack.push({ node: c, parent: node, grandparent: parent });
-          }
-        }
-      } else if (typeof child === 'object' && typeof child.type === 'string') {
-        stack.push({ node: child, parent: node, grandparent: parent });
-      }
-    }
-  }
-  return sites;
-}
-
-// walkAll(node, visitor) — iterative O(1)-stack pre-order AST walker
-// covering every child node kind the template extractor cares about.
-function walkAll(root, visitor) {
-  if (!root || typeof root.type !== 'string') return;
-  const stack = [{ node: root, parent: null, grandparent: null }];
-  while (stack.length > 0) {
-    const { node, parent, grandparent } = stack.pop();
-    if (!node || typeof node.type !== 'string') continue;
-    visitor(node, parent, grandparent);
-    const keys = Object.keys(node);
-    for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const key = keys[ki];
-      if (key === 'type' || key === 'start' || key === 'end' ||
-          key === 'loc' || key === 'range' || key === 'parent') continue;
-      const child = node[key];
-      if (!child) continue;
-      if (Array.isArray(child)) {
-        for (let ci = child.length - 1; ci >= 0; ci--) {
-          const c = child[ci];
-          if (c && typeof c === 'object' && typeof c.type === 'string') {
-            stack.push({ node: c, parent: node, grandparent: parent });
-          }
-        }
-      } else if (typeof child === 'object' && typeof child.type === 'string') {
-        stack.push({ node: child, parent: node, grandparent: parent });
-      }
-    }
-  }
-}
-
-// Iterative check whether `root` (node or array of nodes) contains any
-// free identifier reference to `name` (ignoring non-computed property keys,
-// object literal non-computed keys, and labels). Conservative when uncertain.
-function referencesIdentifier(root, name) {
-  if (!root || !name) return false;
-  const stack = Array.isArray(root) ? root.slice() : [root];
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node || typeof node.type !== 'string') continue;
-    if (node.type === 'Identifier') {
-      if (node.name === name) return true;
-      continue;
-    }
-    if (node.type === 'MemberExpression') {
-      if (node.object) stack.push(node.object);
-      if (node.computed && node.property) stack.push(node.property);
-      continue;
-    }
-    if (node.type === 'Property') {
-      if (node.computed && node.key) stack.push(node.key);
-      if (node.value) stack.push(node.value);
-      continue;
-    }
-    if (node.type === 'MethodDefinition' || node.type === 'PropertyDefinition') {
-      if (node.computed && node.key) stack.push(node.key);
-      if (node.value) stack.push(node.value);
-      continue;
-    }
-    if (node.type === 'LabeledStatement') {
-      if (node.body) stack.push(node.body);
-      continue;
-    }
-    if (node.type === 'BreakStatement' || node.type === 'ContinueStatement') {
-      continue;
-    }
-    for (const key in node) {
-      if (key === 'type' || key === 'start' || key === 'end' ||
-          key === 'loc' || key === 'range' || key === 'parent') continue;
-      const child = node[key];
-      if (!child) continue;
-      if (Array.isArray(child)) {
-        for (let i = 0; i < child.length; i++) {
-          const c = child[i];
-          if (c && typeof c === 'object' && typeof c.type === 'string') stack.push(c);
-        }
-      } else if (typeof child === 'object' && typeof child.type === 'string') {
-        stack.push(child);
-      }
-    }
-  }
-  return false;
-}
-
-function isSideEffectFreeInit(init) {
-  if (!init) return true;
-  if (init.type === 'Literal') return true;
-  if (init.type === 'Identifier' && init.name === 'undefined') return true;
-  if (init.type === 'TemplateLiteral' && init.expressions.length === 0) return true;
-  return false;
-}
-
-function isPureStringLiteral(node) {
-  if (!node) return null;
-  if (node.type === 'Literal' && typeof node.value === 'string') return node.value;
-  if (node.type === 'TemplateLiteral' && node.expressions.length === 0) {
-    return node.quasis.map(q => q.value.cooked).join('');
-  }
-  return null;
-}
-
-function locOf(node, kind, filename) {
-  const startLoc = node.loc && node.loc.start;
-  return {
-    kind,
-    pos: node.start,
-    endPos: node.end,
-    line: startLoc ? startLoc.line : 0,
-    col:  startLoc ? startLoc.column + 1 : 0,
-    file: filename,
-  };
-}
-
-// extractTemplate(jsSource, assignStmtPos, astCache?) → HtmlTemplate | null
-//
-// The main entry point. `assignStmtPos` is the absolute
-// source position of the innerHTML assignment statement
-// (matching the `location.pos` the engine records on the
-// innerHtmlAssignment record). `astCache` is an optional
-// object that caches the parsed AST for the source so
-// multiple calls on the same file don't reparse.
-//
-// Returns an HtmlTemplate describing the shape, or null
-// when the assignment isn't found in the source (e.g. the
-// consumer passed in a position that doesn't correspond to
-// a known site). An `{ kind: 'opaque', reason }` template
-// is returned for recognised-but-unmatchable shapes so the
-// consumer knows the site exists but the engine can't tell
-// what it builds.
-function extractTemplate(jsSource, assignStmtPos, filename, astCache) {
-  const ast = getAst(jsSource, filename, astCache);
-  if (!ast) return null;
-  // Find the block (or function body, or Program) whose
-  // statement list contains the site, and the index of the
-  // containing ExpressionStatement in that list. Accumulator-
-  // pattern detection (loop/branch/switch) is scoped to this
-  // statement list — the innermost block the site lives in —
-  // so a dead-branch sink inside `if (cond) { … }` works the
-  // same way a top-level sink does.
-  const located = findEnclosingStmtList(ast, assignStmtPos);
-  if (!located) return null;
-  const stmts = located.stmts;
-  const assignIdx = located.index;
-  const assignStmt = stmts[assignIdx];
-  if (assignStmt.type !== 'ExpressionStatement') return null;
-  const expr = assignStmt.expression;
-  if (!expr || expr.type !== 'AssignmentExpression') return null;
-  if (expr.operator !== '=' && expr.operator !== '+=') return null;
-  const lhs = expr.left;
-  const rhs = expr.right;
-  if (!lhs || lhs.type !== 'MemberExpression') return null;
-  if (lhs.computed || !lhs.property || lhs.property.type !== 'Identifier') return null;
-  const targetProp = lhs.property.name;
-  if (targetProp !== 'innerHTML' && targetProp !== 'outerHTML') return null;
-
-  // `el.outerHTML += ...` replaces `el` with its own serialized HTML plus
-  // the appended string — not an in-place appendChild. Treat as opaque.
-  if (expr.operator === '+=') {
-    if (targetProp === 'outerHTML') {
-      return { kind: 'opaque', targetProp, reason: 'outerHTML += not supported' };
-    }
-    return extractAppend(jsSource, stmts, assignStmt, assignIdx,
-      lhs.object, rhs, '+=', targetProp);
-  }
-
-  // The RHS must be a plain Identifier referencing an
-  // accumulator variable or a string concatenation / literal.
-  if (rhs && rhs.type === 'Identifier') {
-    const res = extractFromAccumulator(jsSource, stmts, assignIdx, rhs.name, lhs.object, targetProp);
-    if (res) res.targetProp = targetProp;
-    return res;
-  }
-
-  // Right-hand side is a literal string. Parse it as HTML.
-  // Template literals with no expressions fold to their
-  // cooked string and take the same path.
-  const pureLit = isPureStringLiteral(rhs);
-  if (pureLit !== null) {
-    return {
-      kind: 'concrete',
-      targetProp,
-      html: pureLit,
-      nodes: html.parse(pureLit),
-    };
-  }
-
-  // ConditionalExpression RHS (`el.innerHTML = c ? '<b>' + x + '</b>' : '<i>y</i>'`).
-  if (rhs && rhs.type === 'ConditionalExpression') {
-    const condTpl = branchTemplateFromExpr(rhs, lhs.object, targetProp);
-    if (condTpl) {
-      condTpl.rangeStart = assignStmt.start;
-      condTpl.rangeEnd = assignStmt.end;
-      condTpl.singleSite = true;
-      return condTpl;
-    }
-  }
-
-  // Non-literal RHS: `.map(...).join('')` / `.reduce(...)` (bare or wrapped),
-  // array push-accumulator `out.join('')` (bare or wrapped), a concat chain,
-  // or a template literal with ${…}.
-  // Try map-loop and array-push-loop FIRST so `'<ul>' + out.join('') + '</ul>'`
-  // is not misclassified as a `<ul>` containing a text node!
-  if (rhs && (
-      rhs.type === 'CallExpression' ||
-      (rhs.type === 'BinaryExpression' && rhs.operator === '+') ||
-      rhs.type === 'TemplateLiteral')) {
-    const mapTpl = extractMapLoop(jsSource, assignStmt, lhs.object, rhs, '=', targetProp);
-    if (mapTpl) return mapTpl;
-    const arrPushTpl = extractArrayPushLoop(jsSource, stmts, assignIdx, rhs, lhs.object, targetProp);
-    if (arrPushTpl) return arrPushTpl;
-    if (rhs.type !== 'CallExpression') {
-      const t = extractAppend(jsSource, stmts, assignStmt, assignIdx,
-        lhs.object, rhs, '=', targetProp);
-      if (t && t.kind !== 'opaque') return t;
-    }
-  }
-
-  return { kind: 'opaque', targetProp, reason: 'unrecognised rhs shape' };
-}
-
-// extractAppend — build an `append` template for an
-// innerHTML/outerHTML assignment whose RHS is a string-shaped
-// expression. The `operator` argument distinguishes `=`
-// (prepend replaceChildren) from `+=` (pure append); the
-// consumer reads `tmpl.operator` and `tmpl.targetProp` and emits accordingly.
-function extractAppend(jsSource, stmts, assignStmt, assignIdx,
-                       receiverNode, rhs, operator, targetProp) {
-  const prop = targetProp || 'innerHTML';
-  const mapTpl = extractMapLoop(jsSource, assignStmt, receiverNode, rhs, operator, prop);
-  if (mapTpl) return mapTpl;
-  const pureLit = isPureStringLiteral(rhs);
-  if (pureLit !== null) {
-    return {
-      kind: 'append',
-      targetProp: prop,
-      operator,
-      receiver: { start: receiverNode.start, end: receiverNode.end },
-      nodes: html.parse(pureLit),
-      child: null,
-      rangeStart: assignStmt.start,
-      rangeEnd: assignStmt.end,
-    };
-  }
-  const frags = flattenConcat(rhs);
-  if (frags) {
-    const parsed = parseLoopBodyFragments(frags);
-    if (parsed) {
-      return {
-        kind: 'append',
-        targetProp: prop,
-        operator,
-        receiver: { start: receiverNode.start, end: receiverNode.end },
-        nodes: null,
-        child: {
-          tag: parsed.childTag,
-          attrs: parsed.childAttrs,
-          textExpr: parsed.textExpr
-            ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
-            : null,
-          textParts: parsed.textParts || null,
-          tree: parsed.tree || null,
-        },
-        rangeStart: assignStmt.start,
-        rangeEnd: assignStmt.end,
-      };
-    }
-  }
-  return { kind: 'opaque', targetProp: prop, reason: 'append rhs not recognised' };
-}
-
-// Iterative O(1)-stack walk looking for the innermost statement list
-// that contains `pos`. Returns `{ stmts, index }` where `stmts[index]`
-// is the ExpressionStatement containing the site, or null.
-function findEnclosingStmtList(root, pos) {
-  if (!root || typeof root.type !== 'string') return null;
-  let bestMatch = null;
-  const stack = [{ n: root, currentStmts: Array.isArray(root.body) ? root.body : null }];
-  while (stack.length > 0) {
-    const { n, currentStmts } = stack.pop();
-    if (!n || typeof n.type !== 'string') continue;
-    if (n.start > pos || n.end <= pos) continue;
-
-    let listHere = currentStmts;
-    if ((n.type === 'Program' || n.type === 'BlockStatement' ||
-         n.type === 'StaticBlock') && Array.isArray(n.body)) {
-      listHere = n.body;
-    } else if (n.type === 'SwitchCase' && Array.isArray(n.consequent)) {
-      listHere = n.consequent;
-    } else if ((n.type === 'FunctionDeclaration' ||
-                n.type === 'FunctionExpression' ||
-                n.type === 'ArrowFunctionExpression') &&
-               n.body && n.body.type === 'BlockStatement' && Array.isArray(n.body.body)) {
-      listHere = n.body.body;
-    }
-
-    if (n.type === 'ExpressionStatement') {
-      if (n.start <= pos && n.end > pos) {
-        const idx = currentStmts ? currentStmts.indexOf(n) : -1;
-        if (idx >= 0) bestMatch = { stmts: currentStmts, index: idx };
-        else bestMatch = { stmts: [n], index: 0 };
-      }
-    }
-
-    const keys = Object.keys(n);
-    for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const key = keys[ki];
-      if (key === 'type' || key === 'start' || key === 'end' ||
-          key === 'loc' || key === 'range' || key === 'parent') continue;
-      const child = n[key];
-      if (!child) continue;
-      if (Array.isArray(child)) {
-        for (let ci = child.length - 1; ci >= 0; ci--) {
-          const c = child[ci];
-          if (c && typeof c === 'object' && typeof c.type === 'string' &&
-              c.start <= pos && c.end > pos) {
-            stack.push({ n: c, currentStmts: listHere });
-          }
-        }
-      } else if (typeof child === 'object' && typeof child.type === 'string' &&
-                 child.start <= pos && child.end > pos) {
-        stack.push({ n: child, currentStmts: listHere });
-      }
-    }
-  }
-  return bestMatch;
-}
-
-function getAst(jsSource, filename, astCache) {
-  return parseAst(jsSource, filename, astCache);
-}
-
-// detectBranchAccumulator — recognise the if/else or
-// conditional-expression shapes that write `varName`. Returns
-// a `branch` template or null.
-//
-// Safety invariants:
-//   * Never skip intervening statements (prevents deleting sideEffect()!).
-//   * Never delete a multi-declarator VariableDeclaration (`var a = 1, H = ...`).
-//   * Never delete a VariableDeclaration whose initializer may have side effects.
-//   * Never rewrite when `varName` is referenced after the sink or in `receiverNode`.
-function detectBranchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode, targetProp) {
-  if (assignIdx - 1 < 0) return null;
-  if (referencesIdentifier(receiverNode, varName)) return null;
-  if (referencesIdentifier(stmts.slice(assignIdx + 1), varName)) return null;
-
-  const prev = stmts[assignIdx - 1];
-
-  // Case 3: single-declarator ternary `var X = cond ? a : b;` immediately
-  // preceding `el.innerHTML = X;`.
-  if (prev && prev.type === 'VariableDeclaration' && prev.declarations.length === 1) {
-    const d = prev.declarations[0];
-    if (d && d.id && d.id.type === 'Identifier' && d.id.name === varName &&
-        d.init && d.init.type === 'ConditionalExpression' &&
-        !referencesIdentifier(d.init, varName)) {
-      const tpl = branchTemplateFromExpr(d.init, receiverNode, targetProp);
-      if (tpl) {
-        tpl.rangeStart = prev.start;
-        tpl.rangeEnd = stmts[assignIdx].end;
-        return tpl;
-      }
-    }
-  }
-
-  // Cases 1+2: an IfStatement immediately before the assignment whose
-  // branches write to X.
-  if (!prev || prev.type !== 'IfStatement') return null;
-  if (referencesIdentifier(prev.test, varName)) return null;
-  const tpl = branchTemplateFromStmt(prev, varName, receiverNode, targetProp);
-  if (!tpl) return null;
-
-  // Look one statement further back for an optional single-declarator
-  // side-effect-free `var X;` or `var X = '';` declaration.
-  let rangeStart = prev.start;
-  if (assignIdx - 2 >= 0) {
-    const declStmt = stmts[assignIdx - 2];
-    if (declStmt && declStmt.type === 'VariableDeclaration' &&
-        declStmt.declarations.length === 1) {
-      const d = declStmt.declarations[0];
-      if (d && d.id && d.id.type === 'Identifier' && d.id.name === varName &&
-          isSideEffectFreeInit(d.init)) {
-        rangeStart = declStmt.start;
-      }
-    }
-  }
-
-  tpl.rangeStart = rangeStart;
-  tpl.rangeEnd = stmts[assignIdx].end;
-  return tpl;
-}
-
-// Iterative O(1)-stack builder for nested `if (...) ... else if (...) ... else ...`
-// templates writing `varName`.
-function branchTemplateFromStmt(rootIfStmt, varName, receiverNode, targetProp) {
-  if (!rootIfStmt || rootIfStmt.type !== 'IfStatement') return null;
-  const prop = targetProp || 'innerHTML';
-  const rootHolder = { slot: null };
-  const stack = [{ node: rootIfStmt, target: rootHolder, key: 'slot' }];
-
-  while (stack.length > 0) {
-    const { node, target, key } = stack.pop();
-    if (!node) return null;
-    if (node.type === 'IfStatement') {
-      if (!node.test || !node.alternate) return null;
-      if (referencesIdentifier(node.test, varName)) return null;
-      const tpl = {
-        kind: 'branch',
-        targetProp: prop,
-        receiver: { start: receiverNode.start, end: receiverNode.end },
-        testExpr: { start: node.test.start, end: node.test.end },
-        consequent: null,
-        alternate: null,
-        rangeStart: node.start,
-        rangeEnd: node.end,
-      };
-      target[key] = tpl;
-      stack.push({ node: node.alternate, target: tpl, key: 'alternate' });
-      stack.push({ node: node.consequent, target: tpl, key: 'consequent' });
-      continue;
-    }
-    const writeTpl = getSingleHtmlWriteTemplate(node, varName, prop);
-    if (writeTpl) {
-      target[key] = writeTpl;
-      continue;
-    }
-    if (node.type === 'BlockStatement' && node.body.length >= 2) {
-      const blkLoop = extractBlockLoop(node.body, varName, receiverNode);
-      if (blkLoop) {
-        target[key] = blkLoop;
-        continue;
-      }
-    }
-    return null;
-  }
-  return rootHolder.slot;
-}
-
-// extractBlockLoop — loop-in-branch detector. Preserves non-accumulator
-// statements before `openIdx`, between `openIdx` and `loopIdx` (such as
-// `var j = 0;`), and after `closeIdx`/`loopIdx` as explicit source ranges so
-// the consumer re-emits them verbatim instead of dropping them.
-function extractBlockLoop(stmts, varName, receiverNode) {
-  let openIdx = -1;
-  let loopIdx = -1;
-  let closeIdx = -1;
-  for (let i = 0; i < stmts.length; i++) {
-    const s = stmts[i];
-    if (s.type === 'ExpressionStatement') {
-      const e = s.expression;
-      if (e && e.type === 'AssignmentExpression' && e.operator === '=' &&
-          e.left && e.left.type === 'Identifier' && e.left.name === varName) {
-        const litVal = isPureStringLiteral(e.right);
-        if (litVal !== null) {
-          openIdx = i;
-          break;
-        }
-        return null;
-      }
-    }
-    if (referencesIdentifier(s, varName)) return null;
-  }
-  if (openIdx < 0) return null;
-
-  // Find the loop after the open statement; only allow non-varName
-  // VariableDeclarations between open and loop (e.g. `var j = 0;`).
-  for (let i = openIdx + 1; i < stmts.length; i++) {
-    const s = stmts[i];
-    if (isLoopStatement(s) && s.body && s.body.type === 'BlockStatement') {
-      loopIdx = i;
-      break;
-    }
-    if (s.type === 'VariableDeclaration' && !referencesIdentifier(s, varName)) {
-      continue;
-    }
-    return null;
-  }
-  if (loopIdx < 0) return null;
-
-  // Optional close-accum `X += '</lit>';` immediately after the loop.
-  if (loopIdx + 1 < stmts.length) {
-    const post = stmts[loopIdx + 1];
-    if (isAccumAssign(post, varName)) {
-      const lit = literalOfAccumAssign(post);
-      if (typeof lit === 'string' && /<\/[a-z][^>]*>/i.test(lit)) {
-        closeIdx = loopIdx + 1;
-      }
-    }
-  }
-
-  const lastAccumIdx = closeIdx >= 0 ? closeIdx : loopIdx;
-  for (let i = lastAccumIdx + 1; i < stmts.length; i++) {
-    if (referencesIdentifier(stmts[i], varName)) return null;
-  }
-
-  const openStmt = stmts[openIdx];
-  const loopStmt = stmts[loopIdx];
-  const closeStmt = closeIdx >= 0 ? stmts[closeIdx] : null;
-  const openLit = isPureStringLiteral(openStmt.expression.right);
-  const closeLit = closeStmt ? literalOfAccumAssign(closeStmt) : null;
-
-  let outer = null;
-  if (openLit.length > 0) {
-    const openTree = html.parse(openLit);
-    let outerElem = null;
-    for (const c of openTree.children) {
-      if (c.type === 'element') { outerElem = c; break; }
-    }
-    if (outerElem == null) return null;
-    if (closeLit == null) return null;
-    const closeMatch = closeLit.match(/<\/([a-z][a-z0-9-]*)\s*>/i);
-    if (!closeMatch || closeMatch[1].toLowerCase() !== outerElem.tag) return null;
-    outer = {
-      tag: outerElem.tag,
-      attrList: outerElem.attrList || [],
-    };
-  } else if (closeLit != null && closeLit.length > 0) {
-    return null;
-  }
-
-  const accumSites = [];
-  if (!collectAccumAppends(loopStmt.body, varName, accumSites)) return null;
-  if (accumSites.length === 0) return null;
-  for (const site of accumSites) {
-    if (!site.child) return null;
-  }
-
-  const beforeRange = openIdx > 0
-    ? { start: stmts[0].start, end: stmts[openIdx - 1].end }
-    : null;
-  const betweenRange = loopIdx > openIdx + 1
-    ? { start: stmts[openIdx + 1].start, end: stmts[loopIdx - 1].end }
-    : null;
-  const afterRange = lastAccumIdx + 1 < stmts.length
-    ? { start: stmts[lastAccumIdx + 1].start, end: stmts[stmts.length - 1].end }
-    : null;
-
-  return {
-    kind: 'block-loop',
-    outer,
-    beforeRange,
-    betweenRange,
-    afterRange,
-    loopShape: {
-      loopType: loopStmt.type,
-      headerEnd: loopStmt.body.start + 1,
-      bodyEnd:   loopStmt.body.end - 1,
-      loopStart: loopStmt.start,
-      loopEnd: loopStmt.end,
-    },
-    accumSites,
-  };
-}
-
-// Iterative O(1)-stack builder for nested `c1 ? '<a>' : c2 ? '<b>' : '<c>'`
-// ConditionalExpression chains.
-function branchTemplateFromExpr(rootCondExpr, receiverNode, targetProp) {
-  if (!rootCondExpr || rootCondExpr.type !== 'ConditionalExpression') return null;
-  const prop = targetProp || 'innerHTML';
-  const rootHolder = { slot: null };
-  const stack = [{ node: rootCondExpr, target: rootHolder, key: 'slot' }];
-
-  while (stack.length > 0) {
-    const { node, target, key } = stack.pop();
-    if (!node) return null;
-    if (node.type === 'ConditionalExpression') {
-      const tpl = {
-        kind: 'branch',
-        targetProp: prop,
-        receiver: { start: receiverNode.start, end: receiverNode.end },
-        testExpr: { start: node.test.start, end: node.test.end },
-        consequent: null,
-        alternate: null,
-        rangeStart: node.start,
-        rangeEnd: node.end,
-      };
-      target[key] = tpl;
-      stack.push({ node: node.alternate, target: tpl, key: 'alternate' });
-      stack.push({ node: node.consequent, target: tpl, key: 'consequent' });
-      continue;
-    }
-    const lit = isPureStringLiteral(node);
-    if (lit !== null) {
-      target[key] = concreteTemplate(lit, prop);
-      continue;
-    }
-    const dynChild = childTemplateFromExpr(node, prop);
-    if (dynChild) {
-      target[key] = dynChild;
-      continue;
-    }
-    return null;
-  }
-  return rootHolder.slot;
-}
-
-// detectSwitchAccumulator — recognise the shape
-//
-//   var H; // or `var H = '<default>';`
-//   switch (disc) {
-//     case lit1: H = '<a>'; break;
-//     case lit2: H = '<b>'; break;
-//     default:   H = '<c>';
-//   }
-//   elem.innerHTML = H;
-//
-// Safety invariants:
-//   * Non-last non-empty cases MUST end with `break;` (never silently
-//     truncate fall-through assignments).
-//   * Empty fall-through labels (`case 'a': case 'b': H = '...'; break;`)
-//     are preserved explicitly with `fallthrough: true, template: null`.
-//   * A `default:` case must exist, OR a preceding single-declarator
-//     `var H = '<lit>';` provides the synthesized `default:` template.
-//   * Never delete multi-declarator vars, side-effecting inits, or vars
-//     referenced after the sink.
-function detectSwitchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode, targetProp) {
-  if (assignIdx - 1 < 0) return null;
-  if (referencesIdentifier(receiverNode, varName)) return null;
-  if (referencesIdentifier(stmts.slice(assignIdx + 1), varName)) return null;
-
-  const swStmt = stmts[assignIdx - 1];
-  if (!swStmt || swStmt.type !== 'SwitchStatement') return null;
-  if (!Array.isArray(swStmt.cases) || swStmt.cases.length === 0) return null;
-  if (referencesIdentifier(swStmt.discriminant, varName)) return null;
-
-  const prop = targetProp || 'innerHTML';
-  const cases = [];
-  let hasDefault = false;
-  for (let ci = 0; ci < swStmt.cases.length; ci++) {
-    const c = swStmt.cases[ci];
-    const isLast = ci === swStmt.cases.length - 1;
-    if (c.test == null) hasDefault = true;
-    const stmtsInCase = c.consequent || [];
-    if (stmtsInCase.length === 0) {
-      // Empty fall-through label (`case 'a': case 'b': ...`): valid only if
-      // not the last case (so it falls through to a following case body).
-      if (isLast) return null;
-      cases.push({
-        testExpr: c.test ? { start: c.test.start, end: c.test.end } : null,
-        template: null,
-        fallthrough: true,
-      });
-      continue;
-    }
-    if (stmtsInCase.length > 2) return null;
-    const writeTpl = getSingleHtmlWriteTemplate(
-      { type: 'BlockStatement', body: [stmtsInCase[0]] },
-      varName, prop);
-    if (!writeTpl) return null;
-    if (stmtsInCase.length === 2) {
-      if (stmtsInCase[1].type !== 'BreakStatement' || stmtsInCase[1].label) return null;
-    } else if (!isLast) {
-      // Non-last case without `break` falls through in JS and overwrites H
-      // in subsequent cases — reject rather than inserting a bogus `break`.
-      return null;
-    }
-    cases.push({
-      testExpr: c.test
-        ? { start: c.test.start, end: c.test.end }
-        : null,
-      template: writeTpl,
-      fallthrough: false,
-    });
-  }
-
-  // Check optional single-declarator `var H;` / `var H = '<lit>';` immediately
-  // preceding the switch.
-  let rangeStart = swStmt.start;
-  let defaultInitLit = null;
-  if (assignIdx - 2 >= 0) {
-    const declStmt = stmts[assignIdx - 2];
-    if (declStmt && declStmt.type === 'VariableDeclaration' &&
-        declStmt.declarations.length === 1) {
-      const d = declStmt.declarations[0];
-      if (d && d.id && d.id.type === 'Identifier' && d.id.name === varName &&
-          isSideEffectFreeInit(d.init)) {
-        rangeStart = declStmt.start;
-        defaultInitLit = isPureStringLiteral(d.init);
-      }
-    }
-  }
-
-  if (!hasDefault) {
-    if (defaultInitLit !== null) {
-      cases.push({
-        testExpr: null,
-        template: concreteTemplate(defaultInitLit, prop),
-        fallthrough: false,
-      });
-    } else {
-      // Without a default case (or literal fallback), unmatched values leave
-      // `varName` unchanged / `undefined`, which clearing `replaceChildren()`
-      // would corrupt.
-      return null;
-    }
-  }
-
-  return {
-    kind: 'switch',
-    targetProp: prop,
-    receiver: { start: receiverNode.start, end: receiverNode.end },
-    discriminant: { start: swStmt.discriminant.start, end: swStmt.discriminant.end },
-    cases,
-    rangeStart,
-    rangeEnd: stmts[assignIdx].end,
-  };
-}
-
-function childTemplateFromExpr(exprNode, targetProp) {
-  if (!exprNode) return null;
-  const frags = flattenConcat(exprNode);
-  if (!frags) return null;
-  const parsed = parseLoopBodyFragments(frags);
-  if (!parsed) return null;
-  return {
-    kind: 'child',
-    targetProp: targetProp || 'innerHTML',
-    child: {
-      tag: parsed.childTag,
-      attrs: parsed.childAttrs,
-      textExpr: parsed.textExpr
-        ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
-        : null,
-      textParts: parsed.textParts || null,
-      tree: parsed.tree || null,
-    },
-  };
-}
-
-// getSingleHtmlWriteTemplate — match `{ varName = <lit | dynamic-html-concat> }`
-// inside an IfStatement branch or SwitchCase.
-function getSingleHtmlWriteTemplate(branchNode, varName, targetProp) {
-  if (!branchNode) return null;
-  let stmt = branchNode;
-  if (branchNode.type === 'BlockStatement') {
-    if (branchNode.body.length !== 1) return null;
-    stmt = branchNode.body[0];
-  }
-  if (!stmt || stmt.type !== 'ExpressionStatement') return null;
-  const e = stmt.expression;
-  if (!e || e.type !== 'AssignmentExpression' || e.operator !== '=') return null;
-  if (!e.left || e.left.type !== 'Identifier' || e.left.name !== varName) return null;
-  if (referencesIdentifier(e.right, varName)) return null;
-  const lit = isPureStringLiteral(e.right);
-  if (lit !== null) return concreteTemplate(lit, targetProp);
-  return childTemplateFromExpr(e.right, targetProp);
-}
-
-// getSingleStringWrite — look inside an IfStatement branch
-// body and return the string literal assigned to `varName`,
-// or null when the shape isn't `{ varName = <lit> }` or
-// `varName = <lit>`.
-function getSingleStringWrite(branchNode, varName) {
-  if (!branchNode) return null;
-  let stmt = branchNode;
-  if (branchNode.type === 'BlockStatement') {
-    if (branchNode.body.length !== 1) return null;
-    stmt = branchNode.body[0];
-  }
-  if (!stmt || stmt.type !== 'ExpressionStatement') return null;
-  const e = stmt.expression;
-  if (!e || e.type !== 'AssignmentExpression' || e.operator !== '=') return null;
-  if (!e.left || e.left.type !== 'Identifier' || e.left.name !== varName) return null;
-  return isPureStringLiteral(e.right);
-}
-
-// concreteTemplate — build a `{kind: 'concrete'}` template
-// for a literal HTML string. The consumer's emitFromTemplate
-// walks the parsed tree to emit DOM calls.
-function concreteTemplate(htmlString, targetProp) {
-  return {
-    kind: 'concrete',
-    targetProp: targetProp || 'innerHTML',
-    html: htmlString,
-    nodes: html.parse(htmlString),
-  };
-}
-
-// extractFromAccumulator — match one of several
-// accumulator shapes preceding an innerHTML/outerHTML assignment.
-function extractFromAccumulator(jsSource, stmts, assignIdx, varName, receiverNode, targetProp) {
-  const prop = targetProp || 'innerHTML';
-  if (referencesIdentifier(receiverNode, varName) ||
-      referencesIdentifier(stmts.slice(assignIdx + 1), varName)) {
-    return { kind: 'opaque', targetProp: prop, reason: 'accumulator variable used outside sink' };
-  }
-
-  // Try the branch shape first.
-  const branch = detectBranchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode, prop);
-  if (branch) return branch;
-
-  // Switch shape: `switch (x) { case ...: H = '...'; break; ... }`.
-  const sw = detectSwitchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode, prop);
-  if (sw) return sw;
-
-  let closeStmtIdx = -1;
-  let loopStmtIdx = -1;
-  let openStmtIdx = -1;
-
-  // Optional close-accum statement immediately before the assignment.
-  if (assignIdx - 1 >= 0) {
-    const prev = stmts[assignIdx - 1];
-    if (isAccumAssign(prev, varName)) {
-      const lit = literalOfAccumAssign(prev);
-      if (typeof lit === 'string' && /<\/[a-z][^>]*>/i.test(lit)) {
-        closeStmtIdx = assignIdx - 1;
-      }
-    }
-  }
-
-  // The loop (or `.forEach(...)` accumulator call) MUST immediately precede `afterLoopIdx`.
-  const afterLoopIdx = closeStmtIdx >= 0 ? closeStmtIdx : assignIdx;
-  if (afterLoopIdx - 1 >= 0) {
-    const cand = stmts[afterLoopIdx - 1];
-    if (isLoopStatement(cand) && cand.body && cand.body.type === 'BlockStatement') {
-      loopStmtIdx = afterLoopIdx - 1;
-    } else {
-      const feTpl = detectForEachAccumulator(
-        jsSource, stmts, assignIdx, afterLoopIdx - 1, closeStmtIdx, varName, receiverNode, prop
-      );
-      if (feTpl) return feTpl;
-    }
-  }
-  if (loopStmtIdx < 0) {
-    return { kind: 'opaque', targetProp: prop, reason: 'no loop before innerHTML assignment' };
-  }
-
-  // Open-accum statement: single-declarator `var X = '<…>'` preceding the
-  // loop (allowing non-`varName` bookkeeping `VariableDeclaration`s like
-  // `var i = 0;` between open and loop, which are preserved via `betweenRange`).
-  for (let i = loopStmtIdx - 1; i >= 0; i--) {
-    const s = stmts[i];
-    if (s.type === 'VariableDeclaration') {
-      if (s.declarations.length === 1) {
-        const d = s.declarations[0];
-        if (d.id && d.id.type === 'Identifier' && d.id.name === varName &&
-            isPureStringLiteral(d.init) !== null) {
-          openStmtIdx = i;
-          break;
-        }
-      }
-      if (referencesIdentifier(s, varName)) break;
-      // Non-matching bookkeeping var decl (e.g. `var i = 0;`) — preserve it.
-      continue;
-    }
-    break;
-  }
-  if (openStmtIdx < 0) {
-    return { kind: 'opaque', targetProp: prop, reason: 'no var declaration of accumulator' };
-  }
-
-  const openStmt = stmts[openStmtIdx];
-  const loopStmt = stmts[loopStmtIdx];
-  const closeStmt = closeStmtIdx >= 0 ? stmts[closeStmtIdx] : null;
-  const openLit = isPureStringLiteral(openStmt.declarations[0].init);
-  const closeLit = closeStmt ? literalOfAccumAssign(closeStmt) : null;
-
-  // Resolve outer wrapper: shape A has `<tag>` + `</tag>`,
-  // shape B has empty open literal and no close.
-  let outer = null;
-  if (openLit.length > 0) {
-    const openTree = html.parse(openLit);
-    let outerElem = null;
-    for (const c of openTree.children) {
-      if (c.type === 'element') { outerElem = c; break; }
-    }
-    if (outerElem == null) {
-      return { kind: 'opaque', targetProp: prop, reason: 'open literal has no element' };
-    }
-    if (closeLit == null) {
-      return { kind: 'opaque', targetProp: prop, reason: 'wrapper open without close' };
-    }
-    const closeMatch = closeLit.match(/<\/([a-z][a-z0-9-]*)\s*>/i);
-    if (!closeMatch || closeMatch[1].toLowerCase() !== outerElem.tag) {
-      return { kind: 'opaque', targetProp: prop, reason: 'wrapper tag mismatch' };
-    }
-    outer = {
-      tag: outerElem.tag,
-      attrList: outerElem.attrList || [],
-    };
-  } else {
-    if (closeLit != null && closeLit.length > 0) {
-      return { kind: 'opaque', targetProp: prop, reason: 'empty open with non-empty close' };
-    }
-  }
-
-  const accumSites = [];
-  if (!collectAccumAppends(loopStmt.body, varName, accumSites)) {
-    return { kind: 'opaque', targetProp: prop, reason: 'unsupported accumulator usage in loop body' };
-  }
-  if (accumSites.length === 0) {
-    return { kind: 'opaque', targetProp: prop, reason: 'no accum assign in loop body' };
-  }
-  for (const site of accumSites) {
-    if (!site.child) {
-      return { kind: 'opaque', targetProp: prop, reason: 'loop body append shape unrecognised' };
-    }
-  }
-
-  const betweenRange = loopStmtIdx > openStmtIdx + 1
-    ? { start: stmts[openStmtIdx + 1].start, end: stmts[loopStmtIdx - 1].end }
-    : null;
-
-  return {
-    kind: 'loop',
-    targetProp: prop,
-    receiver: { start: receiverNode.start, end: receiverNode.end },
-    outer,
-    betweenRange,
-    loopShape: {
-      loopType: loopStmt.type,
-      headerEnd: loopStmt.body.start + 1,   // position past the `{`
-      bodyEnd:   loopStmt.body.end - 1,     // position of the closing `}`
-      loopStart: loopStmt.start,
-      loopEnd: loopStmt.end,
-    },
-    accumSites,
-    rangeStart: openStmt.start,
-    rangeEnd: stmts[assignIdx].end,
-  };
-}
-
-// Parse an open/close outer HTML wrapper pair into `{ tag, tagRaw, attrList }`
-// or `null` when both are empty. Returns `false` if malformed / mismatched.
-function parseOuterWrapperPair(openLit, closeLit) {
-  const o = openLit || '';
-  const c = closeLit || '';
-  if (o.length === 0 && c.length === 0) return null;
-  if (o.length === 0 || c.length === 0) return false;
-  const openTree = html.parse(o);
-  let outerElem = null;
-  for (const ch of openTree.children) {
-    if (ch.type === 'element') { outerElem = ch; break; }
-  }
-  if (!outerElem) return false;
-  if (openTree.children.length !== 1 || (outerElem.children && outerElem.children.length > 0)) {
-    return false;
-  }
-  const closeMatch = c.trim().match(/^<\/([a-z][a-z0-9-]*)\s*>$/i);
-  if (!closeMatch || closeMatch[1].toLowerCase() !== outerElem.tag) return false;
-  return {
-    tag: outerElem.tag,
-    tagRaw: outerElem.tagRaw || outerElem.tag,
-    attrList: outerElem.attrList || [],
-  };
-}
-
-// Match `let h = '<ul>'; items.forEach(x => { h += '<li>' + x + '</li>'; }); h += '</ul>'; el.innerHTML = h;`
-// and emit a standard `map-loop` template so dom-convert reuses `emitMapLoopBody`.
-function detectForEachAccumulator(jsSource, stmts, assignIdx, feIdx, closeStmtIdx, varName, receiverNode, prop) {
-  const feStmt = stmts[feIdx];
-  if (!feStmt || feStmt.type !== 'ExpressionStatement') return null;
-  const call = feStmt.expression;
-  if (!call || call.type !== 'CallExpression') return null;
-  const callee = call.callee;
-  if (!callee || callee.type !== 'MemberExpression' || callee.computed ||
-      !callee.property || callee.property.type !== 'Identifier' ||
-      callee.property.name !== 'forEach') {
-    return null;
-  }
-  if (!Array.isArray(call.arguments) || call.arguments.length < 1 || call.arguments.length > 2) {
-    return null;
-  }
-  if (referencesIdentifier(callee.object, varName)) return null;
-  if (call.arguments.length === 2 && referencesIdentifier(call.arguments[1], varName)) return null;
-  const cb = call.arguments[0];
-  if (!cb || (cb.type !== 'ArrowFunctionExpression' && cb.type !== 'FunctionExpression')) return null;
-  if (cb.async || cb.generator) return null;
-  for (const p of (cb.params || [])) {
-    if (referencesIdentifier(p, varName)) return null;
-  }
-
-  let appendExpr = null;
-  let prefixRange = null;
-  if (cb.body && cb.body.type === 'BlockStatement') {
-    const body = cb.body.body || [];
-    if (body.length === 0) return null;
-    const last = body[body.length - 1];
-    if (!isAccumAssign(last, varName)) return null;
-    for (let i = 0; i < body.length - 1; i++) {
-      let bad = false;
-      walkAll(body[i], (n) => {
-        if (n.type === 'ReturnStatement') bad = true;
-        if (n.type === 'Identifier' && n.name === varName) bad = true;
-      });
-      if (bad) return null;
-    }
-    appendExpr = last.expression.right;
-    if (body.length > 1) {
-      prefixRange = { start: body[0].start, end: last.start };
-    }
-  } else if (cb.body && cb.body.type === 'AssignmentExpression' &&
-             cb.body.operator === '+=' &&
-             cb.body.left && cb.body.left.type === 'Identifier' &&
-             cb.body.left.name === varName) {
-    appendExpr = cb.body.right;
-  } else {
-    return null;
-  }
-  if (!appendExpr || referencesIdentifier(appendExpr, varName)) return null;
-
-  let openStmtIdx = -1;
-  for (let i = feIdx - 1; i >= 0; i--) {
-    const s = stmts[i];
-    if (s.type === 'VariableDeclaration') {
-      if (s.declarations.length === 1) {
-        const d = s.declarations[0];
-        if (d.id && d.id.type === 'Identifier' && d.id.name === varName &&
-            isPureStringLiteral(d.init) !== null) {
-          openStmtIdx = i;
-          break;
-        }
-      }
-      if (referencesIdentifier(s, varName)) break;
-      continue;
-    }
-    break;
-  }
-  if (openStmtIdx < 0) return null;
-
-  const openStmt = stmts[openStmtIdx];
-  const openLit = isPureStringLiteral(openStmt.declarations[0].init);
-  const closeLit = closeStmtIdx >= 0 ? literalOfAccumAssign(stmts[closeStmtIdx]) : '';
-  const outer = parseOuterWrapperPair(openLit, closeLit);
-  if (outer === false) return null;
-
-  let nodes = null;
-  let child = null;
-  const pureApp = isPureStringLiteral(appendExpr);
-  if (pureApp !== null) {
-    nodes = html.parse(pureApp);
-  } else {
-    const frags = flattenConcat(appendExpr);
-    if (!frags) return null;
-    const parsed = parseLoopBodyFragments(frags);
-    if (!parsed) return null;
-    child = {
-      tag: parsed.childTag,
-      attrs: parsed.childAttrs,
-      textExpr: parsed.textExpr ? { start: parsed.textExpr.start, end: parsed.textExpr.end } : null,
-      textParts: parsed.textParts || null,
-      tree: parsed.tree || null,
-    };
-  }
-
-  const betweenRange = feIdx > openStmtIdx + 1
-    ? { start: stmts[openStmtIdx + 1].start, end: stmts[feIdx - 1].end }
-    : null;
-
-  return {
-    kind: 'map-loop',
-    targetProp: prop,
-    operator: '=',
-    multiStmt: true,
-    betweenRange,
-    receiver: { start: receiverNode.start, end: receiverNode.end },
-    outer,
-    arrayExpr: { start: callee.object.start, end: callee.object.end },
-    thisArgExpr: call.arguments.length === 2
-      ? { start: call.arguments[1].start, end: call.arguments[1].end }
-      : null,
-    params: (cb.params || []).map(p => ({ start: p.start, end: p.end })),
-    isArrow: cb.type === 'ArrowFunctionExpression',
-    prefixRange,
-    nodes,
-    child,
-    rangeStart: openStmt.start,
-    rangeEnd: stmts[assignIdx].end,
-  };
-}
-
-// Match `const out = []; [out.push('<tag>');] for (...) { out.push('<child>...'); } [out.push('</tag>');] el.innerHTML = ['<tag>' +] out.join('') [+ '</tag>'];`
-// and emit a standard `loop` template so dom-convert reuses its loop-body rewriter.
-function extractArrayPushLoop(jsSource, stmts, assignIdx, rhs, receiverNode, targetProp) {
-  const prop = targetProp || 'innerHTML';
-  let arrVar = null;
-  let rhsOpenLit = '';
-  let rhsCloseLit = '';
-
-  const matchArrJoinEmpty = (n) => {
-    if (!n || n.type !== 'CallExpression') return null;
-    const c = n.callee;
-    if (!c || c.type !== 'MemberExpression' || c.computed ||
-        !c.object || c.object.type !== 'Identifier' ||
-        !c.property || c.property.type !== 'Identifier' || c.property.name !== 'join') {
-      return null;
-    }
-    if (!Array.isArray(n.arguments) || n.arguments.length !== 1) return null;
-    if (isPureStringLiteral(n.arguments[0]) !== '') return null;
-    return c.object.name;
-  };
-
-  if (rhs.type === 'CallExpression') {
-    arrVar = matchArrJoinEmpty(rhs);
-  } else if ((rhs.type === 'BinaryExpression' && rhs.operator === '+') ||
-             rhs.type === 'TemplateLiteral') {
-    const parts = flattenConcatNodes(rhs);
-    if (!parts) return null;
-    let exprIdx = -1;
-    for (let i = 0; i < parts.length; i++) {
-      if (parts[i].kind === 'expr') {
-        if (exprIdx >= 0) return null;
-        exprIdx = i;
-      }
-    }
-    if (exprIdx < 0) return null;
-    arrVar = matchArrJoinEmpty(parts[exprIdx].node);
-    if (!arrVar) return null;
-    for (let i = 0; i < exprIdx; i++) rhsOpenLit += parts[i].value;
-    for (let i = exprIdx + 1; i < parts.length; i++) rhsCloseLit += parts[i].value;
-  }
-  if (!arrVar) return null;
-
-  if (referencesIdentifier(receiverNode, arrVar) ||
-      referencesIdentifier(stmts.slice(assignIdx + 1), arrVar)) {
-    return null;
-  }
-
-  const getSinglePushArg = (stmt) => {
-    if (!stmt || stmt.type !== 'ExpressionStatement') return null;
-    const e = stmt.expression;
-    if (!e || e.type !== 'CallExpression') return null;
-    const c = e.callee;
-    if (!c || c.type !== 'MemberExpression' || c.computed ||
-        !c.object || c.object.type !== 'Identifier' || c.object.name !== arrVar ||
-        !c.property || c.property.type !== 'Identifier' || c.property.name !== 'push') {
-      return null;
-    }
-    if (!Array.isArray(e.arguments) || e.arguments.length !== 1) return null;
-    return e.arguments[0];
-  };
-
-  let closePushIdx = -1;
-  let pushCloseLit = '';
-  if (assignIdx - 1 >= 0 && !rhsCloseLit) {
-    const arg = getSinglePushArg(stmts[assignIdx - 1]);
-    const lit = arg ? isPureStringLiteral(arg) : null;
-    if (typeof lit === 'string' && /<\/[a-z][^>]*>/i.test(lit)) {
-      closePushIdx = assignIdx - 1;
-      pushCloseLit = lit;
-    }
-  }
-
-  const afterLoopIdx = closePushIdx >= 0 ? closePushIdx : assignIdx;
-  const loopStmtIdx = afterLoopIdx - 1;
-  if (loopStmtIdx < 0) return null;
-  const loopStmt = stmts[loopStmtIdx];
-  if (!isLoopStatement(loopStmt) || !loopStmt.body || loopStmt.body.type !== 'BlockStatement') {
-    return null;
-  }
-
-  // Optional `arrVar.push('<tag>')` immediately before the loop.
-  let openPushIdx = -1;
-  let pushOpenLit = '';
-  let searchFrom = loopStmtIdx - 1;
-  if (searchFrom >= 0 && !rhsOpenLit) {
-    const arg = getSinglePushArg(stmts[searchFrom]);
-    const lit = arg ? isPureStringLiteral(arg) : null;
-    if (typeof lit === 'string' && lit.length > 0 && /<[a-z]/i.test(lit)) {
-      openPushIdx = searchFrom;
-      pushOpenLit = lit;
-      searchFrom--;
-    }
-  }
-
-  let openStmtIdx = -1;
-  for (let i = searchFrom; i >= 0; i--) {
-    const s = stmts[i];
-    if (s.type === 'VariableDeclaration') {
-      if (s.declarations.length === 1) {
-        const d = s.declarations[0];
-        if (d.id && d.id.type === 'Identifier' && d.id.name === arrVar &&
-            d.init && d.init.type === 'ArrayExpression' &&
-            Array.isArray(d.init.elements) && d.init.elements.length === 0) {
-          openStmtIdx = i;
-          break;
-        }
-      }
-      if (referencesIdentifier(s, arrVar)) break;
-      continue;
-    }
-    break;
-  }
-  if (openStmtIdx < 0) return null;
-
-  const outer = parseOuterWrapperPair(rhsOpenLit || pushOpenLit, rhsCloseLit || pushCloseLit);
-  if (outer === false) return null;
-
-  const accumSites = [];
-  if (!collectArrayPushAppends(loopStmt.body, arrVar, accumSites)) return null;
-  if (accumSites.length === 0) return null;
-  for (const site of accumSites) {
-    if (!site.child) return null;
-  }
-
-  const betweenEndIdx = openPushIdx >= 0 ? openPushIdx - 1 : loopStmtIdx - 1;
-  const betweenRange = betweenEndIdx >= openStmtIdx + 1
-    ? { start: stmts[openStmtIdx + 1].start, end: stmts[betweenEndIdx].end }
-    : null;
-
-  return {
-    kind: 'loop',
-    targetProp: prop,
-    receiver: { start: receiverNode.start, end: receiverNode.end },
-    outer,
-    betweenRange,
-    loopShape: {
-      loopType: loopStmt.type,
-      headerEnd: loopStmt.body.start + 1,
-      bodyEnd:   loopStmt.body.end - 1,
-      loopStart: loopStmt.start,
-      loopEnd: loopStmt.end,
-    },
-    accumSites,
-    rangeStart: stmts[openStmtIdx].start,
-    rangeEnd: stmts[assignIdx].end,
-  };
-}
-
-function collectArrayPushAppends(rootNode, arrVar, out) {
-  if (!rootNode) return true;
-  const stack = [rootNode];
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node) continue;
-    if (node.type === 'BlockStatement') {
-      const body = node.body || [];
-      for (let i = body.length - 1; i >= 0; i--) stack.push(body[i]);
-      continue;
-    }
-    if (node.type === 'IfStatement') {
-      if (referencesIdentifier(node.test, arrVar)) return false;
-      if (node.alternate) stack.push(node.alternate);
-      if (node.consequent) stack.push(node.consequent);
-      continue;
-    }
-    if (isLoopStatement(node)) {
-      if (referencesIdentifier(node.init, arrVar) ||
-          referencesIdentifier(node.test, arrVar) ||
-          referencesIdentifier(node.update, arrVar) ||
-          referencesIdentifier(node.left, arrVar) ||
-          referencesIdentifier(node.right, arrVar)) {
-        return false;
-      }
-      if (node.body) stack.push(node.body);
-      continue;
-    }
-    if (node.type === 'ExpressionStatement' &&
-        node.expression && node.expression.type === 'CallExpression') {
-      const c = node.expression.callee;
-      if (c && c.type === 'MemberExpression' && !c.computed &&
-          c.object && c.object.type === 'Identifier' && c.object.name === arrVar &&
-          c.property && c.property.type === 'Identifier' && c.property.name === 'push' &&
-          Array.isArray(node.expression.arguments) && node.expression.arguments.length === 1) {
-        const arg = node.expression.arguments[0];
-        if (referencesIdentifier(arg, arrVar)) return false;
-        const frags = flattenConcat(arg);
-        const parsed = frags ? parseLoopBodyFragments(frags) : null;
-        out.push({
-          start: node.start,
-          end: node.end,
-          child: parsed ? {
-            tag: parsed.childTag,
-            attrs: parsed.childAttrs,
-            textExpr: parsed.textExpr
-              ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
-              : null,
-            textParts: parsed.textParts || null,
-            tree: parsed.tree || null,
-          } : null,
-        });
-        continue;
-      }
-    }
-    if (referencesIdentifier(node, arrVar)) return false;
-  }
-  return true;
-}
-
-// Iterative O(1)-stack walk collecting every `varName += <concat>` statement
-// inside `rootNode`. Returns `false` if `varName` is used in an unsupported
-// way (e.g. reassigned with `=`, read in a condition, or inside try/switch).
-function collectAccumAppends(rootNode, varName, out) {
-  if (!rootNode) return true;
-  const stack = [rootNode];
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node) continue;
-    if (node.type === 'BlockStatement') {
-      const body = node.body || [];
-      for (let i = body.length - 1; i >= 0; i--) stack.push(body[i]);
-      continue;
-    }
-    if (node.type === 'IfStatement') {
-      if (referencesIdentifier(node.test, varName)) return false;
-      if (node.alternate) stack.push(node.alternate);
-      if (node.consequent) stack.push(node.consequent);
-      continue;
-    }
-    if (isLoopStatement(node)) {
-      if (referencesIdentifier(node.init, varName) ||
-          referencesIdentifier(node.test, varName) ||
-          referencesIdentifier(node.update, varName) ||
-          referencesIdentifier(node.left, varName) ||
-          referencesIdentifier(node.right, varName)) {
-        return false;
-      }
-      if (node.body) stack.push(node.body);
-      continue;
-    }
-    if (node.type === 'ExpressionStatement' && isAccumAssign(node, varName)) {
-      if (referencesIdentifier(node.expression.right, varName)) return false;
-      const frags = flattenConcat(node.expression.right);
-      const parsed = frags ? parseLoopBodyFragments(frags) : null;
-      out.push({
-        start: node.start,
-        end: node.end,
-        child: parsed ? {
-          tag: parsed.childTag,
-          attrs: parsed.childAttrs,
-          textExpr: parsed.textExpr
-            ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
-            : null,
-          textParts: parsed.textParts || null,
-          tree: parsed.tree || null,
-        } : null,
-      });
-      continue;
-    }
-    // Any other statement touching `varName` (e.g. `H = ""`, `console.log(H)`,
-    // or appends inside switch/try) aborts accumulator rewriting safely.
-    if (referencesIdentifier(node, varName)) return false;
-  }
-  return true;
-}
-
-// --- Helpers -----------------------------------------------------------
-
-function isLoopStatement(s) {
-  return s && (
-    s.type === 'ForStatement' ||
-    s.type === 'WhileStatement' ||
-    s.type === 'DoWhileStatement' ||
-    s.type === 'ForInStatement' ||
-    s.type === 'ForOfStatement'
-  );
-}
-
-function isAccumAssign(stmt, varName) {
-  if (!stmt || stmt.type !== 'ExpressionStatement') return false;
-  const e = stmt.expression;
-  if (!e || e.type !== 'AssignmentExpression') return false;
-  if (e.operator !== '+=') return false;
-  if (!e.left || e.left.type !== 'Identifier' || e.left.name !== varName) return false;
-  return true;
-}
-
-function literalOfAccumAssign(stmt) {
-  if (!isAccumAssign(stmt, stmt.expression.left.name)) return null;
-  return isPureStringLiteral(stmt.expression.right);
-}
-
-// Iterative check whether an expression is guaranteed to evaluate to a JS
-// string (string Literal, TemplateLiteral, or `+` where at least one side is
-// guaranteed string). Prevents splitting arithmetic `(1 + 2)` or `(a + b)`
-// inside `'<p>' + (1 + 2) + '</p>'` into string concatenation `"12"`.
-function isGuaranteedStringExpr(root) {
-  if (!root) return false;
-  const stack = [root];
-  while (stack.length > 0) {
-    const n = stack.pop();
-    if (!n) continue;
-    if (n.type === 'Literal' && typeof n.value === 'string') return true;
-    if (n.type === 'TemplateLiteral') return true;
-    if (n.type === 'BinaryExpression' && n.operator === '+') {
-      stack.push(n.right);
-      stack.push(n.left);
-    }
-  }
-  return false;
-}
-
-// Iterative O(1)-stack flatten preserving raw AST expression nodes (used by
-// `extractMapLoop` to inspect `<open> + items.map(...).join('') + <close>`).
-function flattenConcatNodes(root) {
-  if (!root) return null;
-  const out = [];
-  const stack = [root];
-  while (stack.length > 0) {
-    const n = stack.pop();
-    if (!n) continue;
-    if (n.type === 'BinaryExpression' && n.operator === '+') {
-      if (isGuaranteedStringExpr(n)) {
-        stack.push(n.right);
-        stack.push(n.left);
-        continue;
-      }
-      out.push({ kind: 'expr', node: n });
-      continue;
-    }
-    if (n.type === 'Literal' && typeof n.value === 'string') {
-      out.push({ kind: 'lit', value: n.value });
-      continue;
-    }
-    if (n.type === 'TemplateLiteral') {
-      const quasis = n.quasis || [];
-      const exprs = n.expressions || [];
-      for (let i = 0; i < quasis.length; i++) {
-        const q = quasis[i];
-        const cooked = q && q.value ? q.value.cooked : '';
-        if (cooked !== '') out.push({ kind: 'lit', value: cooked });
-        if (i < exprs.length) out.push({ kind: 'expr', node: exprs[i] });
-      }
-      continue;
-    }
-    out.push({ kind: 'expr', node: n });
-  }
-  return out;
-}
-
-// Match `arrayExpr.map(cb, thisArg?).join('')` where `cb` returns a static or
-// single-child dynamic HTML template.
-function parseMapJoinCall(callNode) {
-  if (!callNode || callNode.type !== 'CallExpression') return null;
-  const joinCallee = callNode.callee;
-  if (!joinCallee || joinCallee.type !== 'MemberExpression' || joinCallee.computed ||
-      !joinCallee.property || joinCallee.property.type !== 'Identifier' ||
-      joinCallee.property.name !== 'join') {
-    return null;
-  }
-  if (!Array.isArray(callNode.arguments) || callNode.arguments.length !== 1) return null;
-  if (isPureStringLiteral(callNode.arguments[0]) !== '') return null;
-
-  const mapCall = joinCallee.object;
-  if (!mapCall || mapCall.type !== 'CallExpression') return null;
-  const mapCallee = mapCall.callee;
-  if (!mapCallee || mapCallee.type !== 'MemberExpression' || mapCallee.computed ||
-      !mapCallee.property || mapCallee.property.type !== 'Identifier' ||
-      mapCallee.property.name !== 'map') {
-    return null;
-  }
-  if (!Array.isArray(mapCall.arguments) || mapCall.arguments.length < 1 || mapCall.arguments.length > 2) {
-    return null;
-  }
-  const cb = mapCall.arguments[0];
-  if (!cb || (cb.type !== 'ArrowFunctionExpression' && cb.type !== 'FunctionExpression')) return null;
-  if (cb.async || cb.generator) return null;
-
-  let retExpr = null;
-  let prefixRange = null;
-  if (cb.body && cb.body.type === 'BlockStatement') {
-    const body = cb.body.body || [];
-    if (body.length === 0) return null;
-    const last = body[body.length - 1];
-    if (!last || last.type !== 'ReturnStatement' || !last.argument) return null;
-    // Reject early returns inside prefix statements (would skip DOM append unevenly).
-    for (let i = 0; i < body.length - 1; i++) {
-      let hasReturn = false;
-      walkAll(body[i], (n) => {
-        if (n.type === 'ReturnStatement') hasReturn = true;
-      });
-      if (hasReturn) return null;
-    }
-    retExpr = last.argument;
-    if (body.length > 1) {
-      prefixRange = { start: body[0].start, end: last.start };
-    }
-  } else {
-    retExpr = cb.body;
-  }
-  if (!retExpr) return null;
-
-  let nodes = null;
-  let child = null;
-  const pureRet = isPureStringLiteral(retExpr);
-  if (pureRet !== null) {
-    nodes = html.parse(pureRet);
-  } else {
-    const frags = flattenConcat(retExpr);
-    if (!frags) return null;
-    const parsed = parseLoopBodyFragments(frags);
-    if (!parsed) return null;
-    child = {
-      tag: parsed.childTag,
-      attrs: parsed.childAttrs,
-      textExpr: parsed.textExpr ? { start: parsed.textExpr.start, end: parsed.textExpr.end } : null,
-      textParts: parsed.textParts || null,
-      tree: parsed.tree || null,
-    };
-  }
-
-  return {
-    arrayExpr: { start: mapCallee.object.start, end: mapCallee.object.end },
-    thisArgExpr: mapCall.arguments.length === 2
-      ? { start: mapCall.arguments[1].start, end: mapCall.arguments[1].end }
-      : null,
-    params: (cb.params || []).map(p => ({ start: p.start, end: p.end })),
-    isArrow: cb.type === 'ArrowFunctionExpression',
-    prefixRange,
-    nodes,
-    child,
-  };
-}
-
-// Match `arrayExpr.reduce((acc, item, ...) => acc + '<tag>...</tag>', initLit)`
-// where `initLit` is a concrete string literal (`''` or an opening tag like `'<ul>'`).
-function parseReduceCall(callNode) {
-  if (!callNode || callNode.type !== 'CallExpression') return null;
-  const callee = callNode.callee;
-  if (!callee || callee.type !== 'MemberExpression' || callee.computed ||
-      !callee.property || callee.property.type !== 'Identifier' ||
-      callee.property.name !== 'reduce') {
-    return null;
-  }
-  if (!Array.isArray(callNode.arguments) || callNode.arguments.length !== 2) return null;
-  const cb = callNode.arguments[0];
-  const initLit = isPureStringLiteral(callNode.arguments[1]);
-  if (initLit === null) return null;
-  if (!cb || (cb.type !== 'ArrowFunctionExpression' && cb.type !== 'FunctionExpression')) return null;
-  if (cb.async || cb.generator) return null;
-  if (!Array.isArray(cb.params) || cb.params.length < 2) return null;
-  const accParam = cb.params[0];
-  if (!accParam || accParam.type !== 'Identifier') return null;
-  const accName = accParam.name;
-
-  let retExpr = null;
-  let prefixRange = null;
-  if (cb.body && cb.body.type === 'BlockStatement') {
-    const body = cb.body.body || [];
-    if (body.length === 0) return null;
-    const last = body[body.length - 1];
-    if (!last || last.type !== 'ReturnStatement' || !last.argument) return null;
-    for (let i = 0; i < body.length - 1; i++) {
-      let bad = false;
-      walkAll(body[i], (n) => {
-        if (n.type === 'ReturnStatement') bad = true;
-        if (n.type === 'Identifier' && n.name === accName) bad = true;
-      });
-      if (bad) return null;
-    }
-    retExpr = last.argument;
-    if (body.length > 1) {
-      prefixRange = { start: body[0].start, end: last.start };
-    }
-  } else {
-    retExpr = cb.body;
-  }
-  if (!retExpr) return null;
-
-  const parts = flattenConcatNodes(retExpr);
-  if (!parts || parts.length < 2) return null;
-  // Skip any leading empty template quasi (`${acc}<li>...</li>` starts with `lit:''`).
-  let startIdx = 0;
-  while (startIdx < parts.length && parts[startIdx].kind === 'lit' && parts[startIdx].value === '') {
-    startIdx++;
-  }
-  if (startIdx >= parts.length || parts[startIdx].kind !== 'expr') return null;
-  const firstExpr = parts[startIdx].node;
-  if (!firstExpr || firstExpr.type !== 'Identifier' || firstExpr.name !== accName) return null;
-
-  // Remaining fragments after `acc + ...` must NOT reference `accName`.
-  const restParts = parts.slice(startIdx + 1);
-  if (restParts.length === 0) return null;
-  for (let i = 0; i < restParts.length; i++) {
-    if (restParts[i].kind === 'expr' && referencesIdentifier(restParts[i].node, accName)) {
-      return null;
-    }
-  }
-
-  let nodes = null;
-  let child = null;
-  const allLit = restParts.every(p => p.kind === 'lit');
-  if (allLit) {
-    nodes = html.parse(restParts.map(p => p.value).join(''));
-  } else {
-    const frags = restParts.map(p => (
-      p.kind === 'lit'
-        ? { kind: 'lit', value: p.value }
-        : { kind: 'expr', start: p.node.start, end: p.node.end }
-    ));
-    const parsed = parseLoopBodyFragments(frags);
-    if (!parsed) return null;
-    child = {
-      tag: parsed.childTag,
-      attrs: parsed.childAttrs,
-      textExpr: parsed.textExpr ? { start: parsed.textExpr.start, end: parsed.textExpr.end } : null,
-      textParts: parsed.textParts || null,
-      tree: parsed.tree || null,
-    };
-  }
-
-  return {
-    arrayExpr: { start: callee.object.start, end: callee.object.end },
-    thisArgExpr: null,
-    params: cb.params.slice(1).map(p => ({ start: p.start, end: p.end })),
-    isArrow: cb.type === 'ArrowFunctionExpression',
-    prefixRange,
-    nodes,
-    child,
-    initLit,
-  };
-}
-
-function extractMapLoop(jsSource, assignStmt, receiverNode, rhs, operator, targetProp) {
-  if (!rhs) return null;
-  const prop = targetProp || 'innerHTML';
-  let mapInfo = null;
-  let outer = null;
-
-  if (rhs.type === 'CallExpression') {
-    mapInfo = parseMapJoinCall(rhs) || parseReduceCall(rhs);
-    if (mapInfo && mapInfo.initLit) return null; // unclosed opening tag in bare reduce
-  } else if ((rhs.type === 'BinaryExpression' && rhs.operator === '+') ||
-             rhs.type === 'TemplateLiteral') {
-    const parts = flattenConcatNodes(rhs);
-    if (!parts) return null;
-    let exprIdx = -1;
-    for (let i = 0; i < parts.length; i++) {
-      if (parts[i].kind === 'expr') {
-        if (exprIdx >= 0) return null; // more than one dynamic slot
-        exprIdx = i;
-      }
-    }
-    if (exprIdx < 0) return null;
-    mapInfo = parseMapJoinCall(parts[exprIdx].node) || parseReduceCall(parts[exprIdx].node);
-    if (!mapInfo) return null;
-
-    let openLit = '';
-    for (let i = 0; i < exprIdx; i++) openLit += parts[i].value;
-    if (mapInfo.initLit) openLit += mapInfo.initLit;
-    let closeLit = '';
-    for (let i = exprIdx + 1; i < parts.length; i++) closeLit += parts[i].value;
-    if (openLit.length > 0 || closeLit.length > 0) {
-      if (!openLit.length || !closeLit.length) return null;
-      const openTree = html.parse(openLit);
-      let outerElem = null;
-      for (const c of openTree.children) {
-        if (c.type === 'element') { outerElem = c; break; }
-      }
-      if (!outerElem) return null;
-      // Ensure openLit contains only a single outer start tag with no trailing sibling text/tags.
-      if (openTree.children.length !== 1 || (outerElem.children && outerElem.children.length > 0)) {
-        return null;
-      }
-      const closeMatch = closeLit.trim().match(/^<\/([a-z][a-z0-9-]*)\s*>$/i);
-      if (!closeMatch || closeMatch[1].toLowerCase() !== outerElem.tag) return null;
-      outer = { tag: outerElem.tag, tagRaw: outerElem.tagRaw || outerElem.tag, attrList: outerElem.attrList || [] };
-    }
-  }
-
-  if (!mapInfo) return null;
-  return {
-    kind: 'map-loop',
-    targetProp: prop,
-    operator: operator || '=',
-    receiver: { start: receiverNode.start, end: receiverNode.end },
-    outer,
-    arrayExpr: mapInfo.arrayExpr,
-    thisArgExpr: mapInfo.thisArgExpr,
-    params: mapInfo.params,
-    isArrow: mapInfo.isArrow,
-    prefixRange: mapInfo.prefixRange,
-    nodes: mapInfo.nodes,
-    child: mapInfo.child,
-    rangeStart: assignStmt.start,
-    rangeEnd: assignStmt.end,
-  };
-}
-
-// Iterative O(1)-stack flatten of a string `+` chain OR TemplateLiteral into
-// `{ kind: 'lit' | 'expr', value?, start?, end? }` fragments.
-// Only splits a `BinaryExpression('+')` when that node itself is guaranteed
-// to perform string concatenation (not numeric addition like `(1 + 2)`).
-function flattenConcat(root) {
-  if (!root || !isGuaranteedStringExpr(root)) return null;
-  const out = [];
-  const stack = [root];
-  while (stack.length > 0) {
-    const n = stack.pop();
-    if (!n) continue;
-    if (n.type === 'BinaryExpression' && n.operator === '+') {
-      if (isGuaranteedStringExpr(n)) {
-        // Right is pushed first so left is popped and emitted first.
-        stack.push(n.right);
-        stack.push(n.left);
-        continue;
-      }
-      // Pure non-string `+` (e.g. `1 + 2` or `a + b`): keep atomic!
-      out.push({ kind: 'expr', start: n.start, end: n.end });
-      continue;
-    }
-    if (n.type === 'Literal' && typeof n.value === 'string') {
-      out.push({ kind: 'lit', value: n.value });
-      continue;
-    }
-    if (n.type === 'TemplateLiteral') {
-      const quasis = n.quasis || [];
-      const exprs = n.expressions || [];
-      for (let i = 0; i < quasis.length; i++) {
-        const q = quasis[i];
-        const cooked = q && q.value ? q.value.cooked : '';
-        if (cooked !== '') out.push({ kind: 'lit', value: cooked });
-        if (i < exprs.length) {
-          const e = exprs[i];
-          out.push({ kind: 'expr', start: e.start, end: e.end });
-        }
-      }
-      continue;
-    }
-    out.push({ kind: 'expr', start: n.start, end: n.end });
-  }
-  return out;
-}
-
-// Parse all complete static attributes from `s`, plus an optional dangling
-// dynamic attribute at the end (`name="prefix` or `name='prefix` or `name=`).
-// Supports double-quoted, single-quoted, unquoted, and boolean attributes.
-// Returns `{ attrs, dangling }` or `null` if any syntax cannot be parsed
-// cleanly (never silently drops an attribute).
-function parseAttrsPrefix(s, allowDangling) {
-  const attrs = [];
-  let dangling = null;
-  const n = s.length;
-  let i = 0;
-  while (i < n) {
-    while (i < n && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r' || s[i] === '\f')) i++;
-    if (i >= n) break;
-    // Self-close slash at end of tag (only allowed if nothing follows and not dangling).
-    if (s[i] === '/' && !allowDangling) {
-      let j = i + 1;
-      while (j < n && (s[j] === ' ' || s[j] === '\t' || s[j] === '\n' || s[j] === '\r' || s[j] === '\f')) j++;
-      if (j === n) break;
-      return null;
-    }
-    // Attribute name: starts with letter/underscore/colon, continues with name chars.
-    const nameStart = i;
-    while (i < n && !/[\s=/>"'`<]/.test(s[i])) i++;
-    if (i === nameStart) return null;
-    const name = s.slice(nameStart, i).toLowerCase();
-    while (i < n && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r' || s[i] === '\f')) i++;
-    if (i >= n || s[i] !== '=') {
-      // Boolean attribute (e.g. `disabled`, `selected`).
-      attrs.push({
-        name,
-        parts: [{ kind: 'literal', value: '' }],
-        boolean: true,
-      });
-      continue;
-    }
-    // Consume `=`.
-    i++;
-    while (i < n && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r' || s[i] === '\f')) i++;
-    if (i >= n) {
-      // `attr=` right before an expression (`<a href=` + url + `>`): unquoted dynamic attr.
-      if (!allowDangling) return null;
-      dangling = { name, quote: null, prefix: '' };
-      break;
-    }
-    const ch = s[i];
-    if (ch === '"' || ch === "'") {
-      const quote = ch;
-      i++;
-      const valStart = i;
-      const closeIdx = s.indexOf(quote, valStart);
-      if (closeIdx < 0) {
-        if (!allowDangling) return null;
-        dangling = { name, quote, prefix: html.decodeEntities(s.slice(valStart), true) };
-        break;
-      }
-      attrs.push({
-        name,
-        parts: [{ kind: 'literal', value: html.decodeEntities(s.slice(valStart, closeIdx), true) }],
-      });
-      i = closeIdx + 1;
-      continue;
-    }
-    // Unquoted attribute value.
-    const valStart = i;
-    while (i < n && !/[\s>"'`<]/.test(s[i])) i++;
-    if (i === valStart) return null;
-    if (i === n && allowDangling) {
-      dangling = { name, quote: null, prefix: html.decodeEntities(s.slice(valStart, i), true) };
-      break;
-    }
-    attrs.push({
-      name,
-      parts: [{ kind: 'literal', value: html.decodeEntities(s.slice(valStart, i), true) }],
-    });
-  }
-  return { attrs, dangling };
-}
-
-// parseLoopBodyFragments — recognise the single-element shape
-// `<child attrs...>text/exprs...</child>` (or void element `<img attrs...>`)
-// from a flattened concat chain.
-//
-// Guarantees:
-//   * Never drops static or dynamic attributes (supports `"..."`, `'...'`,
-//     unquoted, boolean, and multiple dynamic attributes on one element).
-//   * Never drops leading/trailing text or sibling tags (returns `textParts`
-//     when static text surrounds or mixes with expressions; returns `null` if
-//     nested tags or trailing siblings appear after `</child>`).
-function parseLoopBodyFragments(rawFrags) {
-  // Coalesce adjacent literal fragments so splits like `"\""` + `">"` merge.
-  const frags = [];
-  for (const f of rawFrags) {
-    if (f.kind === 'lit' && frags.length > 0 && frags[frags.length - 1].kind === 'lit') {
-      frags[frags.length - 1] = {
-        kind: 'lit',
-        value: frags[frags.length - 1].value + f.value,
-      };
-    } else {
-      frags.push(f);
-    }
-  }
-  if (frags.length < 2) return null;
-  if (frags[0].kind !== 'lit') return null;
-
-  const openingLit = frags[0].value;
-  const openTagMatch = openingLit.match(/^<([a-z][a-z0-9-]*)([\s\S]*)$/i);
-  if (!openTagMatch) return null;
-  const childTag = openTagMatch[1].toLowerCase();
-  const afterTagName = openTagMatch[2];
-  // Tag name must be followed by whitespace, `>`, `/`, or end-of-fragment.
-  if (afterTagName.length > 0 && !/^[\s>/]/.test(afterTagName)) return null;
-
-  const childAttrs = [];
-  const textParts = [];
-  let state = 'attrs';
-  let pendingAttr = null;
-  let i = 1;
-
-  // Check if the opening tag closes (`>`) inside the first literal fragment.
-  // Respect quotes while scanning for `>`.
-  function findTagClose(str) {
-    let q = null;
-    for (let k = 0; k < str.length; k++) {
-      const c = str[k];
-      if (q) {
-        if (c === q) q = null;
-      } else if (c === '"' || c === "'") {
-        q = c;
-      } else if (c === '>') {
-        return k;
-      }
-    }
-    return -1;
-  }
-
-  const firstGt = findTagClose(afterTagName);
-  if (firstGt >= 0) {
-    const attrsStr = afterTagName.slice(0, firstGt);
-    const parsedAttrs = parseAttrsPrefix(attrsStr, false);
-    if (!parsedAttrs) return null;
-    for (const a of parsedAttrs.attrs) childAttrs.push(a);
-    state = 'children';
-    const afterGt = afterTagName.slice(firstGt + 1);
-    if (afterGt.length > 0) {
-      if (afterGt.indexOf('<') >= 0) return parseFragmentTree(rawFrags);
-      textParts.push({ kind: 'literal', value: html.decodeEntities(afterGt, false) });
-    }
-  } else {
-    const parsedAttrs = parseAttrsPrefix(afterTagName, true);
-    if (!parsedAttrs || !parsedAttrs.dangling) return null;
-    for (const a of parsedAttrs.attrs) childAttrs.push(a);
-    pendingAttr = {
-      name: parsedAttrs.dangling.name,
-      quote: parsedAttrs.dangling.quote,
-      parts: parsedAttrs.dangling.prefix.length > 0
-        ? [{ kind: 'literal', value: parsedAttrs.dangling.prefix }]
-        : [],
-    };
-    childAttrs.push(pendingAttr);
-  }
-
-  const closeTagRe = new RegExp('^([^<]*)</' + childTag.replace(/-/g, '\\-') + '\\s*>$', 'i');
-
-  while (i < frags.length) {
-    const f = frags[i];
-    if (state === 'attrs') {
-      if (!pendingAttr) return null;
-      if (f.kind === 'expr') {
-        pendingAttr.parts.push({ kind: 'expr', start: f.start, end: f.end });
-        i++;
-        continue;
-      }
-      if (f.kind === 'lit') {
-        let afterAttr = null;
-        if (pendingAttr.quote) {
-          const closeIdx = f.value.indexOf(pendingAttr.quote);
-          if (closeIdx < 0) {
-            // Still inside the same quoted attribute value (e.g. `a` + x + `b` + y + `"`).
-            if (f.value.length > 0) {
-              pendingAttr.parts.push({ kind: 'literal', value: html.decodeEntities(f.value, true) });
-            }
-            i++;
-            continue;
-          }
-          if (closeIdx > 0) {
-            pendingAttr.parts.push({
-              kind: 'literal',
-              value: html.decodeEntities(f.value.slice(0, closeIdx), true),
-            });
-          }
-          afterAttr = f.value.slice(closeIdx + 1);
-        } else {
-          // Unquoted dynamic attribute terminates at first whitespace or `>`.
-          let endIdx = 0;
-          while (endIdx < f.value.length && !/[\s>]/.test(f.value[endIdx])) endIdx++;
-          if (endIdx > 0) {
-            pendingAttr.parts.push({
-              kind: 'literal',
-              value: html.decodeEntities(f.value.slice(0, endIdx), true),
-            });
-          }
-          afterAttr = f.value.slice(endIdx);
-          if (afterAttr.length === 0) {
-            i++;
-            continue;
-          }
-        }
-        delete pendingAttr.quote;
-        pendingAttr = null;
-
-        const gtIdx = findTagClose(afterAttr);
-        if (gtIdx < 0) {
-          // More attributes (including another dynamic attribute) before `>`.
-          const more = parseAttrsPrefix(afterAttr, true);
-          if (!more || !more.dangling) return null;
-          for (const a of more.attrs) childAttrs.push(a);
-          pendingAttr = {
-            name: more.dangling.name,
-            quote: more.dangling.quote,
-            parts: more.dangling.prefix.length > 0
-              ? [{ kind: 'literal', value: more.dangling.prefix }]
-              : [],
-          };
-          childAttrs.push(pendingAttr);
-          i++;
-          continue;
-        }
-        const moreAttrs = afterAttr.slice(0, gtIdx);
-        const rest = afterAttr.slice(gtIdx + 1);
-        const parsedMore = parseAttrsPrefix(moreAttrs, false);
-        if (!parsedMore) return null;
-        for (const a of parsedMore.attrs) childAttrs.push(a);
-        state = 'children';
-        if (rest.length > 0) {
-          frags[i] = { kind: 'lit', value: rest };
-          continue;
-        }
-        // Void element closing at end of fragment list (e.g. `<img src="` + u + `">`).
-        if (i === frags.length - 1 && html.VOID_ELEMENTS.has(childTag)) {
-          return finalizeChildShape(childTag, childAttrs, textParts);
-        }
-        i++;
-        continue;
-      }
-      return null;
-    }
-
-    if (state === 'children') {
-      if (f.kind === 'expr') {
-        textParts.push({ kind: 'expr', start: f.start, end: f.end });
-        i++;
-        continue;
-      }
-      if (f.kind === 'lit') {
-        const m = f.value.match(closeTagRe);
-        if (m) {
-          if (i !== frags.length - 1) return null;
-          if (m[1].length > 0) {
-            textParts.push({ kind: 'literal', value: html.decodeEntities(m[1], false) });
-          }
-          return finalizeChildShape(childTag, childAttrs, textParts);
-        }
-        // Pure static text chunk before another expression (must not contain `<`).
-        if (f.value.indexOf('<') < 0 && i < frags.length - 1) {
-          if (f.value.length > 0) {
-            textParts.push({ kind: 'literal', value: html.decodeEntities(f.value, false) });
-          }
-          i++;
-          continue;
-        }
-        // Nested HTML markup inside a single root element (e.g.
-        // `<div class="card"><h3>${title}</h3><a href="${u}">${label}</a></div>`):
-        // delegate to HTML5-parser-backed `parseFragmentTree`.
-        return parseFragmentTree(rawFrags);
-      }
-      return null;
-    }
-    i++;
-  }
-  return parseFragmentTree(rawFrags);
-}
-
-// parseFragmentTree — parse an arbitrary-depth single-root dynamic HTML
-// template (e.g. `<div class="card"><h3>${t}</h3><a href="${u}">${b}</a></div>`)
-// using the real HTML5 parser with unique ASCII-letter slot sentinels.
-function parseFragmentTree(rawFrags) {
-  const frags = [];
-  for (const f of rawFrags) {
-    if (f.kind === 'lit' && frags.length > 0 && frags[frags.length - 1].kind === 'lit') {
-      frags[frags.length - 1] = { kind: 'lit', value: frags[frags.length - 1].value + f.value };
-    } else {
-      frags.push(f);
-    }
-  }
-  if (frags.length < 2) return null;
-  let allLits = '';
-  const exprs = [];
-  for (const f of frags) {
-    if (f.kind === 'lit') allLits += f.value;
-    else if (f.kind === 'expr') exprs.push({ start: f.start, end: f.end });
-  }
-  if (exprs.length === 0) return null;
-
-  let slotPrefix = 'jsanalyzetplslot';
-  while (allLits.indexOf(slotPrefix) !== -1) slotPrefix += 'x';
-
-  let joined = '';
-  let exprIdx = 0;
-  for (const f of frags) {
-    if (f.kind === 'lit') joined += f.value;
-    else joined += slotPrefix + (exprIdx++) + 'end';
-  }
-
-  const trimmed = joined.trim();
-  const openM = trimmed.match(/^<([a-z][a-z0-9-]*)([\s>/]|$)/i);
-  if (!openM) return null;
-  const parsed = html.parse(trimmed);
-  if (!parsed || !Array.isArray(parsed.children) || parsed.children.length !== 1) return null;
-  const rootElem = parsed.children[0];
-  if (!rootElem || rootElem.type !== 'element') return null;
-  if (rootElem.tag !== openM[1].toLowerCase()) return null;
-  if (!html.VOID_ELEMENTS.has(rootElem.tag)) {
-    const closeRe = new RegExp('</' + rootElem.tag.replace(/-/g, '\\-') + '\\s*>$', 'i');
-    if (!closeRe.test(trimmed)) return null;
-  }
-
-  const slotRe = new RegExp(slotPrefix + '(\\d+)end', 'g');
-  const seenCounts = new Array(exprs.length).fill(0);
-  const RAW_TEXT_TAGS = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext']);
-
-  const splitParts = (str) => {
-    const parts = [];
-    let last = 0;
-    slotRe.lastIndex = 0;
-    let m;
-    while ((m = slotRe.exec(str)) !== null) {
-      if (m.index > last) {
-        parts.push({ kind: 'literal', value: str.slice(last, m.index) });
-      }
-      const idx = parseInt(m[1], 10);
-      if (!(idx >= 0 && idx < exprs.length)) return null;
-      seenCounts[idx]++;
-      parts.push({ kind: 'expr', start: exprs[idx].start, end: exprs[idx].end });
-      last = m.index + m[0].length;
-    }
-    if (last < str.length) {
-      parts.push({ kind: 'literal', value: str.slice(last) });
-    }
-    return parts;
-  };
-
-  // Iterative O(1)-stack conversion of HTML AST into template tree.
-  const rootHolder = { out: null };
-  const stack = [{ src: rootElem, target: rootHolder, key: 'out', inRawText: false }];
-  while (stack.length > 0) {
-    const frame = stack.pop();
-    const n = frame.src;
-    if (!n) return null;
-    if (n.type === 'text') {
-      const txt = String(n.value != null ? n.value : (n.text || ''));
-      if (frame.inRawText) {
-        if (txt.indexOf(slotPrefix) !== -1) return null;
-        frame.target.push({ type: 'text', parts: [{ kind: 'literal', value: txt }] });
-        continue;
-      }
-      const parts = splitParts(txt);
-      if (!parts) return null;
-      if (parts.length > 0) {
-        frame.target.push({ type: 'text', parts });
-      }
-      continue;
-    }
-    if (n.type === 'comment') {
-      const cText = String(n.value != null ? n.value : (n.text || ''));
-      if (cText.indexOf(slotPrefix) !== -1) return null;
-      frame.target.push({ type: 'comment', text: cText });
-      continue;
-    }
-    if (n.type === 'element') {
-      if (n.tag.indexOf(slotPrefix) !== -1 ||
-          (n.tagRaw && n.tagRaw.indexOf(slotPrefix) !== -1)) {
-        return null;
-      }
-      const attrs = [];
-      for (const a of n.attrList || []) {
-        const aName = String(a.name || '');
-        const aNameRaw = String(a.nameRaw || aName);
-        if (aName.indexOf(slotPrefix) !== -1 || aNameRaw.indexOf(slotPrefix) !== -1) {
-          return null;
-        }
-        const aVal = a.value == null ? '' : String(a.value);
-        const parts = splitParts(aVal);
-        if (!parts) return null;
-        attrs.push({
-          name: aName.toLowerCase(),
-          nameRaw: aNameRaw,
-          parts: parts.length > 0 ? parts : [{ kind: 'literal', value: '' }],
-        });
-      }
-      const outElem = {
-        type: 'element',
-        tag: n.tag,
-        tagRaw: n.tagRaw || n.tag,
-        attrs,
-        children: [],
-      };
-      if (frame.key === 'out') frame.target.out = outElem;
-      else frame.target.push(outElem);
-
-      const childRawText = frame.inRawText || RAW_TEXT_TAGS.has(n.tag);
-      const kids = n.children || [];
-      for (let ci = kids.length - 1; ci >= 0; ci--) {
-        stack.push({ src: kids[ci], target: outElem.children, key: null, inRawText: childRawText });
-      }
-      continue;
-    }
-    return null;
-  }
-
-  for (let i = 0; i < seenCounts.length; i++) {
-    if (seenCounts[i] !== 1) return null;
-  }
-  if (!rootHolder.out) return null;
-
-  return {
-    childTag: rootHolder.out.tag,
-    childAttrs: rootHolder.out.attrs,
-    textExpr: null,
-    textParts: null,
-    tree: rootHolder.out,
-  };
-}
-
-function finalizeChildShape(childTag, childAttrs, textParts) {
-  for (const a of childAttrs) {
-    if ('quote' in a) delete a.quote;
-  }
-  // Preserve `textExpr` when there is a single pure expression child for
-  // full backwards compatibility with callers inspecting `child.textExpr`,
-  // and attach `textParts` whenever text content is present.
-  let textExpr = null;
-  if (textParts.length === 1 && textParts[0].kind === 'expr') {
-    textExpr = { start: textParts[0].start, end: textParts[0].end };
-  }
-  return {
-    childTag,
-    childAttrs,
-    textExpr,
-    textParts: textParts.length > 0 ? textParts : null,
-  };
-}
-
-// extractCallArgTemplate — extract a concrete, single-child dynamic,
-// map/reduce, or preceding loop/array-push/forEach accumulator HTML template
-// from argument `argIndex` of a CallExpression located at `callPos`
-// (used by dom-convert for `insertAdjacentHTML`, `setHTMLUnsafe`,
-// `createContextualFragment`, and `document.write`/`writeln`).
-function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
-  const ast = parseAst(jsSource, filename, cache);
-  if (!ast) return null;
-  let targetCall = null;
-  let callStmts = null;
-  let callStmtIdx = -1;
-  let declPrefixRange = null;
-  const matchCallInStmt = (st) => {
-    if (!st) return null;
-    if (st.type === 'ExpressionStatement' && st.expression) {
-      if (st.expression.type === 'CallExpression' && st.expression.start === callPos) {
-        return { prefix: null };
-      }
-      if (st.expression.type === 'AssignmentExpression' && st.expression.operator === '=' &&
-          st.expression.right && st.expression.right.type === 'CallExpression' &&
-          st.expression.right.start === callPos) {
-        return { prefix: { start: st.start, end: st.expression.right.start } };
-      }
-    }
-    if (st.type === 'VariableDeclaration' && Array.isArray(st.declarations) && st.declarations.length === 1) {
-      const d = st.declarations[0];
-      if (d && d.init && d.init.type === 'CallExpression' && d.init.start === callPos) {
-        return { prefix: { start: st.start, end: d.init.start } };
-      }
-    }
-    return null;
-  };
-  const stack = [{ n: ast, stmts: null, idx: -1, prefix: null }];
-  while (stack.length > 0) {
-    const item = stack.pop();
-    const n = item.n;
-    if (!n || typeof n !== 'object') continue;
-    if (n.type === 'CallExpression' && n.start === callPos) {
-      targetCall = n;
-      callStmts = item.stmts;
-      callStmtIdx = item.idx;
-      declPrefixRange = item.prefix;
-      break;
-    }
-    if (n.start != null && n.end != null && (callPos < n.start || callPos > n.end)) {
-      continue;
-    }
-    if ((n.type === 'Program' || n.type === 'BlockStatement') && Array.isArray(n.body)) {
-      for (let i = n.body.length - 1; i >= 0; i--) {
-        const st = n.body[i];
-        const hit = matchCallInStmt(st);
-        stack.push({
-          n: st,
-          stmts: hit ? n.body : null,
-          idx: hit ? i : -1,
-          prefix: hit ? hit.prefix : null,
-        });
-      }
-      continue;
-    }
-    if (n.type === 'SwitchCase' && Array.isArray(n.consequent)) {
-      for (let i = n.consequent.length - 1; i >= 0; i--) {
-        const st = n.consequent[i];
-        const hit = matchCallInStmt(st);
-        stack.push({
-          n: st,
-          stmts: hit ? n.consequent : null,
-          idx: hit ? i : -1,
-          prefix: hit ? hit.prefix : null,
-        });
-      }
-      continue;
-    }
-    for (const key in n) {
-      if (key === 'loc' || key === 'range') continue;
-      const v = n[key];
-      if (!v || typeof v !== 'object') continue;
-      if (Array.isArray(v)) {
-        for (let i = v.length - 1; i >= 0; i--) {
-          if (v[i] && typeof v[i] === 'object') {
-            const passDecl = (n.type === 'VariableDeclaration' && key === 'declarations' && item.stmts)
-              ? { stmts: item.stmts, idx: item.idx, prefix: item.prefix }
-              : { stmts: null, idx: -1, prefix: null };
-            stack.push({ n: v[i], stmts: passDecl.stmts, idx: passDecl.idx, prefix: passDecl.prefix });
-          }
-        }
-      } else if (v.type) {
-        const passDown = (((n.type === 'ExpressionStatement' && key === 'expression') ||
-            (n.type === 'AssignmentExpression' && key === 'right') ||
-            (n.type === 'VariableDeclarator' && key === 'init')) && item.stmts)
-          ? { stmts: item.stmts, idx: item.idx, prefix: item.prefix }
-          : { stmts: null, idx: -1, prefix: null };
-        stack.push({ n: v, stmts: passDown.stmts, idx: passDown.idx, prefix: passDown.prefix });
-      }
-    }
-  }
-  if (!targetCall || !Array.isArray(targetCall.arguments)) return null;
-  const argNode = targetCall.arguments[argIndex];
-  if (!argNode) return null;
-  const pureLit = isPureStringLiteral(argNode);
-  if (pureLit !== null) {
-    return { kind: 'concrete', html: pureLit, nodes: html.parse(pureLit) };
-  }
-  // Preceding string/forEach loop accumulator (`let h = '...'; for/forEach ...; call(h);`).
-  if (argNode.type === 'Identifier' && callStmts && callStmtIdx >= 0) {
-    const recvNode = (targetCall.callee && targetCall.callee.type === 'MemberExpression')
-      ? targetCall.callee.object
-      : targetCall.callee;
-    // Make sure other call arguments don't reference the accumulator variable either.
-    let usedInOtherArg = false;
-    for (let ai = 0; ai < targetCall.arguments.length; ai++) {
-      if (ai !== argIndex && referencesIdentifier(targetCall.arguments[ai], argNode.name)) {
-        usedInOtherArg = true;
-        break;
-      }
-    }
-    if (!usedInOtherArg) {
-      const accTpl = extractFromAccumulator(
-        jsSource, callStmts, callStmtIdx, argNode.name, recvNode, 'call-arg'
-      );
-      if (accTpl && (accTpl.kind === 'loop' || accTpl.kind === 'map-loop')) {
-        if (declPrefixRange) accTpl.declPrefixRange = declPrefixRange;
-        return accTpl;
-      }
-    }
-  }
-  // Try `.map(...).join('')` / `.reduce(...)` and array-push `out.join('')` FIRST.
-  if (argNode.type === 'CallExpression' ||
-      (argNode.type === 'BinaryExpression' && argNode.operator === '+') ||
-      argNode.type === 'TemplateLiteral') {
-    const mapTpl = extractMapLoop(jsSource, targetCall, targetCall, argNode, '=', 'call-arg');
-    if (mapTpl) return mapTpl;
-    if (callStmts && callStmtIdx >= 0) {
-      const recvNode = (targetCall.callee && targetCall.callee.type === 'MemberExpression')
-        ? targetCall.callee.object
-        : targetCall.callee;
-      const arrPushTpl = extractArrayPushLoop(
-        jsSource, callStmts, callStmtIdx, argNode, recvNode, 'call-arg'
-      );
-      if (arrPushTpl) {
-        if (declPrefixRange) arrPushTpl.declPrefixRange = declPrefixRange;
-        return arrPushTpl;
-      }
-    }
-  }
-  const frags = flattenConcat(argNode);
-  if (frags) {
-    const parsed = parseLoopBodyFragments(frags);
-    if (parsed) {
-      return {
-        kind: 'child',
-        child: {
-          tag: parsed.childTag,
-          attrs: parsed.childAttrs,
-          textExpr: parsed.textExpr
-            ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
-            : null,
-          textParts: parsed.textParts || null,
-          tree: parsed.tree || null,
-        },
-      };
-    }
-  }
-  return null;
-}
-
-// findAllHtmlSinkCalls — O(1)-stack AST scan locating every
-// `*.insertAdjacentHTML(...)`, `*.setHTMLUnsafe(...)`, and
-// `*.createContextualFragment(...)` call expression in `jsSource` (including
-// inside uncalled/exported helper functions that `trace.calls` did not execute).
-function findAllHtmlSinkCalls(jsSource, filename, cache) {
-  const ast = parseAst(jsSource, filename, cache);
-  if (!ast) return [];
-  const out = [];
-  const scopeStack = [new Map()];
-  const stack = [{ n: ast }];
-  while (stack.length > 0) {
-    const item = stack.pop();
-    if (item.kind === 'pop_scope') {
-      scopeStack.pop();
-      continue;
-    }
-    const n = item.n;
-    if (!n || typeof n !== 'object') continue;
-    if (n.type === 'VariableDeclarator' && n.id && n.id.type === 'Identifier') {
-      scopeStack[scopeStack.length - 1].set(n.id.name, isPlainNonDomInit(n.init) ? 'non-dom' : 'unknown');
-    } else if (n.type === 'AssignmentExpression' && n.operator === '=' &&
-               n.left && n.left.type === 'Identifier') {
-      for (let si = scopeStack.length - 1; si >= 0; si--) {
-        if (scopeStack[si].has(n.left.name)) {
-          if (!isPlainNonDomInit(n.right)) scopeStack[si].set(n.left.name, 'unknown');
-          break;
-        }
-      }
-    }
-    if (n.type === 'CallExpression' && n.callee && n.callee.type === 'MemberExpression' &&
-        !n.callee.computed && n.callee.property && n.callee.property.type === 'Identifier') {
-      const mName = n.callee.property.name;
-      if ((mName === 'insertAdjacentHTML' || mName === 'setHTMLUnsafe' || mName === 'createContextualFragment') &&
-          !isKnownNonDomReceiver(n.callee.object, scopeStack)) {
-        const posLit = (mName === 'insertAdjacentHTML' && Array.isArray(n.arguments) && n.arguments.length >= 2)
-          ? isPureStringLiteral(n.arguments[0])
-          : null;
-        out.push({
-          file: filename || '<input>.js',
-          methodName: mName,
-          pos: n.start,
-          endPos: n.end,
-          posLit,
-          syntax: {
-            kind: 'call',
-            start: n.start,
-            end: n.end,
-            callee: { start: n.callee.start, end: n.callee.end },
-            receiver: { start: n.callee.object.start, end: n.callee.object.end },
-            method: mName,
-            args: Array.isArray(n.arguments)
-              ? n.arguments.map(a => ({ start: a.start, end: a.end }))
-              : [],
-          },
-        });
-      }
-    }
-    const pushesScope = n.type === 'BlockStatement' ||
-      n.type === 'FunctionDeclaration' ||
-      n.type === 'FunctionExpression' ||
-      n.type === 'ArrowFunctionExpression';
-    if (pushesScope) {
-      scopeStack.push(new Map());
-      if (Array.isArray(n.params)) {
-        const sc = scopeStack[scopeStack.length - 1];
-        for (const p of n.params) {
-          if (p && p.type === 'Identifier') sc.set(p.name, 'unknown');
-        }
-      }
-      stack.push({ kind: 'pop_scope' });
-    }
-    const keys = Object.keys(n);
-    for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const key = keys[ki];
-      if (key === 'loc' || key === 'range' || key === 'type' || key === 'start' || key === 'end') continue;
-      const v = n[key];
-      if (!v || typeof v !== 'object') continue;
-      if (Array.isArray(v)) {
-        for (let i = v.length - 1; i >= 0; i--) {
-          if (v[i] && typeof v[i] === 'object') stack.push({ n: v[i] });
-        }
-      } else if (v.type) {
-        stack.push({ n: v });
-      }
-    }
-  }
-  return out;
-}
-
-// extractSyntaxSpans(jsSource, filename, astCache, wantedSpans) —
-// Iterative AST lookup returning exact `{ start, end }` spans for
-// `CallExpression` and `AssignmentExpression` nodes matching the requested
-// `wantedSpans` (Map<number, Set<number>> mapping `pos -> Set<endPos>`).
-// Consumers (dom-convert.js) read these pre-extracted AST spans off the Trace
-// instead of re-parsing JS source with string scanners.
-function extractSyntaxSpans(jsSource, filename, astCache, wantedSpans) {
-  const bySpan = Object.create(null);
-  if (!wantedSpans || wantedSpans.size === 0) return bySpan;
-  const ast = getAst(jsSource, filename, astCache);
-  if (!ast) return bySpan;
-
-  const stack = [ast];
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node || typeof node.type !== 'string') continue;
-
-    if ((node.type === 'CallExpression' || node.type === 'AssignmentExpression') &&
-        wantedSpans.has(node.start)) {
-      const endSet = wantedSpans.get(node.start);
-      let matchedEnd = null;
-      if (endSet.has(node.end)) {
-        matchedEnd = node.end;
-      } else {
-        for (const reqEnd of endSet) {
-          if (reqEnd === node.end + 1 && jsSource[node.end] === ';') {
-            matchedEnd = reqEnd;
-            break;
-          }
-        }
-      }
-      if (matchedEnd !== null) {
-        const key = node.start + ':' + matchedEnd;
-        if (node.type === 'CallExpression') {
-          const callee = node.callee;
-          const isMember = !!(callee && callee.type === 'MemberExpression' &&
-            !callee.computed && callee.property && callee.property.type === 'Identifier');
-          bySpan[key] = {
-            kind: 'call',
-            start: node.start,
-            end: node.end,
-            callee: callee ? { start: callee.start, end: callee.end } : null,
-            receiver: isMember ? { start: callee.object.start, end: callee.object.end } : null,
-            method: isMember ? callee.property.name : null,
-            args: Array.isArray(node.arguments)
-              ? node.arguments.map(a => ({ start: a.start, end: a.end }))
-              : [],
-          };
-        } else {
-          const isStrLit = !!(node.right && node.right.type === 'Literal' && typeof node.right.value === 'string');
-          bySpan[key] = {
-            kind: 'assign',
-            start: node.start,
-            end: node.end,
-            operator: node.operator,
-            left: node.left ? { start: node.left.start, end: node.left.end } : null,
-            right: node.right ? { start: node.right.start, end: node.right.end } : null,
-            rightIsStringLiteral: isStrLit,
-            rightStringValue: isStrLit ? node.right.value : null,
-          };
-        }
-      }
-    }
-
-    const keys = Object.keys(node);
-    for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const key = keys[ki];
-      if (key === 'type' || key === 'start' || key === 'end' ||
-          key === 'loc' || key === 'range' || key === 'parent') continue;
-      const child = node[key];
-      if (!child) continue;
-      if (Array.isArray(child)) {
-        for (let ci = child.length - 1; ci >= 0; ci--) {
-          const c = child[ci];
-          if (c && typeof c === 'object' && typeof c.type === 'string') stack.push(c);
-        }
-      } else if (typeof child === 'object' && typeof child.type === 'string') {
-        stack.push(child);
-      }
-    }
-  }
-  return bySpan;
-}
-
-module.exports = {
-  extractTemplate,
-  extractCallArgTemplate,
-  findAllAssignments,
-  findAllHtmlSinkCalls,
-  extractSyntaxSpans,
-};
-
-  };
-
   __modules["src/html.js"] = function (module, exports, require, __id) {
 // html.js — HTML literal parser (Wave 12 / Phase E, D10)
 //
@@ -8440,7 +5631,6 @@ const { overlayEntries } = require('./domain.js');
 const SMT = require('./smt.js');
 const Z3 = require('./z3.js');
 const HTML = require('./html.js');
-const HtmlTemplates = require('./html-templates.js');
 const DEFAULT_TYPEDB = require('./default-typedb.js');
 const query = require('./query.js');
 const { walkRegisteredCallback } = require('./transfer.js');
@@ -8561,7 +5751,6 @@ async function analyze(input, options) {
     sourceSchema: Object.create(null),
     symbolTable: Object.create(null),
     solveWitness: null,
-    getRewriteData: null,
   };
   trace.solveWitness = (formula, opts) => Z3.solveWitness(formula, trace.symbolTable, opts);
 
@@ -9028,13 +6217,6 @@ async function analyze(input, options) {
 
   let globalNextFlowId = 1;
   let globalNextSymId = 0;
-  // Lightweight records captured during analysis so `trace.getRewriteData()`
-  // can lazily extract AST syntax spans & HTML templates on demand without
-  // making non-rewriting callers pay for rewrite AST passes.
-  const parsedJsFiles = new Set();
-  const rawFlowSinkRefs = [];
-  const rawCallRefs = [];
-  const rawIhRefs = [];
 
   for (const unit of walkUnits) {
     const filename = unit.name;
@@ -9284,18 +6466,10 @@ async function analyze(input, options) {
       }
     }
 
-    const unitFileList = unit.order ? unit.order : [filename];
-    for (const uf of unitFileList) {
-      if (workingFiles[uf] != null) parsedJsFiles.add(uf);
-    }
-
     // Copy taint flows emitted during the walk into the trace.
     // `watchers.onFinding` is fired after Z3 post-pass refutation
     // so streaming consumers never receive refuted dead-branch flows.
     for (const flow of ctx.taintFlows) {
-      if (flow && flow.sink && flow.sink.location) {
-        rawFlowSinkRefs.push({ flow, rawLoc: Object.assign({}, flow.sink.location) });
-      }
       remapFlowLocations(flow, inlineOrigin);
       trace.taintFlows.push(flow);
     }
@@ -9364,10 +6538,6 @@ async function analyze(input, options) {
         ih.htmlTokens = null;
         ih.concrete = null;
       }
-      const rawFile = ih.location && ih.location.file;
-      if (rawFile && workingFiles[rawFile] != null) {
-        rawIhRefs.push({ ih, rawFile, rawPos: ih.location.pos });
-      }
       remapLocationField(ih, inlineOrigin);
       trace.innerHtmlAssignments.push(ih);
     }
@@ -9412,7 +6582,6 @@ async function analyze(input, options) {
     const mergedCallByKey = new Map();
     const dedupCalls = [];
     for (const c of ctx.calls) {
-      const rawSite = c.site ? Object.assign({}, c.site) : null;
       if (c.site) c.site = remapLocation(c.site, inlineOrigin);
       const ck = (c.site ? c.site.file + ':' + c.site.pos : '?') +
         '|' + ((c.callee && c.callee.typeName) || '') +
@@ -9448,9 +6617,6 @@ async function analyze(input, options) {
         const entry = Object.assign({}, c, {
           args: Array.isArray(c.args) ? c.args.slice() : [],
         });
-        if (rawSite && rawSite.file && workingFiles[rawSite.file] != null) {
-          rawCallRefs.push({ entry, rawSite });
-        }
         mergedCallByKey.set(ck, entry);
         dedupCalls.push(entry);
         trace.calls.push(entry);
@@ -9562,123 +6728,6 @@ async function analyze(input, options) {
       trace.partial = true;
     }
   }
-
-  // Lazy, cached source-rewrite metadata extraction (only computed if a
-  // source-rewriting consumer such as dom-convert calls `trace.getRewriteData()`).
-  // Non-rewriting consumers (taint-report, csp-derive, fetch-trace) pay zero
-  // AST/template-extraction cost during `analyze()`.
-  let _rewriteDataCache = null;
-  trace.getRewriteData = function getRewriteData() {
-    if (_rewriteDataCache) return _rewriteDataCache;
-    const astCache = Object.create(null);
-    const wantedSpansByFile = Object.create(null);
-    function addWantedSpan(loc) {
-      if (!loc || !loc.file || loc.pos == null || loc.endPos == null) return;
-      if (workingFiles[loc.file] == null) return;
-      let m = wantedSpansByFile[loc.file];
-      if (!m) { m = new Map(); wantedSpansByFile[loc.file] = m; }
-      let s = m.get(loc.pos);
-      if (!s) { s = new Set(); m.set(loc.pos, s); }
-      s.add(loc.endPos);
-    }
-    for (const ref of rawFlowSinkRefs) addWantedSpan(ref.rawLoc);
-    for (const ref of rawCallRefs) {
-      const eff = ref.entry.resolved && ref.entry.resolved.effect;
-      if (eff && (eff.kind === 'html-write' || eff.kind === 'dom-attr-write' || eff.kind === 'code-eval')) {
-        addWantedSpan(ref.rawSite);
-      }
-    }
-    const syntaxSpansByFile = Object.create(null);
-    for (const sf in wantedSpansByFile) {
-      if (!astCache[sf]) astCache[sf] = Object.create(null);
-      syntaxSpansByFile[sf] = HtmlTemplates.extractSyntaxSpans(
-        workingFiles[sf], sf, astCache[sf], wantedSpansByFile[sf]
-      );
-    }
-    function lookupSyntax(loc) {
-      if (!loc || !loc.file || loc.pos == null || loc.endPos == null) return null;
-      const tbl = syntaxSpansByFile[loc.file];
-      return tbl ? (tbl[loc.pos + ':' + loc.endPos] || null) : null;
-    }
-    for (const ref of rawFlowSinkRefs) {
-      const syn = lookupSyntax(ref.rawLoc);
-      if (syn && ref.flow && ref.flow.sink) ref.flow.sink.syntax = syn;
-    }
-    const ihTemplateByKey = new Map();
-    for (const ref of rawIhRefs) {
-      const { ih, rawFile, rawPos } = ref;
-      if (!astCache[rawFile]) astCache[rawFile] = Object.create(null);
-      const astTemplate = HtmlTemplates.extractTemplate(
-        workingFiles[rawFile], rawPos, rawFile, astCache[rawFile]
-      );
-      if (astTemplate && astTemplate.kind !== 'opaque') {
-        ih.template = astTemplate;
-      } else if (ih.concrete != null && ih.parsedHtml) {
-        ih.template = { kind: 'concrete', html: ih.concrete, nodes: ih.parsedHtml };
-      } else {
-        ih.template = astTemplate;
-      }
-      if (ih.template) {
-        ihTemplateByKey.set(rawFile + ':' + rawPos + '|' + (ih.kind || ih.prop || ''), ih.template);
-      }
-    }
-    for (const ref of rawCallRefs) {
-      const { entry, rawSite } = ref;
-      const eff = entry.resolved && entry.resolved.effect;
-      if (!eff) continue;
-      if (eff.kind === 'html-write' || eff.kind === 'dom-attr-write' || eff.kind === 'code-eval') {
-        const syn = lookupSyntax(rawSite);
-        if (syn) entry.syntax = syn;
-      }
-      if (eff.kind === 'html-write') {
-        const isDocWrite = eff.method === 'document.write' || eff.method === 'document.writeln';
-        const argIdx = isDocWrite
-          ? (Array.isArray(entry.args) && entry.args.length === 1 ? 0 : -1)
-          : (typeof eff.htmlArg === 'number' ? eff.htmlArg : -1);
-        if (argIdx >= 0) {
-          if (!astCache[rawSite.file]) astCache[rawSite.file] = Object.create(null);
-          const tpl = HtmlTemplates.extractCallArgTemplate(
-            workingFiles[rawSite.file], rawSite.pos, argIdx, rawSite.file, astCache[rawSite.file]
-          );
-          if (tpl) entry.argTemplate = tpl;
-        }
-      }
-    }
-
-    const htmlSites = [];
-    const htmlCallSites = [];
-    const HTML_SITE_HINT_RE = /(?:innerHTML|outerHTML|insertAdjacentHTML|setHTMLUnsafe|write|writeln)\b/;
-    const HTML_CALL_HINT_RE = /(?:insertAdjacentHTML|setHTMLUnsafe|createContextualFragment)\b/;
-    for (const uf of parsedJsFiles) {
-      const src = workingFiles[uf];
-      if (typeof src !== 'string') continue;
-      const remappedFile = inlineOrigin[uf] || uf;
-      if (HTML_SITE_HINT_RE.test(src)) {
-        if (!astCache[uf]) astCache[uf] = Object.create(null);
-        const sites = HtmlTemplates.findAllAssignments(src, uf, astCache[uf]);
-        for (const site of sites) {
-          let tpl = null;
-          if (site.kind === 'innerHTML' || site.kind === 'outerHTML') {
-            const ihKey = uf + ':' + site.pos + '|' + site.kind;
-            tpl = ihTemplateByKey.get(ihKey) ||
-              HtmlTemplates.extractTemplate(src, site.pos, uf, astCache[uf]);
-          }
-          htmlSites.push(Object.assign({}, site, { file: remappedFile, template: tpl }));
-        }
-      }
-      if (HTML_CALL_HINT_RE.test(src)) {
-        if (!astCache[uf]) astCache[uf] = Object.create(null);
-        const callSites = HtmlTemplates.findAllHtmlSinkCalls(src, uf, astCache[uf]);
-        for (const ac of callSites) {
-          const argIdx = ac.methodName === 'insertAdjacentHTML' ? 1 : 0;
-          const tpl = HtmlTemplates.extractCallArgTemplate(src, ac.pos, argIdx, uf, astCache[uf]);
-          htmlCallSites.push(Object.assign({}, ac, { file: remappedFile, template: tpl }));
-        }
-      }
-    }
-    _rewriteDataCache = { htmlSites, htmlCallSites };
-    return _rewriteDataCache;
-  };
 
   if (trace.warnings.length > 0) {
     for (const w of trace.warnings) {
@@ -20991,14 +18040,44 @@ module.exports = {
 
 function calls(trace, filter) {
   const out = [];
-  for (const c of trace.calls) {
+  for (const c of (trace && trace.calls) || []) {
     if (filter && !matchCallFilter(c, filter)) continue;
     out.push(c);
   }
   return out;
 }
 
+function matchEffectFilter(eff, filter) {
+  if (!eff) return false;
+  if (typeof filter === 'string') return eff.kind === filter;
+  if (typeof filter === 'function') return !!filter(eff);
+  if (filter && typeof filter === 'object') {
+    for (const k of Object.keys(filter)) {
+      if (eff[k] !== filter[k]) return false;
+    }
+    return true;
+  }
+  return true;
+}
+
+// Query calls by semantic effect descriptor (e.g. `query.effects(trace, 'network-request')`
+// or `query.effects(trace, { kind: 'code-eval', form: 'eval' })`).
+function effects(trace, filter) {
+  const out = [];
+  for (const c of (trace && trace.calls) || []) {
+    const eff = c && c.resolved && c.resolved.effect;
+    if (!eff) continue;
+    if (filter !== undefined && !matchEffectFilter(eff, filter)) continue;
+    out.push(c);
+  }
+  return out;
+}
+
 function matchCallFilter(c, filter) {
+  if (filter.excludeUserClosures && c.resolved && c.resolved.isUserClosure) return false;
+  if (filter.effect !== undefined && !matchEffectFilter(c.resolved && c.resolved.effect, filter.effect)) return false;
+  if (filter.targetType && (!c.resolved || c.resolved.targetType !== filter.targetType)) return false;
+  if (filter.prop && (!c.resolved || c.resolved.prop !== filter.prop)) return false;
   if (filter.targets && !filter.targets.some(t => (c.callee.text || '').startsWith(t))) return false;
   if (filter.reached && c.reachability !== 'reachable') return false;
   if (filter.site && !filter.site(c.site)) return false;
@@ -21204,7 +18283,7 @@ function typeName(value) {
 }
 
 module.exports = {
-  calls, taintFlows, innerHtmlAssignments, stringLiterals,
+  calls, effects, taintFlows, innerHtmlAssignments, stringLiterals,
   valueSetOf, callGraph, assumptions, reachability, pathTo,
   asConcrete, enumerate, typeName,
 };
@@ -40231,7 +37310,7 @@ module.exports = { createSelectors };
 
 'use strict';
 
-const { analyze, defaultTypeDB: TDB, smt: SMT } = require('../src/index.js');
+const { analyze, query, defaultTypeDB: TDB, smt: SMT } = require('../src/index.js');
 
 function isDefinitelyCallableValue(v) {
   if (!v) return false;
@@ -40367,8 +37446,8 @@ async function derive(input, options) {
     'object-src': objectSrc,
   };
 
-  // --- 1. Call sites: purely semantic-effect driven via `c.resolved.effect` ---
-  for (const c of trace.calls || []) {
+  // --- 1. Call sites: purely semantic-effect driven via `query.effects(trace)` ---
+  for (const c of query.effects(trace)) {
     const eff = c.resolved && c.resolved.effect;
     if (!eff) continue;
 
@@ -40810,13 +37889,13 @@ module.exports = {
 'use strict';
 
 const { analyze, html, defaultTypeDB: DEFAULT_TDB } = require('../src/index.js');
+const HtmlTemplates = require('./html-templates.js');
 
-// Per D11.1 the consumer does NOT parse JS source itself.
-// Every piece of structured knowledge about JS accumulator
-// patterns, call/assignment syntax spans, and uncalled HTML
-// sink sites comes from the engine on `trace` (`trace.htmlSites`,
-// `trace.htmlCallSites`, `c.syntax`, `c.argTemplate`,
-// `flow.sink.syntax`). This consumer only EMITS code.
+// Consumer-side DOM rewriter built on the public `jsanalyze` API:
+// uses `trace` for semantic effects, taint flows, receiver types, and
+// evaluated HTML literals, and the sibling `consumers/html-templates.js`
+// helper (which itself uses only public `parse` + `html`) for AST spans
+// and HTML accumulator templates.
 
 // --- Runtime helper injected into rewritten JS ---------------------------
 //
@@ -42127,10 +39206,32 @@ function convertJsFile(jsSource, trace, filename) {
     if (!traceByPos[k]) walkedNonDom.add(k);
   }
 
-  const rewriteData = (typeof trace.getRewriteData === 'function')
-    ? trace.getRewriteData()
-    : { htmlSites: trace.htmlSites || [], htmlCallSites: trace.htmlCallSites || [] };
-  const siteList = (rewriteData.htmlSites || []).filter(s => matchesFile(s));
+  const fileTag = filename || '<input>.js';
+  const astCache = Object.create(null);
+
+  // Build exact AST syntax-span table for traced taint sinks and semantic-effect
+  // call sites in this file (single cached `parse()` via `HtmlTemplates`).
+  const wantedSpans = new Map();
+  function addWantedSpan(loc) {
+    if (!loc || loc.pos == null || loc.endPos == null || !matchesFile(loc)) return;
+    let s = wantedSpans.get(loc.pos);
+    if (!s) { s = new Set(); wantedSpans.set(loc.pos, s); }
+    s.add(loc.endPos);
+  }
+  for (const flow of trace.taintFlows || []) {
+    if (flow && flow.sink && flow.sink.location) addWantedSpan(flow.sink.location);
+  }
+  for (const c of trace.calls || []) {
+    const eff = c && c.resolved && c.resolved.effect;
+    if (eff && (eff.kind === 'html-write' || eff.kind === 'dom-attr-write' || eff.kind === 'code-eval')) {
+      addWantedSpan(c.site);
+    }
+  }
+  const syntaxBySpan = wantedSpans.size > 0
+    ? HtmlTemplates.extractSyntaxSpans(jsSource, fileTag, astCache, wantedSpans)
+    : Object.create(null);
+
+  const siteList = HtmlTemplates.findAllAssignments(jsSource, fileTag, astCache);
   const siteContextByPos = Object.create(null);
   for (const site of siteList) {
     siteContextByPos[site.pos + ':' + site.endPos] = site;
@@ -42146,7 +39247,12 @@ function convertJsFile(jsSource, trace, filename) {
 
     let ih = traceByPos[key];
     if (!ih || !ih.template) {
-      const tmpl = site.template || null;
+      const astTmpl = HtmlTemplates.extractTemplate(jsSource, site.pos, fileTag, astCache);
+      const tmpl = (astTmpl && astTmpl.kind !== 'opaque')
+        ? astTmpl
+        : ((ih && ih.concrete != null && ih.parsedHtml)
+            ? { kind: 'concrete', html: ih.concrete, nodes: ih.parsedHtml }
+            : astTmpl);
       if (!ih) {
         ih = {
           kind: site.kind,
@@ -42199,7 +39305,7 @@ function convertJsFile(jsSource, trace, filename) {
       (sinkProp === 'textContent' || sinkProp === 'text' || sinkProp === 'innerText');
     if (!isNav && !isEventSetAttr && !isTaintedSrcdoc && !isTaintedScriptBody) continue;
 
-    const syn = flow.sink.syntax || null;
+    const syn = syntaxBySpan[spanKey] || null;
     if (!syn) continue;
     const isAssign = syn.kind === 'assign' && syn.operator === '=';
     const isCall = syn.kind === 'call';
@@ -42363,8 +39469,8 @@ function convertJsFile(jsSource, trace, filename) {
         continue;
       }
       // Dynamic HTML template passed to document.write/writeln → DocumentFragment.
-      if (c.args.length === 1 && c.argTemplate) {
-        const tpl = c.argTemplate;
+      if (c.args.length === 1) {
+        const tpl = HtmlTemplates.extractCallArgTemplate(jsSource, c.site.pos, 0, fileTag, astCache);
         let body = null;
         let spanStart = c.site.pos;
         let spanEnd = c.site.endPos;
@@ -42398,8 +39504,8 @@ function convertJsFile(jsSource, trace, filename) {
         }
       }
       // Bare dynamic/tainted document.write(expr) → safe createTextNode.
-      const synDocWrite = c.syntax && c.syntax.kind === 'call' ? c.syntax : null;
-      if (synDocWrite && synDocWrite.args && synDocWrite.args.length >= 1) {
+      const synDocWrite = syntaxBySpan[c.site.pos + ':' + c.site.endPos] || null;
+      if (synDocWrite && synDocWrite.kind === 'call' && synDocWrite.args && synDocWrite.args.length >= 1) {
         const rawArgs = synDocWrite.args.map(a => jsSource.slice(a.start, a.end).trim());
         const textExpr = rawArgs.length === 1
           ? 'String(' + rawArgs[0] + ')' + (isDocWriteln ? ' + "\\n"' : '')
@@ -42450,8 +39556,8 @@ function convertJsFile(jsSource, trace, filename) {
             ((valArg.labels instanceof Set && valArg.labels.size > 0) ||
              (Array.isArray(valArg.labels) && valArg.labels.length > 0)));
           if (hasTaint) {
-            const synSet = c.syntax && c.syntax.kind === 'call' ? c.syntax : null;
-            if (synSet && synSet.receiver && synSet.args && synSet.args.length > valIdx) {
+            const synSet = syntaxBySpan[spanKey] || null;
+            if (synSet && synSet.kind === 'call' && synSet.receiver && synSet.args && synSet.args.length > valIdx) {
               const recv = jsSource.slice(synSet.receiver.start, synSet.receiver.end).trim();
               const argTexts = synSet.args.map(a => jsSource.slice(a.start, a.end).trim());
               const prefixArgs = argTexts.slice(0, valIdx).join(', ');
@@ -42490,28 +39596,30 @@ function convertJsFile(jsSource, trace, filename) {
     const key = c.site.pos + ':' + c.site.endPos;
     if (seenHtmlSinkCallKeys.has(key)) continue;
     seenHtmlSinkCallKeys.add(key);
+    const argIdx = methodName === 'insertAdjacentHTML' ? 1 : 0;
     htmlSinkCalls.push({
       methodName,
       site: c.site,
       args: c.args || [],
-      syntax: c.syntax || null,
-      argTemplate: c.argTemplate || null,
+      syntax: syntaxBySpan[key] || null,
+      argTemplate: HtmlTemplates.extractCallArgTemplate(jsSource, c.site.pos, argIdx, fileTag, astCache),
     });
   }
-  for (const ac of rewriteData.htmlCallSites || []) {
-    if (!matchesFile(ac)) continue;
+  const astCalls = HtmlTemplates.findAllHtmlSinkCalls(jsSource, fileTag, astCache);
+  for (const ac of astCalls) {
     const key = ac.pos + ':' + ac.endPos;
     if (seenHtmlSinkCallKeys.has(key) || walkedNonDomCallSites.has(key)) continue;
     seenHtmlSinkCallKeys.add(key);
     const synthArgs = ac.methodName === 'insertAdjacentHTML'
       ? [ac.posLit !== null ? { kind: 'concrete', value: ac.posLit } : null, null]
       : [null];
+    const argIdx = ac.methodName === 'insertAdjacentHTML' ? 1 : 0;
     htmlSinkCalls.push({
       methodName: ac.methodName,
       site: { pos: ac.pos, endPos: ac.endPos },
       args: synthArgs,
       syntax: ac.syntax || null,
-      argTemplate: ac.template || null,
+      argTemplate: HtmlTemplates.extractCallArgTemplate(jsSource, ac.pos, argIdx, fileTag, astCache),
     });
   }
   for (const c of htmlSinkCalls) {
@@ -42898,7 +40006,7 @@ module.exports = {
 
 'use strict';
 
-const { analyze, defaultTypeDB: TDB, smt: SMT } = require('../src/index.js');
+const { analyze, query, defaultTypeDB: TDB, smt: SMT } = require('../src/index.js');
 
 // Read the TypeDB-resolved semantic effect attached to `CallInfo.resolved`
 // by the engine. Never matches bare function/method names (so shadowed local
@@ -42926,11 +40034,12 @@ async function trace(input, options) {
 
   // Correlate XMLHttpRequest.setRequestHeader and XMLHttpRequest.send calls
   // to their owning XHR instance via `thisArg.objId`.
+  const networkCalls = query.effects(t, 'network-request');
   const xhrHeadersByObjId = new Map();
   const xhrBodyByObjId = new Map();
-  for (const c of t.calls || []) {
+  for (const c of networkCalls) {
     const eff = c.resolved && c.resolved.effect;
-    if (!eff || eff.kind !== 'network-request' || eff.transport !== 'XMLHttpRequest' || !eff.xhrOp) continue;
+    if (!eff || eff.transport !== 'XMLHttpRequest' || !eff.xhrOp) continue;
     const objId = c.thisArg && c.thisArg.kind === 'object' ? c.thisArg.objId : null;
     if (!objId) continue;
     if (eff.xhrOp === 'setRequestHeader') {
@@ -42950,7 +40059,7 @@ async function trace(input, options) {
   }
 
   const out = [];
-  for (const c of t.calls || []) {
+  for (const c of networkCalls) {
     const desc = matchFetchApi(c);
     if (!desc) continue;
 
@@ -43184,6 +40293,2814 @@ function canonicalizeFormData(bodyValue) {
 
 module.exports = {
   trace,
+};
+
+  };
+
+  __modules["consumers/html-templates.js"] = function (module, exports, require, __id) {
+// html-templates.js — structured HTML-template extraction
+// from JS accumulator patterns (Wave 12d / D11.1).
+//
+// Observation: a lot of real-world code builds HTML by
+// concatenating strings at runtime — `var H = '<nav>'; for
+// (...) { H += '<a>'+item+'</a>'; } ...; el.innerHTML = H;`
+// is the canonical shape. The value that reaches the
+// innerHTML sink is not a compile-time constant, but the
+// STRUCTURE of the HTML being built IS static: the engine
+// can recognise the accumulator pattern and record what the
+// final DOM tree will look like.
+//
+// This module is the engine's template-extraction pass. For
+// each concrete assignment site on the trace, it walks the
+// enclosing JS AST looking for one of a set of known
+// accumulator patterns and returns an `HtmlTemplate` record
+// describing what the assignment builds. Consumers read the
+// template off the trace's innerHtmlAssignment records and
+// emit code without re-parsing the source themselves.
+//
+// This is the knowledge half of D11.1. Emitting code from
+// the template is consumer work (consumers/dom-convert.js).
+//
+// HtmlTemplate shape:
+//
+//   type HtmlTemplate =
+//     | { kind: 'concrete'; html: string; nodes: HtmlNode[] }
+//         -- fully static; nodes is the parsed tree.
+//     | { kind: 'loop';
+//         receiver: { start, end };    -- the `elem.innerHTML` LHS
+//         outer: null | {               -- optional wrapper element
+//           tag: string;
+//           attrList: HtmlAttr[];       -- static attributes from the open literal
+//         };
+//         loopShape: {
+//           initSrc: string;            -- verbatim init clause
+//           testSrc: string;            -- verbatim test clause
+//           updateSrc: string;          -- verbatim update clause
+//           bodyStart: number;          -- body block start
+//           bodyEnd: number;            -- body block end
+//         };
+//         child: {                      -- per-iteration child element
+//           tag: string;
+//           attrs: HtmlAttrTemplate[];
+//           textExpr: { start, end } | null;  -- source range of the text expression
+//         };
+//         rangeStart: number;           -- source range to replace
+//         rangeEnd: number;
+//       }
+//     | { kind: 'branch';
+//         // Conditional HTML assignment:
+//         //
+//         //   var H; if (cond) H = '<a>'; else H = '<b>'; elem.innerHTML = H;
+//         //   var H = cond ? '<a>' : '<b>'; elem.innerHTML = H;
+//         //
+//         // emitFromTemplate emits `receiver.replaceChildren()`
+//         // followed by `if (cond) { consequent } else
+//         // { alternate }` where each branch recursively
+//         // emits its own HtmlTemplate.
+//         receiver: { start, end };
+//         testExpr: { start, end };     -- source range of the if test
+//         consequent: HtmlTemplate;      -- recursive template for the if branch
+//         alternate: HtmlTemplate;       -- recursive template for the else branch
+//         rangeStart: number;            -- full source range to replace
+//         rangeEnd: number;
+//       }
+//     | { kind: 'switch';
+//         // Switch-built HTML assignment:
+//         //
+//         //   var H;
+//         //   switch (x) {
+//         //     case 'a': H = '<a>'; break;
+//         //     case 'b': H = '<b>'; break;
+//         //     default:  H = '<c>';
+//         //   }
+//         //   elem.innerHTML = H;
+//         //
+//         // Each case branch must contain a single
+//         // `H = <string literal>;` assignment (optionally
+//         // followed by a `break`). Fall-through between
+//         // cases isn't supported yet.
+//         receiver: { start, end };
+//         discriminant: { start, end }; -- the switch value
+//         cases: Array<{
+//           testExpr: { start, end } | null;  -- null for `default`
+//           template: HtmlTemplate;
+//         }>;
+//         rangeStart: number;
+//         rangeEnd: number;
+//       }
+//     | { kind: 'opaque'; reason: string };
+//
+//   type HtmlAttrTemplate = {
+//     name: string;
+//     parts: Array<
+//       | { kind: 'literal'; value: string }
+//       | { kind: 'expr'; start: number; end: number }
+//     >;
+//   };
+//
+// `start` / `end` are absolute source positions into the JS
+// source. Consumers slice the source at those positions to
+// get the exact expression text to re-emit.
+//
+// Each file's AST is cached on ctx so the detector doesn't
+// re-parse the source for every innerHtmlAssignment.
+
+'use strict';
+
+const { html, parse: parseModule } = require('../src/index.js');
+
+// --- AST source resolution ---
+//
+// Uses the public `parse` entry point (`src/parse.js` — iterative, zero
+// external dependencies, exact `start`/`end` byte offsets on every ESTree node).
+function parseAst(source, filename, cache) {
+  if (cache && cache.ast) return cache.ast;
+  const ast = parseModule(source, filename || '<input>.js');
+  if (cache) cache.ast = ast;
+  return ast;
+}
+
+// findAllAssignments(jsSource, filename, astCache?) →
+//   Array<{ kind, pos, endPos, line, col, file }>
+//
+// Walks the AST for `jsSource` and returns every
+// syntactically-present innerHTML / outerHTML /
+// insertAdjacentHTML / document.write / document.writeln
+// site, INCLUDING ones inside:
+//
+//   * dead branches (`if (false) { el.innerHTML = … }`)
+//   * never-called functions
+//   * nested closures / class methods
+//
+// This is the "completeness" half of the completeness /
+// precision split: DOM conversion is a source-to-source
+// rewrite and must handle every syntactic sink regardless
+// of the engine's reachability verdict, because the
+// rewrite preserves runtime behaviour and the engine's
+// reachability may disagree with what the runtime actually
+// executes (refutation is sound w.r.t. a specific model;
+// a real execution may take a path the model excluded).
+//
+// Taint-flow emission, by contrast, is reachability-gated:
+// flows behind an SMT-refuted branch are dropped at Layer 5
+// or by the post-pass (refuteTrace). That's the precision
+// half — false positives matter.
+//
+// Each record's `pos` / `endPos` match the location the
+// transfer function records on innerHtmlAssignments when
+// the block IS walked, so the consumer can match records
+// by position and merge taint / template info from the
+// trace when available.
+// True iff `initNode` definitely evaluates to a plain non-DOM JS object/array/primitive.
+function isPlainNonDomInit(initNode) {
+  if (!initNode) return false;
+  if (initNode.type === 'ObjectExpression' || initNode.type === 'ArrayExpression' ||
+      initNode.type === 'Literal' || initNode.type === 'TemplateLiteral' ||
+      initNode.type === 'ArrowFunctionExpression' || initNode.type === 'FunctionExpression') {
+    return true;
+  }
+  if (initNode.type === 'CallExpression' && initNode.callee &&
+      initNode.callee.type === 'MemberExpression' && !initNode.callee.computed &&
+      initNode.callee.object && initNode.callee.object.type === 'Identifier' &&
+      initNode.callee.object.name === 'Object' &&
+      initNode.callee.property && initNode.callee.property.type === 'Identifier' &&
+      (initNode.callee.property.name === 'create' || initNode.callee.property.name === 'fromEntries')) {
+    return true;
+  }
+  return false;
+}
+
+// Check whether a receiver expression is statically known to be a plain non-DOM
+// object in the current lexical scope stack (used for uncalled helper functions
+// that the abstract walker did not execute).
+function isKnownNonDomReceiver(recvNode, scopeStack) {
+  if (!recvNode) return false;
+  if (isPlainNonDomInit(recvNode)) return true;
+  if (recvNode.type !== 'Identifier') return false;
+  const name = recvNode.name;
+  for (let i = scopeStack.length - 1; i >= 0; i--) {
+    if (scopeStack[i].has(name)) {
+      return scopeStack[i].get(name) === 'non-dom';
+    }
+  }
+  return false;
+}
+
+function findAllAssignments(jsSource, filename, astCache) {
+  const ast = getAst(jsSource, filename, astCache);
+  if (!ast) return [];
+  const sites = [];
+  const scopeStack = [new Map()];
+  const stack = [{ node: ast, parent: null, grandparent: null }];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (item.kind === 'pop_scope') {
+      scopeStack.pop();
+      continue;
+    }
+    const { node, parent, grandparent } = item;
+    if (!node || typeof node.type !== 'string') continue;
+
+    if (node.type === 'VariableDeclarator' && node.id && node.id.type === 'Identifier') {
+      const curScope = scopeStack[scopeStack.length - 1];
+      curScope.set(node.id.name, isPlainNonDomInit(node.init) ? 'non-dom' : 'unknown');
+    } else if (node.type === 'AssignmentExpression' && node.operator === '=' &&
+               node.left && node.left.type === 'Identifier') {
+      // Reassignment may change a previously non-DOM binding to a DOM element.
+      for (let si = scopeStack.length - 1; si >= 0; si--) {
+        if (scopeStack[si].has(node.left.name)) {
+          if (!isPlainNonDomInit(node.right)) scopeStack[si].set(node.left.name, 'unknown');
+          break;
+        }
+      }
+    }
+
+    const context = (parent && parent.type === 'ExpressionStatement')
+      ? {
+          parentType: 'ExpressionStatement',
+          enclosingStmtType: grandparent ? grandparent.type : null,
+          stmtStart: parent.start,
+          stmtEnd: parent.end,
+        }
+      : {
+          parentType: parent ? parent.type : null,
+          enclosingStmtType: null,
+          stmtStart: node.start,
+          stmtEnd: node.end,
+        };
+    if (node.type === 'AssignmentExpression' &&
+        (node.operator === '=' || node.operator === '+=')) {
+      const lhs = node.left;
+      if (lhs && lhs.type === 'MemberExpression' &&
+          !lhs.computed && lhs.property && lhs.property.type === 'Identifier') {
+        const name = lhs.property.name;
+        if (name === 'innerHTML' || name === 'outerHTML') {
+          if (!isKnownNonDomReceiver(lhs.object, scopeStack)) {
+            sites.push(Object.assign(locOf(node, name, filename), context, {
+              receiver: { start: lhs.object.start, end: lhs.object.end },
+            }));
+          }
+        }
+      }
+    }
+    if (node.type === 'CallExpression') {
+      const callee = node.callee;
+      if (callee && callee.type === 'MemberExpression' &&
+          !callee.computed && callee.property &&
+          callee.property.type === 'Identifier') {
+        const m = callee.property.name;
+        if (m === 'insertAdjacentHTML' || m === 'setHTMLUnsafe' || m === 'write' || m === 'writeln') {
+          if (!isKnownNonDomReceiver(callee.object, scopeStack)) {
+            sites.push(Object.assign(locOf(node, m, filename), context));
+          }
+        }
+      }
+    }
+
+    const pushesScope = node.type === 'BlockStatement' ||
+      node.type === 'FunctionDeclaration' ||
+      node.type === 'FunctionExpression' ||
+      node.type === 'ArrowFunctionExpression';
+    if (pushesScope) {
+      scopeStack.push(new Map());
+      if (Array.isArray(node.params)) {
+        const sc = scopeStack[scopeStack.length - 1];
+        for (const p of node.params) {
+          if (p && p.type === 'Identifier') sc.set(p.name, 'unknown');
+        }
+      }
+      stack.push({ kind: 'pop_scope' });
+    }
+    const keys = Object.keys(node);
+    for (let ki = keys.length - 1; ki >= 0; ki--) {
+      const key = keys[ki];
+      if (key === 'type' || key === 'start' || key === 'end' ||
+          key === 'loc' || key === 'range' || key === 'parent') continue;
+      const child = node[key];
+      if (!child) continue;
+      if (Array.isArray(child)) {
+        for (let ci = child.length - 1; ci >= 0; ci--) {
+          const c = child[ci];
+          if (c && typeof c === 'object' && typeof c.type === 'string') {
+            stack.push({ node: c, parent: node, grandparent: parent });
+          }
+        }
+      } else if (typeof child === 'object' && typeof child.type === 'string') {
+        stack.push({ node: child, parent: node, grandparent: parent });
+      }
+    }
+  }
+  return sites;
+}
+
+// walkAll(node, visitor) — iterative O(1)-stack pre-order AST walker
+// covering every child node kind the template extractor cares about.
+function walkAll(root, visitor) {
+  if (!root || typeof root.type !== 'string') return;
+  const stack = [{ node: root, parent: null, grandparent: null }];
+  while (stack.length > 0) {
+    const { node, parent, grandparent } = stack.pop();
+    if (!node || typeof node.type !== 'string') continue;
+    visitor(node, parent, grandparent);
+    const keys = Object.keys(node);
+    for (let ki = keys.length - 1; ki >= 0; ki--) {
+      const key = keys[ki];
+      if (key === 'type' || key === 'start' || key === 'end' ||
+          key === 'loc' || key === 'range' || key === 'parent') continue;
+      const child = node[key];
+      if (!child) continue;
+      if (Array.isArray(child)) {
+        for (let ci = child.length - 1; ci >= 0; ci--) {
+          const c = child[ci];
+          if (c && typeof c === 'object' && typeof c.type === 'string') {
+            stack.push({ node: c, parent: node, grandparent: parent });
+          }
+        }
+      } else if (typeof child === 'object' && typeof child.type === 'string') {
+        stack.push({ node: child, parent: node, grandparent: parent });
+      }
+    }
+  }
+}
+
+// Iterative check whether `root` (node or array of nodes) contains any
+// free identifier reference to `name` (ignoring non-computed property keys,
+// object literal non-computed keys, and labels). Conservative when uncertain.
+function referencesIdentifier(root, name) {
+  if (!root || !name) return false;
+  const stack = Array.isArray(root) ? root.slice() : [root];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node.type !== 'string') continue;
+    if (node.type === 'Identifier') {
+      if (node.name === name) return true;
+      continue;
+    }
+    if (node.type === 'MemberExpression') {
+      if (node.object) stack.push(node.object);
+      if (node.computed && node.property) stack.push(node.property);
+      continue;
+    }
+    if (node.type === 'Property') {
+      if (node.computed && node.key) stack.push(node.key);
+      if (node.value) stack.push(node.value);
+      continue;
+    }
+    if (node.type === 'MethodDefinition' || node.type === 'PropertyDefinition') {
+      if (node.computed && node.key) stack.push(node.key);
+      if (node.value) stack.push(node.value);
+      continue;
+    }
+    if (node.type === 'LabeledStatement') {
+      if (node.body) stack.push(node.body);
+      continue;
+    }
+    if (node.type === 'BreakStatement' || node.type === 'ContinueStatement') {
+      continue;
+    }
+    for (const key in node) {
+      if (key === 'type' || key === 'start' || key === 'end' ||
+          key === 'loc' || key === 'range' || key === 'parent') continue;
+      const child = node[key];
+      if (!child) continue;
+      if (Array.isArray(child)) {
+        for (let i = 0; i < child.length; i++) {
+          const c = child[i];
+          if (c && typeof c === 'object' && typeof c.type === 'string') stack.push(c);
+        }
+      } else if (typeof child === 'object' && typeof child.type === 'string') {
+        stack.push(child);
+      }
+    }
+  }
+  return false;
+}
+
+function isSideEffectFreeInit(init) {
+  if (!init) return true;
+  if (init.type === 'Literal') return true;
+  if (init.type === 'Identifier' && init.name === 'undefined') return true;
+  if (init.type === 'TemplateLiteral' && init.expressions.length === 0) return true;
+  return false;
+}
+
+function isPureStringLiteral(node) {
+  if (!node) return null;
+  if (node.type === 'Literal' && typeof node.value === 'string') return node.value;
+  if (node.type === 'TemplateLiteral' && node.expressions.length === 0) {
+    return node.quasis.map(q => q.value.cooked).join('');
+  }
+  return null;
+}
+
+function locOf(node, kind, filename) {
+  const startLoc = node.loc && node.loc.start;
+  return {
+    kind,
+    pos: node.start,
+    endPos: node.end,
+    line: startLoc ? startLoc.line : 0,
+    col:  startLoc ? startLoc.column + 1 : 0,
+    file: filename,
+  };
+}
+
+// extractTemplate(jsSource, assignStmtPos, astCache?) → HtmlTemplate | null
+//
+// The main entry point. `assignStmtPos` is the absolute
+// source position of the innerHTML assignment statement
+// (matching the `location.pos` the engine records on the
+// innerHtmlAssignment record). `astCache` is an optional
+// object that caches the parsed AST for the source so
+// multiple calls on the same file don't reparse.
+//
+// Returns an HtmlTemplate describing the shape, or null
+// when the assignment isn't found in the source (e.g. the
+// consumer passed in a position that doesn't correspond to
+// a known site). An `{ kind: 'opaque', reason }` template
+// is returned for recognised-but-unmatchable shapes so the
+// consumer knows the site exists but the engine can't tell
+// what it builds.
+function extractTemplate(jsSource, assignStmtPos, filename, astCache) {
+  const ast = getAst(jsSource, filename, astCache);
+  if (!ast) return null;
+  // Find the block (or function body, or Program) whose
+  // statement list contains the site, and the index of the
+  // containing ExpressionStatement in that list. Accumulator-
+  // pattern detection (loop/branch/switch) is scoped to this
+  // statement list — the innermost block the site lives in —
+  // so a dead-branch sink inside `if (cond) { … }` works the
+  // same way a top-level sink does.
+  const located = findEnclosingStmtList(ast, assignStmtPos);
+  if (!located) return null;
+  const stmts = located.stmts;
+  const assignIdx = located.index;
+  const assignStmt = stmts[assignIdx];
+  if (assignStmt.type !== 'ExpressionStatement') return null;
+  const expr = assignStmt.expression;
+  if (!expr || expr.type !== 'AssignmentExpression') return null;
+  if (expr.operator !== '=' && expr.operator !== '+=') return null;
+  const lhs = expr.left;
+  const rhs = expr.right;
+  if (!lhs || lhs.type !== 'MemberExpression') return null;
+  if (lhs.computed || !lhs.property || lhs.property.type !== 'Identifier') return null;
+  const targetProp = lhs.property.name;
+  if (targetProp !== 'innerHTML' && targetProp !== 'outerHTML') return null;
+
+  // `el.outerHTML += ...` replaces `el` with its own serialized HTML plus
+  // the appended string — not an in-place appendChild. Treat as opaque.
+  if (expr.operator === '+=') {
+    if (targetProp === 'outerHTML') {
+      return { kind: 'opaque', targetProp, reason: 'outerHTML += not supported' };
+    }
+    return extractAppend(jsSource, stmts, assignStmt, assignIdx,
+      lhs.object, rhs, '+=', targetProp);
+  }
+
+  // The RHS must be a plain Identifier referencing an
+  // accumulator variable or a string concatenation / literal.
+  if (rhs && rhs.type === 'Identifier') {
+    const res = extractFromAccumulator(jsSource, stmts, assignIdx, rhs.name, lhs.object, targetProp);
+    if (res) res.targetProp = targetProp;
+    return res;
+  }
+
+  // Right-hand side is a literal string. Parse it as HTML.
+  // Template literals with no expressions fold to their
+  // cooked string and take the same path.
+  const pureLit = isPureStringLiteral(rhs);
+  if (pureLit !== null) {
+    return {
+      kind: 'concrete',
+      targetProp,
+      html: pureLit,
+      nodes: html.parse(pureLit),
+    };
+  }
+
+  // ConditionalExpression RHS (`el.innerHTML = c ? '<b>' + x + '</b>' : '<i>y</i>'`).
+  if (rhs && rhs.type === 'ConditionalExpression') {
+    const condTpl = branchTemplateFromExpr(rhs, lhs.object, targetProp);
+    if (condTpl) {
+      condTpl.rangeStart = assignStmt.start;
+      condTpl.rangeEnd = assignStmt.end;
+      condTpl.singleSite = true;
+      return condTpl;
+    }
+  }
+
+  // Non-literal RHS: `.map(...).join('')` / `.reduce(...)` (bare or wrapped),
+  // array push-accumulator `out.join('')` (bare or wrapped), a concat chain,
+  // or a template literal with ${…}.
+  // Try map-loop and array-push-loop FIRST so `'<ul>' + out.join('') + '</ul>'`
+  // is not misclassified as a `<ul>` containing a text node!
+  if (rhs && (
+      rhs.type === 'CallExpression' ||
+      (rhs.type === 'BinaryExpression' && rhs.operator === '+') ||
+      rhs.type === 'TemplateLiteral')) {
+    const mapTpl = extractMapLoop(jsSource, assignStmt, lhs.object, rhs, '=', targetProp);
+    if (mapTpl) return mapTpl;
+    const arrPushTpl = extractArrayPushLoop(jsSource, stmts, assignIdx, rhs, lhs.object, targetProp);
+    if (arrPushTpl) return arrPushTpl;
+    if (rhs.type !== 'CallExpression') {
+      const t = extractAppend(jsSource, stmts, assignStmt, assignIdx,
+        lhs.object, rhs, '=', targetProp);
+      if (t && t.kind !== 'opaque') return t;
+    }
+  }
+
+  return { kind: 'opaque', targetProp, reason: 'unrecognised rhs shape' };
+}
+
+// extractAppend — build an `append` template for an
+// innerHTML/outerHTML assignment whose RHS is a string-shaped
+// expression. The `operator` argument distinguishes `=`
+// (prepend replaceChildren) from `+=` (pure append); the
+// consumer reads `tmpl.operator` and `tmpl.targetProp` and emits accordingly.
+function extractAppend(jsSource, stmts, assignStmt, assignIdx,
+                       receiverNode, rhs, operator, targetProp) {
+  const prop = targetProp || 'innerHTML';
+  const mapTpl = extractMapLoop(jsSource, assignStmt, receiverNode, rhs, operator, prop);
+  if (mapTpl) return mapTpl;
+  const pureLit = isPureStringLiteral(rhs);
+  if (pureLit !== null) {
+    return {
+      kind: 'append',
+      targetProp: prop,
+      operator,
+      receiver: { start: receiverNode.start, end: receiverNode.end },
+      nodes: html.parse(pureLit),
+      child: null,
+      rangeStart: assignStmt.start,
+      rangeEnd: assignStmt.end,
+    };
+  }
+  const frags = flattenConcat(rhs);
+  if (frags) {
+    const parsed = parseLoopBodyFragments(frags);
+    if (parsed) {
+      return {
+        kind: 'append',
+        targetProp: prop,
+        operator,
+        receiver: { start: receiverNode.start, end: receiverNode.end },
+        nodes: null,
+        child: {
+          tag: parsed.childTag,
+          attrs: parsed.childAttrs,
+          textExpr: parsed.textExpr
+            ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
+            : null,
+          textParts: parsed.textParts || null,
+          tree: parsed.tree || null,
+        },
+        rangeStart: assignStmt.start,
+        rangeEnd: assignStmt.end,
+      };
+    }
+  }
+  return { kind: 'opaque', targetProp: prop, reason: 'append rhs not recognised' };
+}
+
+// Iterative O(1)-stack walk looking for the innermost statement list
+// that contains `pos`. Returns `{ stmts, index }` where `stmts[index]`
+// is the ExpressionStatement containing the site, or null.
+function findEnclosingStmtList(root, pos) {
+  if (!root || typeof root.type !== 'string') return null;
+  let bestMatch = null;
+  const stack = [{ n: root, currentStmts: Array.isArray(root.body) ? root.body : null }];
+  while (stack.length > 0) {
+    const { n, currentStmts } = stack.pop();
+    if (!n || typeof n.type !== 'string') continue;
+    if (n.start > pos || n.end <= pos) continue;
+
+    let listHere = currentStmts;
+    if ((n.type === 'Program' || n.type === 'BlockStatement' ||
+         n.type === 'StaticBlock') && Array.isArray(n.body)) {
+      listHere = n.body;
+    } else if (n.type === 'SwitchCase' && Array.isArray(n.consequent)) {
+      listHere = n.consequent;
+    } else if ((n.type === 'FunctionDeclaration' ||
+                n.type === 'FunctionExpression' ||
+                n.type === 'ArrowFunctionExpression') &&
+               n.body && n.body.type === 'BlockStatement' && Array.isArray(n.body.body)) {
+      listHere = n.body.body;
+    }
+
+    if (n.type === 'ExpressionStatement') {
+      if (n.start <= pos && n.end > pos) {
+        const idx = currentStmts ? currentStmts.indexOf(n) : -1;
+        if (idx >= 0) bestMatch = { stmts: currentStmts, index: idx };
+        else bestMatch = { stmts: [n], index: 0 };
+      }
+    }
+
+    const keys = Object.keys(n);
+    for (let ki = keys.length - 1; ki >= 0; ki--) {
+      const key = keys[ki];
+      if (key === 'type' || key === 'start' || key === 'end' ||
+          key === 'loc' || key === 'range' || key === 'parent') continue;
+      const child = n[key];
+      if (!child) continue;
+      if (Array.isArray(child)) {
+        for (let ci = child.length - 1; ci >= 0; ci--) {
+          const c = child[ci];
+          if (c && typeof c === 'object' && typeof c.type === 'string' &&
+              c.start <= pos && c.end > pos) {
+            stack.push({ n: c, currentStmts: listHere });
+          }
+        }
+      } else if (typeof child === 'object' && typeof child.type === 'string' &&
+                 child.start <= pos && child.end > pos) {
+        stack.push({ n: child, currentStmts: listHere });
+      }
+    }
+  }
+  return bestMatch;
+}
+
+function getAst(jsSource, filename, astCache) {
+  return parseAst(jsSource, filename, astCache);
+}
+
+// detectBranchAccumulator — recognise the if/else or
+// conditional-expression shapes that write `varName`. Returns
+// a `branch` template or null.
+//
+// Safety invariants:
+//   * Never skip intervening statements (prevents deleting sideEffect()!).
+//   * Never delete a multi-declarator VariableDeclaration (`var a = 1, H = ...`).
+//   * Never delete a VariableDeclaration whose initializer may have side effects.
+//   * Never rewrite when `varName` is referenced after the sink or in `receiverNode`.
+function detectBranchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode, targetProp) {
+  if (assignIdx - 1 < 0) return null;
+  if (referencesIdentifier(receiverNode, varName)) return null;
+  if (referencesIdentifier(stmts.slice(assignIdx + 1), varName)) return null;
+
+  const prev = stmts[assignIdx - 1];
+
+  // Case 3: single-declarator ternary `var X = cond ? a : b;` immediately
+  // preceding `el.innerHTML = X;`.
+  if (prev && prev.type === 'VariableDeclaration' && prev.declarations.length === 1) {
+    const d = prev.declarations[0];
+    if (d && d.id && d.id.type === 'Identifier' && d.id.name === varName &&
+        d.init && d.init.type === 'ConditionalExpression' &&
+        !referencesIdentifier(d.init, varName)) {
+      const tpl = branchTemplateFromExpr(d.init, receiverNode, targetProp);
+      if (tpl) {
+        tpl.rangeStart = prev.start;
+        tpl.rangeEnd = stmts[assignIdx].end;
+        return tpl;
+      }
+    }
+  }
+
+  // Cases 1+2: an IfStatement immediately before the assignment whose
+  // branches write to X.
+  if (!prev || prev.type !== 'IfStatement') return null;
+  if (referencesIdentifier(prev.test, varName)) return null;
+  const tpl = branchTemplateFromStmt(prev, varName, receiverNode, targetProp);
+  if (!tpl) return null;
+
+  // Look one statement further back for an optional single-declarator
+  // side-effect-free `var X;` or `var X = '';` declaration.
+  let rangeStart = prev.start;
+  if (assignIdx - 2 >= 0) {
+    const declStmt = stmts[assignIdx - 2];
+    if (declStmt && declStmt.type === 'VariableDeclaration' &&
+        declStmt.declarations.length === 1) {
+      const d = declStmt.declarations[0];
+      if (d && d.id && d.id.type === 'Identifier' && d.id.name === varName &&
+          isSideEffectFreeInit(d.init)) {
+        rangeStart = declStmt.start;
+      }
+    }
+  }
+
+  tpl.rangeStart = rangeStart;
+  tpl.rangeEnd = stmts[assignIdx].end;
+  return tpl;
+}
+
+// Iterative O(1)-stack builder for nested `if (...) ... else if (...) ... else ...`
+// templates writing `varName`.
+function branchTemplateFromStmt(rootIfStmt, varName, receiverNode, targetProp) {
+  if (!rootIfStmt || rootIfStmt.type !== 'IfStatement') return null;
+  const prop = targetProp || 'innerHTML';
+  const rootHolder = { slot: null };
+  const stack = [{ node: rootIfStmt, target: rootHolder, key: 'slot' }];
+
+  while (stack.length > 0) {
+    const { node, target, key } = stack.pop();
+    if (!node) return null;
+    if (node.type === 'IfStatement') {
+      if (!node.test || !node.alternate) return null;
+      if (referencesIdentifier(node.test, varName)) return null;
+      const tpl = {
+        kind: 'branch',
+        targetProp: prop,
+        receiver: { start: receiverNode.start, end: receiverNode.end },
+        testExpr: { start: node.test.start, end: node.test.end },
+        consequent: null,
+        alternate: null,
+        rangeStart: node.start,
+        rangeEnd: node.end,
+      };
+      target[key] = tpl;
+      stack.push({ node: node.alternate, target: tpl, key: 'alternate' });
+      stack.push({ node: node.consequent, target: tpl, key: 'consequent' });
+      continue;
+    }
+    const writeTpl = getSingleHtmlWriteTemplate(node, varName, prop);
+    if (writeTpl) {
+      target[key] = writeTpl;
+      continue;
+    }
+    if (node.type === 'BlockStatement' && node.body.length >= 2) {
+      const blkLoop = extractBlockLoop(node.body, varName, receiverNode);
+      if (blkLoop) {
+        target[key] = blkLoop;
+        continue;
+      }
+    }
+    return null;
+  }
+  return rootHolder.slot;
+}
+
+// extractBlockLoop — loop-in-branch detector. Preserves non-accumulator
+// statements before `openIdx`, between `openIdx` and `loopIdx` (such as
+// `var j = 0;`), and after `closeIdx`/`loopIdx` as explicit source ranges so
+// the consumer re-emits them verbatim instead of dropping them.
+function extractBlockLoop(stmts, varName, receiverNode) {
+  let openIdx = -1;
+  let loopIdx = -1;
+  let closeIdx = -1;
+  for (let i = 0; i < stmts.length; i++) {
+    const s = stmts[i];
+    if (s.type === 'ExpressionStatement') {
+      const e = s.expression;
+      if (e && e.type === 'AssignmentExpression' && e.operator === '=' &&
+          e.left && e.left.type === 'Identifier' && e.left.name === varName) {
+        const litVal = isPureStringLiteral(e.right);
+        if (litVal !== null) {
+          openIdx = i;
+          break;
+        }
+        return null;
+      }
+    }
+    if (referencesIdentifier(s, varName)) return null;
+  }
+  if (openIdx < 0) return null;
+
+  // Find the loop after the open statement; only allow non-varName
+  // VariableDeclarations between open and loop (e.g. `var j = 0;`).
+  for (let i = openIdx + 1; i < stmts.length; i++) {
+    const s = stmts[i];
+    if (isLoopStatement(s) && s.body && s.body.type === 'BlockStatement') {
+      loopIdx = i;
+      break;
+    }
+    if (s.type === 'VariableDeclaration' && !referencesIdentifier(s, varName)) {
+      continue;
+    }
+    return null;
+  }
+  if (loopIdx < 0) return null;
+
+  // Optional close-accum `X += '</lit>';` immediately after the loop.
+  if (loopIdx + 1 < stmts.length) {
+    const post = stmts[loopIdx + 1];
+    if (isAccumAssign(post, varName)) {
+      const lit = literalOfAccumAssign(post);
+      if (typeof lit === 'string' && /<\/[a-z][^>]*>/i.test(lit)) {
+        closeIdx = loopIdx + 1;
+      }
+    }
+  }
+
+  const lastAccumIdx = closeIdx >= 0 ? closeIdx : loopIdx;
+  for (let i = lastAccumIdx + 1; i < stmts.length; i++) {
+    if (referencesIdentifier(stmts[i], varName)) return null;
+  }
+
+  const openStmt = stmts[openIdx];
+  const loopStmt = stmts[loopIdx];
+  const closeStmt = closeIdx >= 0 ? stmts[closeIdx] : null;
+  const openLit = isPureStringLiteral(openStmt.expression.right);
+  const closeLit = closeStmt ? literalOfAccumAssign(closeStmt) : null;
+
+  let outer = null;
+  if (openLit.length > 0) {
+    const openTree = html.parse(openLit);
+    let outerElem = null;
+    for (const c of openTree.children) {
+      if (c.type === 'element') { outerElem = c; break; }
+    }
+    if (outerElem == null) return null;
+    if (closeLit == null) return null;
+    const closeMatch = closeLit.match(/<\/([a-z][a-z0-9-]*)\s*>/i);
+    if (!closeMatch || closeMatch[1].toLowerCase() !== outerElem.tag) return null;
+    outer = {
+      tag: outerElem.tag,
+      attrList: outerElem.attrList || [],
+    };
+  } else if (closeLit != null && closeLit.length > 0) {
+    return null;
+  }
+
+  const accumSites = [];
+  if (!collectAccumAppends(loopStmt.body, varName, accumSites)) return null;
+  if (accumSites.length === 0) return null;
+  for (const site of accumSites) {
+    if (!site.child) return null;
+  }
+
+  const beforeRange = openIdx > 0
+    ? { start: stmts[0].start, end: stmts[openIdx - 1].end }
+    : null;
+  const betweenRange = loopIdx > openIdx + 1
+    ? { start: stmts[openIdx + 1].start, end: stmts[loopIdx - 1].end }
+    : null;
+  const afterRange = lastAccumIdx + 1 < stmts.length
+    ? { start: stmts[lastAccumIdx + 1].start, end: stmts[stmts.length - 1].end }
+    : null;
+
+  return {
+    kind: 'block-loop',
+    outer,
+    beforeRange,
+    betweenRange,
+    afterRange,
+    loopShape: {
+      loopType: loopStmt.type,
+      headerEnd: loopStmt.body.start + 1,
+      bodyEnd:   loopStmt.body.end - 1,
+      loopStart: loopStmt.start,
+      loopEnd: loopStmt.end,
+    },
+    accumSites,
+  };
+}
+
+// Iterative O(1)-stack builder for nested `c1 ? '<a>' : c2 ? '<b>' : '<c>'`
+// ConditionalExpression chains.
+function branchTemplateFromExpr(rootCondExpr, receiverNode, targetProp) {
+  if (!rootCondExpr || rootCondExpr.type !== 'ConditionalExpression') return null;
+  const prop = targetProp || 'innerHTML';
+  const rootHolder = { slot: null };
+  const stack = [{ node: rootCondExpr, target: rootHolder, key: 'slot' }];
+
+  while (stack.length > 0) {
+    const { node, target, key } = stack.pop();
+    if (!node) return null;
+    if (node.type === 'ConditionalExpression') {
+      const tpl = {
+        kind: 'branch',
+        targetProp: prop,
+        receiver: { start: receiverNode.start, end: receiverNode.end },
+        testExpr: { start: node.test.start, end: node.test.end },
+        consequent: null,
+        alternate: null,
+        rangeStart: node.start,
+        rangeEnd: node.end,
+      };
+      target[key] = tpl;
+      stack.push({ node: node.alternate, target: tpl, key: 'alternate' });
+      stack.push({ node: node.consequent, target: tpl, key: 'consequent' });
+      continue;
+    }
+    const lit = isPureStringLiteral(node);
+    if (lit !== null) {
+      target[key] = concreteTemplate(lit, prop);
+      continue;
+    }
+    const dynChild = childTemplateFromExpr(node, prop);
+    if (dynChild) {
+      target[key] = dynChild;
+      continue;
+    }
+    return null;
+  }
+  return rootHolder.slot;
+}
+
+// detectSwitchAccumulator — recognise the shape
+//
+//   var H; // or `var H = '<default>';`
+//   switch (disc) {
+//     case lit1: H = '<a>'; break;
+//     case lit2: H = '<b>'; break;
+//     default:   H = '<c>';
+//   }
+//   elem.innerHTML = H;
+//
+// Safety invariants:
+//   * Non-last non-empty cases MUST end with `break;` (never silently
+//     truncate fall-through assignments).
+//   * Empty fall-through labels (`case 'a': case 'b': H = '...'; break;`)
+//     are preserved explicitly with `fallthrough: true, template: null`.
+//   * A `default:` case must exist, OR a preceding single-declarator
+//     `var H = '<lit>';` provides the synthesized `default:` template.
+//   * Never delete multi-declarator vars, side-effecting inits, or vars
+//     referenced after the sink.
+function detectSwitchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode, targetProp) {
+  if (assignIdx - 1 < 0) return null;
+  if (referencesIdentifier(receiverNode, varName)) return null;
+  if (referencesIdentifier(stmts.slice(assignIdx + 1), varName)) return null;
+
+  const swStmt = stmts[assignIdx - 1];
+  if (!swStmt || swStmt.type !== 'SwitchStatement') return null;
+  if (!Array.isArray(swStmt.cases) || swStmt.cases.length === 0) return null;
+  if (referencesIdentifier(swStmt.discriminant, varName)) return null;
+
+  const prop = targetProp || 'innerHTML';
+  const cases = [];
+  let hasDefault = false;
+  for (let ci = 0; ci < swStmt.cases.length; ci++) {
+    const c = swStmt.cases[ci];
+    const isLast = ci === swStmt.cases.length - 1;
+    if (c.test == null) hasDefault = true;
+    const stmtsInCase = c.consequent || [];
+    if (stmtsInCase.length === 0) {
+      // Empty fall-through label (`case 'a': case 'b': ...`): valid only if
+      // not the last case (so it falls through to a following case body).
+      if (isLast) return null;
+      cases.push({
+        testExpr: c.test ? { start: c.test.start, end: c.test.end } : null,
+        template: null,
+        fallthrough: true,
+      });
+      continue;
+    }
+    if (stmtsInCase.length > 2) return null;
+    const writeTpl = getSingleHtmlWriteTemplate(
+      { type: 'BlockStatement', body: [stmtsInCase[0]] },
+      varName, prop);
+    if (!writeTpl) return null;
+    if (stmtsInCase.length === 2) {
+      if (stmtsInCase[1].type !== 'BreakStatement' || stmtsInCase[1].label) return null;
+    } else if (!isLast) {
+      // Non-last case without `break` falls through in JS and overwrites H
+      // in subsequent cases — reject rather than inserting a bogus `break`.
+      return null;
+    }
+    cases.push({
+      testExpr: c.test
+        ? { start: c.test.start, end: c.test.end }
+        : null,
+      template: writeTpl,
+      fallthrough: false,
+    });
+  }
+
+  // Check optional single-declarator `var H;` / `var H = '<lit>';` immediately
+  // preceding the switch.
+  let rangeStart = swStmt.start;
+  let defaultInitLit = null;
+  if (assignIdx - 2 >= 0) {
+    const declStmt = stmts[assignIdx - 2];
+    if (declStmt && declStmt.type === 'VariableDeclaration' &&
+        declStmt.declarations.length === 1) {
+      const d = declStmt.declarations[0];
+      if (d && d.id && d.id.type === 'Identifier' && d.id.name === varName &&
+          isSideEffectFreeInit(d.init)) {
+        rangeStart = declStmt.start;
+        defaultInitLit = isPureStringLiteral(d.init);
+      }
+    }
+  }
+
+  if (!hasDefault) {
+    if (defaultInitLit !== null) {
+      cases.push({
+        testExpr: null,
+        template: concreteTemplate(defaultInitLit, prop),
+        fallthrough: false,
+      });
+    } else {
+      // Without a default case (or literal fallback), unmatched values leave
+      // `varName` unchanged / `undefined`, which clearing `replaceChildren()`
+      // would corrupt.
+      return null;
+    }
+  }
+
+  return {
+    kind: 'switch',
+    targetProp: prop,
+    receiver: { start: receiverNode.start, end: receiverNode.end },
+    discriminant: { start: swStmt.discriminant.start, end: swStmt.discriminant.end },
+    cases,
+    rangeStart,
+    rangeEnd: stmts[assignIdx].end,
+  };
+}
+
+function childTemplateFromExpr(exprNode, targetProp) {
+  if (!exprNode) return null;
+  const frags = flattenConcat(exprNode);
+  if (!frags) return null;
+  const parsed = parseLoopBodyFragments(frags);
+  if (!parsed) return null;
+  return {
+    kind: 'child',
+    targetProp: targetProp || 'innerHTML',
+    child: {
+      tag: parsed.childTag,
+      attrs: parsed.childAttrs,
+      textExpr: parsed.textExpr
+        ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
+        : null,
+      textParts: parsed.textParts || null,
+      tree: parsed.tree || null,
+    },
+  };
+}
+
+// getSingleHtmlWriteTemplate — match `{ varName = <lit | dynamic-html-concat> }`
+// inside an IfStatement branch or SwitchCase.
+function getSingleHtmlWriteTemplate(branchNode, varName, targetProp) {
+  if (!branchNode) return null;
+  let stmt = branchNode;
+  if (branchNode.type === 'BlockStatement') {
+    if (branchNode.body.length !== 1) return null;
+    stmt = branchNode.body[0];
+  }
+  if (!stmt || stmt.type !== 'ExpressionStatement') return null;
+  const e = stmt.expression;
+  if (!e || e.type !== 'AssignmentExpression' || e.operator !== '=') return null;
+  if (!e.left || e.left.type !== 'Identifier' || e.left.name !== varName) return null;
+  if (referencesIdentifier(e.right, varName)) return null;
+  const lit = isPureStringLiteral(e.right);
+  if (lit !== null) return concreteTemplate(lit, targetProp);
+  return childTemplateFromExpr(e.right, targetProp);
+}
+
+// getSingleStringWrite — look inside an IfStatement branch
+// body and return the string literal assigned to `varName`,
+// or null when the shape isn't `{ varName = <lit> }` or
+// `varName = <lit>`.
+function getSingleStringWrite(branchNode, varName) {
+  if (!branchNode) return null;
+  let stmt = branchNode;
+  if (branchNode.type === 'BlockStatement') {
+    if (branchNode.body.length !== 1) return null;
+    stmt = branchNode.body[0];
+  }
+  if (!stmt || stmt.type !== 'ExpressionStatement') return null;
+  const e = stmt.expression;
+  if (!e || e.type !== 'AssignmentExpression' || e.operator !== '=') return null;
+  if (!e.left || e.left.type !== 'Identifier' || e.left.name !== varName) return null;
+  return isPureStringLiteral(e.right);
+}
+
+// concreteTemplate — build a `{kind: 'concrete'}` template
+// for a literal HTML string. The consumer's emitFromTemplate
+// walks the parsed tree to emit DOM calls.
+function concreteTemplate(htmlString, targetProp) {
+  return {
+    kind: 'concrete',
+    targetProp: targetProp || 'innerHTML',
+    html: htmlString,
+    nodes: html.parse(htmlString),
+  };
+}
+
+// extractFromAccumulator — match one of several
+// accumulator shapes preceding an innerHTML/outerHTML assignment.
+function extractFromAccumulator(jsSource, stmts, assignIdx, varName, receiverNode, targetProp) {
+  const prop = targetProp || 'innerHTML';
+  if (referencesIdentifier(receiverNode, varName) ||
+      referencesIdentifier(stmts.slice(assignIdx + 1), varName)) {
+    return { kind: 'opaque', targetProp: prop, reason: 'accumulator variable used outside sink' };
+  }
+
+  // Try the branch shape first.
+  const branch = detectBranchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode, prop);
+  if (branch) return branch;
+
+  // Switch shape: `switch (x) { case ...: H = '...'; break; ... }`.
+  const sw = detectSwitchAccumulator(jsSource, stmts, assignIdx, varName, receiverNode, prop);
+  if (sw) return sw;
+
+  let closeStmtIdx = -1;
+  let loopStmtIdx = -1;
+  let openStmtIdx = -1;
+
+  // Optional close-accum statement immediately before the assignment.
+  if (assignIdx - 1 >= 0) {
+    const prev = stmts[assignIdx - 1];
+    if (isAccumAssign(prev, varName)) {
+      const lit = literalOfAccumAssign(prev);
+      if (typeof lit === 'string' && /<\/[a-z][^>]*>/i.test(lit)) {
+        closeStmtIdx = assignIdx - 1;
+      }
+    }
+  }
+
+  // The loop (or `.forEach(...)` accumulator call) MUST immediately precede `afterLoopIdx`.
+  const afterLoopIdx = closeStmtIdx >= 0 ? closeStmtIdx : assignIdx;
+  if (afterLoopIdx - 1 >= 0) {
+    const cand = stmts[afterLoopIdx - 1];
+    if (isLoopStatement(cand) && cand.body && cand.body.type === 'BlockStatement') {
+      loopStmtIdx = afterLoopIdx - 1;
+    } else {
+      const feTpl = detectForEachAccumulator(
+        jsSource, stmts, assignIdx, afterLoopIdx - 1, closeStmtIdx, varName, receiverNode, prop
+      );
+      if (feTpl) return feTpl;
+    }
+  }
+  if (loopStmtIdx < 0) {
+    return { kind: 'opaque', targetProp: prop, reason: 'no loop before innerHTML assignment' };
+  }
+
+  // Open-accum statement: single-declarator `var X = '<…>'` preceding the
+  // loop (allowing non-`varName` bookkeeping `VariableDeclaration`s like
+  // `var i = 0;` between open and loop, which are preserved via `betweenRange`).
+  for (let i = loopStmtIdx - 1; i >= 0; i--) {
+    const s = stmts[i];
+    if (s.type === 'VariableDeclaration') {
+      if (s.declarations.length === 1) {
+        const d = s.declarations[0];
+        if (d.id && d.id.type === 'Identifier' && d.id.name === varName &&
+            isPureStringLiteral(d.init) !== null) {
+          openStmtIdx = i;
+          break;
+        }
+      }
+      if (referencesIdentifier(s, varName)) break;
+      // Non-matching bookkeeping var decl (e.g. `var i = 0;`) — preserve it.
+      continue;
+    }
+    break;
+  }
+  if (openStmtIdx < 0) {
+    return { kind: 'opaque', targetProp: prop, reason: 'no var declaration of accumulator' };
+  }
+
+  const openStmt = stmts[openStmtIdx];
+  const loopStmt = stmts[loopStmtIdx];
+  const closeStmt = closeStmtIdx >= 0 ? stmts[closeStmtIdx] : null;
+  const openLit = isPureStringLiteral(openStmt.declarations[0].init);
+  const closeLit = closeStmt ? literalOfAccumAssign(closeStmt) : null;
+
+  // Resolve outer wrapper: shape A has `<tag>` + `</tag>`,
+  // shape B has empty open literal and no close.
+  let outer = null;
+  if (openLit.length > 0) {
+    const openTree = html.parse(openLit);
+    let outerElem = null;
+    for (const c of openTree.children) {
+      if (c.type === 'element') { outerElem = c; break; }
+    }
+    if (outerElem == null) {
+      return { kind: 'opaque', targetProp: prop, reason: 'open literal has no element' };
+    }
+    if (closeLit == null) {
+      return { kind: 'opaque', targetProp: prop, reason: 'wrapper open without close' };
+    }
+    const closeMatch = closeLit.match(/<\/([a-z][a-z0-9-]*)\s*>/i);
+    if (!closeMatch || closeMatch[1].toLowerCase() !== outerElem.tag) {
+      return { kind: 'opaque', targetProp: prop, reason: 'wrapper tag mismatch' };
+    }
+    outer = {
+      tag: outerElem.tag,
+      attrList: outerElem.attrList || [],
+    };
+  } else {
+    if (closeLit != null && closeLit.length > 0) {
+      return { kind: 'opaque', targetProp: prop, reason: 'empty open with non-empty close' };
+    }
+  }
+
+  const accumSites = [];
+  if (!collectAccumAppends(loopStmt.body, varName, accumSites)) {
+    return { kind: 'opaque', targetProp: prop, reason: 'unsupported accumulator usage in loop body' };
+  }
+  if (accumSites.length === 0) {
+    return { kind: 'opaque', targetProp: prop, reason: 'no accum assign in loop body' };
+  }
+  for (const site of accumSites) {
+    if (!site.child) {
+      return { kind: 'opaque', targetProp: prop, reason: 'loop body append shape unrecognised' };
+    }
+  }
+
+  const betweenRange = loopStmtIdx > openStmtIdx + 1
+    ? { start: stmts[openStmtIdx + 1].start, end: stmts[loopStmtIdx - 1].end }
+    : null;
+
+  return {
+    kind: 'loop',
+    targetProp: prop,
+    receiver: { start: receiverNode.start, end: receiverNode.end },
+    outer,
+    betweenRange,
+    loopShape: {
+      loopType: loopStmt.type,
+      headerEnd: loopStmt.body.start + 1,   // position past the `{`
+      bodyEnd:   loopStmt.body.end - 1,     // position of the closing `}`
+      loopStart: loopStmt.start,
+      loopEnd: loopStmt.end,
+    },
+    accumSites,
+    rangeStart: openStmt.start,
+    rangeEnd: stmts[assignIdx].end,
+  };
+}
+
+// Parse an open/close outer HTML wrapper pair into `{ tag, tagRaw, attrList }`
+// or `null` when both are empty. Returns `false` if malformed / mismatched.
+function parseOuterWrapperPair(openLit, closeLit) {
+  const o = openLit || '';
+  const c = closeLit || '';
+  if (o.length === 0 && c.length === 0) return null;
+  if (o.length === 0 || c.length === 0) return false;
+  const openTree = html.parse(o);
+  let outerElem = null;
+  for (const ch of openTree.children) {
+    if (ch.type === 'element') { outerElem = ch; break; }
+  }
+  if (!outerElem) return false;
+  if (openTree.children.length !== 1 || (outerElem.children && outerElem.children.length > 0)) {
+    return false;
+  }
+  const closeMatch = c.trim().match(/^<\/([a-z][a-z0-9-]*)\s*>$/i);
+  if (!closeMatch || closeMatch[1].toLowerCase() !== outerElem.tag) return false;
+  return {
+    tag: outerElem.tag,
+    tagRaw: outerElem.tagRaw || outerElem.tag,
+    attrList: outerElem.attrList || [],
+  };
+}
+
+// Match `let h = '<ul>'; items.forEach(x => { h += '<li>' + x + '</li>'; }); h += '</ul>'; el.innerHTML = h;`
+// and emit a standard `map-loop` template so dom-convert reuses `emitMapLoopBody`.
+function detectForEachAccumulator(jsSource, stmts, assignIdx, feIdx, closeStmtIdx, varName, receiverNode, prop) {
+  const feStmt = stmts[feIdx];
+  if (!feStmt || feStmt.type !== 'ExpressionStatement') return null;
+  const call = feStmt.expression;
+  if (!call || call.type !== 'CallExpression') return null;
+  const callee = call.callee;
+  if (!callee || callee.type !== 'MemberExpression' || callee.computed ||
+      !callee.property || callee.property.type !== 'Identifier' ||
+      callee.property.name !== 'forEach') {
+    return null;
+  }
+  if (!Array.isArray(call.arguments) || call.arguments.length < 1 || call.arguments.length > 2) {
+    return null;
+  }
+  if (referencesIdentifier(callee.object, varName)) return null;
+  if (call.arguments.length === 2 && referencesIdentifier(call.arguments[1], varName)) return null;
+  const cb = call.arguments[0];
+  if (!cb || (cb.type !== 'ArrowFunctionExpression' && cb.type !== 'FunctionExpression')) return null;
+  if (cb.async || cb.generator) return null;
+  for (const p of (cb.params || [])) {
+    if (referencesIdentifier(p, varName)) return null;
+  }
+
+  let appendExpr = null;
+  let prefixRange = null;
+  if (cb.body && cb.body.type === 'BlockStatement') {
+    const body = cb.body.body || [];
+    if (body.length === 0) return null;
+    const last = body[body.length - 1];
+    if (!isAccumAssign(last, varName)) return null;
+    for (let i = 0; i < body.length - 1; i++) {
+      let bad = false;
+      walkAll(body[i], (n) => {
+        if (n.type === 'ReturnStatement') bad = true;
+        if (n.type === 'Identifier' && n.name === varName) bad = true;
+      });
+      if (bad) return null;
+    }
+    appendExpr = last.expression.right;
+    if (body.length > 1) {
+      prefixRange = { start: body[0].start, end: last.start };
+    }
+  } else if (cb.body && cb.body.type === 'AssignmentExpression' &&
+             cb.body.operator === '+=' &&
+             cb.body.left && cb.body.left.type === 'Identifier' &&
+             cb.body.left.name === varName) {
+    appendExpr = cb.body.right;
+  } else {
+    return null;
+  }
+  if (!appendExpr || referencesIdentifier(appendExpr, varName)) return null;
+
+  let openStmtIdx = -1;
+  for (let i = feIdx - 1; i >= 0; i--) {
+    const s = stmts[i];
+    if (s.type === 'VariableDeclaration') {
+      if (s.declarations.length === 1) {
+        const d = s.declarations[0];
+        if (d.id && d.id.type === 'Identifier' && d.id.name === varName &&
+            isPureStringLiteral(d.init) !== null) {
+          openStmtIdx = i;
+          break;
+        }
+      }
+      if (referencesIdentifier(s, varName)) break;
+      continue;
+    }
+    break;
+  }
+  if (openStmtIdx < 0) return null;
+
+  const openStmt = stmts[openStmtIdx];
+  const openLit = isPureStringLiteral(openStmt.declarations[0].init);
+  const closeLit = closeStmtIdx >= 0 ? literalOfAccumAssign(stmts[closeStmtIdx]) : '';
+  const outer = parseOuterWrapperPair(openLit, closeLit);
+  if (outer === false) return null;
+
+  let nodes = null;
+  let child = null;
+  const pureApp = isPureStringLiteral(appendExpr);
+  if (pureApp !== null) {
+    nodes = html.parse(pureApp);
+  } else {
+    const frags = flattenConcat(appendExpr);
+    if (!frags) return null;
+    const parsed = parseLoopBodyFragments(frags);
+    if (!parsed) return null;
+    child = {
+      tag: parsed.childTag,
+      attrs: parsed.childAttrs,
+      textExpr: parsed.textExpr ? { start: parsed.textExpr.start, end: parsed.textExpr.end } : null,
+      textParts: parsed.textParts || null,
+      tree: parsed.tree || null,
+    };
+  }
+
+  const betweenRange = feIdx > openStmtIdx + 1
+    ? { start: stmts[openStmtIdx + 1].start, end: stmts[feIdx - 1].end }
+    : null;
+
+  return {
+    kind: 'map-loop',
+    targetProp: prop,
+    operator: '=',
+    multiStmt: true,
+    betweenRange,
+    receiver: { start: receiverNode.start, end: receiverNode.end },
+    outer,
+    arrayExpr: { start: callee.object.start, end: callee.object.end },
+    thisArgExpr: call.arguments.length === 2
+      ? { start: call.arguments[1].start, end: call.arguments[1].end }
+      : null,
+    params: (cb.params || []).map(p => ({ start: p.start, end: p.end })),
+    isArrow: cb.type === 'ArrowFunctionExpression',
+    prefixRange,
+    nodes,
+    child,
+    rangeStart: openStmt.start,
+    rangeEnd: stmts[assignIdx].end,
+  };
+}
+
+// Match `const out = []; [out.push('<tag>');] for (...) { out.push('<child>...'); } [out.push('</tag>');] el.innerHTML = ['<tag>' +] out.join('') [+ '</tag>'];`
+// and emit a standard `loop` template so dom-convert reuses its loop-body rewriter.
+function extractArrayPushLoop(jsSource, stmts, assignIdx, rhs, receiverNode, targetProp) {
+  const prop = targetProp || 'innerHTML';
+  let arrVar = null;
+  let rhsOpenLit = '';
+  let rhsCloseLit = '';
+
+  const matchArrJoinEmpty = (n) => {
+    if (!n || n.type !== 'CallExpression') return null;
+    const c = n.callee;
+    if (!c || c.type !== 'MemberExpression' || c.computed ||
+        !c.object || c.object.type !== 'Identifier' ||
+        !c.property || c.property.type !== 'Identifier' || c.property.name !== 'join') {
+      return null;
+    }
+    if (!Array.isArray(n.arguments) || n.arguments.length !== 1) return null;
+    if (isPureStringLiteral(n.arguments[0]) !== '') return null;
+    return c.object.name;
+  };
+
+  if (rhs.type === 'CallExpression') {
+    arrVar = matchArrJoinEmpty(rhs);
+  } else if ((rhs.type === 'BinaryExpression' && rhs.operator === '+') ||
+             rhs.type === 'TemplateLiteral') {
+    const parts = flattenConcatNodes(rhs);
+    if (!parts) return null;
+    let exprIdx = -1;
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i].kind === 'expr') {
+        if (exprIdx >= 0) return null;
+        exprIdx = i;
+      }
+    }
+    if (exprIdx < 0) return null;
+    arrVar = matchArrJoinEmpty(parts[exprIdx].node);
+    if (!arrVar) return null;
+    for (let i = 0; i < exprIdx; i++) rhsOpenLit += parts[i].value;
+    for (let i = exprIdx + 1; i < parts.length; i++) rhsCloseLit += parts[i].value;
+  }
+  if (!arrVar) return null;
+
+  if (referencesIdentifier(receiverNode, arrVar) ||
+      referencesIdentifier(stmts.slice(assignIdx + 1), arrVar)) {
+    return null;
+  }
+
+  const getSinglePushArg = (stmt) => {
+    if (!stmt || stmt.type !== 'ExpressionStatement') return null;
+    const e = stmt.expression;
+    if (!e || e.type !== 'CallExpression') return null;
+    const c = e.callee;
+    if (!c || c.type !== 'MemberExpression' || c.computed ||
+        !c.object || c.object.type !== 'Identifier' || c.object.name !== arrVar ||
+        !c.property || c.property.type !== 'Identifier' || c.property.name !== 'push') {
+      return null;
+    }
+    if (!Array.isArray(e.arguments) || e.arguments.length !== 1) return null;
+    return e.arguments[0];
+  };
+
+  let closePushIdx = -1;
+  let pushCloseLit = '';
+  if (assignIdx - 1 >= 0 && !rhsCloseLit) {
+    const arg = getSinglePushArg(stmts[assignIdx - 1]);
+    const lit = arg ? isPureStringLiteral(arg) : null;
+    if (typeof lit === 'string' && /<\/[a-z][^>]*>/i.test(lit)) {
+      closePushIdx = assignIdx - 1;
+      pushCloseLit = lit;
+    }
+  }
+
+  const afterLoopIdx = closePushIdx >= 0 ? closePushIdx : assignIdx;
+  const loopStmtIdx = afterLoopIdx - 1;
+  if (loopStmtIdx < 0) return null;
+  const loopStmt = stmts[loopStmtIdx];
+  if (!isLoopStatement(loopStmt) || !loopStmt.body || loopStmt.body.type !== 'BlockStatement') {
+    return null;
+  }
+
+  // Optional `arrVar.push('<tag>')` immediately before the loop.
+  let openPushIdx = -1;
+  let pushOpenLit = '';
+  let searchFrom = loopStmtIdx - 1;
+  if (searchFrom >= 0 && !rhsOpenLit) {
+    const arg = getSinglePushArg(stmts[searchFrom]);
+    const lit = arg ? isPureStringLiteral(arg) : null;
+    if (typeof lit === 'string' && lit.length > 0 && /<[a-z]/i.test(lit)) {
+      openPushIdx = searchFrom;
+      pushOpenLit = lit;
+      searchFrom--;
+    }
+  }
+
+  let openStmtIdx = -1;
+  for (let i = searchFrom; i >= 0; i--) {
+    const s = stmts[i];
+    if (s.type === 'VariableDeclaration') {
+      if (s.declarations.length === 1) {
+        const d = s.declarations[0];
+        if (d.id && d.id.type === 'Identifier' && d.id.name === arrVar &&
+            d.init && d.init.type === 'ArrayExpression' &&
+            Array.isArray(d.init.elements) && d.init.elements.length === 0) {
+          openStmtIdx = i;
+          break;
+        }
+      }
+      if (referencesIdentifier(s, arrVar)) break;
+      continue;
+    }
+    break;
+  }
+  if (openStmtIdx < 0) return null;
+
+  const outer = parseOuterWrapperPair(rhsOpenLit || pushOpenLit, rhsCloseLit || pushCloseLit);
+  if (outer === false) return null;
+
+  const accumSites = [];
+  if (!collectArrayPushAppends(loopStmt.body, arrVar, accumSites)) return null;
+  if (accumSites.length === 0) return null;
+  for (const site of accumSites) {
+    if (!site.child) return null;
+  }
+
+  const betweenEndIdx = openPushIdx >= 0 ? openPushIdx - 1 : loopStmtIdx - 1;
+  const betweenRange = betweenEndIdx >= openStmtIdx + 1
+    ? { start: stmts[openStmtIdx + 1].start, end: stmts[betweenEndIdx].end }
+    : null;
+
+  return {
+    kind: 'loop',
+    targetProp: prop,
+    receiver: { start: receiverNode.start, end: receiverNode.end },
+    outer,
+    betweenRange,
+    loopShape: {
+      loopType: loopStmt.type,
+      headerEnd: loopStmt.body.start + 1,
+      bodyEnd:   loopStmt.body.end - 1,
+      loopStart: loopStmt.start,
+      loopEnd: loopStmt.end,
+    },
+    accumSites,
+    rangeStart: stmts[openStmtIdx].start,
+    rangeEnd: stmts[assignIdx].end,
+  };
+}
+
+function collectArrayPushAppends(rootNode, arrVar, out) {
+  if (!rootNode) return true;
+  const stack = [rootNode];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node) continue;
+    if (node.type === 'BlockStatement') {
+      const body = node.body || [];
+      for (let i = body.length - 1; i >= 0; i--) stack.push(body[i]);
+      continue;
+    }
+    if (node.type === 'IfStatement') {
+      if (referencesIdentifier(node.test, arrVar)) return false;
+      if (node.alternate) stack.push(node.alternate);
+      if (node.consequent) stack.push(node.consequent);
+      continue;
+    }
+    if (isLoopStatement(node)) {
+      if (referencesIdentifier(node.init, arrVar) ||
+          referencesIdentifier(node.test, arrVar) ||
+          referencesIdentifier(node.update, arrVar) ||
+          referencesIdentifier(node.left, arrVar) ||
+          referencesIdentifier(node.right, arrVar)) {
+        return false;
+      }
+      if (node.body) stack.push(node.body);
+      continue;
+    }
+    if (node.type === 'ExpressionStatement' &&
+        node.expression && node.expression.type === 'CallExpression') {
+      const c = node.expression.callee;
+      if (c && c.type === 'MemberExpression' && !c.computed &&
+          c.object && c.object.type === 'Identifier' && c.object.name === arrVar &&
+          c.property && c.property.type === 'Identifier' && c.property.name === 'push' &&
+          Array.isArray(node.expression.arguments) && node.expression.arguments.length === 1) {
+        const arg = node.expression.arguments[0];
+        if (referencesIdentifier(arg, arrVar)) return false;
+        const frags = flattenConcat(arg);
+        const parsed = frags ? parseLoopBodyFragments(frags) : null;
+        out.push({
+          start: node.start,
+          end: node.end,
+          child: parsed ? {
+            tag: parsed.childTag,
+            attrs: parsed.childAttrs,
+            textExpr: parsed.textExpr
+              ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
+              : null,
+            textParts: parsed.textParts || null,
+            tree: parsed.tree || null,
+          } : null,
+        });
+        continue;
+      }
+    }
+    if (referencesIdentifier(node, arrVar)) return false;
+  }
+  return true;
+}
+
+// Iterative O(1)-stack walk collecting every `varName += <concat>` statement
+// inside `rootNode`. Returns `false` if `varName` is used in an unsupported
+// way (e.g. reassigned with `=`, read in a condition, or inside try/switch).
+function collectAccumAppends(rootNode, varName, out) {
+  if (!rootNode) return true;
+  const stack = [rootNode];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node) continue;
+    if (node.type === 'BlockStatement') {
+      const body = node.body || [];
+      for (let i = body.length - 1; i >= 0; i--) stack.push(body[i]);
+      continue;
+    }
+    if (node.type === 'IfStatement') {
+      if (referencesIdentifier(node.test, varName)) return false;
+      if (node.alternate) stack.push(node.alternate);
+      if (node.consequent) stack.push(node.consequent);
+      continue;
+    }
+    if (isLoopStatement(node)) {
+      if (referencesIdentifier(node.init, varName) ||
+          referencesIdentifier(node.test, varName) ||
+          referencesIdentifier(node.update, varName) ||
+          referencesIdentifier(node.left, varName) ||
+          referencesIdentifier(node.right, varName)) {
+        return false;
+      }
+      if (node.body) stack.push(node.body);
+      continue;
+    }
+    if (node.type === 'ExpressionStatement' && isAccumAssign(node, varName)) {
+      if (referencesIdentifier(node.expression.right, varName)) return false;
+      const frags = flattenConcat(node.expression.right);
+      const parsed = frags ? parseLoopBodyFragments(frags) : null;
+      out.push({
+        start: node.start,
+        end: node.end,
+        child: parsed ? {
+          tag: parsed.childTag,
+          attrs: parsed.childAttrs,
+          textExpr: parsed.textExpr
+            ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
+            : null,
+          textParts: parsed.textParts || null,
+          tree: parsed.tree || null,
+        } : null,
+      });
+      continue;
+    }
+    // Any other statement touching `varName` (e.g. `H = ""`, `console.log(H)`,
+    // or appends inside switch/try) aborts accumulator rewriting safely.
+    if (referencesIdentifier(node, varName)) return false;
+  }
+  return true;
+}
+
+// --- Helpers -----------------------------------------------------------
+
+function isLoopStatement(s) {
+  return s && (
+    s.type === 'ForStatement' ||
+    s.type === 'WhileStatement' ||
+    s.type === 'DoWhileStatement' ||
+    s.type === 'ForInStatement' ||
+    s.type === 'ForOfStatement'
+  );
+}
+
+function isAccumAssign(stmt, varName) {
+  if (!stmt || stmt.type !== 'ExpressionStatement') return false;
+  const e = stmt.expression;
+  if (!e || e.type !== 'AssignmentExpression') return false;
+  if (e.operator !== '+=') return false;
+  if (!e.left || e.left.type !== 'Identifier' || e.left.name !== varName) return false;
+  return true;
+}
+
+function literalOfAccumAssign(stmt) {
+  if (!isAccumAssign(stmt, stmt.expression.left.name)) return null;
+  return isPureStringLiteral(stmt.expression.right);
+}
+
+// Iterative check whether an expression is guaranteed to evaluate to a JS
+// string (string Literal, TemplateLiteral, or `+` where at least one side is
+// guaranteed string). Prevents splitting arithmetic `(1 + 2)` or `(a + b)`
+// inside `'<p>' + (1 + 2) + '</p>'` into string concatenation `"12"`.
+function isGuaranteedStringExpr(root) {
+  if (!root) return false;
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.type === 'Literal' && typeof n.value === 'string') return true;
+    if (n.type === 'TemplateLiteral') return true;
+    if (n.type === 'BinaryExpression' && n.operator === '+') {
+      stack.push(n.right);
+      stack.push(n.left);
+    }
+  }
+  return false;
+}
+
+// Iterative O(1)-stack flatten preserving raw AST expression nodes (used by
+// `extractMapLoop` to inspect `<open> + items.map(...).join('') + <close>`).
+function flattenConcatNodes(root) {
+  if (!root) return null;
+  const out = [];
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.type === 'BinaryExpression' && n.operator === '+') {
+      if (isGuaranteedStringExpr(n)) {
+        stack.push(n.right);
+        stack.push(n.left);
+        continue;
+      }
+      out.push({ kind: 'expr', node: n });
+      continue;
+    }
+    if (n.type === 'Literal' && typeof n.value === 'string') {
+      out.push({ kind: 'lit', value: n.value });
+      continue;
+    }
+    if (n.type === 'TemplateLiteral') {
+      const quasis = n.quasis || [];
+      const exprs = n.expressions || [];
+      for (let i = 0; i < quasis.length; i++) {
+        const q = quasis[i];
+        const cooked = q && q.value ? q.value.cooked : '';
+        if (cooked !== '') out.push({ kind: 'lit', value: cooked });
+        if (i < exprs.length) out.push({ kind: 'expr', node: exprs[i] });
+      }
+      continue;
+    }
+    out.push({ kind: 'expr', node: n });
+  }
+  return out;
+}
+
+// Match `arrayExpr.map(cb, thisArg?).join('')` where `cb` returns a static or
+// single-child dynamic HTML template.
+function parseMapJoinCall(callNode) {
+  if (!callNode || callNode.type !== 'CallExpression') return null;
+  const joinCallee = callNode.callee;
+  if (!joinCallee || joinCallee.type !== 'MemberExpression' || joinCallee.computed ||
+      !joinCallee.property || joinCallee.property.type !== 'Identifier' ||
+      joinCallee.property.name !== 'join') {
+    return null;
+  }
+  if (!Array.isArray(callNode.arguments) || callNode.arguments.length !== 1) return null;
+  if (isPureStringLiteral(callNode.arguments[0]) !== '') return null;
+
+  const mapCall = joinCallee.object;
+  if (!mapCall || mapCall.type !== 'CallExpression') return null;
+  const mapCallee = mapCall.callee;
+  if (!mapCallee || mapCallee.type !== 'MemberExpression' || mapCallee.computed ||
+      !mapCallee.property || mapCallee.property.type !== 'Identifier' ||
+      mapCallee.property.name !== 'map') {
+    return null;
+  }
+  if (!Array.isArray(mapCall.arguments) || mapCall.arguments.length < 1 || mapCall.arguments.length > 2) {
+    return null;
+  }
+  const cb = mapCall.arguments[0];
+  if (!cb || (cb.type !== 'ArrowFunctionExpression' && cb.type !== 'FunctionExpression')) return null;
+  if (cb.async || cb.generator) return null;
+
+  let retExpr = null;
+  let prefixRange = null;
+  if (cb.body && cb.body.type === 'BlockStatement') {
+    const body = cb.body.body || [];
+    if (body.length === 0) return null;
+    const last = body[body.length - 1];
+    if (!last || last.type !== 'ReturnStatement' || !last.argument) return null;
+    // Reject early returns inside prefix statements (would skip DOM append unevenly).
+    for (let i = 0; i < body.length - 1; i++) {
+      let hasReturn = false;
+      walkAll(body[i], (n) => {
+        if (n.type === 'ReturnStatement') hasReturn = true;
+      });
+      if (hasReturn) return null;
+    }
+    retExpr = last.argument;
+    if (body.length > 1) {
+      prefixRange = { start: body[0].start, end: last.start };
+    }
+  } else {
+    retExpr = cb.body;
+  }
+  if (!retExpr) return null;
+
+  let nodes = null;
+  let child = null;
+  const pureRet = isPureStringLiteral(retExpr);
+  if (pureRet !== null) {
+    nodes = html.parse(pureRet);
+  } else {
+    const frags = flattenConcat(retExpr);
+    if (!frags) return null;
+    const parsed = parseLoopBodyFragments(frags);
+    if (!parsed) return null;
+    child = {
+      tag: parsed.childTag,
+      attrs: parsed.childAttrs,
+      textExpr: parsed.textExpr ? { start: parsed.textExpr.start, end: parsed.textExpr.end } : null,
+      textParts: parsed.textParts || null,
+      tree: parsed.tree || null,
+    };
+  }
+
+  return {
+    arrayExpr: { start: mapCallee.object.start, end: mapCallee.object.end },
+    thisArgExpr: mapCall.arguments.length === 2
+      ? { start: mapCall.arguments[1].start, end: mapCall.arguments[1].end }
+      : null,
+    params: (cb.params || []).map(p => ({ start: p.start, end: p.end })),
+    isArrow: cb.type === 'ArrowFunctionExpression',
+    prefixRange,
+    nodes,
+    child,
+  };
+}
+
+// Match `arrayExpr.reduce((acc, item, ...) => acc + '<tag>...</tag>', initLit)`
+// where `initLit` is a concrete string literal (`''` or an opening tag like `'<ul>'`).
+function parseReduceCall(callNode) {
+  if (!callNode || callNode.type !== 'CallExpression') return null;
+  const callee = callNode.callee;
+  if (!callee || callee.type !== 'MemberExpression' || callee.computed ||
+      !callee.property || callee.property.type !== 'Identifier' ||
+      callee.property.name !== 'reduce') {
+    return null;
+  }
+  if (!Array.isArray(callNode.arguments) || callNode.arguments.length !== 2) return null;
+  const cb = callNode.arguments[0];
+  const initLit = isPureStringLiteral(callNode.arguments[1]);
+  if (initLit === null) return null;
+  if (!cb || (cb.type !== 'ArrowFunctionExpression' && cb.type !== 'FunctionExpression')) return null;
+  if (cb.async || cb.generator) return null;
+  if (!Array.isArray(cb.params) || cb.params.length < 2) return null;
+  const accParam = cb.params[0];
+  if (!accParam || accParam.type !== 'Identifier') return null;
+  const accName = accParam.name;
+
+  let retExpr = null;
+  let prefixRange = null;
+  if (cb.body && cb.body.type === 'BlockStatement') {
+    const body = cb.body.body || [];
+    if (body.length === 0) return null;
+    const last = body[body.length - 1];
+    if (!last || last.type !== 'ReturnStatement' || !last.argument) return null;
+    for (let i = 0; i < body.length - 1; i++) {
+      let bad = false;
+      walkAll(body[i], (n) => {
+        if (n.type === 'ReturnStatement') bad = true;
+        if (n.type === 'Identifier' && n.name === accName) bad = true;
+      });
+      if (bad) return null;
+    }
+    retExpr = last.argument;
+    if (body.length > 1) {
+      prefixRange = { start: body[0].start, end: last.start };
+    }
+  } else {
+    retExpr = cb.body;
+  }
+  if (!retExpr) return null;
+
+  const parts = flattenConcatNodes(retExpr);
+  if (!parts || parts.length < 2) return null;
+  // Skip any leading empty template quasi (`${acc}<li>...</li>` starts with `lit:''`).
+  let startIdx = 0;
+  while (startIdx < parts.length && parts[startIdx].kind === 'lit' && parts[startIdx].value === '') {
+    startIdx++;
+  }
+  if (startIdx >= parts.length || parts[startIdx].kind !== 'expr') return null;
+  const firstExpr = parts[startIdx].node;
+  if (!firstExpr || firstExpr.type !== 'Identifier' || firstExpr.name !== accName) return null;
+
+  // Remaining fragments after `acc + ...` must NOT reference `accName`.
+  const restParts = parts.slice(startIdx + 1);
+  if (restParts.length === 0) return null;
+  for (let i = 0; i < restParts.length; i++) {
+    if (restParts[i].kind === 'expr' && referencesIdentifier(restParts[i].node, accName)) {
+      return null;
+    }
+  }
+
+  let nodes = null;
+  let child = null;
+  const allLit = restParts.every(p => p.kind === 'lit');
+  if (allLit) {
+    nodes = html.parse(restParts.map(p => p.value).join(''));
+  } else {
+    const frags = restParts.map(p => (
+      p.kind === 'lit'
+        ? { kind: 'lit', value: p.value }
+        : { kind: 'expr', start: p.node.start, end: p.node.end }
+    ));
+    const parsed = parseLoopBodyFragments(frags);
+    if (!parsed) return null;
+    child = {
+      tag: parsed.childTag,
+      attrs: parsed.childAttrs,
+      textExpr: parsed.textExpr ? { start: parsed.textExpr.start, end: parsed.textExpr.end } : null,
+      textParts: parsed.textParts || null,
+      tree: parsed.tree || null,
+    };
+  }
+
+  return {
+    arrayExpr: { start: callee.object.start, end: callee.object.end },
+    thisArgExpr: null,
+    params: cb.params.slice(1).map(p => ({ start: p.start, end: p.end })),
+    isArrow: cb.type === 'ArrowFunctionExpression',
+    prefixRange,
+    nodes,
+    child,
+    initLit,
+  };
+}
+
+function extractMapLoop(jsSource, assignStmt, receiverNode, rhs, operator, targetProp) {
+  if (!rhs) return null;
+  const prop = targetProp || 'innerHTML';
+  let mapInfo = null;
+  let outer = null;
+
+  if (rhs.type === 'CallExpression') {
+    mapInfo = parseMapJoinCall(rhs) || parseReduceCall(rhs);
+    if (mapInfo && mapInfo.initLit) return null; // unclosed opening tag in bare reduce
+  } else if ((rhs.type === 'BinaryExpression' && rhs.operator === '+') ||
+             rhs.type === 'TemplateLiteral') {
+    const parts = flattenConcatNodes(rhs);
+    if (!parts) return null;
+    let exprIdx = -1;
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i].kind === 'expr') {
+        if (exprIdx >= 0) return null; // more than one dynamic slot
+        exprIdx = i;
+      }
+    }
+    if (exprIdx < 0) return null;
+    mapInfo = parseMapJoinCall(parts[exprIdx].node) || parseReduceCall(parts[exprIdx].node);
+    if (!mapInfo) return null;
+
+    let openLit = '';
+    for (let i = 0; i < exprIdx; i++) openLit += parts[i].value;
+    if (mapInfo.initLit) openLit += mapInfo.initLit;
+    let closeLit = '';
+    for (let i = exprIdx + 1; i < parts.length; i++) closeLit += parts[i].value;
+    if (openLit.length > 0 || closeLit.length > 0) {
+      if (!openLit.length || !closeLit.length) return null;
+      const openTree = html.parse(openLit);
+      let outerElem = null;
+      for (const c of openTree.children) {
+        if (c.type === 'element') { outerElem = c; break; }
+      }
+      if (!outerElem) return null;
+      // Ensure openLit contains only a single outer start tag with no trailing sibling text/tags.
+      if (openTree.children.length !== 1 || (outerElem.children && outerElem.children.length > 0)) {
+        return null;
+      }
+      const closeMatch = closeLit.trim().match(/^<\/([a-z][a-z0-9-]*)\s*>$/i);
+      if (!closeMatch || closeMatch[1].toLowerCase() !== outerElem.tag) return null;
+      outer = { tag: outerElem.tag, tagRaw: outerElem.tagRaw || outerElem.tag, attrList: outerElem.attrList || [] };
+    }
+  }
+
+  if (!mapInfo) return null;
+  return {
+    kind: 'map-loop',
+    targetProp: prop,
+    operator: operator || '=',
+    receiver: { start: receiverNode.start, end: receiverNode.end },
+    outer,
+    arrayExpr: mapInfo.arrayExpr,
+    thisArgExpr: mapInfo.thisArgExpr,
+    params: mapInfo.params,
+    isArrow: mapInfo.isArrow,
+    prefixRange: mapInfo.prefixRange,
+    nodes: mapInfo.nodes,
+    child: mapInfo.child,
+    rangeStart: assignStmt.start,
+    rangeEnd: assignStmt.end,
+  };
+}
+
+// Iterative O(1)-stack flatten of a string `+` chain OR TemplateLiteral into
+// `{ kind: 'lit' | 'expr', value?, start?, end? }` fragments.
+// Only splits a `BinaryExpression('+')` when that node itself is guaranteed
+// to perform string concatenation (not numeric addition like `(1 + 2)`).
+function flattenConcat(root) {
+  if (!root || !isGuaranteedStringExpr(root)) return null;
+  const out = [];
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.type === 'BinaryExpression' && n.operator === '+') {
+      if (isGuaranteedStringExpr(n)) {
+        // Right is pushed first so left is popped and emitted first.
+        stack.push(n.right);
+        stack.push(n.left);
+        continue;
+      }
+      // Pure non-string `+` (e.g. `1 + 2` or `a + b`): keep atomic!
+      out.push({ kind: 'expr', start: n.start, end: n.end });
+      continue;
+    }
+    if (n.type === 'Literal' && typeof n.value === 'string') {
+      out.push({ kind: 'lit', value: n.value });
+      continue;
+    }
+    if (n.type === 'TemplateLiteral') {
+      const quasis = n.quasis || [];
+      const exprs = n.expressions || [];
+      for (let i = 0; i < quasis.length; i++) {
+        const q = quasis[i];
+        const cooked = q && q.value ? q.value.cooked : '';
+        if (cooked !== '') out.push({ kind: 'lit', value: cooked });
+        if (i < exprs.length) {
+          const e = exprs[i];
+          out.push({ kind: 'expr', start: e.start, end: e.end });
+        }
+      }
+      continue;
+    }
+    out.push({ kind: 'expr', start: n.start, end: n.end });
+  }
+  return out;
+}
+
+// Parse all complete static attributes from `s`, plus an optional dangling
+// dynamic attribute at the end (`name="prefix` or `name='prefix` or `name=`).
+// Supports double-quoted, single-quoted, unquoted, and boolean attributes.
+// Returns `{ attrs, dangling }` or `null` if any syntax cannot be parsed
+// cleanly (never silently drops an attribute).
+function parseAttrsPrefix(s, allowDangling) {
+  const attrs = [];
+  let dangling = null;
+  const n = s.length;
+  let i = 0;
+  while (i < n) {
+    while (i < n && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r' || s[i] === '\f')) i++;
+    if (i >= n) break;
+    // Self-close slash at end of tag (only allowed if nothing follows and not dangling).
+    if (s[i] === '/' && !allowDangling) {
+      let j = i + 1;
+      while (j < n && (s[j] === ' ' || s[j] === '\t' || s[j] === '\n' || s[j] === '\r' || s[j] === '\f')) j++;
+      if (j === n) break;
+      return null;
+    }
+    // Attribute name: starts with letter/underscore/colon, continues with name chars.
+    const nameStart = i;
+    while (i < n && !/[\s=/>"'`<]/.test(s[i])) i++;
+    if (i === nameStart) return null;
+    const name = s.slice(nameStart, i).toLowerCase();
+    while (i < n && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r' || s[i] === '\f')) i++;
+    if (i >= n || s[i] !== '=') {
+      // Boolean attribute (e.g. `disabled`, `selected`).
+      attrs.push({
+        name,
+        parts: [{ kind: 'literal', value: '' }],
+        boolean: true,
+      });
+      continue;
+    }
+    // Consume `=`.
+    i++;
+    while (i < n && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r' || s[i] === '\f')) i++;
+    if (i >= n) {
+      // `attr=` right before an expression (`<a href=` + url + `>`): unquoted dynamic attr.
+      if (!allowDangling) return null;
+      dangling = { name, quote: null, prefix: '' };
+      break;
+    }
+    const ch = s[i];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i++;
+      const valStart = i;
+      const closeIdx = s.indexOf(quote, valStart);
+      if (closeIdx < 0) {
+        if (!allowDangling) return null;
+        dangling = { name, quote, prefix: html.decodeEntities(s.slice(valStart), true) };
+        break;
+      }
+      attrs.push({
+        name,
+        parts: [{ kind: 'literal', value: html.decodeEntities(s.slice(valStart, closeIdx), true) }],
+      });
+      i = closeIdx + 1;
+      continue;
+    }
+    // Unquoted attribute value.
+    const valStart = i;
+    while (i < n && !/[\s>"'`<]/.test(s[i])) i++;
+    if (i === valStart) return null;
+    if (i === n && allowDangling) {
+      dangling = { name, quote: null, prefix: html.decodeEntities(s.slice(valStart, i), true) };
+      break;
+    }
+    attrs.push({
+      name,
+      parts: [{ kind: 'literal', value: html.decodeEntities(s.slice(valStart, i), true) }],
+    });
+  }
+  return { attrs, dangling };
+}
+
+// parseLoopBodyFragments — recognise the single-element shape
+// `<child attrs...>text/exprs...</child>` (or void element `<img attrs...>`)
+// from a flattened concat chain.
+//
+// Guarantees:
+//   * Never drops static or dynamic attributes (supports `"..."`, `'...'`,
+//     unquoted, boolean, and multiple dynamic attributes on one element).
+//   * Never drops leading/trailing text or sibling tags (returns `textParts`
+//     when static text surrounds or mixes with expressions; returns `null` if
+//     nested tags or trailing siblings appear after `</child>`).
+function parseLoopBodyFragments(rawFrags) {
+  // Coalesce adjacent literal fragments so splits like `"\""` + `">"` merge.
+  const frags = [];
+  for (const f of rawFrags) {
+    if (f.kind === 'lit' && frags.length > 0 && frags[frags.length - 1].kind === 'lit') {
+      frags[frags.length - 1] = {
+        kind: 'lit',
+        value: frags[frags.length - 1].value + f.value,
+      };
+    } else {
+      frags.push(f);
+    }
+  }
+  if (frags.length < 2) return null;
+  if (frags[0].kind !== 'lit') return null;
+
+  const openingLit = frags[0].value;
+  const openTagMatch = openingLit.match(/^<([a-z][a-z0-9-]*)([\s\S]*)$/i);
+  if (!openTagMatch) return null;
+  const childTag = openTagMatch[1].toLowerCase();
+  const afterTagName = openTagMatch[2];
+  // Tag name must be followed by whitespace, `>`, `/`, or end-of-fragment.
+  if (afterTagName.length > 0 && !/^[\s>/]/.test(afterTagName)) return null;
+
+  const childAttrs = [];
+  const textParts = [];
+  let state = 'attrs';
+  let pendingAttr = null;
+  let i = 1;
+
+  // Check if the opening tag closes (`>`) inside the first literal fragment.
+  // Respect quotes while scanning for `>`.
+  function findTagClose(str) {
+    let q = null;
+    for (let k = 0; k < str.length; k++) {
+      const c = str[k];
+      if (q) {
+        if (c === q) q = null;
+      } else if (c === '"' || c === "'") {
+        q = c;
+      } else if (c === '>') {
+        return k;
+      }
+    }
+    return -1;
+  }
+
+  const firstGt = findTagClose(afterTagName);
+  if (firstGt >= 0) {
+    const attrsStr = afterTagName.slice(0, firstGt);
+    const parsedAttrs = parseAttrsPrefix(attrsStr, false);
+    if (!parsedAttrs) return null;
+    for (const a of parsedAttrs.attrs) childAttrs.push(a);
+    state = 'children';
+    const afterGt = afterTagName.slice(firstGt + 1);
+    if (afterGt.length > 0) {
+      if (afterGt.indexOf('<') >= 0) return parseFragmentTree(rawFrags);
+      textParts.push({ kind: 'literal', value: html.decodeEntities(afterGt, false) });
+    }
+  } else {
+    const parsedAttrs = parseAttrsPrefix(afterTagName, true);
+    if (!parsedAttrs || !parsedAttrs.dangling) return null;
+    for (const a of parsedAttrs.attrs) childAttrs.push(a);
+    pendingAttr = {
+      name: parsedAttrs.dangling.name,
+      quote: parsedAttrs.dangling.quote,
+      parts: parsedAttrs.dangling.prefix.length > 0
+        ? [{ kind: 'literal', value: parsedAttrs.dangling.prefix }]
+        : [],
+    };
+    childAttrs.push(pendingAttr);
+  }
+
+  const closeTagRe = new RegExp('^([^<]*)</' + childTag.replace(/-/g, '\\-') + '\\s*>$', 'i');
+
+  while (i < frags.length) {
+    const f = frags[i];
+    if (state === 'attrs') {
+      if (!pendingAttr) return null;
+      if (f.kind === 'expr') {
+        pendingAttr.parts.push({ kind: 'expr', start: f.start, end: f.end });
+        i++;
+        continue;
+      }
+      if (f.kind === 'lit') {
+        let afterAttr = null;
+        if (pendingAttr.quote) {
+          const closeIdx = f.value.indexOf(pendingAttr.quote);
+          if (closeIdx < 0) {
+            // Still inside the same quoted attribute value (e.g. `a` + x + `b` + y + `"`).
+            if (f.value.length > 0) {
+              pendingAttr.parts.push({ kind: 'literal', value: html.decodeEntities(f.value, true) });
+            }
+            i++;
+            continue;
+          }
+          if (closeIdx > 0) {
+            pendingAttr.parts.push({
+              kind: 'literal',
+              value: html.decodeEntities(f.value.slice(0, closeIdx), true),
+            });
+          }
+          afterAttr = f.value.slice(closeIdx + 1);
+        } else {
+          // Unquoted dynamic attribute terminates at first whitespace or `>`.
+          let endIdx = 0;
+          while (endIdx < f.value.length && !/[\s>]/.test(f.value[endIdx])) endIdx++;
+          if (endIdx > 0) {
+            pendingAttr.parts.push({
+              kind: 'literal',
+              value: html.decodeEntities(f.value.slice(0, endIdx), true),
+            });
+          }
+          afterAttr = f.value.slice(endIdx);
+          if (afterAttr.length === 0) {
+            i++;
+            continue;
+          }
+        }
+        delete pendingAttr.quote;
+        pendingAttr = null;
+
+        const gtIdx = findTagClose(afterAttr);
+        if (gtIdx < 0) {
+          // More attributes (including another dynamic attribute) before `>`.
+          const more = parseAttrsPrefix(afterAttr, true);
+          if (!more || !more.dangling) return null;
+          for (const a of more.attrs) childAttrs.push(a);
+          pendingAttr = {
+            name: more.dangling.name,
+            quote: more.dangling.quote,
+            parts: more.dangling.prefix.length > 0
+              ? [{ kind: 'literal', value: more.dangling.prefix }]
+              : [],
+          };
+          childAttrs.push(pendingAttr);
+          i++;
+          continue;
+        }
+        const moreAttrs = afterAttr.slice(0, gtIdx);
+        const rest = afterAttr.slice(gtIdx + 1);
+        const parsedMore = parseAttrsPrefix(moreAttrs, false);
+        if (!parsedMore) return null;
+        for (const a of parsedMore.attrs) childAttrs.push(a);
+        state = 'children';
+        if (rest.length > 0) {
+          frags[i] = { kind: 'lit', value: rest };
+          continue;
+        }
+        // Void element closing at end of fragment list (e.g. `<img src="` + u + `">`).
+        if (i === frags.length - 1 && html.VOID_ELEMENTS.has(childTag)) {
+          return finalizeChildShape(childTag, childAttrs, textParts);
+        }
+        i++;
+        continue;
+      }
+      return null;
+    }
+
+    if (state === 'children') {
+      if (f.kind === 'expr') {
+        textParts.push({ kind: 'expr', start: f.start, end: f.end });
+        i++;
+        continue;
+      }
+      if (f.kind === 'lit') {
+        const m = f.value.match(closeTagRe);
+        if (m) {
+          if (i !== frags.length - 1) return null;
+          if (m[1].length > 0) {
+            textParts.push({ kind: 'literal', value: html.decodeEntities(m[1], false) });
+          }
+          return finalizeChildShape(childTag, childAttrs, textParts);
+        }
+        // Pure static text chunk before another expression (must not contain `<`).
+        if (f.value.indexOf('<') < 0 && i < frags.length - 1) {
+          if (f.value.length > 0) {
+            textParts.push({ kind: 'literal', value: html.decodeEntities(f.value, false) });
+          }
+          i++;
+          continue;
+        }
+        // Nested HTML markup inside a single root element (e.g.
+        // `<div class="card"><h3>${title}</h3><a href="${u}">${label}</a></div>`):
+        // delegate to HTML5-parser-backed `parseFragmentTree`.
+        return parseFragmentTree(rawFrags);
+      }
+      return null;
+    }
+    i++;
+  }
+  return parseFragmentTree(rawFrags);
+}
+
+// parseFragmentTree — parse an arbitrary-depth single-root dynamic HTML
+// template (e.g. `<div class="card"><h3>${t}</h3><a href="${u}">${b}</a></div>`)
+// using the real HTML5 parser with unique ASCII-letter slot sentinels.
+function parseFragmentTree(rawFrags) {
+  const frags = [];
+  for (const f of rawFrags) {
+    if (f.kind === 'lit' && frags.length > 0 && frags[frags.length - 1].kind === 'lit') {
+      frags[frags.length - 1] = { kind: 'lit', value: frags[frags.length - 1].value + f.value };
+    } else {
+      frags.push(f);
+    }
+  }
+  if (frags.length < 2) return null;
+  let allLits = '';
+  const exprs = [];
+  for (const f of frags) {
+    if (f.kind === 'lit') allLits += f.value;
+    else if (f.kind === 'expr') exprs.push({ start: f.start, end: f.end });
+  }
+  if (exprs.length === 0) return null;
+
+  let slotPrefix = 'jsanalyzetplslot';
+  while (allLits.indexOf(slotPrefix) !== -1) slotPrefix += 'x';
+
+  let joined = '';
+  let exprIdx = 0;
+  for (const f of frags) {
+    if (f.kind === 'lit') joined += f.value;
+    else joined += slotPrefix + (exprIdx++) + 'end';
+  }
+
+  const trimmed = joined.trim();
+  const openM = trimmed.match(/^<([a-z][a-z0-9-]*)([\s>/]|$)/i);
+  if (!openM) return null;
+  const parsed = html.parse(trimmed);
+  if (!parsed || !Array.isArray(parsed.children) || parsed.children.length !== 1) return null;
+  const rootElem = parsed.children[0];
+  if (!rootElem || rootElem.type !== 'element') return null;
+  if (rootElem.tag !== openM[1].toLowerCase()) return null;
+  if (!html.VOID_ELEMENTS.has(rootElem.tag)) {
+    const closeRe = new RegExp('</' + rootElem.tag.replace(/-/g, '\\-') + '\\s*>$', 'i');
+    if (!closeRe.test(trimmed)) return null;
+  }
+
+  const slotRe = new RegExp(slotPrefix + '(\\d+)end', 'g');
+  const seenCounts = new Array(exprs.length).fill(0);
+  const RAW_TEXT_TAGS = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext']);
+
+  const splitParts = (str) => {
+    const parts = [];
+    let last = 0;
+    slotRe.lastIndex = 0;
+    let m;
+    while ((m = slotRe.exec(str)) !== null) {
+      if (m.index > last) {
+        parts.push({ kind: 'literal', value: str.slice(last, m.index) });
+      }
+      const idx = parseInt(m[1], 10);
+      if (!(idx >= 0 && idx < exprs.length)) return null;
+      seenCounts[idx]++;
+      parts.push({ kind: 'expr', start: exprs[idx].start, end: exprs[idx].end });
+      last = m.index + m[0].length;
+    }
+    if (last < str.length) {
+      parts.push({ kind: 'literal', value: str.slice(last) });
+    }
+    return parts;
+  };
+
+  // Iterative O(1)-stack conversion of HTML AST into template tree.
+  const rootHolder = { out: null };
+  const stack = [{ src: rootElem, target: rootHolder, key: 'out', inRawText: false }];
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    const n = frame.src;
+    if (!n) return null;
+    if (n.type === 'text') {
+      const txt = String(n.value != null ? n.value : (n.text || ''));
+      if (frame.inRawText) {
+        if (txt.indexOf(slotPrefix) !== -1) return null;
+        frame.target.push({ type: 'text', parts: [{ kind: 'literal', value: txt }] });
+        continue;
+      }
+      const parts = splitParts(txt);
+      if (!parts) return null;
+      if (parts.length > 0) {
+        frame.target.push({ type: 'text', parts });
+      }
+      continue;
+    }
+    if (n.type === 'comment') {
+      const cText = String(n.value != null ? n.value : (n.text || ''));
+      if (cText.indexOf(slotPrefix) !== -1) return null;
+      frame.target.push({ type: 'comment', text: cText });
+      continue;
+    }
+    if (n.type === 'element') {
+      if (n.tag.indexOf(slotPrefix) !== -1 ||
+          (n.tagRaw && n.tagRaw.indexOf(slotPrefix) !== -1)) {
+        return null;
+      }
+      const attrs = [];
+      for (const a of n.attrList || []) {
+        const aName = String(a.name || '');
+        const aNameRaw = String(a.nameRaw || aName);
+        if (aName.indexOf(slotPrefix) !== -1 || aNameRaw.indexOf(slotPrefix) !== -1) {
+          return null;
+        }
+        const aVal = a.value == null ? '' : String(a.value);
+        const parts = splitParts(aVal);
+        if (!parts) return null;
+        attrs.push({
+          name: aName.toLowerCase(),
+          nameRaw: aNameRaw,
+          parts: parts.length > 0 ? parts : [{ kind: 'literal', value: '' }],
+        });
+      }
+      const outElem = {
+        type: 'element',
+        tag: n.tag,
+        tagRaw: n.tagRaw || n.tag,
+        attrs,
+        children: [],
+      };
+      if (frame.key === 'out') frame.target.out = outElem;
+      else frame.target.push(outElem);
+
+      const childRawText = frame.inRawText || RAW_TEXT_TAGS.has(n.tag);
+      const kids = n.children || [];
+      for (let ci = kids.length - 1; ci >= 0; ci--) {
+        stack.push({ src: kids[ci], target: outElem.children, key: null, inRawText: childRawText });
+      }
+      continue;
+    }
+    return null;
+  }
+
+  for (let i = 0; i < seenCounts.length; i++) {
+    if (seenCounts[i] !== 1) return null;
+  }
+  if (!rootHolder.out) return null;
+
+  return {
+    childTag: rootHolder.out.tag,
+    childAttrs: rootHolder.out.attrs,
+    textExpr: null,
+    textParts: null,
+    tree: rootHolder.out,
+  };
+}
+
+function finalizeChildShape(childTag, childAttrs, textParts) {
+  for (const a of childAttrs) {
+    if ('quote' in a) delete a.quote;
+  }
+  // Preserve `textExpr` when there is a single pure expression child for
+  // full backwards compatibility with callers inspecting `child.textExpr`,
+  // and attach `textParts` whenever text content is present.
+  let textExpr = null;
+  if (textParts.length === 1 && textParts[0].kind === 'expr') {
+    textExpr = { start: textParts[0].start, end: textParts[0].end };
+  }
+  return {
+    childTag,
+    childAttrs,
+    textExpr,
+    textParts: textParts.length > 0 ? textParts : null,
+  };
+}
+
+// extractCallArgTemplate — extract a concrete, single-child dynamic,
+// map/reduce, or preceding loop/array-push/forEach accumulator HTML template
+// from argument `argIndex` of a CallExpression located at `callPos`
+// (used by dom-convert for `insertAdjacentHTML`, `setHTMLUnsafe`,
+// `createContextualFragment`, and `document.write`/`writeln`).
+function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
+  const ast = parseAst(jsSource, filename, cache);
+  if (!ast) return null;
+  let targetCall = null;
+  let callStmts = null;
+  let callStmtIdx = -1;
+  let declPrefixRange = null;
+  const matchCallInStmt = (st) => {
+    if (!st) return null;
+    if (st.type === 'ExpressionStatement' && st.expression) {
+      if (st.expression.type === 'CallExpression' && st.expression.start === callPos) {
+        return { prefix: null };
+      }
+      if (st.expression.type === 'AssignmentExpression' && st.expression.operator === '=' &&
+          st.expression.right && st.expression.right.type === 'CallExpression' &&
+          st.expression.right.start === callPos) {
+        return { prefix: { start: st.start, end: st.expression.right.start } };
+      }
+    }
+    if (st.type === 'VariableDeclaration' && Array.isArray(st.declarations) && st.declarations.length === 1) {
+      const d = st.declarations[0];
+      if (d && d.init && d.init.type === 'CallExpression' && d.init.start === callPos) {
+        return { prefix: { start: st.start, end: d.init.start } };
+      }
+    }
+    return null;
+  };
+  const stack = [{ n: ast, stmts: null, idx: -1, prefix: null }];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    const n = item.n;
+    if (!n || typeof n !== 'object') continue;
+    if (n.type === 'CallExpression' && n.start === callPos) {
+      targetCall = n;
+      callStmts = item.stmts;
+      callStmtIdx = item.idx;
+      declPrefixRange = item.prefix;
+      break;
+    }
+    if (n.start != null && n.end != null && (callPos < n.start || callPos > n.end)) {
+      continue;
+    }
+    if ((n.type === 'Program' || n.type === 'BlockStatement') && Array.isArray(n.body)) {
+      for (let i = n.body.length - 1; i >= 0; i--) {
+        const st = n.body[i];
+        const hit = matchCallInStmt(st);
+        stack.push({
+          n: st,
+          stmts: hit ? n.body : null,
+          idx: hit ? i : -1,
+          prefix: hit ? hit.prefix : null,
+        });
+      }
+      continue;
+    }
+    if (n.type === 'SwitchCase' && Array.isArray(n.consequent)) {
+      for (let i = n.consequent.length - 1; i >= 0; i--) {
+        const st = n.consequent[i];
+        const hit = matchCallInStmt(st);
+        stack.push({
+          n: st,
+          stmts: hit ? n.consequent : null,
+          idx: hit ? i : -1,
+          prefix: hit ? hit.prefix : null,
+        });
+      }
+      continue;
+    }
+    for (const key in n) {
+      if (key === 'loc' || key === 'range') continue;
+      const v = n[key];
+      if (!v || typeof v !== 'object') continue;
+      if (Array.isArray(v)) {
+        for (let i = v.length - 1; i >= 0; i--) {
+          if (v[i] && typeof v[i] === 'object') {
+            const passDecl = (n.type === 'VariableDeclaration' && key === 'declarations' && item.stmts)
+              ? { stmts: item.stmts, idx: item.idx, prefix: item.prefix }
+              : { stmts: null, idx: -1, prefix: null };
+            stack.push({ n: v[i], stmts: passDecl.stmts, idx: passDecl.idx, prefix: passDecl.prefix });
+          }
+        }
+      } else if (v.type) {
+        const passDown = (((n.type === 'ExpressionStatement' && key === 'expression') ||
+            (n.type === 'AssignmentExpression' && key === 'right') ||
+            (n.type === 'VariableDeclarator' && key === 'init')) && item.stmts)
+          ? { stmts: item.stmts, idx: item.idx, prefix: item.prefix }
+          : { stmts: null, idx: -1, prefix: null };
+        stack.push({ n: v, stmts: passDown.stmts, idx: passDown.idx, prefix: passDown.prefix });
+      }
+    }
+  }
+  if (!targetCall || !Array.isArray(targetCall.arguments)) return null;
+  const argNode = targetCall.arguments[argIndex];
+  if (!argNode) return null;
+  const pureLit = isPureStringLiteral(argNode);
+  if (pureLit !== null) {
+    return { kind: 'concrete', html: pureLit, nodes: html.parse(pureLit) };
+  }
+  // Preceding string/forEach loop accumulator (`let h = '...'; for/forEach ...; call(h);`).
+  if (argNode.type === 'Identifier' && callStmts && callStmtIdx >= 0) {
+    const recvNode = (targetCall.callee && targetCall.callee.type === 'MemberExpression')
+      ? targetCall.callee.object
+      : targetCall.callee;
+    // Make sure other call arguments don't reference the accumulator variable either.
+    let usedInOtherArg = false;
+    for (let ai = 0; ai < targetCall.arguments.length; ai++) {
+      if (ai !== argIndex && referencesIdentifier(targetCall.arguments[ai], argNode.name)) {
+        usedInOtherArg = true;
+        break;
+      }
+    }
+    if (!usedInOtherArg) {
+      const accTpl = extractFromAccumulator(
+        jsSource, callStmts, callStmtIdx, argNode.name, recvNode, 'call-arg'
+      );
+      if (accTpl && (accTpl.kind === 'loop' || accTpl.kind === 'map-loop')) {
+        if (declPrefixRange) accTpl.declPrefixRange = declPrefixRange;
+        return accTpl;
+      }
+    }
+  }
+  // Try `.map(...).join('')` / `.reduce(...)` and array-push `out.join('')` FIRST.
+  if (argNode.type === 'CallExpression' ||
+      (argNode.type === 'BinaryExpression' && argNode.operator === '+') ||
+      argNode.type === 'TemplateLiteral') {
+    const mapTpl = extractMapLoop(jsSource, targetCall, targetCall, argNode, '=', 'call-arg');
+    if (mapTpl) return mapTpl;
+    if (callStmts && callStmtIdx >= 0) {
+      const recvNode = (targetCall.callee && targetCall.callee.type === 'MemberExpression')
+        ? targetCall.callee.object
+        : targetCall.callee;
+      const arrPushTpl = extractArrayPushLoop(
+        jsSource, callStmts, callStmtIdx, argNode, recvNode, 'call-arg'
+      );
+      if (arrPushTpl) {
+        if (declPrefixRange) arrPushTpl.declPrefixRange = declPrefixRange;
+        return arrPushTpl;
+      }
+    }
+  }
+  const frags = flattenConcat(argNode);
+  if (frags) {
+    const parsed = parseLoopBodyFragments(frags);
+    if (parsed) {
+      return {
+        kind: 'child',
+        child: {
+          tag: parsed.childTag,
+          attrs: parsed.childAttrs,
+          textExpr: parsed.textExpr
+            ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
+            : null,
+          textParts: parsed.textParts || null,
+          tree: parsed.tree || null,
+        },
+      };
+    }
+  }
+  return null;
+}
+
+// findAllHtmlSinkCalls — O(1)-stack AST scan locating every
+// `*.insertAdjacentHTML(...)`, `*.setHTMLUnsafe(...)`, and
+// `*.createContextualFragment(...)` call expression in `jsSource` (including
+// inside uncalled/exported helper functions that `trace.calls` did not execute).
+function findAllHtmlSinkCalls(jsSource, filename, cache) {
+  const ast = parseAst(jsSource, filename, cache);
+  if (!ast) return [];
+  const out = [];
+  const scopeStack = [new Map()];
+  const stack = [{ n: ast }];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (item.kind === 'pop_scope') {
+      scopeStack.pop();
+      continue;
+    }
+    const n = item.n;
+    if (!n || typeof n !== 'object') continue;
+    if (n.type === 'VariableDeclarator' && n.id && n.id.type === 'Identifier') {
+      scopeStack[scopeStack.length - 1].set(n.id.name, isPlainNonDomInit(n.init) ? 'non-dom' : 'unknown');
+    } else if (n.type === 'AssignmentExpression' && n.operator === '=' &&
+               n.left && n.left.type === 'Identifier') {
+      for (let si = scopeStack.length - 1; si >= 0; si--) {
+        if (scopeStack[si].has(n.left.name)) {
+          if (!isPlainNonDomInit(n.right)) scopeStack[si].set(n.left.name, 'unknown');
+          break;
+        }
+      }
+    }
+    if (n.type === 'CallExpression' && n.callee && n.callee.type === 'MemberExpression' &&
+        !n.callee.computed && n.callee.property && n.callee.property.type === 'Identifier') {
+      const mName = n.callee.property.name;
+      if ((mName === 'insertAdjacentHTML' || mName === 'setHTMLUnsafe' || mName === 'createContextualFragment') &&
+          !isKnownNonDomReceiver(n.callee.object, scopeStack)) {
+        const posLit = (mName === 'insertAdjacentHTML' && Array.isArray(n.arguments) && n.arguments.length >= 2)
+          ? isPureStringLiteral(n.arguments[0])
+          : null;
+        out.push({
+          file: filename || '<input>.js',
+          methodName: mName,
+          pos: n.start,
+          endPos: n.end,
+          posLit,
+          syntax: {
+            kind: 'call',
+            start: n.start,
+            end: n.end,
+            callee: { start: n.callee.start, end: n.callee.end },
+            receiver: { start: n.callee.object.start, end: n.callee.object.end },
+            method: mName,
+            args: Array.isArray(n.arguments)
+              ? n.arguments.map(a => ({ start: a.start, end: a.end }))
+              : [],
+          },
+        });
+      }
+    }
+    const pushesScope = n.type === 'BlockStatement' ||
+      n.type === 'FunctionDeclaration' ||
+      n.type === 'FunctionExpression' ||
+      n.type === 'ArrowFunctionExpression';
+    if (pushesScope) {
+      scopeStack.push(new Map());
+      if (Array.isArray(n.params)) {
+        const sc = scopeStack[scopeStack.length - 1];
+        for (const p of n.params) {
+          if (p && p.type === 'Identifier') sc.set(p.name, 'unknown');
+        }
+      }
+      stack.push({ kind: 'pop_scope' });
+    }
+    const keys = Object.keys(n);
+    for (let ki = keys.length - 1; ki >= 0; ki--) {
+      const key = keys[ki];
+      if (key === 'loc' || key === 'range' || key === 'type' || key === 'start' || key === 'end') continue;
+      const v = n[key];
+      if (!v || typeof v !== 'object') continue;
+      if (Array.isArray(v)) {
+        for (let i = v.length - 1; i >= 0; i--) {
+          if (v[i] && typeof v[i] === 'object') stack.push({ n: v[i] });
+        }
+      } else if (v.type) {
+        stack.push({ n: v });
+      }
+    }
+  }
+  return out;
+}
+
+// extractSyntaxSpans(jsSource, filename, astCache, wantedSpans) —
+// Iterative AST lookup returning exact `{ start, end }` spans for
+// `CallExpression` and `AssignmentExpression` nodes matching the requested
+// `wantedSpans` (Map<number, Set<number>> mapping `pos -> Set<endPos>`).
+// Consumers (dom-convert.js) read these pre-extracted AST spans off the Trace
+// instead of re-parsing JS source with string scanners.
+function extractSyntaxSpans(jsSource, filename, astCache, wantedSpans) {
+  const bySpan = Object.create(null);
+  if (!wantedSpans || wantedSpans.size === 0) return bySpan;
+  const ast = getAst(jsSource, filename, astCache);
+  if (!ast) return bySpan;
+
+  const stack = [ast];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node.type !== 'string') continue;
+
+    if ((node.type === 'CallExpression' || node.type === 'AssignmentExpression') &&
+        wantedSpans.has(node.start)) {
+      const endSet = wantedSpans.get(node.start);
+      let matchedEnd = null;
+      if (endSet.has(node.end)) {
+        matchedEnd = node.end;
+      } else {
+        for (const reqEnd of endSet) {
+          if (reqEnd === node.end + 1 && jsSource[node.end] === ';') {
+            matchedEnd = reqEnd;
+            break;
+          }
+        }
+      }
+      if (matchedEnd !== null) {
+        const key = node.start + ':' + matchedEnd;
+        if (node.type === 'CallExpression') {
+          const callee = node.callee;
+          const isMember = !!(callee && callee.type === 'MemberExpression' &&
+            !callee.computed && callee.property && callee.property.type === 'Identifier');
+          bySpan[key] = {
+            kind: 'call',
+            start: node.start,
+            end: node.end,
+            callee: callee ? { start: callee.start, end: callee.end } : null,
+            receiver: isMember ? { start: callee.object.start, end: callee.object.end } : null,
+            method: isMember ? callee.property.name : null,
+            args: Array.isArray(node.arguments)
+              ? node.arguments.map(a => ({ start: a.start, end: a.end }))
+              : [],
+          };
+        } else {
+          const isStrLit = !!(node.right && node.right.type === 'Literal' && typeof node.right.value === 'string');
+          bySpan[key] = {
+            kind: 'assign',
+            start: node.start,
+            end: node.end,
+            operator: node.operator,
+            left: node.left ? { start: node.left.start, end: node.left.end } : null,
+            right: node.right ? { start: node.right.start, end: node.right.end } : null,
+            rightIsStringLiteral: isStrLit,
+            rightStringValue: isStrLit ? node.right.value : null,
+          };
+        }
+      }
+    }
+
+    const keys = Object.keys(node);
+    for (let ki = keys.length - 1; ki >= 0; ki--) {
+      const key = keys[ki];
+      if (key === 'type' || key === 'start' || key === 'end' ||
+          key === 'loc' || key === 'range' || key === 'parent') continue;
+      const child = node[key];
+      if (!child) continue;
+      if (Array.isArray(child)) {
+        for (let ci = child.length - 1; ci >= 0; ci--) {
+          const c = child[ci];
+          if (c && typeof c === 'object' && typeof c.type === 'string') stack.push(c);
+        }
+      } else if (typeof child === 'object' && typeof child.type === 'string') {
+        stack.push(child);
+      }
+    }
+  }
+  return bySpan;
+}
+
+module.exports = {
+  extractTemplate,
+  extractCallArgTemplate,
+  findAllAssignments,
+  findAllHtmlSinkCalls,
+  extractSyntaxSpans,
 };
 
   };

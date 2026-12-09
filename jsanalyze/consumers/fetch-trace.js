@@ -63,7 +63,7 @@
 
 'use strict';
 
-const { analyze, defaultTypeDB: TDB, smt: SMT } = require('../src/index.js');
+const { analyze, query, defaultTypeDB: TDB, smt: SMT } = require('../src/index.js');
 
 // Read the TypeDB-resolved semantic effect attached to `CallInfo.resolved`
 // by the engine. Never matches bare function/method names (so shadowed local
@@ -91,11 +91,12 @@ async function trace(input, options) {
 
   // Correlate XMLHttpRequest.setRequestHeader and XMLHttpRequest.send calls
   // to their owning XHR instance via `thisArg.objId`.
+  const networkCalls = query.effects(t, 'network-request');
   const xhrHeadersByObjId = new Map();
   const xhrBodyByObjId = new Map();
-  for (const c of t.calls || []) {
+  for (const c of networkCalls) {
     const eff = c.resolved && c.resolved.effect;
-    if (!eff || eff.kind !== 'network-request' || eff.transport !== 'XMLHttpRequest' || !eff.xhrOp) continue;
+    if (!eff || eff.transport !== 'XMLHttpRequest' || !eff.xhrOp) continue;
     const objId = c.thisArg && c.thisArg.kind === 'object' ? c.thisArg.objId : null;
     if (!objId) continue;
     if (eff.xhrOp === 'setRequestHeader') {
@@ -115,7 +116,7 @@ async function trace(input, options) {
   }
 
   const out = [];
-  for (const c of t.calls || []) {
+  for (const c of networkCalls) {
     const desc = matchFetchApi(c);
     if (!desc) continue;
 

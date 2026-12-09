@@ -7,14 +7,44 @@
 
 function calls(trace, filter) {
   const out = [];
-  for (const c of trace.calls) {
+  for (const c of (trace && trace.calls) || []) {
     if (filter && !matchCallFilter(c, filter)) continue;
     out.push(c);
   }
   return out;
 }
 
+function matchEffectFilter(eff, filter) {
+  if (!eff) return false;
+  if (typeof filter === 'string') return eff.kind === filter;
+  if (typeof filter === 'function') return !!filter(eff);
+  if (filter && typeof filter === 'object') {
+    for (const k of Object.keys(filter)) {
+      if (eff[k] !== filter[k]) return false;
+    }
+    return true;
+  }
+  return true;
+}
+
+// Query calls by semantic effect descriptor (e.g. `query.effects(trace, 'network-request')`
+// or `query.effects(trace, { kind: 'code-eval', form: 'eval' })`).
+function effects(trace, filter) {
+  const out = [];
+  for (const c of (trace && trace.calls) || []) {
+    const eff = c && c.resolved && c.resolved.effect;
+    if (!eff) continue;
+    if (filter !== undefined && !matchEffectFilter(eff, filter)) continue;
+    out.push(c);
+  }
+  return out;
+}
+
 function matchCallFilter(c, filter) {
+  if (filter.excludeUserClosures && c.resolved && c.resolved.isUserClosure) return false;
+  if (filter.effect !== undefined && !matchEffectFilter(c.resolved && c.resolved.effect, filter.effect)) return false;
+  if (filter.targetType && (!c.resolved || c.resolved.targetType !== filter.targetType)) return false;
+  if (filter.prop && (!c.resolved || c.resolved.prop !== filter.prop)) return false;
   if (filter.targets && !filter.targets.some(t => (c.callee.text || '').startsWith(t))) return false;
   if (filter.reached && c.reachability !== 'reachable') return false;
   if (filter.site && !filter.site(c.site)) return false;
@@ -220,7 +250,7 @@ function typeName(value) {
 }
 
 module.exports = {
-  calls, taintFlows, innerHtmlAssignments, stringLiterals,
+  calls, effects, taintFlows, innerHtmlAssignments, stringLiterals,
   valueSetOf, callGraph, assumptions, reachability, pathTo,
   asConcrete, enumerate, typeName,
 };

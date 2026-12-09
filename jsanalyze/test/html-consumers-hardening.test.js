@@ -5,7 +5,7 @@
 'use strict';
 
 const html = require('../src/html.js');
-const HtmlTemplates = require('../src/html-templates.js');
+const HtmlTemplates = require('../consumers/html-templates.js');
 const dc = require('../consumers/dom-convert.js');
 const tr = require('../consumers/taint-report.js');
 const ft = require('../consumers/fetch-trace.js');

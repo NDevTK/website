@@ -41,8 +41,12 @@ const tests = [
     },
   },
   {
-    name: 'boundary: consumer-agnostic semantic effects in TypeDB, modular src/transfer/, and lazy trace.getRewriteData()',
+    name: 'boundary: root package entry, semantic effects, query.effects(), and consumer-free src/',
     async fn() {
+      const rootPkg = require('..');
+      assertEqual(rootPkg.analyze, api.analyze, 'require("./jsanalyze") must re-export src/index.js');
+      assertEqual(typeof rootPkg.query.effects, 'function', 'query.effects() must be exported');
+
       const tdbSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'default-typedb.js'), 'utf8');
       assert(!/^\s*(?:network|csp|domConvert):\s*\{/m.test(tdbSrc),
         'default-typedb.js must use consumer-agnostic semantic `effect:` descriptors');
@@ -55,19 +59,16 @@ const tests = [
 
       const trace = await analyze('fetch("https://api.example/x"); eval(location.hash); document.body.innerHTML = "<b>hi</b>";');
       assertEqual(typeof trace.solveWitness, 'function', 'Trace must expose trace.solveWitness()');
-      assertEqual(typeof trace.getRewriteData, 'function', 'Trace must expose lazy trace.getRewriteData()');
-      assertEqual(trace.htmlSites, undefined, 'analyze() must not eagerly attach htmlSites before getRewriteData()');
-      assertEqual(trace.htmlCallSites, undefined, 'analyze() must not eagerly attach htmlCallSites before getRewriteData()');
+      assertEqual(trace.getRewriteData, undefined, 'core Trace must stay free of dom-convert rewrite plumbing');
+      assertEqual(trace.htmlSites, undefined, 'core Trace must not carry dom-convert htmlSites');
+      assertEqual(trace.htmlCallSites, undefined, 'core Trace must not carry dom-convert htmlCallSites');
 
-      const effects = trace.calls
-        .map(c => c.resolved && c.resolved.effect && c.resolved.effect.kind)
-        .filter(Boolean);
-      assert(effects.includes('network-request'), 'fetch must resolve to network-request effect');
-      assert(effects.includes('code-eval'), 'eval must resolve to code-eval effect');
-
-      const rw = trace.getRewriteData();
-      assert(Array.isArray(rw.htmlSites) && rw.htmlSites.length === 1, 'lazy getRewriteData() must extract htmlSites');
-      assertEqual(trace.getRewriteData(), rw, 'getRewriteData() must memoize per trace');
+      const netCalls = rootPkg.query.effects(trace, 'network-request');
+      assertEqual(netCalls.length, 1, 'query.effects(trace, "network-request") must find fetch');
+      const evalCalls = rootPkg.query.effects(trace, { kind: 'code-eval', form: 'eval' });
+      assertEqual(evalCalls.length, 1, 'query.effects(trace, { kind, form }) must find eval');
+      const typedCalls = rootPkg.query.calls(trace, { effect: 'code-eval', excludeUserClosures: true });
+      assertEqual(typedCalls.length, 1, 'query.calls supports semantic effect filters');
     },
   },
   {
@@ -92,11 +93,11 @@ const tests = [
 
       const dcSrc = fs.readFileSync(path.join(CONSUMERS_DIR, 'dom-convert.js'), 'utf8');
       assert(!/\bsplitTopLevelCall\b/.test(dcSrc),
-        'dom-convert.js must use pre-extracted trace syntax spans, not splitTopLevelCall');
+        'dom-convert.js must use AST syntax spans via ./html-templates.js, not splitTopLevelCall');
       assert(!/\bsplitTopLevelAssign\b/.test(dcSrc),
-        'dom-convert.js must use pre-extracted trace syntax spans, not splitTopLevelAssign');
-      assert(!/\bHtmlTemplates\b/.test(dcSrc),
-        'dom-convert.js must not import or reference HtmlTemplates directly');
+        'dom-convert.js must use AST syntax spans via ./html-templates.js, not splitTopLevelAssign');
+      assert(!fs.existsSync(path.join(__dirname, '..', 'src', 'html-templates.js')),
+        'html-templates.js is consumer-side DOM-rewriting logic and must live in consumers/, not src/');
 
       const cspSrc = fs.readFileSync(path.join(CONSUMERS_DIR, 'csp-derive.js'), 'utf8');
       assert(!/\bHTML\.tokenize\b/.test(cspSrc),

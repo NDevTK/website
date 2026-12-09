@@ -107,13 +107,12 @@
 
 'use strict';
 
-const html = require('./html.js');
-const { parseModule } = require('./parse.js');
+const { html, parse: parseModule } = require('../src/index.js');
 
 // --- AST source resolution ---
 //
-// Uses the engine's own iterative `src/parse.js` (zero external parser
-// dependency; exact `start`/`end` byte offsets on every ESTree node).
+// Uses the public `parse` entry point (`src/parse.js` — iterative, zero
+// external dependencies, exact `start`/`end` byte offsets on every ESTree node).
 function parseAst(source, filename, cache) {
   if (cache && cache.ast) return cache.ast;
   const ast = parseModule(source, filename || '<input>.js');

@@ -68,13 +68,13 @@
 'use strict';
 
 const { analyze, html, defaultTypeDB: DEFAULT_TDB } = require('../src/index.js');
+const HtmlTemplates = require('./html-templates.js');
 
-// Per D11.1 the consumer does NOT parse JS source itself.
-// Every piece of structured knowledge about JS accumulator
-// patterns, call/assignment syntax spans, and uncalled HTML
-// sink sites comes from the engine on `trace` (`trace.htmlSites`,
-// `trace.htmlCallSites`, `c.syntax`, `c.argTemplate`,
-// `flow.sink.syntax`). This consumer only EMITS code.
+// Consumer-side DOM rewriter built on the public `jsanalyze` API:
+// uses `trace` for semantic effects, taint flows, receiver types, and
+// evaluated HTML literals, and the sibling `consumers/html-templates.js`
+// helper (which itself uses only public `parse` + `html`) for AST spans
+// and HTML accumulator templates.
 
 // --- Runtime helper injected into rewritten JS ---------------------------
 //
@@ -1385,10 +1385,32 @@ function convertJsFile(jsSource, trace, filename) {
     if (!traceByPos[k]) walkedNonDom.add(k);
   }
 
-  const rewriteData = (typeof trace.getRewriteData === 'function')
-    ? trace.getRewriteData()
-    : { htmlSites: trace.htmlSites || [], htmlCallSites: trace.htmlCallSites || [] };
-  const siteList = (rewriteData.htmlSites || []).filter(s => matchesFile(s));
+  const fileTag = filename || '<input>.js';
+  const astCache = Object.create(null);
+
+  // Build exact AST syntax-span table for traced taint sinks and semantic-effect
+  // call sites in this file (single cached `parse()` via `HtmlTemplates`).
+  const wantedSpans = new Map();
+  function addWantedSpan(loc) {
+    if (!loc || loc.pos == null || loc.endPos == null || !matchesFile(loc)) return;
+    let s = wantedSpans.get(loc.pos);
+    if (!s) { s = new Set(); wantedSpans.set(loc.pos, s); }
+    s.add(loc.endPos);
+  }
+  for (const flow of trace.taintFlows || []) {
+    if (flow && flow.sink && flow.sink.location) addWantedSpan(flow.sink.location);
+  }
+  for (const c of trace.calls || []) {
+    const eff = c && c.resolved && c.resolved.effect;
+    if (eff && (eff.kind === 'html-write' || eff.kind === 'dom-attr-write' || eff.kind === 'code-eval')) {
+      addWantedSpan(c.site);
+    }
+  }
+  const syntaxBySpan = wantedSpans.size > 0
+    ? HtmlTemplates.extractSyntaxSpans(jsSource, fileTag, astCache, wantedSpans)
+    : Object.create(null);
+
+  const siteList = HtmlTemplates.findAllAssignments(jsSource, fileTag, astCache);
   const siteContextByPos = Object.create(null);
   for (const site of siteList) {
     siteContextByPos[site.pos + ':' + site.endPos] = site;
@@ -1404,7 +1426,12 @@ function convertJsFile(jsSource, trace, filename) {
 
     let ih = traceByPos[key];
     if (!ih || !ih.template) {
-      const tmpl = site.template || null;
+      const astTmpl = HtmlTemplates.extractTemplate(jsSource, site.pos, fileTag, astCache);
+      const tmpl = (astTmpl && astTmpl.kind !== 'opaque')
+        ? astTmpl
+        : ((ih && ih.concrete != null && ih.parsedHtml)
+            ? { kind: 'concrete', html: ih.concrete, nodes: ih.parsedHtml }
+            : astTmpl);
       if (!ih) {
         ih = {
           kind: site.kind,
@@ -1457,7 +1484,7 @@ function convertJsFile(jsSource, trace, filename) {
       (sinkProp === 'textContent' || sinkProp === 'text' || sinkProp === 'innerText');
     if (!isNav && !isEventSetAttr && !isTaintedSrcdoc && !isTaintedScriptBody) continue;
 
-    const syn = flow.sink.syntax || null;
+    const syn = syntaxBySpan[spanKey] || null;
     if (!syn) continue;
     const isAssign = syn.kind === 'assign' && syn.operator === '=';
     const isCall = syn.kind === 'call';
@@ -1621,8 +1648,8 @@ function convertJsFile(jsSource, trace, filename) {
         continue;
       }
       // Dynamic HTML template passed to document.write/writeln → DocumentFragment.
-      if (c.args.length === 1 && c.argTemplate) {
-        const tpl = c.argTemplate;
+      if (c.args.length === 1) {
+        const tpl = HtmlTemplates.extractCallArgTemplate(jsSource, c.site.pos, 0, fileTag, astCache);
         let body = null;
         let spanStart = c.site.pos;
         let spanEnd = c.site.endPos;
@@ -1656,8 +1683,8 @@ function convertJsFile(jsSource, trace, filename) {
         }
       }
       // Bare dynamic/tainted document.write(expr) → safe createTextNode.
-      const synDocWrite = c.syntax && c.syntax.kind === 'call' ? c.syntax : null;
-      if (synDocWrite && synDocWrite.args && synDocWrite.args.length >= 1) {
+      const synDocWrite = syntaxBySpan[c.site.pos + ':' + c.site.endPos] || null;
+      if (synDocWrite && synDocWrite.kind === 'call' && synDocWrite.args && synDocWrite.args.length >= 1) {
         const rawArgs = synDocWrite.args.map(a => jsSource.slice(a.start, a.end).trim());
         const textExpr = rawArgs.length === 1
           ? 'String(' + rawArgs[0] + ')' + (isDocWriteln ? ' + "\\n"' : '')
@@ -1708,8 +1735,8 @@ function convertJsFile(jsSource, trace, filename) {
             ((valArg.labels instanceof Set && valArg.labels.size > 0) ||
              (Array.isArray(valArg.labels) && valArg.labels.length > 0)));
           if (hasTaint) {
-            const synSet = c.syntax && c.syntax.kind === 'call' ? c.syntax : null;
-            if (synSet && synSet.receiver && synSet.args && synSet.args.length > valIdx) {
+            const synSet = syntaxBySpan[spanKey] || null;
+            if (synSet && synSet.kind === 'call' && synSet.receiver && synSet.args && synSet.args.length > valIdx) {
               const recv = jsSource.slice(synSet.receiver.start, synSet.receiver.end).trim();
               const argTexts = synSet.args.map(a => jsSource.slice(a.start, a.end).trim());
               const prefixArgs = argTexts.slice(0, valIdx).join(', ');
@@ -1748,28 +1775,30 @@ function convertJsFile(jsSource, trace, filename) {
     const key = c.site.pos + ':' + c.site.endPos;
     if (seenHtmlSinkCallKeys.has(key)) continue;
     seenHtmlSinkCallKeys.add(key);
+    const argIdx = methodName === 'insertAdjacentHTML' ? 1 : 0;
     htmlSinkCalls.push({
       methodName,
       site: c.site,
       args: c.args || [],
-      syntax: c.syntax || null,
-      argTemplate: c.argTemplate || null,
+      syntax: syntaxBySpan[key] || null,
+      argTemplate: HtmlTemplates.extractCallArgTemplate(jsSource, c.site.pos, argIdx, fileTag, astCache),
     });
   }
-  for (const ac of rewriteData.htmlCallSites || []) {
-    if (!matchesFile(ac)) continue;
+  const astCalls = HtmlTemplates.findAllHtmlSinkCalls(jsSource, fileTag, astCache);
+  for (const ac of astCalls) {
     const key = ac.pos + ':' + ac.endPos;
     if (seenHtmlSinkCallKeys.has(key) || walkedNonDomCallSites.has(key)) continue;
     seenHtmlSinkCallKeys.add(key);
     const synthArgs = ac.methodName === 'insertAdjacentHTML'
       ? [ac.posLit !== null ? { kind: 'concrete', value: ac.posLit } : null, null]
       : [null];
+    const argIdx = ac.methodName === 'insertAdjacentHTML' ? 1 : 0;
     htmlSinkCalls.push({
       methodName: ac.methodName,
       site: { pos: ac.pos, endPos: ac.endPos },
       args: synthArgs,
       syntax: ac.syntax || null,
-      argTemplate: ac.template || null,
+      argTemplate: HtmlTemplates.extractCallArgTemplate(jsSource, ac.pos, argIdx, fileTag, astCache),
     });
   }
   for (const c of htmlSinkCalls) {

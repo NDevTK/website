@@ -57,7 +57,7 @@
 
 'use strict';
 
-const { analyze, defaultTypeDB: TDB, smt: SMT } = require('../src/index.js');
+const { analyze, query, defaultTypeDB: TDB, smt: SMT } = require('../src/index.js');
 
 function isDefinitelyCallableValue(v) {
   if (!v) return false;
@@ -193,8 +193,8 @@ async function derive(input, options) {
     'object-src': objectSrc,
   };
 
-  // --- 1. Call sites: purely semantic-effect driven via `c.resolved.effect` ---
-  for (const c of trace.calls || []) {
+  // --- 1. Call sites: purely semantic-effect driven via `query.effects(trace)` ---
+  for (const c of query.effects(trace)) {
     const eff = c.resolved && c.resolved.effect;
     if (!eff) continue;
 
