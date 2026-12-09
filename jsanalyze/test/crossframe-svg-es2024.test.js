@@ -1,8 +1,7 @@
 'use strict';
 
-const acorn = require('../vendor/acorn.js');
 const { assert, assertEqual } = require('./run.js');
-const { analyze } = require('../src/index.js');
+const { analyze, parse } = require('../src/index.js');
 const taintReport = require('../consumers/taint-report.js');
 const domConvert = require('../consumers/dom-convert.js');
 
@@ -161,7 +160,7 @@ const tests = [
       const conv = await domConvert.convertProject({ 'app.js': code });
       const out = conv['app.js'];
       assert(out, 'converted output produced');
-      acorn.parse(out, { ecmaVersion: 'latest' });
+      parse(out);
 
       // Parenthesized LHS assignment MUST wrap `h` in __safeNav and keep `document.querySelector("a").href=__u`.
       assert(out.includes('__safeNav(h)') && out.includes('document.querySelector("a").href=__u'),

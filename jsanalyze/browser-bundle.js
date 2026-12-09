@@ -8,11 +8,9 @@
 // }.
 //
 // Environment contract:
-//   * Must be loaded AFTER jsanalyze/vendor/acorn.js (sets
-//     globalThis.acorn).
-//   * If analyse() will ever walk branches that need Z3, load
+//   * If analyze() will walk branches that need Z3, load
 //     analyzer/jsanalyze-z3-browser.js (or equivalent) before
-//     the first analyse() call so globalThis.__htmldomZ3Init
+//     the first analyze() call so globalThis.__htmldomZ3Init
 //     is registered.
 (function (global) {
   'use strict';
@@ -4761,42 +4759,17 @@ module.exports = {
 'use strict';
 
 const html = require('./html.js');
+const { parseModule } = require('./parse.js');
 
 // --- AST source resolution ---
 //
-// The template extractor uses acorn directly (not the
-// engine's parse.js) because it needs exact byte-offset
-// positions on every AST node for source-range rewrites.
-// The engine's parse.js tokenizes via acorn but builds its
-// own AST shape with slightly different position semantics;
-// the template extractor needs a raw acorn Program so
-// `node.start` / `node.end` correspond exactly to the
-// source bytes.
-let _acorn = null;
-function getAcorn() {
-  if (_acorn) return _acorn;
-  if (typeof globalThis !== 'undefined' && globalThis.acorn &&
-      typeof globalThis.acorn.parse === 'function') {
-    _acorn = globalThis.acorn;
-    return _acorn;
-  }
-  const path = require('path');
-  const vendoredPath = path.join(__dirname, '..', 'vendor', 'acorn.js');
-  _acorn = require(vendoredPath);
-  return _acorn;
-}
-function parseAst(source) {
-  const acorn = getAcorn();
-  return acorn.parse(source, {
-    ecmaVersion: 'latest',
-    locations: true,
-    sourceType: 'script',
-    allowImportExportEverywhere: true,
-    allowReturnOutsideFunction: true,
-    allowAwaitOutsideFunction: true,
-    allowSuperOutsideMethod: true,
-    allowHashBang: true,
-  });
+// Uses the engine's own iterative `src/parse.js` (zero external parser
+// dependency; exact `start`/`end` byte offsets on every ESTree node).
+function parseAst(source, filename, cache) {
+  if (cache && cache.ast) return cache.ast;
+  const ast = parseModule(source, filename || '<input>.js');
+  if (cache) cache.ast = ast;
+  return ast;
 }
 
 // findAllAssignments(jsSource, filename, astCache?) →
@@ -5299,10 +5272,7 @@ function findEnclosingStmtList(root, pos) {
 }
 
 function getAst(jsSource, filename, astCache) {
-  if (astCache && astCache.ast) return astCache.ast;
-  const ast = parseAst(jsSource);
-  if (astCache) astCache.ast = ast;
-  return ast;
+  return parseAst(jsSource, filename, astCache);
 }
 
 // detectBranchAccumulator — recognise the if/else or
@@ -8482,6 +8452,7 @@ function remapLocationField(obj, inlineOrigin) {
 }
 
 const { buildModule, buildProjectModule, resolveRelativeModulePath } = require('./ir.js');
+const { parseModule } = require('./parse.js');
 const { analyseFunction } = require('./worklist.js');
 const { AssumptionTracker, REASONS, SEVERITIES, DEFAULT_ACCEPT } = require('./assumptions.js');
 const D = require('./domain.js');
@@ -9837,6 +9808,7 @@ function resetCache() {
 
 module.exports = {
   analyze,
+  parse: parseModule,
   query,
   smt: SMT,
   z3: Z3,
@@ -16213,73 +16185,929 @@ module.exports = {
 
   };
 
-  __modules["src/parse.js"] = function (module, exports, require, __id) {
-// parse.js — iterative ECMAScript parser
+  __modules["src/lex.js"] = function (module, exports, require, __id) {
+// lex.js — self-contained iterative ECMAScript lexer (zero external dependencies)
 //
-// Uses acorn's standalone tokenizer (which is iterative) for lexing,
-// and a hand-written iterative parser on top. The parser never
-// recurses: expressions go through a Pratt-style algorithm with
-// explicit operand and operator stacks, and statements are driven
-// by an explicit work stack of parse-state tasks.
-//
-// The output is an ESTree-compatible AST so the IR builder doesn't
-// need to know the parser changed.
+// Produces an ESTree/Pratt-friendly token stream with exact byte offsets and
+// 1-based line / 0-based column locations for `src/parse.js`.
+// Strictly iterative and catch-free per engine invariants (`no-caps.test.js`).
 
 'use strict';
 
-let _acorn = null;
+const KEYWORDS = new Set([
+  'break', 'case', 'catch', 'continue', 'debugger', 'default', 'do', 'else',
+  'finally', 'for', 'function', 'if', 'return', 'switch', 'throw', 'try',
+  'var', 'const', 'while', 'with', 'new', 'this', 'super', 'class', 'extends',
+  'export', 'import', 'null', 'true', 'false', 'in', 'instanceof', 'typeof',
+  'void', 'delete',
+]);
 
-// Resolve acorn. Three environments are supported:
-//
-//   1. Browser (jsanalyze/browser-bundle.js): acorn is
-//      expected to be pre-loaded via a `<script>` tag so
-//      `globalThis.acorn` is populated. The vendored
-//      `jsanalyze/vendor/acorn.js` is a UMD build whose
-//      browser branch assigns `global.acorn = {}`, so a
-//      bare `<script src="jsanalyze/vendor/acorn.js">`
-//      satisfies this contract.
-//
-//   2. Node with the vendored copy. The vendored path is
-//      resolved via fs.existsSync — the boundary between
-//      "vendored" and "installed" is an environment property,
-//      not a data-dependent recovery, so we check for the
-//      file's existence explicitly rather than catching a
-//      require error.
-//
-//   3. Node with `acorn` installed under node_modules. Fall
-//      back to a bare `require('acorn')`.
-function getAcorn() {
-  if (_acorn) return _acorn;
-  // Browser path: pre-loaded as a global.
-  if (typeof globalThis !== 'undefined' && globalThis.acorn &&
-      typeof globalThis.acorn.tokenizer === 'function') {
-    _acorn = globalThis.acorn;
-    return _acorn;
+// Keywords after which a leading `/` starts a RegExp literal rather than division.
+const EXPR_BEFORE_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'in', 'instanceof', 'typeof', 'void', 'delete',
+  'new', 'do', 'else', 'export', 'default', 'extends',
+]);
+
+// Keywords whose parenthesized header `(cond)` is followed by a statement,
+// so `/` immediately after `)` begins a RegExp literal (e.g. `if (x) /re/.test(y)`).
+const PAREN_STMT_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
+
+// Cached TokenType descriptors `{ label, keyword }`.
+const TOK_TYPES = Object.create(null);
+function mkTokType(label, keyword) {
+  const key = label + '\0' + (keyword || '');
+  if (!TOK_TYPES[key]) {
+    TOK_TYPES[key] = Object.freeze({ label, keyword: keyword || undefined });
   }
-  const path = require('path');
-  const fs = require('fs');
-  const vendoredPath = path.join(__dirname, '..', 'vendor', 'acorn.js');
-  if (fs.existsSync(vendoredPath)) {
-    _acorn = require(vendoredPath);
-    return _acorn;
-  }
-  _acorn = require('acorn');
-  return _acorn;
+  return TOK_TYPES[key];
 }
+
+const T_EOF       = mkTokType('eof');
+const T_NAME      = mkTokType('name');
+const T_PRIVATE   = mkTokType('privateId');
+const T_NUM       = mkTokType('num');
+const T_STRING    = mkTokType('string');
+const T_REGEXP    = mkTokType('regexp');
+const T_TEMPLATE  = mkTokType('template');
+const T_BACKTICK  = mkTokType('`');
+const T_DOLLAR_L  = mkTokType('${');
+const T_INCDEC    = mkTokType('++/--');
+
+const KEYWORD_TYPES = Object.create(null);
+for (const kw of KEYWORDS) {
+  KEYWORD_TYPES[kw] = mkTokType(kw, kw);
+}
+
+const PUNCT_TYPES = Object.create(null);
+for (const p of [
+  '(', ')', '[', ']', '{', '}', ',', ';', ':', '?', '?.', '...', '.', '=>',
+  '~', '!', '+', '-', '*', '/', '%', '**', '&', '|', '^', '&&', '||', '??',
+  '==', '!=', '===', '!==', '<', '<=', '>', '>=', '<<', '>>', '>>>',
+  '=', '+=', '-=', '*=', '/=', '%=', '**=', '<<=', '>>=', '>>>=',
+  '&=', '|=', '^=', '&&=', '||=', '??=',
+]) {
+  PUNCT_TYPES[p] = mkTokType(p);
+}
+
+function isLineTerminator(cc) {
+  return cc === 10 || cc === 13 || cc === 0x2028 || cc === 0x2029;
+}
+
+function isWhitespace(cc) {
+  return cc === 32 || cc === 9 || cc === 11 || cc === 12 || cc === 0xA0 ||
+    cc === 0xFEFF || cc === 0x1680 || (cc >= 0x2000 && cc <= 0x200A) ||
+    cc === 0x202F || cc === 0x205F || cc === 0x3000;
+}
+
+function isDigit(cc) {
+  return cc >= 48 && cc <= 57;
+}
+
+function hexVal(cc) {
+  if (cc >= 48 && cc <= 57) return cc - 48;
+  if (cc >= 65 && cc <= 70) return cc - 55;
+  if (cc >= 97 && cc <= 102) return cc - 87;
+  return -1;
+}
+
+function isIdStart(cc) {
+  if ((cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || cc === 95 || cc === 36) return true;
+  if (cc < 128) return false;
+  return !isWhitespace(cc) && !isLineTerminator(cc);
+}
+
+function isIdPart(cc) {
+  if ((cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) ||
+      (cc >= 48 && cc <= 57) || cc === 95 || cc === 36) return true;
+  if (cc < 128) return false;
+  return !isWhitespace(cc) && !isLineTerminator(cc);
+}
+
+function createTokenizer(source, filename) {
+  const src = String(source || '');
+  const len = src.length;
+  const fname = filename || '<input>.js';
+
+  // Template / brace nesting stack:
+  //   { kind: 'template', expectQuasi: boolean }
+  //   { kind: 'brace',    braceDepth: number }
+  const ctxStack = [];
+  // Paren stack tracking whether a `(` belongs to `if`/`while`/`for`/`with`.
+  const parenStack = [];
+  let lastKeyword = null;
+  let sawLineBreakBefore = true;
+
+  const iter = {
+    pos: 0,
+    curLine: 1,
+    lineStart: 0,
+    exprAllowed: true,
+    getToken,
+  };
+
+  function lexError(msg, pos) {
+    const p = pos != null ? pos : iter.pos;
+    const col = p - iter.lineStart;
+    const err = new SyntaxError(fname + ': ' + msg + ' (' + iter.curLine + ':' + col + ')');
+    err.pos = p;
+    err.loc = { line: iter.curLine, column: col };
+    return err;
+  }
+
+  function curLoc() {
+    return { line: iter.curLine, column: iter.pos - iter.lineStart };
+  }
+
+  function advanceNewline() {
+    const cc = src.charCodeAt(iter.pos);
+    if (cc === 13 && iter.pos + 1 < len && src.charCodeAt(iter.pos + 1) === 10) {
+      iter.pos += 2;
+    } else {
+      iter.pos += 1;
+    }
+    iter.curLine++;
+    iter.lineStart = iter.pos;
+  }
+
+  function mkToken(type, value, startPos, startLoc) {
+    const endPos = iter.pos;
+    const endLoc = curLoc();
+    return {
+      type,
+      value,
+      start: startPos,
+      end: endPos,
+      loc: { start: startLoc, end: endLoc },
+    };
+  }
+
+  function skipSpaceAndComments() {
+    sawLineBreakBefore = false;
+    // Hashbang at byte 0 (`#!...`).
+    if (iter.pos === 0 && len >= 2 && src.charCodeAt(0) === 35 && src.charCodeAt(1) === 33) {
+      iter.pos = 2;
+      while (iter.pos < len && !isLineTerminator(src.charCodeAt(iter.pos))) iter.pos++;
+      sawLineBreakBefore = true;
+    }
+    while (iter.pos < len) {
+      const cc = src.charCodeAt(iter.pos);
+      if (isWhitespace(cc)) {
+        iter.pos++;
+        continue;
+      }
+      if (isLineTerminator(cc)) {
+        advanceNewline();
+        sawLineBreakBefore = true;
+        continue;
+      }
+      if (cc === 47 && iter.pos + 1 < len) { // '/'
+        const nx = src.charCodeAt(iter.pos + 1);
+        if (nx === 47) { // '//'
+          iter.pos += 2;
+          while (iter.pos < len && !isLineTerminator(src.charCodeAt(iter.pos))) iter.pos++;
+          continue;
+        }
+        if (nx === 42) { // '/*'
+          const startPos = iter.pos;
+          iter.pos += 2;
+          let closed = false;
+          while (iter.pos < len) {
+            const c = src.charCodeAt(iter.pos);
+            if (c === 42 && iter.pos + 1 < len && src.charCodeAt(iter.pos + 1) === 47) {
+              iter.pos += 2;
+              closed = true;
+              break;
+            }
+            if (isLineTerminator(c)) {
+              advanceNewline();
+              sawLineBreakBefore = true;
+            } else {
+              iter.pos++;
+            }
+          }
+          if (!closed) throw lexError('Unterminated comment', startPos);
+          continue;
+        }
+      }
+      // Annex B HTML open comment `<!--`
+      if (cc === 60 && iter.pos + 3 < len &&
+          src.charCodeAt(iter.pos + 1) === 33 &&
+          src.charCodeAt(iter.pos + 2) === 45 &&
+          src.charCodeAt(iter.pos + 3) === 45) {
+        iter.pos += 4;
+        while (iter.pos < len && !isLineTerminator(src.charCodeAt(iter.pos))) iter.pos++;
+        continue;
+      }
+      // Annex B HTML close comment `-->` at start of line
+      if (sawLineBreakBefore && cc === 45 && iter.pos + 2 < len &&
+          src.charCodeAt(iter.pos + 1) === 45 &&
+          src.charCodeAt(iter.pos + 2) === 62) {
+        iter.pos += 3;
+        while (iter.pos < len && !isLineTerminator(src.charCodeAt(iter.pos))) iter.pos++;
+        continue;
+      }
+      break;
+    }
+  }
+
+  function readUnicodeEscape() {
+    // Assumes `\` already consumed and next char is `u`.
+    iter.pos++; // consume 'u'
+    if (iter.pos < len && src.charCodeAt(iter.pos) === 123) { // '{'
+      iter.pos++;
+      let cp = 0;
+      let digits = 0;
+      while (iter.pos < len && src.charCodeAt(iter.pos) !== 125) {
+        const hv = hexVal(src.charCodeAt(iter.pos));
+        if (hv < 0) throw lexError('Invalid Unicode escape sequence');
+        cp = (cp << 4) | hv;
+        if (cp > 0x10FFFF) throw lexError('Code point out of bounds');
+        digits++;
+        iter.pos++;
+      }
+      if (digits === 0 || iter.pos >= len || src.charCodeAt(iter.pos) !== 125) {
+        throw lexError('Invalid Unicode escape sequence');
+      }
+      iter.pos++; // consume '}'
+      return String.fromCodePoint(cp);
+    }
+    if (iter.pos + 4 > len) throw lexError('Invalid Unicode escape sequence');
+    let code = 0;
+    for (let k = 0; k < 4; k++) {
+      const hv = hexVal(src.charCodeAt(iter.pos + k));
+      if (hv < 0) throw lexError('Invalid Unicode escape sequence');
+      code = (code << 4) | hv;
+    }
+    iter.pos += 4;
+    return String.fromCharCode(code);
+  }
+
+  function readEscapeChar(inTemplate) {
+    // Assumes leading `\` already consumed.
+    if (iter.pos >= len) throw lexError('Unterminated escape sequence');
+    const cc = src.charCodeAt(iter.pos);
+    if (isLineTerminator(cc)) {
+      advanceNewline();
+      return '';
+    }
+    iter.pos++;
+    switch (cc) {
+      case 110: return '\n'; // n
+      case 114: return '\r'; // r
+      case 116: return '\t'; // t
+      case 98:  return '\b'; // b
+      case 102: return '\f'; // f
+      case 118: return '\v'; // v
+      case 120: { // xHH
+        if (iter.pos + 2 > len) throw lexError('Invalid hexadecimal escape sequence');
+        const h1 = hexVal(src.charCodeAt(iter.pos));
+        const h2 = hexVal(src.charCodeAt(iter.pos + 1));
+        if (h1 < 0 || h2 < 0) throw lexError('Invalid hexadecimal escape sequence');
+        iter.pos += 2;
+        return String.fromCharCode((h1 << 4) | h2);
+      }
+      case 117: { // uXXXX or u{...}
+        iter.pos--; // rewind so readUnicodeEscape sees 'u'
+        return readUnicodeEscape();
+      }
+      default: {
+        if (!inTemplate && cc >= 48 && cc <= 55) { // octal 0-7
+          let oct = cc - 48;
+          if (iter.pos < len) {
+            const c2 = src.charCodeAt(iter.pos);
+            if (c2 >= 48 && c2 <= 55) {
+              oct = (oct << 3) | (c2 - 48);
+              iter.pos++;
+              if (oct < 32 && iter.pos < len) {
+                const c3 = src.charCodeAt(iter.pos);
+                if (c3 >= 48 && c3 <= 55) {
+                  oct = (oct << 3) | (c3 - 48);
+                  iter.pos++;
+                }
+              }
+            }
+          }
+          return String.fromCharCode(oct);
+        }
+        if (cc === 48) return '\0';
+        return String.fromCharCode(cc);
+      }
+    }
+  }
+
+  function readWord(startPos, startLoc, isPrivate) {
+    let word = '';
+    let hasEscape = false;
+    let chunkStart = iter.pos;
+    while (iter.pos < len) {
+      const cc = src.charCodeAt(iter.pos);
+      if (cc === 92) { // '\'
+        if (iter.pos + 1 < len && src.charCodeAt(iter.pos + 1) === 117) {
+          word += src.slice(chunkStart, iter.pos);
+          iter.pos++; // consume '\'
+          word += readUnicodeEscape();
+          hasEscape = true;
+          chunkStart = iter.pos;
+          continue;
+        }
+        break;
+      }
+      if (iter.pos === startPos + (isPrivate ? 1 : 0)) {
+        if (!isIdStart(cc)) break;
+      } else {
+        if (!isIdPart(cc)) break;
+      }
+      iter.pos++;
+    }
+    word += src.slice(chunkStart, iter.pos);
+    if (isPrivate) {
+      if (word.length === 0) throw lexError('Invalid private identifier', startPos);
+      iter.exprAllowed = false;
+      lastKeyword = null;
+      return mkToken(T_PRIVATE, word, startPos, startLoc);
+    }
+    if (!hasEscape && KEYWORDS.has(word)) {
+      const kwType = KEYWORD_TYPES[word];
+      iter.exprAllowed = EXPR_BEFORE_KEYWORDS.has(word);
+      lastKeyword = word;
+      return mkToken(kwType, word, startPos, startLoc);
+    }
+    iter.exprAllowed = false;
+    lastKeyword = null;
+    return mkToken(T_NAME, word, startPos, startLoc);
+  }
+
+  function readNumber(startPos, startLoc, startsWithDot) {
+    let raw = '';
+    if (startsWithDot) {
+      raw = '.';
+      iter.pos++;
+      while (iter.pos < len) {
+        const cc = src.charCodeAt(iter.pos);
+        if (isDigit(cc)) { raw += src[iter.pos++]; }
+        else if (cc === 95) { iter.pos++; }
+        else break;
+      }
+    } else if (src.charCodeAt(iter.pos) === 48 && iter.pos + 1 < len) { // leading '0'
+      const nx = src.charCodeAt(iter.pos + 1);
+      if (nx === 120 || nx === 88) { // 0x
+        iter.pos += 2;
+        let digits = '';
+        while (iter.pos < len) {
+          const cc = src.charCodeAt(iter.pos);
+          if (hexVal(cc) >= 0) digits += src[iter.pos++];
+          else if (cc === 95) iter.pos++;
+          else break;
+        }
+        if (digits.length === 0) throw lexError('Expected hex digits after 0x', startPos);
+        if (iter.pos < len && src.charCodeAt(iter.pos) === 110) {
+          iter.pos++;
+          iter.exprAllowed = false;
+          lastKeyword = null;
+          return mkToken(T_NUM, BigInt('0x' + digits), startPos, startLoc);
+        }
+        iter.exprAllowed = false;
+        lastKeyword = null;
+        return mkToken(T_NUM, parseInt(digits, 16), startPos, startLoc);
+      }
+      if (nx === 98 || nx === 66) { // 0b
+        iter.pos += 2;
+        let digits = '';
+        while (iter.pos < len) {
+          const cc = src.charCodeAt(iter.pos);
+          if (cc === 48 || cc === 49) digits += src[iter.pos++];
+          else if (cc === 95) iter.pos++;
+          else break;
+        }
+        if (digits.length === 0) throw lexError('Expected binary digits after 0b', startPos);
+        if (iter.pos < len && src.charCodeAt(iter.pos) === 110) {
+          iter.pos++;
+          iter.exprAllowed = false;
+          lastKeyword = null;
+          return mkToken(T_NUM, BigInt('0b' + digits), startPos, startLoc);
+        }
+        iter.exprAllowed = false;
+        lastKeyword = null;
+        return mkToken(T_NUM, parseInt(digits, 2), startPos, startLoc);
+      }
+      if (nx === 111 || nx === 79) { // 0o
+        iter.pos += 2;
+        let digits = '';
+        while (iter.pos < len) {
+          const cc = src.charCodeAt(iter.pos);
+          if (cc >= 48 && cc <= 55) digits += src[iter.pos++];
+          else if (cc === 95) iter.pos++;
+          else break;
+        }
+        if (digits.length === 0) throw lexError('Expected octal digits after 0o', startPos);
+        if (iter.pos < len && src.charCodeAt(iter.pos) === 110) {
+          iter.pos++;
+          iter.exprAllowed = false;
+          lastKeyword = null;
+          return mkToken(T_NUM, BigInt('0o' + digits), startPos, startLoc);
+        }
+        iter.exprAllowed = false;
+        lastKeyword = null;
+        return mkToken(T_NUM, parseInt(digits, 8), startPos, startLoc);
+      }
+      // Decimal or legacy octal
+      let digits = '';
+      let allOctal = true;
+      while (iter.pos < len) {
+        const cc = src.charCodeAt(iter.pos);
+        if (isDigit(cc)) {
+          if (cc > 55) allOctal = false;
+          digits += src[iter.pos++];
+        } else if (cc === 95) {
+          allOctal = false;
+          iter.pos++;
+        } else {
+          break;
+        }
+      }
+      if (digits.length > 1 && allOctal &&
+          (iter.pos >= len || (src.charCodeAt(iter.pos) !== 46 &&
+                               src.charCodeAt(iter.pos) !== 101 &&
+                               src.charCodeAt(iter.pos) !== 69 &&
+                               src.charCodeAt(iter.pos) !== 110))) {
+        iter.exprAllowed = false;
+        lastKeyword = null;
+        return mkToken(T_NUM, parseInt(digits, 8), startPos, startLoc);
+      }
+      raw = digits;
+    } else {
+      while (iter.pos < len) {
+        const cc = src.charCodeAt(iter.pos);
+        if (isDigit(cc)) raw += src[iter.pos++];
+        else if (cc === 95) iter.pos++;
+        else break;
+      }
+    }
+
+    // Optional BigInt suffix on integer literal
+    if (!startsWithDot && iter.pos < len && src.charCodeAt(iter.pos) === 110) {
+      iter.pos++;
+      iter.exprAllowed = false;
+      lastKeyword = null;
+      return mkToken(T_NUM, BigInt(raw), startPos, startLoc);
+    }
+
+    // Optional fractional part
+    if (!startsWithDot && iter.pos < len && src.charCodeAt(iter.pos) === 46) {
+      raw += '.';
+      iter.pos++;
+      while (iter.pos < len) {
+        const cc = src.charCodeAt(iter.pos);
+        if (isDigit(cc)) raw += src[iter.pos++];
+        else if (cc === 95) iter.pos++;
+        else break;
+      }
+    }
+
+    // Optional exponent
+    if (iter.pos < len) {
+      const e = src.charCodeAt(iter.pos);
+      if (e === 101 || e === 69) {
+        raw += src[iter.pos++];
+        if (iter.pos < len) {
+          const s = src.charCodeAt(iter.pos);
+          if (s === 43 || s === 45) raw += src[iter.pos++];
+        }
+        let expDigits = 0;
+        while (iter.pos < len) {
+          const cc = src.charCodeAt(iter.pos);
+          if (isDigit(cc)) { raw += src[iter.pos++]; expDigits++; }
+          else if (cc === 95) iter.pos++;
+          else break;
+        }
+        if (expDigits === 0) throw lexError('Invalid exponent in number literal', startPos);
+      }
+    }
+
+    iter.exprAllowed = false;
+    lastKeyword = null;
+    return mkToken(T_NUM, Number(raw), startPos, startLoc);
+  }
+
+  function readString(quote, startPos, startLoc) {
+    iter.pos++; // consume opening quote
+    let out = '';
+    let chunkStart = iter.pos;
+    while (iter.pos < len) {
+      const cc = src.charCodeAt(iter.pos);
+      if (cc === quote) {
+        out += src.slice(chunkStart, iter.pos);
+        iter.pos++;
+        iter.exprAllowed = false;
+        lastKeyword = null;
+        return mkToken(T_STRING, out, startPos, startLoc);
+      }
+      if (cc === 92) { // '\'
+        out += src.slice(chunkStart, iter.pos);
+        iter.pos++;
+        out += readEscapeChar(false);
+        chunkStart = iter.pos;
+        continue;
+      }
+      if (cc === 10 || cc === 13) {
+        throw lexError('Unterminated string constant', startPos);
+      }
+      iter.pos++;
+    }
+    throw lexError('Unterminated string constant', startPos);
+  }
+
+  function readTemplateChunk() {
+    const startPos = iter.pos;
+    const startLoc = curLoc();
+    let out = '';
+    let chunkStart = iter.pos;
+    while (iter.pos < len) {
+      const cc = src.charCodeAt(iter.pos);
+      if (cc === 96 || (cc === 36 && iter.pos + 1 < len && src.charCodeAt(iter.pos + 1) === 123)) {
+        out += src.slice(chunkStart, iter.pos);
+        return mkToken(T_TEMPLATE, out, startPos, startLoc);
+      }
+      if (cc === 92) { // '\'
+        out += src.slice(chunkStart, iter.pos);
+        iter.pos++;
+        out += readEscapeChar(true);
+        chunkStart = iter.pos;
+        continue;
+      }
+      if (cc === 13) { // normalize CR and CRLF to LF in template cooked value
+        out += src.slice(chunkStart, iter.pos) + '\n';
+        advanceNewline();
+        chunkStart = iter.pos;
+        continue;
+      }
+      if (cc === 10 || cc === 0x2028 || cc === 0x2029) {
+        out += src.slice(chunkStart, iter.pos) + src[iter.pos];
+        advanceNewline();
+        chunkStart = iter.pos;
+        continue;
+      }
+      iter.pos++;
+    }
+    throw lexError('Unterminated template literal', startPos);
+  }
+
+  function readRegExp(startPos, startLoc) {
+    iter.pos++; // consume opening '/'
+    const patStart = iter.pos;
+    let inClass = false;
+    let escaped = false;
+    while (iter.pos < len) {
+      const cc = src.charCodeAt(iter.pos);
+      if (isLineTerminator(cc)) {
+        throw lexError('Unterminated regular expression', startPos);
+      }
+      if (escaped) {
+        escaped = false;
+        iter.pos++;
+        continue;
+      }
+      if (cc === 92) { // '\'
+        escaped = true;
+        iter.pos++;
+        continue;
+      }
+      if (cc === 91) { // '['
+        inClass = true;
+        iter.pos++;
+        continue;
+      }
+      if (cc === 93) { // ']'
+        inClass = false;
+        iter.pos++;
+        continue;
+      }
+      if (cc === 47 && !inClass) { // closing '/'
+        const pattern = src.slice(patStart, iter.pos);
+        iter.pos++; // consume closing '/'
+        const flagsStart = iter.pos;
+        while (iter.pos < len) {
+          const fc = src.charCodeAt(iter.pos);
+          if ((fc >= 97 && fc <= 122) || (fc >= 65 && fc <= 90)) iter.pos++;
+          else break;
+        }
+        const flags = src.slice(flagsStart, iter.pos);
+        const reObj = new RegExp(pattern, flags);
+        iter.exprAllowed = false;
+        lastKeyword = null;
+        return mkToken(T_REGEXP, { pattern, flags, value: reObj }, startPos, startLoc);
+      }
+      iter.pos++;
+    }
+    throw lexError('Unterminated regular expression', startPos);
+  }
+
+  function getToken() {
+    // Template literal continuation mode
+    if (ctxStack.length > 0 && ctxStack[ctxStack.length - 1].kind === 'template') {
+      const top = ctxStack[ctxStack.length - 1];
+      if (top.expectQuasi) {
+        top.expectQuasi = false;
+        return readTemplateChunk();
+      }
+      if (iter.pos >= len) {
+        throw lexError('Unterminated template literal');
+      }
+      const startPos = iter.pos;
+      const startLoc = curLoc();
+      const cc = src.charCodeAt(iter.pos);
+      if (cc === 96) { // closing '`'
+        iter.pos++;
+        ctxStack.pop();
+        iter.exprAllowed = false;
+        lastKeyword = null;
+        return mkToken(T_BACKTICK, '`', startPos, startLoc);
+      }
+      if (cc === 36 && iter.pos + 1 < len && src.charCodeAt(iter.pos + 1) === 123) { // '${'
+        iter.pos += 2;
+        ctxStack.push({ kind: 'brace', braceDepth: 0 });
+        iter.exprAllowed = true;
+        lastKeyword = null;
+        return mkToken(T_DOLLAR_L, '${', startPos, startLoc);
+      }
+      throw lexError('Unexpected token in template literal', startPos);
+    }
+
+    skipSpaceAndComments();
+    const startPos = iter.pos;
+    const startLoc = curLoc();
+    if (iter.pos >= len) {
+      return mkToken(T_EOF, undefined, startPos, startLoc);
+    }
+
+    const cc = src.charCodeAt(iter.pos);
+
+    // Identifiers & keywords (including `\uXXXX` starts)
+    if (isIdStart(cc) || (cc === 92 && iter.pos + 1 < len && src.charCodeAt(iter.pos + 1) === 117)) {
+      return readWord(startPos, startLoc, false);
+    }
+
+    // Private identifiers `#name`
+    if (cc === 35) {
+      iter.pos++;
+      return readWord(startPos, startLoc, true);
+    }
+
+    // String literals
+    if (cc === 34 || cc === 39) {
+      return readString(cc, startPos, startLoc);
+    }
+
+    // Template literal start `` ` ``
+    if (cc === 96) {
+      iter.pos++;
+      ctxStack.push({ kind: 'template', expectQuasi: true });
+      iter.exprAllowed = true;
+      lastKeyword = null;
+      return mkToken(T_BACKTICK, '`', startPos, startLoc);
+    }
+
+    // Numeric literals
+    if (isDigit(cc)) {
+      return readNumber(startPos, startLoc, false);
+    }
+
+    // `.` / `...` / `.5`
+    if (cc === 46) {
+      const nx = iter.pos + 1 < len ? src.charCodeAt(iter.pos + 1) : -1;
+      if (isDigit(nx)) return readNumber(startPos, startLoc, true);
+      if (nx === 46 && iter.pos + 2 < len && src.charCodeAt(iter.pos + 2) === 46) {
+        iter.pos += 3;
+        iter.exprAllowed = true;
+        lastKeyword = null;
+        return mkToken(PUNCT_TYPES['...'], '...', startPos, startLoc);
+      }
+      iter.pos++;
+      iter.exprAllowed = false;
+      lastKeyword = null;
+      return mkToken(PUNCT_TYPES['.'], '.', startPos, startLoc);
+    }
+
+    // `/` (RegExp literal vs `/` vs `/=`)
+    if (cc === 47) {
+      if (iter.exprAllowed) {
+        return readRegExp(startPos, startLoc);
+      }
+      if (iter.pos + 1 < len && src.charCodeAt(iter.pos + 1) === 61) {
+        iter.pos += 2;
+        iter.exprAllowed = true;
+        lastKeyword = null;
+        return mkToken(PUNCT_TYPES['/='], '/=', startPos, startLoc);
+      }
+      iter.pos++;
+      iter.exprAllowed = true;
+      lastKeyword = null;
+      return mkToken(PUNCT_TYPES['/'], '/', startPos, startLoc);
+    }
+
+    // Braces (tracking template `${ ... }` depth)
+    if (cc === 123) { // '{'
+      iter.pos++;
+      if (ctxStack.length > 0 && ctxStack[ctxStack.length - 1].kind === 'brace') {
+        ctxStack[ctxStack.length - 1].braceDepth++;
+      }
+      iter.exprAllowed = true;
+      lastKeyword = null;
+      return mkToken(PUNCT_TYPES['{'], '{', startPos, startLoc);
+    }
+    if (cc === 125) { // '}'
+      iter.pos++;
+      if (ctxStack.length > 0 && ctxStack[ctxStack.length - 1].kind === 'brace') {
+        const top = ctxStack[ctxStack.length - 1];
+        if (top.braceDepth === 0) {
+          ctxStack.pop();
+          if (ctxStack.length > 0 && ctxStack[ctxStack.length - 1].kind === 'template') {
+            ctxStack[ctxStack.length - 1].expectQuasi = true;
+          }
+          iter.exprAllowed = false;
+          lastKeyword = null;
+          return mkToken(PUNCT_TYPES['}'], '}', startPos, startLoc);
+        }
+        top.braceDepth--;
+      }
+      iter.exprAllowed = true;
+      lastKeyword = null;
+      return mkToken(PUNCT_TYPES['}'], '}', startPos, startLoc);
+    }
+
+    // Parentheses (tracking `if`/`while`/`for`/`with` headers for RegExp disambiguation)
+    if (cc === 40) { // '('
+      iter.pos++;
+      parenStack.push(lastKeyword !== null && PAREN_STMT_KEYWORDS.has(lastKeyword));
+      iter.exprAllowed = true;
+      lastKeyword = null;
+      return mkToken(PUNCT_TYPES['('], '(', startPos, startLoc);
+    }
+    if (cc === 41) { // ')'
+      iter.pos++;
+      const isStmtHeader = parenStack.length > 0 ? parenStack.pop() : false;
+      iter.exprAllowed = isStmtHeader;
+      lastKeyword = null;
+      return mkToken(PUNCT_TYPES[')'], ')', startPos, startLoc);
+    }
+
+    // Brackets & simple punctuators
+    if (cc === 91) { iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['['], '[', startPos, startLoc); }
+    if (cc === 93) { iter.pos++; iter.exprAllowed = false; lastKeyword = null; return mkToken(PUNCT_TYPES[']'], ']', startPos, startLoc); }
+    if (cc === 44) { iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES[','], ',', startPos, startLoc); }
+    if (cc === 59) { iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES[';'], ';', startPos, startLoc); }
+    if (cc === 58) { iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES[':'], ':', startPos, startLoc); }
+    if (cc === 126) { iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['~'], '~', startPos, startLoc); }
+
+    const c2 = iter.pos + 1 < len ? src.charCodeAt(iter.pos + 1) : -1;
+    const c3 = iter.pos + 2 < len ? src.charCodeAt(iter.pos + 2) : -1;
+    const c4 = iter.pos + 3 < len ? src.charCodeAt(iter.pos + 3) : -1;
+
+    // `?`, `?.`, `??`, `??=`
+    if (cc === 63) {
+      if (c2 === 63) {
+        if (c3 === 61) { iter.pos += 3; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['??='], '??=', startPos, startLoc); }
+        iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['??'], '??', startPos, startLoc);
+      }
+      if (c2 === 46 && !(c3 >= 48 && c3 <= 57)) {
+        iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['?.'], '?.', startPos, startLoc);
+      }
+      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['?'], '?', startPos, startLoc);
+    }
+
+    // `=`, `==`, `===`, `=>`
+    if (cc === 61) {
+      if (c2 === 62) { iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['=>'], '=>', startPos, startLoc); }
+      if (c2 === 61) {
+        if (c3 === 61) { iter.pos += 3; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['==='], '===', startPos, startLoc); }
+        iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['=='], '==', startPos, startLoc);
+      }
+      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['='], '=', startPos, startLoc);
+    }
+
+    // `!`, `!=`, `!==`
+    if (cc === 33) {
+      if (c2 === 61) {
+        if (c3 === 61) { iter.pos += 3; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['!=='], '!==', startPos, startLoc); }
+        iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['!='], '!=', startPos, startLoc);
+      }
+      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['!'], '!', startPos, startLoc);
+    }
+
+    // `+`, `++`, `+=`
+    if (cc === 43) {
+      if (c2 === 43) { iter.pos += 2; lastKeyword = null; return mkToken(T_INCDEC, '++', startPos, startLoc); }
+      if (c2 === 61) { iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['+='], '+=', startPos, startLoc); }
+      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['+'], '+', startPos, startLoc);
+    }
+
+    // `-`, `--`, `-=`
+    if (cc === 45) {
+      if (c2 === 45) { iter.pos += 2; lastKeyword = null; return mkToken(T_INCDEC, '--', startPos, startLoc); }
+      if (c2 === 61) { iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['-='], '-=', startPos, startLoc); }
+      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['-'], '-', startPos, startLoc);
+    }
+
+    // `*`, `**`, `*=`, `**=`
+    if (cc === 42) {
+      if (c2 === 42) {
+        if (c3 === 61) { iter.pos += 3; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['**='], '**=', startPos, startLoc); }
+        iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['**'], '**', startPos, startLoc);
+      }
+      if (c2 === 61) { iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['*='], '*=', startPos, startLoc); }
+      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['*'], '*', startPos, startLoc);
+    }
+
+    // `%`, `%=`
+    if (cc === 37) {
+      if (c2 === 61) { iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['%='], '%=', startPos, startLoc); }
+      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['%'], '%', startPos, startLoc);
+    }
+
+    // `&`, `&&`, `&=`, `&&=`
+    if (cc === 38) {
+      if (c2 === 38) {
+        if (c3 === 61) { iter.pos += 3; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['&&='], '&&=', startPos, startLoc); }
+        iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['&&'], '&&', startPos, startLoc);
+      }
+      if (c2 === 61) { iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['&='], '&=', startPos, startLoc); }
+      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['&'], '&', startPos, startLoc);
+    }
+
+    // `|`, `||`, `|=`, `||=`
+    if (cc === 124) {
+      if (c2 === 124) {
+        if (c3 === 61) { iter.pos += 3; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['||='], '||=', startPos, startLoc); }
+        iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['||'], '||', startPos, startLoc);
+      }
+      if (c2 === 61) { iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['|='], '|=', startPos, startLoc); }
+      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['|'], '|', startPos, startLoc);
+    }
+
+    // `^`, `^=`
+    if (cc === 94) {
+      if (c2 === 61) { iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['^='], '^=', startPos, startLoc); }
+      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['^'], '^', startPos, startLoc);
+    }
+
+    // `<`, `<=`, `<<`, `<<=`
+    if (cc === 60) {
+      if (c2 === 60) {
+        if (c3 === 61) { iter.pos += 3; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['<<='], '<<=', startPos, startLoc); }
+        iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['<<'], '<<', startPos, startLoc);
+      }
+      if (c2 === 61) { iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['<='], '<=', startPos, startLoc); }
+      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['<'], '<', startPos, startLoc);
+    }
+
+    // `>`, `>=`, `>>`, `>>=`, `>>>`, `>>>=`
+    if (cc === 62) {
+      if (c2 === 62) {
+        if (c3 === 62) {
+          if (c4 === 61) { iter.pos += 4; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['>>>='], '>>>=', startPos, startLoc); }
+          iter.pos += 3; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['>>>'], '>>>', startPos, startLoc);
+        }
+        if (c3 === 61) { iter.pos += 3; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['>>='], '>>=', startPos, startLoc); }
+        iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['>>'], '>>', startPos, startLoc);
+      }
+      if (c2 === 61) { iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['>='], '>=', startPos, startLoc); }
+      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['>'], '>', startPos, startLoc);
+    }
+
+    throw lexError('Unexpected character `' + src[iter.pos] + '`', startPos);
+  }
+
+  return iter;
+}
+
+module.exports = { createTokenizer };
+
+  };
+
+  __modules["src/parse.js"] = function (module, exports, require, __id) {
+// parse.js — self-contained iterative ECMAScript parser
+//
+// Uses our self-contained iterative lexer (`src/lex.js`) and a
+// hand-written iterative parser on top. The parser never recurses:
+// expressions go through a Pratt-style algorithm with explicit
+// operand and operator stacks, and statements are driven by an
+// explicit work stack of parse-state tasks.
+//
+// The output is an ESTree-compatible AST with exact `start`/`end`/`loc`
+// spans so both the IR builder and HTML-template extractor share a
+// single parser with zero external parser dependencies.
+
+'use strict';
+
+const { createTokenizer } = require('./lex.js');
 
 // --- Lexer adapter -----------------------------------------------------
 //
-// Wraps acorn.tokenizer with a peek/advance stream interface so the
-// parser can look ahead by one token. The tokenizer is iterative at
-// the character level — it does not recurse into expression trees.
+// Wraps `src/lex.js` with a peek/advance/peek2 stream interface so the
+// parser can look ahead by one token. Strictly iterative.
 
 function createLexer(source, filename) {
-  const acorn = getAcorn();
-  const iter = acorn.tokenizer(source, {
-    ecmaVersion: 'latest',
-    locations: true,
-    allowHashBang: true,
-  });
+  const iter = createTokenizer(source, filename);
   const state = {
     source,
     filename,
@@ -16323,7 +17151,7 @@ function createLexer(source, filename) {
     return false;
   }
   // Re-lex the current `/` or `/=` token as a RegExp literal.
-  // Acorn's standalone tokenizer sets `exprAllowed = false` after
+  // The standalone lexer sets `exprAllowed = false` after
   // contextual keywords like `await`, which turns `await /re/g`
   // into division unless primary position re-lexes it with
   // `exprAllowed = true`.
@@ -16440,9 +17268,9 @@ function mkUpdate(operator, argument, prefix, tok) {
   };
 }
 
-function mkMember(object, property, computed) {
+function mkMember(object, property, computed, endTok) {
   const startLoc = nodeOuterStartLoc(object);
-  const endLoc = nodeOuterEndLoc(property);
+  const endLoc = (endTok && endTok.loc && endTok.loc.end) || nodeOuterEndLoc(property);
   return {
     type: 'MemberExpression',
     object,
@@ -16453,7 +17281,7 @@ function mkMember(object, property, computed) {
       ? { start: startLoc, end: endLoc }
       : null,
     start: nodeOuterStart(object),
-    end:   nodeOuterEnd(property),
+    end:   endTok ? endTok.end : nodeOuterEnd(property),
   };
 }
 
@@ -16505,17 +17333,18 @@ function mkConditional(test, consequent, alternate) {
   };
 }
 
-function mkVariableDeclaration(kind, declarations, startTok) {
+function mkVariableDeclaration(kind, declarations, startTok, semiTok) {
   const last = declarations[declarations.length - 1];
+  const endNode = semiTok || last;
   return {
     type: 'VariableDeclaration',
     kind,
     declarations,
-    loc: startTok && startTok.loc && last && last.loc
-      ? { start: startTok.loc.start, end: last.loc.end }
+    loc: startTok && startTok.loc && endNode && endNode.loc
+      ? { start: startTok.loc.start, end: endNode.loc.end }
       : null,
     start: startTok ? startTok.start : 0,
-    end:   last ? last.end : 0,
+    end:   endNode ? endNode.end : 0,
   };
 }
 
@@ -16532,13 +17361,15 @@ function mkVariableDeclarator(id, init) {
   };
 }
 
-function mkExpressionStatement(expression) {
+function mkExpressionStatement(expression, semiTok) {
   return {
     type: 'ExpressionStatement',
     expression,
-    loc: expression.loc,
+    loc: expression.loc
+      ? { start: expression.loc.start, end: (semiTok && semiTok.loc ? semiTok.loc.end : expression.loc.end) }
+      : null,
     start: expression.start || 0,
-    end:   expression.end   || 0,
+    end:   semiTok ? semiTok.end : (expression.end || 0),
   };
 }
 
@@ -16555,16 +17386,17 @@ function mkWhileStatement(test, body, startTok) {
   };
 }
 
-function mkDoWhileStatement(body, test, startTok) {
+function mkDoWhileStatement(body, test, startTok, endTok) {
+  const endNode = endTok || test || body;
   return {
     type: 'DoWhileStatement',
     body,
     test,
-    loc: startTok && startTok.loc && test && test.loc
-      ? { start: startTok.loc.start, end: test.loc.end }
+    loc: startTok && startTok.loc && endNode && endNode.loc
+      ? { start: startTok.loc.start, end: endNode.loc.end }
       : null,
     start: startTok ? startTok.start : 0,
-    end:   test ? test.end : (body ? body.end : 0),
+    end:   endNode ? endNode.end : 0,
   };
 }
 
@@ -17192,11 +18024,13 @@ function runExprMachine(lexer, rootMode) {
       if (t.type.label === '`') {
         if (frame.quasis.length === 0) {
           frame.quasis.push(mkTemplateElement('', true, t));
+        } else {
+          frame.quasis[frame.quasis.length - 1].tail = true;
         }
-        lexer.advance();
+        const endTok = lexer.advance();
         noIn = frame.savedNoIn;
         frames.pop();
-        deliver(mkTemplateLiteral(frame.quasis, frame.expressions, frame.startTok));
+        deliver(mkTemplateLiteral(frame.quasis, frame.expressions, frame.startTok, endTok));
         return;
       }
       if (t.type.label === 'template') {
@@ -17628,11 +18462,11 @@ function runExprMachine(lexer, rootMode) {
             break;
           }
           case 'computed_member': {
-            expect(lexer, ']');
+            const closeTok = expect(lexer, ']');
             noIn = frame.savedNoIn;
             frames.pop();
             const opFrame = frames[frames.length - 1];
-            const mem = mkMember(opFrame.base, curVal, true);
+            const mem = mkMember(opFrame.base, curVal, true, closeTok);
             if (frame.optional) mem.optional = true;
             opFrame.base = mem;
             runOperandPostfix(opFrame);
@@ -17941,8 +18775,8 @@ function toBindingPattern(node) {
   return node;
 }
 
-function mkTemplateLiteral(quasis, expressions, startTok) {
-  const last = quasis[quasis.length - 1];
+function mkTemplateLiteral(quasis, expressions, startTok, endTok) {
+  const last = endTok || quasis[quasis.length - 1];
   return {
     type: 'TemplateLiteral',
     quasis,
@@ -18050,7 +18884,7 @@ function parseClassMember(lexer) {
     isGenerator = true;
   }
 
-  // Private member: acorn tokenises `#name` as a single
+  // Private member: lex.js tokenises `#name` as a single
   // `privateId` token with value = the bare name. We prefix
   // it with `#` and treat it as a normal identifier for all
   // subsequent stages — GetProp / SetProp on `#foo` are
@@ -18484,9 +19318,7 @@ function isAsyncFunctionStart(lexer) {
 // parseModule boundary like any other lexical failure.
 function arrowFollows(source, offset) {
   if (typeof source !== 'string') return false;
-  const iter = getAcorn().tokenizer(source.slice(offset), {
-    ecmaVersion: 'latest', allowHashBang: true, locations: true,
-  });
+  const iter = createTokenizer(source.slice(offset));
   let depth = 0;
   let seen = 0;
   let prevTok = null;
@@ -18701,7 +19533,7 @@ const BINOP_PRECEDENCE = Object.freeze(Object.assign(Object.create(null), {
 // `**` is the only right-associative binary operator.
 const RIGHT_ASSOC = new Set(['**']);
 
-// Map acorn token labels to operator strings. acorn exposes most
+// Map lexer token labels to operator strings. The lexer exposes most
 // operators via the `value` field, but keywords like `in` /
 // `instanceof` have distinct labels. Rejects identifiers and
 // literals immediately so `"+"`, `"="`, `constructor`, or `toString`
@@ -18719,9 +19551,7 @@ function tokenAsBinOp(t) {
   // as `for (<c in a>` and then demanded a `;`.
   if (label === 'in') return noIn ? null : 'in';
   if (label === 'instanceof') return 'instanceof';
-  // Binary operators acorn tags with the symbol itself as the label,
-  // but for `+`, `-`, `<`, etc. the label is a precedence tag like
-  // `+/-` or `</>`. Fall back to `value` in those cases.
+  // Binary operators use the symbol itself as the label (or `value` as fallback).
   if (BINOP_PRECEDENCE[label]) return label;
   if (typeof t.value === 'string' && BINOP_PRECEDENCE[t.value]) return t.value;
   return null;
@@ -18888,7 +19718,7 @@ function parseStatement(lexer) {
         collectSwitchStmt(task, tasks, outputs);
         break;
       case 'finish_switch_case':
-        task.sw.cases.push(mkSwitchCase(task.test, task.consequent, task.startTok));
+        task.sw.cases.push(mkSwitchCase(task.test, task.consequent, task.startTok, task.colonTok));
         break;
       case 'block_body':
         blockBodyStep(lexer, task, tasks, outputs);
@@ -18956,7 +19786,7 @@ function beginStatement(lexer, tasks, outputs) {
   }
   if (label === 'var' || label === 'const' ||
       (label === 'name' && t.value === 'let' && isLetDeclarationStart(lexer))) {
-    // `let` is a contextual keyword — acorn tokenizes it as
+    // `let` is a contextual keyword — lex.js tokenizes it as
     // 'name'. We only treat it as a declaration when the next
     // token can legally follow `let` in a VariableDeclaration
     // context (an Identifier, `[`, or `{` for destructuring).
@@ -19281,8 +20111,8 @@ function beginStatement(lexer, tasks, outputs) {
   if (label === 'import' && lexer.peek2() &&
       (lexer.peek2().type.label === '(' || lexer.peek2().type.label === '.')) {
     const expr = parseCommaExpression(lexer);
-    if (lexer.peek() && lexer.peek().type.label === ';') lexer.advance();
-    outputs.push(mkExpressionStatement(expr));
+    const semiTok = (lexer.peek() && lexer.peek().type.label === ';') ? lexer.advance() : null;
+    outputs.push(mkExpressionStatement(expr, semiTok));
     return;
   }
 
@@ -19313,8 +20143,8 @@ function beginStatement(lexer, tasks, outputs) {
   // of the line unconsumed and the parse derailed — this is what
   // `do t%2&&(r+=n), t=f(t/2); while (t)` tripped over.
   const expr = parseCommaExpression(lexer);
-  if (lexer.peek() && lexer.peek().type.label === ';') lexer.advance();
-  outputs.push(mkExpressionStatement(expr));
+  const semiTok = (lexer.peek() && lexer.peek().type.label === ';') ? lexer.advance() : null;
+  outputs.push(mkExpressionStatement(expr, semiTok));
 }
 
 // Keywords that introduce statement constructs we haven't
@@ -19642,8 +20472,8 @@ function parseVarDeclarations(lexer, kind, startTok, outputs) {
     }
     break;
   }
-  if (lexer.peek() && lexer.peek().type.label === ';') lexer.advance();
-  outputs.push(mkVariableDeclaration(kind, decls, startTok));
+  const semiTok = (lexer.peek() && lexer.peek().type.label === ';') ? lexer.advance() : null;
+  outputs.push(mkVariableDeclaration(kind, decls, startTok, semiTok));
 }
 
 function parseParamList(lexer) {
@@ -19888,9 +20718,9 @@ function finishDoWhile(lexer, task, tasks, outputs) {
   expect(lexer, 'while');
   expect(lexer, '(');
   const test = parseCommaExpression(lexer);
-  expect(lexer, ')');
-  if (lexer.peek() && lexer.peek().type.label === ';') lexer.advance();
-  outputs.push(mkDoWhileStatement(body, test, task.startTok));
+  const closeParen = expect(lexer, ')');
+  const semiTok = (lexer.peek() && lexer.peek().type.label === ';') ? lexer.advance() : null;
+  outputs.push(mkDoWhileStatement(body, test, task.startTok, semiTok || closeParen));
 }
 
 function finishDoWhileTest(task, outputs) {
@@ -20017,14 +20847,14 @@ function switchCasesStep(lexer, task, tasks, outputs) {
     } else {
       throw parseError(lexer, 'expected `case`, `default`, or `}` in switch');
     }
-    expect(lexer, ':');
+    const colonTok = expect(lexer, ':');
     tasks.push({ kind: 'switch_cases', sw: task.sw });
-    tasks.push({ kind: 'finish_switch_case', sw: task.sw, test, startTok, consequent: [] });
+    tasks.push({ kind: 'finish_switch_case', sw: task.sw, test, startTok, colonTok, consequent: [] });
     tasks.push({ kind: 'switch_case_body' });
     return;
   }
-  expect(lexer, '}');
-  outputs.push(mkSwitchStatement(task.sw.disc, task.sw.cases, task.sw.startTok));
+  const closeTok = expect(lexer, '}');
+  outputs.push(mkSwitchStatement(task.sw.disc, task.sw.cases, task.sw.startTok, closeTok));
 }
 
 function switchCaseBodyStep(lexer, task, tasks, outputs) {
@@ -20047,29 +20877,31 @@ function collectSwitchStmt(task, tasks, outputs) {
   throw new Error('parse: collect_switch_stmt with no finish_switch_case on stack');
 }
 
-function mkSwitchStatement(disc, cases, startTok) {
+function mkSwitchStatement(disc, cases, startTok, endTok) {
+  const endNode = endTok || startTok;
   return {
     type: 'SwitchStatement',
     discriminant: disc,
     cases,
-    loc: startTok && startTok.loc
-      ? { start: startTok.loc.start, end: startTok.loc.end }
+    loc: startTok && startTok.loc && endNode && endNode.loc
+      ? { start: startTok.loc.start, end: endNode.loc.end }
       : null,
     start: startTok ? startTok.start : 0,
-    end:   startTok ? startTok.end : 0,
+    end:   endNode ? endNode.end : 0,
   };
 }
 
-function mkSwitchCase(test, consequent, startTok) {
+function mkSwitchCase(test, consequent, startTok, colonTok) {
+  const last = consequent && consequent.length > 0 ? consequent[consequent.length - 1] : (colonTok || startTok);
   return {
     type: 'SwitchCase',
     test,
     consequent,
-    loc: startTok && startTok.loc
-      ? { start: startTok.loc.start, end: startTok.loc.end }
+    loc: startTok && startTok.loc && last && last.loc
+      ? { start: startTok.loc.start, end: last.loc.end }
       : null,
     start: startTok ? startTok.start : 0,
-    end:   startTok ? startTok.end : 0,
+    end:   last ? last.end : 0,
   };
 }
 
@@ -41609,7 +42441,7 @@ module.exports = {
 
 'use strict';
 
-const { html: HTML, smt: SMT } = require('../src/index.js');
+const { html: HTML, smt: SMT, parse: parseJs } = require('../src/index.js');
 
 // Delegate SMT-LIB s-expression AST parsing, canonical keying, and concrete
 // evaluation to the engine's canonical `SMT` module (zero parser duplication).
@@ -42317,31 +43149,12 @@ function prioritizeHtmlAttempts(attempts, valExpr) {
 //
 // Concrete post-solve oracle for `eval`, `new Function`, `setTimeout(str)`,
 // `setInterval(str)`, and inline event-handler attributes (`js-expression`).
-// Parses the evaluated JS code string with the vendored Acorn parser and
+// Parses the evaluated JS code string with the engine's iterative parser and
 // walks the ESTree AST iteratively to verify that an executed `alert(1)` call
 // actually exists (rejecting syntax errors, code trapped inside string
 // literals/comments, and uninvoked function declarations).
 
 const JS_ORACLE_EXPLOITS = new Set(['js-expression']);
-
-let _acornRef = null;
-function getAcorn() {
-  if (_acornRef) return _acornRef;
-  if (typeof globalThis !== 'undefined' && globalThis.acorn && typeof globalThis.acorn.parse === 'function') {
-    _acornRef = globalThis.acorn;
-    return _acornRef;
-  }
-  if (typeof require === 'function') {
-    try {
-      const mod = require('../vendor/acorn.js');
-      if (mod && typeof mod.parse === 'function') {
-        _acornRef = mod;
-        return _acornRef;
-      }
-    } catch (_) {}
-  }
-  return null;
-}
 
 function isAlertCanaryCall(node) {
   if (!node || node.type !== 'CallExpression') return false;
@@ -42361,20 +43174,15 @@ function isAlertCanaryCall(node) {
 }
 
 // Does `code` parse as valid JavaScript and execute `alert(1)`?
-// Returns `null` if Acorn is unavailable (callers skip the oracle),
-// `true` if valid and executes `alert(1)`, `false` otherwise.
+// Uses the engine's own iterative JS parser (`parseJs` from `src/index.js`).
+// Returns `true` if valid and executes `alert(1)`, `false` otherwise.
 function jsCodePocExecutes(code, opts) {
   if (typeof code !== 'string') return null;
-  const acorn = getAcorn();
-  if (!acorn) return null;
+  if (typeof parseJs !== 'function') return null;
   const allowReturn = !!(opts && opts.allowReturn);
   let ast = null;
   try {
-    ast = acorn.parse(code, {
-      ecmaVersion: 'latest',
-      sourceType: 'script',
-      allowReturnOutsideFunction: allowReturn,
-    });
+    ast = parseJs(code, '<poc>.js');
   } catch (_) {
     return false;
   }
@@ -42383,17 +43191,20 @@ function jsCodePocExecutes(code, opts) {
   // Iterative AST walk over executed regions. Bodies of uninvoked
   // FunctionDeclaration / FunctionExpression / ArrowFunctionExpression are
   // NOT entered unless the function is immediately invoked as an IIFE.
-  const stack = [ast];
+  let foundAlert = false;
+  const stack = [{ node: ast, inFunc: false }];
   while (stack.length > 0) {
-    const node = stack.pop();
+    const item = stack.pop();
+    const node = item.node;
     if (!node || typeof node !== 'object') continue;
-    if (isAlertCanaryCall(node)) return true;
+    if (!allowReturn && !item.inFunc && node.type === 'ReturnStatement') return false;
+    if (isAlertCanaryCall(node)) foundAlert = true;
 
     if (node.type === 'CallExpression' && node.callee &&
         (node.callee.type === 'FunctionExpression' || node.callee.type === 'ArrowFunctionExpression')) {
-      if (node.callee.body) stack.push(node.callee.body);
+      if (node.callee.body) stack.push({ node: node.callee.body, inFunc: true });
       if (Array.isArray(node.arguments)) {
-        for (let i = 0; i < node.arguments.length; i++) stack.push(node.arguments[i]);
+        for (let i = 0; i < node.arguments.length; i++) stack.push({ node: node.arguments[i], inFunc: item.inFunc });
       }
       continue;
     }
@@ -42411,14 +43222,14 @@ function jsCodePocExecutes(code, opts) {
       if (!v || typeof v !== 'object') continue;
       if (Array.isArray(v)) {
         for (let j = 0; j < v.length; j++) {
-          if (v[j] && typeof v[j] === 'object' && v[j].type) stack.push(v[j]);
+          if (v[j] && typeof v[j] === 'object' && v[j].type) stack.push({ node: v[j], inFunc: item.inFunc });
         }
       } else if (v.type) {
-        stack.push(v);
+        stack.push({ node: v, inFunc: item.inFunc });
       }
     }
   }
-  return false;
+  return foundAlert;
 }
 
 // Classify the JS lexical context(s) of every symbolic slot in `valExpr`.

@@ -3,9 +3,8 @@
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
-const acorn = require('../vendor/acorn.js');
 const { assert, assertEqual } = require('./run.js');
-const { analyze } = require('../src/index.js');
+const { analyze, parse } = require('../src/index.js');
 const taintReport = require('../consumers/taint-report.js');
 const Oracle = require('../consumers/poc-oracle.js');
 const domConvert = require('../consumers/dom-convert.js');
@@ -158,7 +157,7 @@ const tests = [
     async fn() {
       const svgCode = `document.body.innerHTML = '<svg viewBox="0 0 10 10"><linearGradient gradientUnits="userSpaceOnUse"><stop offset="0%"/></linearGradient><circle cx="5" cy="5" r="4"/><foreignObject><div>hi</div></foreignObject><script>alert(1)</script><a xlink:href="javascript:alert(1)">x</a></svg>';`;
       const svgOut = (await domConvert.convertProject({ 'svg.js': svgCode }))['svg.js'];
-      acorn.parse(svgOut, { ecmaVersion: 'latest' });
+      parse(svgOut);
       assert(svgOut.includes('createElementNS("http://www.w3.org/2000/svg", "svg")'), 'svg uses SVG_NS');
       assert(svgOut.includes('setAttribute("viewBox", "0 0 10 10")'), 'viewBox preserves camelCase');
       assert(svgOut.includes('createElementNS("http://www.w3.org/2000/svg", "linearGradient")'), 'linearGradient preserves case + SVG_NS');
@@ -206,7 +205,7 @@ const tests = [
         for (const s of c.expect) {
           assert(out.includes(s), c.label + ' missing ' + s + ' in:\n' + out);
         }
-        acorn.parse(out, { ecmaVersion: 'latest' });
+        parse(out);
         const post = await analyze(out);
         assert(!post.partial && post.taintFlows.length === 0,
           c.label + ' post-convert must have 0 taint flows');
@@ -223,7 +222,7 @@ const tests = [
       const bundleSrc = fs.readFileSync(path.join(repoRoot, 'jsanalyze', 'browser-bundle.js'), 'utf8');
       const bridgeSrc = fs.readFileSync(path.join(repoRoot, 'analyzer', 'jsanalyze-bridge.js'), 'utf8');
 
-      acorn.parse(monacoInit, { ecmaVersion: 'latest' });
+      parse(monacoInit);
       assert(indexHtml.includes('value="eval-and-svg"'), 'index.html includes eval-and-svg option');
       assert(indexHtml.includes('.finding-search'), 'index.html styles finding-search');
       assert(monacoInit.includes("'eval-and-svg':"), 'monaco-init.js defines eval-and-svg preset');
@@ -244,7 +243,6 @@ const tests = [
         Promise, Map, Set, WeakMap, WeakSet, Symbol, Proxy, Reflect,
         Math, Date, RegExp, JSON, Object, Array, String, Number, Boolean, Error, TypeError, RangeError, SyntaxError,
         parseInt, parseFloat, isNaN, isFinite, encodeURI, decodeURI, encodeURIComponent, decodeURIComponent,
-        acorn,
         __htmldomZ3Init: () => z3Solver.init(),
       };
       sandbox.globalThis = sandbox;

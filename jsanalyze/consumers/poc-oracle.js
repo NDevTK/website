@@ -27,7 +27,7 @@
 
 'use strict';
 
-const { html: HTML, smt: SMT } = require('../src/index.js');
+const { html: HTML, smt: SMT, parse: parseJs } = require('../src/index.js');
 
 // Delegate SMT-LIB s-expression AST parsing, canonical keying, and concrete
 // evaluation to the engine's canonical `SMT` module (zero parser duplication).
@@ -735,31 +735,12 @@ function prioritizeHtmlAttempts(attempts, valExpr) {
 //
 // Concrete post-solve oracle for `eval`, `new Function`, `setTimeout(str)`,
 // `setInterval(str)`, and inline event-handler attributes (`js-expression`).
-// Parses the evaluated JS code string with the vendored Acorn parser and
+// Parses the evaluated JS code string with the engine's iterative parser and
 // walks the ESTree AST iteratively to verify that an executed `alert(1)` call
 // actually exists (rejecting syntax errors, code trapped inside string
 // literals/comments, and uninvoked function declarations).
 
 const JS_ORACLE_EXPLOITS = new Set(['js-expression']);
-
-let _acornRef = null;
-function getAcorn() {
-  if (_acornRef) return _acornRef;
-  if (typeof globalThis !== 'undefined' && globalThis.acorn && typeof globalThis.acorn.parse === 'function') {
-    _acornRef = globalThis.acorn;
-    return _acornRef;
-  }
-  if (typeof require === 'function') {
-    try {
-      const mod = require('../vendor/acorn.js');
-      if (mod && typeof mod.parse === 'function') {
-        _acornRef = mod;
-        return _acornRef;
-      }
-    } catch (_) {}
-  }
-  return null;
-}
 
 function isAlertCanaryCall(node) {
   if (!node || node.type !== 'CallExpression') return false;
@@ -779,20 +760,15 @@ function isAlertCanaryCall(node) {
 }
 
 // Does `code` parse as valid JavaScript and execute `alert(1)`?
-// Returns `null` if Acorn is unavailable (callers skip the oracle),
-// `true` if valid and executes `alert(1)`, `false` otherwise.
+// Uses the engine's own iterative JS parser (`parseJs` from `src/index.js`).
+// Returns `true` if valid and executes `alert(1)`, `false` otherwise.
 function jsCodePocExecutes(code, opts) {
   if (typeof code !== 'string') return null;
-  const acorn = getAcorn();
-  if (!acorn) return null;
+  if (typeof parseJs !== 'function') return null;
   const allowReturn = !!(opts && opts.allowReturn);
   let ast = null;
   try {
-    ast = acorn.parse(code, {
-      ecmaVersion: 'latest',
-      sourceType: 'script',
-      allowReturnOutsideFunction: allowReturn,
-    });
+    ast = parseJs(code, '<poc>.js');
   } catch (_) {
     return false;
   }
@@ -801,17 +777,20 @@ function jsCodePocExecutes(code, opts) {
   // Iterative AST walk over executed regions. Bodies of uninvoked
   // FunctionDeclaration / FunctionExpression / ArrowFunctionExpression are
   // NOT entered unless the function is immediately invoked as an IIFE.
-  const stack = [ast];
+  let foundAlert = false;
+  const stack = [{ node: ast, inFunc: false }];
   while (stack.length > 0) {
-    const node = stack.pop();
+    const item = stack.pop();
+    const node = item.node;
     if (!node || typeof node !== 'object') continue;
-    if (isAlertCanaryCall(node)) return true;
+    if (!allowReturn && !item.inFunc && node.type === 'ReturnStatement') return false;
+    if (isAlertCanaryCall(node)) foundAlert = true;
 
     if (node.type === 'CallExpression' && node.callee &&
         (node.callee.type === 'FunctionExpression' || node.callee.type === 'ArrowFunctionExpression')) {
-      if (node.callee.body) stack.push(node.callee.body);
+      if (node.callee.body) stack.push({ node: node.callee.body, inFunc: true });
       if (Array.isArray(node.arguments)) {
-        for (let i = 0; i < node.arguments.length; i++) stack.push(node.arguments[i]);
+        for (let i = 0; i < node.arguments.length; i++) stack.push({ node: node.arguments[i], inFunc: item.inFunc });
       }
       continue;
     }
@@ -829,14 +808,14 @@ function jsCodePocExecutes(code, opts) {
       if (!v || typeof v !== 'object') continue;
       if (Array.isArray(v)) {
         for (let j = 0; j < v.length; j++) {
-          if (v[j] && typeof v[j] === 'object' && v[j].type) stack.push(v[j]);
+          if (v[j] && typeof v[j] === 'object' && v[j].type) stack.push({ node: v[j], inFunc: item.inFunc });
         }
       } else if (v.type) {
-        stack.push(v);
+        stack.push({ node: v, inFunc: item.inFunc });
       }
     }
   }
-  return false;
+  return foundAlert;
 }
 
 // Classify the JS lexical context(s) of every symbolic slot in `valExpr`.

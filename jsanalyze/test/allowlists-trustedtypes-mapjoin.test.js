@@ -3,9 +3,8 @@
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
-const acorn = require('../vendor/acorn.js');
 const { assert, assertEqual } = require('./run.js');
-const { analyze } = require('../src/index.js');
+const { analyze, parse } = require('../src/index.js');
 const query = require('../src/query.js');
 const taintReport = require('../consumers/taint-report.js');
 const Oracle = require('../consumers/poc-oracle.js');
@@ -360,7 +359,7 @@ const tests = [
           assert(out.includes(snippet), c.label + ': converted output must include ' + snippet + ', got:\n' + out);
         }
         // Must be valid JS syntax.
-        acorn.parse(out, { ecmaVersion: 'latest' });
+        parse(out);
         // Self-verify converted code has 0 taint flows.
         const postTrace = await analyze(out);
         assert(!postTrace.partial, c.label + ': post-convert analysis must succeed');
@@ -380,7 +379,7 @@ const tests = [
       const bridgeSrc = fs.readFileSync(path.join(repoRoot, 'analyzer', 'jsanalyze-bridge.js'), 'utf8');
 
       // Syntax + UI wiring checks.
-      acorn.parse(monacoInit, { ecmaVersion: 'latest' });
+      parse(monacoInit);
       assert(indexHtml.includes('value="trusted-types"'), 'index.html must include trusted-types demo option');
       assert(monacoInit.includes("'trusted-types':"), 'monaco-init.js must define trusted-types preset');
       assert(monacoInit.includes('PoC Ready ('), 'monaco-init.js must include PoC Ready filter pill');
@@ -403,7 +402,6 @@ const tests = [
         Promise, Map, Set, WeakMap, WeakSet, Symbol, Proxy, Reflect,
         Math, Date, RegExp, JSON, Object, Array, String, Number, Boolean, Error, TypeError, RangeError, SyntaxError,
         parseInt, parseFloat, isNaN, isFinite, encodeURI, decodeURI, encodeURIComponent, decodeURIComponent,
-        acorn,
         __htmldomZ3Init: () => z3Solver.init(),
       };
       sandbox.globalThis = sandbox;

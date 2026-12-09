@@ -21,6 +21,7 @@ const tests = [
     name: 'boundary: public entry point exposes clean engine namespaces',
     fn() {
       assertEqual(typeof api.analyze, 'function');
+      assertEqual(typeof api.parse, 'function');
       assert(api.query && typeof api.query === 'object');
       assert(api.smt && typeof api.smt.parseSmtExpr === 'function');
       assert(api.smt && typeof api.smt.extractStaticPrefix === 'function');
@@ -73,6 +74,30 @@ const tests = [
       const ftSrc = fs.readFileSync(path.join(CONSUMERS_DIR, 'fetch-trace.js'), 'utf8');
       assert(!/['"]h:['"]/.test(ftSrc) && !/['"]f:['"]/.test(ftSrc),
         'fetch-trace.js must read clean .entries snapshots, not internal h:/f: heap keys');
+    },
+  },
+  {
+    name: 'boundary: zero acorn dependency across engine, consumers, analyzer, and vendor',
+    fn() {
+      const vendorDir = path.join(__dirname, '..', 'vendor');
+      const vendorFiles = fs.readdirSync(vendorDir);
+      for (const vf of vendorFiles) {
+        assert(!/acorn/i.test(vf), 'vendored acorn file must be removed: ' + vf);
+      }
+      const srcDir = path.join(__dirname, '..', 'src');
+      for (const f of fs.readdirSync(srcDir).filter(x => x.endsWith('.js'))) {
+        const s = fs.readFileSync(path.join(srcDir, f), 'utf8');
+        assert(!/\bacorn\b/i.test(s), 'src/' + f + ' must not reference acorn');
+      }
+      for (const f of fs.readdirSync(CONSUMERS_DIR).filter(x => x.endsWith('.js'))) {
+        const s = fs.readFileSync(path.join(CONSUMERS_DIR, f), 'utf8');
+        assert(!/\bacorn\b/i.test(s), 'consumers/' + f + ' must not reference acorn');
+      }
+      const analyzerDir = path.join(__dirname, '..', '..', 'analyzer');
+      for (const f of fs.readdirSync(analyzerDir).filter(x => x.endsWith('.js'))) {
+        const s = fs.readFileSync(path.join(analyzerDir, f), 'utf8');
+        assert(!/\bacorn\b/i.test(s), 'analyzer/' + f + ' must not reference acorn');
+      }
     },
   },
   {

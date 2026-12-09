@@ -5,11 +5,10 @@
 
 'use strict';
 
-const path = require('path');
 const { assert, assertEqual } = require('./run.js');
+const { parse } = require('../src/index.js');
 const taintReport = require('../consumers/taint-report.js');
 const domConvert = require('../consumers/dom-convert.js');
-const acorn = require(path.join(__dirname, '..', 'vendor', 'acorn.js'));
 
 const tests = [
   {
@@ -96,14 +95,14 @@ const tests = [
       });
       assert(out1['a.js'] && out1['a.js'].includes('[blocked: Function constructor with dynamic argument]'),
         'new Function with dynamic arg must be blocked: ' + out1['a.js']);
-      acorn.parse(out1['a.js'], { ecmaVersion: 'latest' });
+      parse(out1['a.js']);
 
       const out2 = await domConvert.convertProject({
         'b.js': 'var fn = Function(location.search);',
       });
       assert(out2['b.js'] && out2['b.js'].includes('[blocked: Function constructor with dynamic argument]'),
         'Function() with dynamic arg must be blocked: ' + out2['b.js']);
-      acorn.parse(out2['b.js'], { ecmaVersion: 'latest' });
+      parse(out2['b.js']);
     },
   },
 
@@ -115,7 +114,7 @@ const tests = [
       });
       assert(out['a.js'] && out['a.js'].includes('__safeNav(location.hash.slice(1))'),
         'untyped setAttribute("href", tainted) must be wrapped in __safeNav: ' + out['a.js']);
-      acorn.parse(out['a.js'], { ecmaVersion: 'latest' });
+      parse(out['a.js']);
     },
   },
 
@@ -130,7 +129,7 @@ const tests = [
       assert(out1['a.js'].includes('createDocumentFragment') && out1['a.js'].includes('createTextNode(name)'),
         'should emit safe DocumentFragment + createTextNode');
       assert(!out1['a.js'].includes(';;'), 'no duplicate semicolons: ' + out1['a.js']);
-      acorn.parse(out1['a.js'], { ecmaVersion: 'latest' });
+      parse(out1['a.js']);
 
       const out2 = await domConvert.convertProject({
         'b.js': 'document.body.insertAdjacentHTML("afterbegin", `<a href="${url}">${label}</a>`);',
@@ -139,7 +138,7 @@ const tests = [
         'template-literal insertAdjacentHTML should be rewritten');
       assert(out2['b.js'].includes('__safeNav(url)') && out2['b.js'].includes('createTextNode(label)'),
         'dynamic href inside insertAdjacentHTML template must be guarded with __safeNav');
-      acorn.parse(out2['b.js'], { ecmaVersion: 'latest' });
+      parse(out2['b.js']);
     },
   },
 ];

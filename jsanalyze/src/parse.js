@@ -1,69 +1,26 @@
-// parse.js — iterative ECMAScript parser
+// parse.js — self-contained iterative ECMAScript parser
 //
-// Uses acorn's standalone tokenizer (which is iterative) for lexing,
-// and a hand-written iterative parser on top. The parser never
-// recurses: expressions go through a Pratt-style algorithm with
-// explicit operand and operator stacks, and statements are driven
-// by an explicit work stack of parse-state tasks.
+// Uses our self-contained iterative lexer (`src/lex.js`) and a
+// hand-written iterative parser on top. The parser never recurses:
+// expressions go through a Pratt-style algorithm with explicit
+// operand and operator stacks, and statements are driven by an
+// explicit work stack of parse-state tasks.
 //
-// The output is an ESTree-compatible AST so the IR builder doesn't
-// need to know the parser changed.
+// The output is an ESTree-compatible AST with exact `start`/`end`/`loc`
+// spans so both the IR builder and HTML-template extractor share a
+// single parser with zero external parser dependencies.
 
 'use strict';
 
-let _acorn = null;
-
-// Resolve acorn. Three environments are supported:
-//
-//   1. Browser (jsanalyze/browser-bundle.js): acorn is
-//      expected to be pre-loaded via a `<script>` tag so
-//      `globalThis.acorn` is populated. The vendored
-//      `jsanalyze/vendor/acorn.js` is a UMD build whose
-//      browser branch assigns `global.acorn = {}`, so a
-//      bare `<script src="jsanalyze/vendor/acorn.js">`
-//      satisfies this contract.
-//
-//   2. Node with the vendored copy. The vendored path is
-//      resolved via fs.existsSync — the boundary between
-//      "vendored" and "installed" is an environment property,
-//      not a data-dependent recovery, so we check for the
-//      file's existence explicitly rather than catching a
-//      require error.
-//
-//   3. Node with `acorn` installed under node_modules. Fall
-//      back to a bare `require('acorn')`.
-function getAcorn() {
-  if (_acorn) return _acorn;
-  // Browser path: pre-loaded as a global.
-  if (typeof globalThis !== 'undefined' && globalThis.acorn &&
-      typeof globalThis.acorn.tokenizer === 'function') {
-    _acorn = globalThis.acorn;
-    return _acorn;
-  }
-  const path = require('path');
-  const fs = require('fs');
-  const vendoredPath = path.join(__dirname, '..', 'vendor', 'acorn.js');
-  if (fs.existsSync(vendoredPath)) {
-    _acorn = require(vendoredPath);
-    return _acorn;
-  }
-  _acorn = require('acorn');
-  return _acorn;
-}
+const { createTokenizer } = require('./lex.js');
 
 // --- Lexer adapter -----------------------------------------------------
 //
-// Wraps acorn.tokenizer with a peek/advance stream interface so the
-// parser can look ahead by one token. The tokenizer is iterative at
-// the character level — it does not recurse into expression trees.
+// Wraps `src/lex.js` with a peek/advance/peek2 stream interface so the
+// parser can look ahead by one token. Strictly iterative.
 
 function createLexer(source, filename) {
-  const acorn = getAcorn();
-  const iter = acorn.tokenizer(source, {
-    ecmaVersion: 'latest',
-    locations: true,
-    allowHashBang: true,
-  });
+  const iter = createTokenizer(source, filename);
   const state = {
     source,
     filename,
@@ -107,7 +64,7 @@ function createLexer(source, filename) {
     return false;
   }
   // Re-lex the current `/` or `/=` token as a RegExp literal.
-  // Acorn's standalone tokenizer sets `exprAllowed = false` after
+  // The standalone lexer sets `exprAllowed = false` after
   // contextual keywords like `await`, which turns `await /re/g`
   // into division unless primary position re-lexes it with
   // `exprAllowed = true`.
@@ -224,9 +181,9 @@ function mkUpdate(operator, argument, prefix, tok) {
   };
 }
 
-function mkMember(object, property, computed) {
+function mkMember(object, property, computed, endTok) {
   const startLoc = nodeOuterStartLoc(object);
-  const endLoc = nodeOuterEndLoc(property);
+  const endLoc = (endTok && endTok.loc && endTok.loc.end) || nodeOuterEndLoc(property);
   return {
     type: 'MemberExpression',
     object,
@@ -237,7 +194,7 @@ function mkMember(object, property, computed) {
       ? { start: startLoc, end: endLoc }
       : null,
     start: nodeOuterStart(object),
-    end:   nodeOuterEnd(property),
+    end:   endTok ? endTok.end : nodeOuterEnd(property),
   };
 }
 
@@ -289,17 +246,18 @@ function mkConditional(test, consequent, alternate) {
   };
 }
 
-function mkVariableDeclaration(kind, declarations, startTok) {
+function mkVariableDeclaration(kind, declarations, startTok, semiTok) {
   const last = declarations[declarations.length - 1];
+  const endNode = semiTok || last;
   return {
     type: 'VariableDeclaration',
     kind,
     declarations,
-    loc: startTok && startTok.loc && last && last.loc
-      ? { start: startTok.loc.start, end: last.loc.end }
+    loc: startTok && startTok.loc && endNode && endNode.loc
+      ? { start: startTok.loc.start, end: endNode.loc.end }
       : null,
     start: startTok ? startTok.start : 0,
-    end:   last ? last.end : 0,
+    end:   endNode ? endNode.end : 0,
   };
 }
 
@@ -316,13 +274,15 @@ function mkVariableDeclarator(id, init) {
   };
 }
 
-function mkExpressionStatement(expression) {
+function mkExpressionStatement(expression, semiTok) {
   return {
     type: 'ExpressionStatement',
     expression,
-    loc: expression.loc,
+    loc: expression.loc
+      ? { start: expression.loc.start, end: (semiTok && semiTok.loc ? semiTok.loc.end : expression.loc.end) }
+      : null,
     start: expression.start || 0,
-    end:   expression.end   || 0,
+    end:   semiTok ? semiTok.end : (expression.end || 0),
   };
 }
 
@@ -339,16 +299,17 @@ function mkWhileStatement(test, body, startTok) {
   };
 }
 
-function mkDoWhileStatement(body, test, startTok) {
+function mkDoWhileStatement(body, test, startTok, endTok) {
+  const endNode = endTok || test || body;
   return {
     type: 'DoWhileStatement',
     body,
     test,
-    loc: startTok && startTok.loc && test && test.loc
-      ? { start: startTok.loc.start, end: test.loc.end }
+    loc: startTok && startTok.loc && endNode && endNode.loc
+      ? { start: startTok.loc.start, end: endNode.loc.end }
       : null,
     start: startTok ? startTok.start : 0,
-    end:   test ? test.end : (body ? body.end : 0),
+    end:   endNode ? endNode.end : 0,
   };
 }
 
@@ -976,11 +937,13 @@ function runExprMachine(lexer, rootMode) {
       if (t.type.label === '`') {
         if (frame.quasis.length === 0) {
           frame.quasis.push(mkTemplateElement('', true, t));
+        } else {
+          frame.quasis[frame.quasis.length - 1].tail = true;
         }
-        lexer.advance();
+        const endTok = lexer.advance();
         noIn = frame.savedNoIn;
         frames.pop();
-        deliver(mkTemplateLiteral(frame.quasis, frame.expressions, frame.startTok));
+        deliver(mkTemplateLiteral(frame.quasis, frame.expressions, frame.startTok, endTok));
         return;
       }
       if (t.type.label === 'template') {
@@ -1412,11 +1375,11 @@ function runExprMachine(lexer, rootMode) {
             break;
           }
           case 'computed_member': {
-            expect(lexer, ']');
+            const closeTok = expect(lexer, ']');
             noIn = frame.savedNoIn;
             frames.pop();
             const opFrame = frames[frames.length - 1];
-            const mem = mkMember(opFrame.base, curVal, true);
+            const mem = mkMember(opFrame.base, curVal, true, closeTok);
             if (frame.optional) mem.optional = true;
             opFrame.base = mem;
             runOperandPostfix(opFrame);
@@ -1725,8 +1688,8 @@ function toBindingPattern(node) {
   return node;
 }
 
-function mkTemplateLiteral(quasis, expressions, startTok) {
-  const last = quasis[quasis.length - 1];
+function mkTemplateLiteral(quasis, expressions, startTok, endTok) {
+  const last = endTok || quasis[quasis.length - 1];
   return {
     type: 'TemplateLiteral',
     quasis,
@@ -1834,7 +1797,7 @@ function parseClassMember(lexer) {
     isGenerator = true;
   }
 
-  // Private member: acorn tokenises `#name` as a single
+  // Private member: lex.js tokenises `#name` as a single
   // `privateId` token with value = the bare name. We prefix
   // it with `#` and treat it as a normal identifier for all
   // subsequent stages — GetProp / SetProp on `#foo` are
@@ -2268,9 +2231,7 @@ function isAsyncFunctionStart(lexer) {
 // parseModule boundary like any other lexical failure.
 function arrowFollows(source, offset) {
   if (typeof source !== 'string') return false;
-  const iter = getAcorn().tokenizer(source.slice(offset), {
-    ecmaVersion: 'latest', allowHashBang: true, locations: true,
-  });
+  const iter = createTokenizer(source.slice(offset));
   let depth = 0;
   let seen = 0;
   let prevTok = null;
@@ -2485,7 +2446,7 @@ const BINOP_PRECEDENCE = Object.freeze(Object.assign(Object.create(null), {
 // `**` is the only right-associative binary operator.
 const RIGHT_ASSOC = new Set(['**']);
 
-// Map acorn token labels to operator strings. acorn exposes most
+// Map lexer token labels to operator strings. The lexer exposes most
 // operators via the `value` field, but keywords like `in` /
 // `instanceof` have distinct labels. Rejects identifiers and
 // literals immediately so `"+"`, `"="`, `constructor`, or `toString`
@@ -2503,9 +2464,7 @@ function tokenAsBinOp(t) {
   // as `for (<c in a>` and then demanded a `;`.
   if (label === 'in') return noIn ? null : 'in';
   if (label === 'instanceof') return 'instanceof';
-  // Binary operators acorn tags with the symbol itself as the label,
-  // but for `+`, `-`, `<`, etc. the label is a precedence tag like
-  // `+/-` or `</>`. Fall back to `value` in those cases.
+  // Binary operators use the symbol itself as the label (or `value` as fallback).
   if (BINOP_PRECEDENCE[label]) return label;
   if (typeof t.value === 'string' && BINOP_PRECEDENCE[t.value]) return t.value;
   return null;
@@ -2672,7 +2631,7 @@ function parseStatement(lexer) {
         collectSwitchStmt(task, tasks, outputs);
         break;
       case 'finish_switch_case':
-        task.sw.cases.push(mkSwitchCase(task.test, task.consequent, task.startTok));
+        task.sw.cases.push(mkSwitchCase(task.test, task.consequent, task.startTok, task.colonTok));
         break;
       case 'block_body':
         blockBodyStep(lexer, task, tasks, outputs);
@@ -2740,7 +2699,7 @@ function beginStatement(lexer, tasks, outputs) {
   }
   if (label === 'var' || label === 'const' ||
       (label === 'name' && t.value === 'let' && isLetDeclarationStart(lexer))) {
-    // `let` is a contextual keyword — acorn tokenizes it as
+    // `let` is a contextual keyword — lex.js tokenizes it as
     // 'name'. We only treat it as a declaration when the next
     // token can legally follow `let` in a VariableDeclaration
     // context (an Identifier, `[`, or `{` for destructuring).
@@ -3065,8 +3024,8 @@ function beginStatement(lexer, tasks, outputs) {
   if (label === 'import' && lexer.peek2() &&
       (lexer.peek2().type.label === '(' || lexer.peek2().type.label === '.')) {
     const expr = parseCommaExpression(lexer);
-    if (lexer.peek() && lexer.peek().type.label === ';') lexer.advance();
-    outputs.push(mkExpressionStatement(expr));
+    const semiTok = (lexer.peek() && lexer.peek().type.label === ';') ? lexer.advance() : null;
+    outputs.push(mkExpressionStatement(expr, semiTok));
     return;
   }
 
@@ -3097,8 +3056,8 @@ function beginStatement(lexer, tasks, outputs) {
   // of the line unconsumed and the parse derailed — this is what
   // `do t%2&&(r+=n), t=f(t/2); while (t)` tripped over.
   const expr = parseCommaExpression(lexer);
-  if (lexer.peek() && lexer.peek().type.label === ';') lexer.advance();
-  outputs.push(mkExpressionStatement(expr));
+  const semiTok = (lexer.peek() && lexer.peek().type.label === ';') ? lexer.advance() : null;
+  outputs.push(mkExpressionStatement(expr, semiTok));
 }
 
 // Keywords that introduce statement constructs we haven't
@@ -3426,8 +3385,8 @@ function parseVarDeclarations(lexer, kind, startTok, outputs) {
     }
     break;
   }
-  if (lexer.peek() && lexer.peek().type.label === ';') lexer.advance();
-  outputs.push(mkVariableDeclaration(kind, decls, startTok));
+  const semiTok = (lexer.peek() && lexer.peek().type.label === ';') ? lexer.advance() : null;
+  outputs.push(mkVariableDeclaration(kind, decls, startTok, semiTok));
 }
 
 function parseParamList(lexer) {
@@ -3672,9 +3631,9 @@ function finishDoWhile(lexer, task, tasks, outputs) {
   expect(lexer, 'while');
   expect(lexer, '(');
   const test = parseCommaExpression(lexer);
-  expect(lexer, ')');
-  if (lexer.peek() && lexer.peek().type.label === ';') lexer.advance();
-  outputs.push(mkDoWhileStatement(body, test, task.startTok));
+  const closeParen = expect(lexer, ')');
+  const semiTok = (lexer.peek() && lexer.peek().type.label === ';') ? lexer.advance() : null;
+  outputs.push(mkDoWhileStatement(body, test, task.startTok, semiTok || closeParen));
 }
 
 function finishDoWhileTest(task, outputs) {
@@ -3801,14 +3760,14 @@ function switchCasesStep(lexer, task, tasks, outputs) {
     } else {
       throw parseError(lexer, 'expected `case`, `default`, or `}` in switch');
     }
-    expect(lexer, ':');
+    const colonTok = expect(lexer, ':');
     tasks.push({ kind: 'switch_cases', sw: task.sw });
-    tasks.push({ kind: 'finish_switch_case', sw: task.sw, test, startTok, consequent: [] });
+    tasks.push({ kind: 'finish_switch_case', sw: task.sw, test, startTok, colonTok, consequent: [] });
     tasks.push({ kind: 'switch_case_body' });
     return;
   }
-  expect(lexer, '}');
-  outputs.push(mkSwitchStatement(task.sw.disc, task.sw.cases, task.sw.startTok));
+  const closeTok = expect(lexer, '}');
+  outputs.push(mkSwitchStatement(task.sw.disc, task.sw.cases, task.sw.startTok, closeTok));
 }
 
 function switchCaseBodyStep(lexer, task, tasks, outputs) {
@@ -3831,29 +3790,31 @@ function collectSwitchStmt(task, tasks, outputs) {
   throw new Error('parse: collect_switch_stmt with no finish_switch_case on stack');
 }
 
-function mkSwitchStatement(disc, cases, startTok) {
+function mkSwitchStatement(disc, cases, startTok, endTok) {
+  const endNode = endTok || startTok;
   return {
     type: 'SwitchStatement',
     discriminant: disc,
     cases,
-    loc: startTok && startTok.loc
-      ? { start: startTok.loc.start, end: startTok.loc.end }
+    loc: startTok && startTok.loc && endNode && endNode.loc
+      ? { start: startTok.loc.start, end: endNode.loc.end }
       : null,
     start: startTok ? startTok.start : 0,
-    end:   startTok ? startTok.end : 0,
+    end:   endNode ? endNode.end : 0,
   };
 }
 
-function mkSwitchCase(test, consequent, startTok) {
+function mkSwitchCase(test, consequent, startTok, colonTok) {
+  const last = consequent && consequent.length > 0 ? consequent[consequent.length - 1] : (colonTok || startTok);
   return {
     type: 'SwitchCase',
     test,
     consequent,
-    loc: startTok && startTok.loc
-      ? { start: startTok.loc.start, end: startTok.loc.end }
+    loc: startTok && startTok.loc && last && last.loc
+      ? { start: startTok.loc.start, end: last.loc.end }
       : null,
     start: startTok ? startTok.start : 0,
-    end:   startTok ? startTok.end : 0,
+    end:   last ? last.end : 0,
   };
 }
 

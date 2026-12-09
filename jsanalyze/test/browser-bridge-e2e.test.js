@@ -18,10 +18,8 @@ const MONACO_INIT_PATH = path.join(REPO_ROOT, 'analyzer', 'monaco-init.js');
 const INDEX_HTML_PATH = path.join(REPO_ROOT, 'analyzer', 'index.html');
 const COI_SW_PATH = path.join(REPO_ROOT, 'analyzer', 'coi-serviceworker.js');
 const Z3_BROWSER_PATH = path.join(REPO_ROOT, 'analyzer', 'jsanalyze-z3-browser.js');
-const ACORN_PATH = path.join(REPO_ROOT, 'jsanalyze', 'vendor', 'acorn.js');
 const Z3_NODE_PATH = path.join(REPO_ROOT, 'jsanalyze', 'vendor', 'z3-solver', 'node.js');
-
-const acorn = require(ACORN_PATH);
+const { parse } = require('../src/index.js');
 let _sharedZ3ApiPromise = null;
 function getSharedNodeZ3Api() {
   if (!_sharedZ3ApiPromise) {
@@ -45,7 +43,6 @@ function createBrowserSandbox(opts) {
   let z3CheckCalls = 0;
 
   const sandbox = {
-    acorn,
     console: {
       log: () => {},
       warn: () => {},
@@ -192,7 +189,7 @@ const tests = [
       // 6. Converted JS parses cleanly with Acorn and its postMessageHandler runs without TypeError.
       const convJs = res.convertedFiles['example.js'];
       assert(convJs, 'converted example.js missing');
-      acorn.parse(convJs, { ecmaVersion: 'latest' });
+      parse(convJs);
 
       // Execute the converted JS in a minimal DOM stub and invoke the message handler.
       let registeredHandler = null;
@@ -520,7 +517,7 @@ const tests = [
     async fn() {
       const monacoSrc = fs.readFileSync(MONACO_INIT_PATH, 'utf8');
       // Must parse cleanly as valid JS.
-      acorn.parse(monacoSrc, { ecmaVersion: 'latest' });
+      parse(monacoSrc);
 
       // No var pre shadowing in renderTaint; uses block-scoped reproPre & prereqs.
       assert(!/\bvar\s+pre\s*=/.test(monacoSrc),
@@ -709,7 +706,7 @@ const tests = [
     async fn() {
       const htmlSrc = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
       const monacoSrc = fs.readFileSync(MONACO_INIT_PATH, 'utf8');
-      acorn.parse(monacoSrc, { ecmaVersion: 'latest' });
+      parse(monacoSrc);
 
       assert(htmlSrc.includes('id="demoPreset"') &&
              htmlSrc.includes('id="toggleDiffView"') &&
@@ -787,7 +784,7 @@ const tests = [
     async fn() {
       const htmlSrc = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
       const monacoSrc = fs.readFileSync(MONACO_INIT_PATH, 'utf8');
-      acorn.parse(monacoSrc, { ecmaVersion: 'latest' });
+      parse(monacoSrc);
 
       assert(htmlSrc.includes('id="addFileBtn"') &&
              htmlSrc.includes('id="newFileRow"') &&

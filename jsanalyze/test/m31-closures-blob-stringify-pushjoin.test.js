@@ -3,9 +3,8 @@
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
-const acorn = require('../vendor/acorn.js');
 const { assert, assertEqual } = require('./run.js');
-const { analyze } = require('../src/index.js');
+const { analyze, parse } = require('../src/index.js');
 const taintReport = require('../consumers/taint-report.js');
 const domConvert = require('../consumers/dom-convert.js');
 const cspDerive = require('../consumers/csp-derive.js');
@@ -312,7 +311,7 @@ const tests = [
         for (const re of patterns) {
           assert(re.test(converted), label + ' missing ' + re + ' in:\n' + converted);
         }
-        acorn.parse(converted, { ecmaVersion: 2022, sourceType: 'script' });
+        parse(converted);
         const post = await analyze(converted, { filename: 'app.js' });
         assertEqual(post.taintFlows.length, 0, label + ' converted output must have 0 taint flows');
       }
@@ -364,7 +363,6 @@ const tests = [
         parseInt, parseFloat, isNaN, isFinite, encodeURI, decodeURI, encodeURIComponent, decodeURIComponent,
         btoa: (s) => Buffer.from(String(s), 'binary').toString('base64'),
         atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
-        acorn,
         __htmldomZ3Init: () => z3Node.init(),
       };
       sandbox.globalThis = sandbox;
@@ -398,7 +396,7 @@ const tests = [
         converted.includes('cards.forEach(') &&
         converted.includes('for (const it of items)'),
         'both array-push+join and forEach accumulators converted safely');
-      acorn.parse(converted, { ecmaVersion: 2022, sourceType: 'script' });
+      parse(converted);
     },
   },
 ];

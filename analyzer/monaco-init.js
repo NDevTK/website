@@ -360,7 +360,7 @@
           'eval-demo.js': [
             'const raw = location.hash.slice(1);',
             '',
-            '// 1. Vulnerable: eval inside double quotes -> Acorn-verified ";alert(1);// breakout',
+            '// 1. Vulnerable: eval inside double quotes -> AST-verified ";alert(1);// breakout',
             'eval(\'const greeting = "\' + raw + \'";\');',
             '',
             '// 2. Vulnerable: incomplete JS quote escaper (forgot \\\\) -> \\";alert(1);// bypass',
@@ -705,10 +705,9 @@
     }
 
     // Script load order:
-    //   1. jsanalyze/vendor/acorn.mjs           (globalThis.acorn)
-    //   2. analyzer/jsanalyze-z3-browser.js     (Z3 bootstrap)
-    //   3. jsanalyze/browser-bundle.js          (globalThis.Jsanalyze)
-    //   4. analyzer/jsanalyze-bridge.js         (window.__runAllConsumers)
+    //   1. analyzer/jsanalyze-z3-browser.js     (Z3 bootstrap)
+    //   2. jsanalyze/browser-bundle.js          (globalThis.Jsanalyze)
+    //   3. analyzer/jsanalyze-bridge.js         (window.__runAllConsumers)
     function appendScript(src, onload, onerror) {
       var s = document.createElement('script');
       s.src = src;
@@ -719,24 +718,16 @@
       };
       document.body.appendChild(s);
     }
-    // Monaco's AMD loader defines window.define with .amd set. Acorn's
-    // UMD build would register as an anonymous AMD module and collide
-    // with Monaco's own lazy module loads. Use the ESM build instead.
-    import('../jsanalyze/vendor/acorn.mjs').then(function (mod) {
-      globalThis.acorn = mod;
-      appendScript('jsanalyze-z3-browser.js', function () {
-        appendScript('../jsanalyze/browser-bundle.js', function () {
-          appendScript('jsanalyze-bridge.js', null, function (e) {
-            reportBootstrapError('jsanalyze-bridge.js', e);
-          });
-        }, function (e) {
-          reportBootstrapError('../jsanalyze/browser-bundle.js', e);
+    appendScript('jsanalyze-z3-browser.js', function () {
+      appendScript('../jsanalyze/browser-bundle.js', function () {
+        appendScript('jsanalyze-bridge.js', null, function (e) {
+          reportBootstrapError('jsanalyze-bridge.js', e);
         });
       }, function (e) {
-        reportBootstrapError('jsanalyze-z3-browser.js', e);
+        reportBootstrapError('../jsanalyze/browser-bundle.js', e);
       });
-    }).catch(function (err) {
-      reportBootstrapError('../jsanalyze/vendor/acorn.mjs', err);
+    }, function (e) {
+      reportBootstrapError('jsanalyze-z3-browser.js', e);
     });
 
     function langFor(name) {

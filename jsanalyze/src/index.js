@@ -67,6 +67,7 @@ function remapLocationField(obj, inlineOrigin) {
 }
 
 const { buildModule, buildProjectModule, resolveRelativeModulePath } = require('./ir.js');
+const { parseModule } = require('./parse.js');
 const { analyseFunction } = require('./worklist.js');
 const { AssumptionTracker, REASONS, SEVERITIES, DEFAULT_ACCEPT } = require('./assumptions.js');
 const D = require('./domain.js');
@@ -1422,6 +1423,7 @@ function resetCache() {
 
 module.exports = {
   analyze,
+  parse: parseModule,
   query,
   smt: SMT,
   z3: Z3,

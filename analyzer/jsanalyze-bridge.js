@@ -50,10 +50,9 @@
 // trace.assumptions itself.
 //
 // Load order (set by monaco-init.js):
-//   1. jsanalyze/vendor/acorn.js            (sets globalThis.acorn)
-//   2. analyzer/jsanalyze-z3-browser.js     (registers __htmldomZ3Init)
-//   3. jsanalyze/browser-bundle.js          (sets globalThis.Jsanalyze)
-//   4. analyzer/jsanalyze-bridge.js         (this file)
+//   1. analyzer/jsanalyze-z3-browser.js     (registers __htmldomZ3Init)
+//   2. jsanalyze/browser-bundle.js          (sets globalThis.Jsanalyze)
+//   3. analyzer/jsanalyze-bridge.js         (this file)
 
 (function () {
   'use strict';

@@ -1,8 +1,7 @@
 'use strict';
 
-const acorn = require('../vendor/acorn.js');
 const { assert, assertEqual } = require('./run.js');
-const { analyze } = require('../src/index.js');
+const { analyze, parse } = require('../src/index.js');
 const domConvert = require('../consumers/dom-convert.js');
 const cspDerive = require('../consumers/csp-derive.js');
 const taintReport = require('../consumers/taint-report.js');
@@ -110,7 +109,7 @@ const tests = [
       const conv = await domConvert.convertProject({ 'app.js': code });
       const out = conv['app.js'];
       assert(out, 'converted code present');
-      acorn.parse(out, { ecmaVersion: 'latest' });
+      parse(out);
       const blockedCount = (out.match(/\/\* \[blocked:/g) || []).length;
       assertEqual(blockedCount, 4, 'all 4 indirect/aliased eval/Function/setTimeout calls should be blocked, got:\n' + out);
 
@@ -130,7 +129,7 @@ const tests = [
       const conv = await domConvert.convertProject({ 'app.js': code });
       const out = conv['app.js'];
       assert(out, 'converted code present');
-      acorn.parse(out, { ecmaVersion: 'latest' });
+      parse(out);
       assert(!out.includes('document.write('), 'document.write should be converted:\n' + out);
       assert(!out.includes('document.writeln('), 'document.writeln should be converted:\n' + out);
       assert(out.includes('createDocumentFragment') && out.includes('createElement("div")'),

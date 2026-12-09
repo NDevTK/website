@@ -108,42 +108,17 @@
 'use strict';
 
 const html = require('./html.js');
+const { parseModule } = require('./parse.js');
 
 // --- AST source resolution ---
 //
-// The template extractor uses acorn directly (not the
-// engine's parse.js) because it needs exact byte-offset
-// positions on every AST node for source-range rewrites.
-// The engine's parse.js tokenizes via acorn but builds its
-// own AST shape with slightly different position semantics;
-// the template extractor needs a raw acorn Program so
-// `node.start` / `node.end` correspond exactly to the
-// source bytes.
-let _acorn = null;
-function getAcorn() {
-  if (_acorn) return _acorn;
-  if (typeof globalThis !== 'undefined' && globalThis.acorn &&
-      typeof globalThis.acorn.parse === 'function') {
-    _acorn = globalThis.acorn;
-    return _acorn;
-  }
-  const path = require('path');
-  const vendoredPath = path.join(__dirname, '..', 'vendor', 'acorn.js');
-  _acorn = require(vendoredPath);
-  return _acorn;
-}
-function parseAst(source) {
-  const acorn = getAcorn();
-  return acorn.parse(source, {
-    ecmaVersion: 'latest',
-    locations: true,
-    sourceType: 'script',
-    allowImportExportEverywhere: true,
-    allowReturnOutsideFunction: true,
-    allowAwaitOutsideFunction: true,
-    allowSuperOutsideMethod: true,
-    allowHashBang: true,
-  });
+// Uses the engine's own iterative `src/parse.js` (zero external parser
+// dependency; exact `start`/`end` byte offsets on every ESTree node).
+function parseAst(source, filename, cache) {
+  if (cache && cache.ast) return cache.ast;
+  const ast = parseModule(source, filename || '<input>.js');
+  if (cache) cache.ast = ast;
+  return ast;
 }
 
 // findAllAssignments(jsSource, filename, astCache?) →
@@ -646,10 +621,7 @@ function findEnclosingStmtList(root, pos) {
 }
 
 function getAst(jsSource, filename, astCache) {
-  if (astCache && astCache.ast) return astCache.ast;
-  const ast = parseAst(jsSource);
-  if (astCache) astCache.ast = ast;
-  return ast;
+  return parseAst(jsSource, filename, astCache);
 }
 
 // detectBranchAccumulator — recognise the if/else or
