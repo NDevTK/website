@@ -79,6 +79,7 @@ const testFiles = [
   'allowlists-trustedtypes-mapjoin.test.js',
   'js-oracle-dict-svg-reduce.test.js',
   'm29-spread-numeric-origin-regex.test.js',
+  'm30-nested-dom-encoders-getall.test.js',
 ];
 
 async function main() {

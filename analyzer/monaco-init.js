@@ -453,6 +453,52 @@
           ].join('\n'),
         },
       },
+      'nested-dom-encoders': {
+        label: 'Demo: Nested Templates, encodeURIComponent & getAll',
+        primary: 'app.js',
+        files: {
+          'index.html': [
+            '<!DOCTYPE html>',
+            '<html>',
+            '<body>',
+            '  <div id="card"></div>',
+            '  <div id="list"></div>',
+            '  <div id="tagBox"></div>',
+            '  <div id="safeLink"></div>',
+            '  <script src="app.js"></script>',
+            '</body>',
+            '</html>',
+          ].join('\n'),
+          'app.js': [
+            '// 1. Single-quoted eval bypasses encodeURIComponent (leaves \' - ( ) unencoded!)',
+            'const h = location.hash.slice(1);',
+            'eval("var q = \'" + encodeURIComponent(h) + "\'");',
+            '',
+            '// 2. Double-quoted eval with encodeURIComponent is provably inert (unsolvable)',
+            'eval("var safe = \\"" + encodeURIComponent(h) + "\\"");',
+            '',
+            '// 3. encodeURI leaves javascript: scheme intact -> #javascript:alert(1)',
+            'location.href = encodeURI(h);',
+            '',
+            '// 4. URLSearchParams.getAll("tag")[0] targets exact ?tag= query parameter',
+            'const params = new URLSearchParams(location.search);',
+            'document.getElementById("tagBox").innerHTML = params.getAll("tag")[0];',
+            '',
+            '// 5. Safe encodeURIComponent in double-quoted href (0 false positives)',
+            'document.getElementById("safeLink").innerHTML = "<a href=\\"/search?q=" + encodeURIComponent(h) + "\\">Search</a>";',
+            '',
+            '// 6. Nested multi-element card & map+join list -> safe DOM conversion with __safeNav',
+            'function renderCard(user) {',
+            '  document.getElementById("card").innerHTML =',
+            '    "<div class=\\"card\\"><h3>" + user.name + "</h3><a href=\\"" + user.url + "\\">Profile</a><p>" + user.bio + "</p></div>";',
+            '}',
+            'function renderItems(items) {',
+            '  document.getElementById("list").innerHTML =',
+            '    "<ul>" + items.map((x) => "<li class=\\"row\\"><span class=\\"tag\\">" + x.tag + "</span><a href=\\"" + x.href + "\\">" + x.label + "</a></li>").join("") + "</ul>";',
+            '}',
+          ].join('\n'),
+        },
+      },
     };
 
     var editor = monaco.editor.create(document.getElementById('editor'), {
@@ -1601,6 +1647,23 @@
             });
             actionsBar.appendChild(copyBtn);
             actionsBar.appendChild(showBtn);
+            if (finding.poc.exploitUrl) {
+              const exploitUrl = finding.poc.exploitUrl;
+              const copyUrlBtn = document.createElement('button');
+              copyUrlBtn.className = 'show-reproducer';
+              copyUrlBtn.textContent = 'Copy Exploit URL';
+              copyUrlBtn.title = 'Copy direct exploit URL: ' + exploitUrl;
+              copyUrlBtn.addEventListener('click', function (ev) {
+                ev.stopPropagation();
+                navigator.clipboard.writeText(exploitUrl).then(function () {
+                  copyUrlBtn.textContent = 'Copied!';
+                  setTimeout(function () { copyUrlBtn.textContent = 'Copy Exploit URL'; }, 1200);
+                }, function () {
+                  copyUrlBtn.textContent = 'Copy failed';
+                });
+              });
+              actionsBar.appendChild(copyUrlBtn);
+            }
           }
         }
 

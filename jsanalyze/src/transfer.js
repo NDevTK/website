@@ -1278,8 +1278,9 @@ function computeBinOp(op, a, b, loc) {
     const aStr = a.value;
     const isUrlAttrSlot = /(?:<(?:iframe|frame|embed)\b[^>]*\bsrc|<object\b[^>]*\bdata|<a\b[^>]*\bhref|<form\b[^>]*\baction)\s*=\s*["']?$/i.test(aStr);
     const isScriptBodySlot = /<script\b[^>]*>$/i.test(aStr);
+    const isEventHandlerAttrSlot = /<[a-z][a-z0-9-]*\b[^>]*\bon[a-z]+\s*=\s*(?:"[^"]*|'[^']*)$/i.test(aStr);
     if ((isUrlAttrSlot && (!b.sanitizedFor || !b.sanitizedFor.has('url'))) ||
-        (isScriptBodySlot && (!b.sanitizedFor || !b.sanitizedFor.has('code')))) {
+        ((isScriptBodySlot || isEventHandlerAttrSlot) && (!b.sanitizedFor || !b.sanitizedFor.has('code')))) {
       const nextSan = new Set(mergedSan);
       nextSan.delete('html');
       mergedSan = nextSan.size > 0 ? nextSan : null;
@@ -6645,7 +6646,39 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
         }
         return { state, value: D.concrete(undefined, undefined, loc) };
       }
+      if (m === 'has') {
+        const keyArg = unwrapPromiseValue(effectiveArgs[0]);
+        if (keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
+          const slot = 'p:' + String(keyArg.value);
+          if (mCell.fields && hasOwn(mCell.fields, slot)) {
+            return { state, value: D.concrete(true, 'boolean', loc) };
+          }
+          if (!mCell.fields || (!mCell.fields.__tainted__ && !mCell.fields.__any__)) {
+            return { state, value: D.concrete(false, 'boolean', loc) };
+          }
+        }
+        return { state, value: D.opaque([], 'Bool', loc) };
+      }
       if (m === 'toString') {
+        const fields = mCell.fields || Object.create(null);
+        if (!fields.__tainted__ && !fields.__any__ && typeof URLSearchParams === 'function') {
+          let allConcrete = true;
+          const sp = new URLSearchParams();
+          for (const k in fields) {
+            if (!k.startsWith('p:')) continue;
+            const fv = fields[k];
+            if (fv && fv.kind === D.V.CONCRETE && fv.value !== undefined) {
+              sp.append(k.slice(2), String(fv.value));
+            } else {
+              allConcrete = false;
+              break;
+            }
+          }
+          if (allConcrete) {
+            const reachedC = collectReachableHeapTaint(state, [tv]);
+            return { state, value: D.concrete(sp.toString(), 'string', loc, reachedC.labels) };
+          }
+        }
         const vals = [tv];
         if (mCell.fields) {
           for (const k in mCell.fields) {
@@ -6793,8 +6826,8 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     }
   }
 
-  // --- 4e. URLSearchParams.prototype.get(name) named query-param model ---
-  if (tv.typeName === 'URLSearchParams' && m === 'get') {
+  // --- 4e. URLSearchParams.prototype.get(name) / getAll(name) named query-param model ---
+  if (tv.typeName === 'URLSearchParams' && (m === 'get' || m === 'getAll')) {
     const keyArg = unwrapPromiseValue(effectiveArgs[0]);
     if (keyArg && keyArg.kind === D.V.CONCRETE && typeof keyArg.value === 'string' && keyArg.value.length > 0) {
       const paramName = keyArg.value;
@@ -6810,15 +6843,23 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
         }
       }
       if (storedVal) {
+        if (m === 'getAll') {
+          const arr = allocArrayFromValues(ctx, state, instr, 'spga', [storedVal], 1, loc);
+          return { state: arr.state, value: arr.ref };
+        }
         return { state, value: storedVal };
       }
       if (isFromSafeHeap) {
+        if (m === 'getAll') {
+          const arr = allocArrayFromValues(ctx, state, instr, 'spga', [], 0, loc);
+          return { state: arr.state, value: arr.ref };
+        }
         return { state, value: D.concrete(null, 'null', loc) };
       }
       const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
       const assumption = ctx.assumptions.raise(
         REASONS.ATTACKER_INPUT,
-        'URLSearchParams.get(' + JSON.stringify(paramName) + ') reads attacker-controlled query parameter',
+        'URLSearchParams.' + m + '(' + JSON.stringify(paramName) + ') reads attacker-controlled query parameter',
         loc,
         { affects: paramName, chain: chainIds.length > 0 ? chainIds : undefined }
       );
@@ -6826,10 +6867,14 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
       const deliv = 'location-search';
       recordSourceDelivery(ctx, 'url', deliv, assumption.id, paramName);
       const sym = allocSourceSym(
-        ctx, 'url', loc, 'URLSearchParams.get:' + paramName, 'String', 'page',
-        { delivery: deliv, queryParam: paramName, typeName: 'URLSearchParams', prop: 'get' }
+        ctx, 'url', loc, 'URLSearchParams.' + m + ':' + paramName, 'String', 'page',
+        { delivery: deliv, queryParam: paramName, typeName: 'URLSearchParams', prop: m }
       );
       const out = D.withFormula(D.opaque(chainIds, 'String', loc, ['url']), sym);
+      if (m === 'getAll') {
+        const arr = allocArrayFromValues(ctx, state, instr, 'spga', [out], null, loc);
+        return { state: arr.state, value: arr.ref };
+      }
       return { state, value: out };
     }
   }
@@ -7219,21 +7264,53 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     }
   }
 
-  // --- 8. Concrete String.prototype.at(idx) ---
-  if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string' && m === 'at') {
-    const idxArg = unwrapPromiseValue(effectiveArgs[0]);
-    const idx = (idxArg && idxArg.kind === D.V.CONCRETE && typeof idxArg.value === 'number')
-      ? Math.trunc(idxArg.value)
-      : (effectiveArgs.length === 0 ? 0 : null);
-    if (idx !== null) {
-      const realIdx = idx < 0 ? tv.value.length + idx : idx;
-      if (realIdx < 0 || realIdx >= tv.value.length) {
-        return { state, value: D.concrete(undefined, undefined, loc) };
+  // --- 8. Concrete String.prototype.at / padStart / padEnd / repeat ---
+  if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string') {
+    if (m === 'at') {
+      const idxArg = unwrapPromiseValue(effectiveArgs[0]);
+      const idx = (idxArg && idxArg.kind === D.V.CONCRETE && typeof idxArg.value === 'number')
+        ? Math.trunc(idxArg.value)
+        : (effectiveArgs.length === 0 ? 0 : null);
+      if (idx !== null) {
+        const realIdx = idx < 0 ? tv.value.length + idx : idx;
+        if (realIdx < 0 || realIdx >= tv.value.length) {
+          return { state, value: D.concrete(undefined, undefined, loc) };
+        }
+        let ch = D.concrete(tv.value[realIdx], 'string', loc, tv.labels);
+        if (tv.assumptionIds) ch = D.withAssumptionIds(ch, tv.assumptionIds);
+        if (tv.sanitizedFor) ch = D.withSanitizedFor(ch, tv.sanitizedFor);
+        return { state, value: ch };
       }
-      let ch = D.concrete(tv.value[realIdx], 'string', loc, tv.labels);
-      if (tv.assumptionIds) ch = D.withAssumptionIds(ch, tv.assumptionIds);
-      if (tv.sanitizedFor) ch = D.withSanitizedFor(ch, tv.sanitizedFor);
-      return { state, value: ch };
+    }
+    if (m === 'padStart' || m === 'padEnd') {
+      const lenArg = unwrapPromiseValue(effectiveArgs[0]);
+      const padArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+      if (lenArg && lenArg.kind === D.V.CONCRETE && typeof lenArg.value === 'number' &&
+          Number.isFinite(lenArg.value) && lenArg.value >= 0 && lenArg.value <= 4096 &&
+          (!padArg || padArg.kind === D.V.CONCRETE)) {
+        const padStr = (padArg && padArg.value !== undefined) ? String(padArg.value) : ' ';
+        const padded = m === 'padStart'
+          ? tv.value.padStart(lenArg.value, padStr)
+          : tv.value.padEnd(lenArg.value, padStr);
+        const labels = padArg ? D.unionLabels(tv, padArg) : tv.labels;
+        let out = D.concrete(padded, 'string', loc, labels);
+        if (tv.assumptionIds) out = D.withAssumptionIds(out, tv.assumptionIds);
+        if (tv.sanitizedFor && (!padArg || !padArg.labels || padArg.labels.size === 0)) {
+          out = D.withSanitizedFor(out, tv.sanitizedFor);
+        }
+        return { state, value: out };
+      }
+    }
+    if (m === 'repeat') {
+      const cntArg = unwrapPromiseValue(effectiveArgs[0]);
+      if (cntArg && cntArg.kind === D.V.CONCRETE && typeof cntArg.value === 'number' &&
+          Number.isFinite(cntArg.value) && cntArg.value >= 0 &&
+          Math.trunc(cntArg.value) * tv.value.length <= 4096) {
+        let out = D.concrete(tv.value.repeat(Math.trunc(cntArg.value)), 'string', loc, tv.labels);
+        if (tv.assumptionIds) out = D.withAssumptionIds(out, tv.assumptionIds);
+        if (tv.sanitizedFor) out = D.withSanitizedFor(out, tv.sanitizedFor);
+        return { state, value: out };
+      }
     }
   }
 
@@ -8835,6 +8912,48 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
     }
     const reached = collectReachableHeapTaint(state, [arg]);
     let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+    const argF = formulaForValue(ctx, arg, loc);
+    if (argF && argF.expr && argF.stringResult) {
+      out = D.withFormula(out, {
+        expr: '(js.' + opName + ' ' + argF.expr + ')',
+        sorts: argF.sorts || Object.create(null),
+        isBool: false,
+        stringResult: true,
+      });
+    }
+    return { state, value: out };
+  }
+
+  if ((callee && callee.typeName === 'GlobalEncodeURIComponent') ||
+      (callee && callee.typeName === 'GlobalEncodeURI') ||
+      ((effectiveName === 'encodeURIComponent' || effectiveName === 'encodeURI') && isWinThis)) {
+    const isComponent = (callee && callee.typeName === 'GlobalEncodeURIComponent') ||
+      effectiveName === 'encodeURIComponent';
+    const opName = isComponent ? 'encodeURIComponent' : 'encodeURI';
+    const sanList = isComponent ? ['html', 'url', 'navigation'] : ['html'];
+    const arg = unwrapPromiseValue(effectiveArgs[0]);
+    if (!arg || arg.kind === D.V.BOTTOM) {
+      return { state, value: D.opaque([], 'String', loc) };
+    }
+    // Concrete folding (guard against lone UTF-16 surrogates without try/catch — D13).
+    if (arg.kind === D.V.CONCRETE && typeof arg.value === 'string' && !/[\uD800-\uDFFF]/.test(arg.value)) {
+      const encoded = isComponent ? encodeURIComponent(arg.value) : encodeURI(arg.value);
+      let out = D.concrete(encoded, 'string', loc, arg.labels);
+      if (arg.assumptionIds && arg.assumptionIds.length > 0) {
+        out = D.withAssumptionIds(out, arg.assumptionIds);
+      }
+      if (arg.labels && arg.labels.size > 0) {
+        out = D.withSanitizedFor(out, sanList);
+      }
+      return { state, value: out };
+    }
+    const reached = collectReachableHeapTaint(state, [arg]);
+    let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+    if (reached.labels && reached.labels.size > 0) {
+      const mergedSan = new Set(arg.sanitizedFor || []);
+      for (let i = 0; i < sanList.length; i++) mergedSan.add(sanList[i]);
+      out = D.withSanitizedFor(out, mergedSan);
+    }
     const argF = formulaForValue(ctx, arg, loc);
     if (argF && argF.expr && argF.stringResult) {
       out = D.withFormula(out, {

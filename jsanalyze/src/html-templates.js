@@ -484,6 +484,7 @@ function extractAppend(jsSource, stmts, assignStmt, assignIdx,
             ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
             : null,
           textParts: parsed.textParts || null,
+          tree: parsed.tree || null,
         },
         rangeStart: assignStmt.start,
         rangeEnd: assignStmt.end,
@@ -1142,6 +1143,7 @@ function collectAccumAppends(rootNode, varName, out) {
             ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
             : null,
           textParts: parsed.textParts || null,
+          tree: parsed.tree || null,
         } : null,
       });
       continue;
@@ -1304,6 +1306,7 @@ function parseMapJoinCall(callNode) {
       attrs: parsed.childAttrs,
       textExpr: parsed.textExpr ? { start: parsed.textExpr.start, end: parsed.textExpr.end } : null,
       textParts: parsed.textParts || null,
+      tree: parsed.tree || null,
     };
   }
 
@@ -1403,6 +1406,7 @@ function parseReduceCall(callNode) {
       attrs: parsed.childAttrs,
       textExpr: parsed.textExpr ? { start: parsed.textExpr.start, end: parsed.textExpr.end } : null,
       textParts: parsed.textParts || null,
+      tree: parsed.tree || null,
     };
   }
 
@@ -1673,7 +1677,7 @@ function parseLoopBodyFragments(rawFrags) {
     state = 'children';
     const afterGt = afterTagName.slice(firstGt + 1);
     if (afterGt.length > 0) {
-      if (afterGt.indexOf('<') >= 0) return null;
+      if (afterGt.indexOf('<') >= 0) return parseFragmentTree(rawFrags);
       textParts.push({ kind: 'literal', value: html.decodeEntities(afterGt, false) });
     }
   } else {
@@ -1799,13 +1803,167 @@ function parseLoopBodyFragments(rawFrags) {
           i++;
           continue;
         }
-        return null;
+        // Nested HTML markup inside a single root element (e.g.
+        // `<div class="card"><h3>${title}</h3><a href="${u}">${label}</a></div>`):
+        // delegate to HTML5-parser-backed `parseFragmentTree`.
+        return parseFragmentTree(rawFrags);
       }
       return null;
     }
     i++;
   }
-  return null;
+  return parseFragmentTree(rawFrags);
+}
+
+// parseFragmentTree — parse an arbitrary-depth single-root dynamic HTML
+// template (e.g. `<div class="card"><h3>${t}</h3><a href="${u}">${b}</a></div>`)
+// using the real HTML5 parser with unique ASCII-letter slot sentinels.
+function parseFragmentTree(rawFrags) {
+  const frags = [];
+  for (const f of rawFrags) {
+    if (f.kind === 'lit' && frags.length > 0 && frags[frags.length - 1].kind === 'lit') {
+      frags[frags.length - 1] = { kind: 'lit', value: frags[frags.length - 1].value + f.value };
+    } else {
+      frags.push(f);
+    }
+  }
+  if (frags.length < 2) return null;
+  let allLits = '';
+  const exprs = [];
+  for (const f of frags) {
+    if (f.kind === 'lit') allLits += f.value;
+    else if (f.kind === 'expr') exprs.push({ start: f.start, end: f.end });
+  }
+  if (exprs.length === 0) return null;
+
+  let slotPrefix = 'jsanalyzetplslot';
+  while (allLits.indexOf(slotPrefix) !== -1) slotPrefix += 'x';
+
+  let joined = '';
+  let exprIdx = 0;
+  for (const f of frags) {
+    if (f.kind === 'lit') joined += f.value;
+    else joined += slotPrefix + (exprIdx++) + 'end';
+  }
+
+  const trimmed = joined.trim();
+  const openM = trimmed.match(/^<([a-z][a-z0-9-]*)([\s>/]|$)/i);
+  if (!openM) return null;
+  const parsed = html.parse(trimmed);
+  if (!parsed || !Array.isArray(parsed.children) || parsed.children.length !== 1) return null;
+  const rootElem = parsed.children[0];
+  if (!rootElem || rootElem.type !== 'element') return null;
+  if (rootElem.tag !== openM[1].toLowerCase()) return null;
+  if (!html.VOID_ELEMENTS.has(rootElem.tag)) {
+    const closeRe = new RegExp('</' + rootElem.tag.replace(/-/g, '\\-') + '\\s*>$', 'i');
+    if (!closeRe.test(trimmed)) return null;
+  }
+
+  const slotRe = new RegExp(slotPrefix + '(\\d+)end', 'g');
+  const seenCounts = new Array(exprs.length).fill(0);
+  const RAW_TEXT_TAGS = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext']);
+
+  const splitParts = (str) => {
+    const parts = [];
+    let last = 0;
+    slotRe.lastIndex = 0;
+    let m;
+    while ((m = slotRe.exec(str)) !== null) {
+      if (m.index > last) {
+        parts.push({ kind: 'literal', value: str.slice(last, m.index) });
+      }
+      const idx = parseInt(m[1], 10);
+      if (!(idx >= 0 && idx < exprs.length)) return null;
+      seenCounts[idx]++;
+      parts.push({ kind: 'expr', start: exprs[idx].start, end: exprs[idx].end });
+      last = m.index + m[0].length;
+    }
+    if (last < str.length) {
+      parts.push({ kind: 'literal', value: str.slice(last) });
+    }
+    return parts;
+  };
+
+  // Iterative O(1)-stack conversion of HTML AST into template tree.
+  const rootHolder = { out: null };
+  const stack = [{ src: rootElem, target: rootHolder, key: 'out', inRawText: false }];
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    const n = frame.src;
+    if (!n) return null;
+    if (n.type === 'text') {
+      const txt = String(n.value != null ? n.value : (n.text || ''));
+      if (frame.inRawText) {
+        if (txt.indexOf(slotPrefix) !== -1) return null;
+        frame.target.push({ type: 'text', parts: [{ kind: 'literal', value: txt }] });
+        continue;
+      }
+      const parts = splitParts(txt);
+      if (!parts) return null;
+      if (parts.length > 0) {
+        frame.target.push({ type: 'text', parts });
+      }
+      continue;
+    }
+    if (n.type === 'comment') {
+      const cText = String(n.value != null ? n.value : (n.text || ''));
+      if (cText.indexOf(slotPrefix) !== -1) return null;
+      frame.target.push({ type: 'comment', text: cText });
+      continue;
+    }
+    if (n.type === 'element') {
+      if (n.tag.indexOf(slotPrefix) !== -1 ||
+          (n.tagRaw && n.tagRaw.indexOf(slotPrefix) !== -1)) {
+        return null;
+      }
+      const attrs = [];
+      for (const a of n.attrList || []) {
+        const aName = String(a.name || '');
+        const aNameRaw = String(a.nameRaw || aName);
+        if (aName.indexOf(slotPrefix) !== -1 || aNameRaw.indexOf(slotPrefix) !== -1) {
+          return null;
+        }
+        const aVal = a.value == null ? '' : String(a.value);
+        const parts = splitParts(aVal);
+        if (!parts) return null;
+        attrs.push({
+          name: aName.toLowerCase(),
+          nameRaw: aNameRaw,
+          parts: parts.length > 0 ? parts : [{ kind: 'literal', value: '' }],
+        });
+      }
+      const outElem = {
+        type: 'element',
+        tag: n.tag,
+        tagRaw: n.tagRaw || n.tag,
+        attrs,
+        children: [],
+      };
+      if (frame.key === 'out') frame.target.out = outElem;
+      else frame.target.push(outElem);
+
+      const childRawText = frame.inRawText || RAW_TEXT_TAGS.has(n.tag);
+      const kids = n.children || [];
+      for (let ci = kids.length - 1; ci >= 0; ci--) {
+        stack.push({ src: kids[ci], target: outElem.children, key: null, inRawText: childRawText });
+      }
+      continue;
+    }
+    return null;
+  }
+
+  for (let i = 0; i < seenCounts.length; i++) {
+    if (seenCounts[i] !== 1) return null;
+  }
+  if (!rootHolder.out) return null;
+
+  return {
+    childTag: rootHolder.out.tag,
+    childAttrs: rootHolder.out.attrs,
+    textExpr: null,
+    textParts: null,
+    tree: rootHolder.out,
+  };
 }
 
 function finalizeChildShape(childTag, childAttrs, textParts) {
@@ -1886,6 +2044,7 @@ function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
             ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
             : null,
           textParts: parsed.textParts || null,
+          tree: parsed.tree || null,
         },
       };
     }

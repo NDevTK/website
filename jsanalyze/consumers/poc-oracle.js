@@ -283,6 +283,18 @@ function forbiddenChars(n, guards) {
         base = acc === null ? new Set() : setMinusChars(acc, litChars);
         break;
       }
+      case 'js.encodeURIComponent': {
+        // RFC 3986 encodeURIComponent NEVER emits HTML/JS/URL delimiters other
+        // than [A-Za-z0-9\-_.!~*'()%]; notably `'` `(` `)` `-` ARE emitted!
+        for (const ch of '<>"\\;/:=&?#$`{}[] \t\n\r\f\v') base.add(ch);
+        break;
+      }
+      case 'js.encodeURI': {
+        // RFC 3986 encodeURI preserves URL syntax (`:/?#[]@!$&'()*+,;=`) while
+        // always percent-encoding `<>"\`{}[]` and ASCII whitespace.
+        for (const ch of '<>"\\`{}[] \t\n\r\f\v') base.add(ch);
+        break;
+      }
       case 'ite':
         if (a.length === 3) {
           const t = a[1].lit !== undefined ? null : forbiddenChars(a[1], guards);
@@ -594,6 +606,8 @@ function evalNode(n, env) {
     case 'js.trimEnd': return str(0) ? args[0].trimEnd() : UNSUPPORTED;
     case 'js.decodeURIComponent': return str(0) ? safeDecode(decodeURIComponent, args[0]) : UNSUPPORTED;
     case 'js.decodeURI': return str(0) ? safeDecode(decodeURI, args[0]) : UNSUPPORTED;
+    case 'js.encodeURIComponent': return str(0) ? safeDecode(encodeURIComponent, args[0]) : UNSUPPORTED;
+    case 'js.encodeURI': return str(0) ? safeDecode(encodeURI, args[0]) : UNSUPPORTED;
     case 'js.atob':
       return str(0) && typeof globalThis.atob === 'function'
         ? safeDecode(globalThis.atob, args[0]) : UNSUPPORTED;
@@ -670,7 +684,8 @@ function htmlPocExecutes(html, exploitName, depth) {
     }
     for (const name of Object.keys(attrs)) {
       if (name.startsWith('on') && attrs[name].indexOf(CANARY) >= 0 &&
-          handlerAutoFires(tag, name, attrs)) {
+          handlerAutoFires(tag, name, attrs) &&
+          jsCodePocExecutes(attrs[name])) {
         return true;
       }
     }
@@ -855,7 +870,9 @@ function attemptPriorityForContexts(attempt, contexts) {
     } else if (c.kind === 'raw') {
       if (p.toLowerCase().startsWith('</' + c.tag + '>')) best = Math.min(best, 0);
     } else if (c.kind === 'attr') {
-      if (c.isJsUrlAttr && p.toLowerCase().startsWith('javascript:')) {
+      if (c.attr && c.attr.startsWith('on') && attempt.name === 'html-squote-arith') {
+        best = Math.min(best, 0);
+      } else if (c.isJsUrlAttr && p.toLowerCase().startsWith('javascript:')) {
         best = Math.min(best, 0);
       }
       if (c.quoted === '"') {
@@ -1106,6 +1123,7 @@ function jsAttemptPriorityForContexts(attempt, contexts) {
     } else if (c.kind === 'dquote') {
       if (c.inCall && name === 'dquote-call-breakout') best = Math.min(best, 0);
       else if (!c.inCall && name === 'dquote-breakout') best = Math.min(best, 0);
+      else if (name === 'dquote-arith-breakout') best = Math.min(best, 1);
       else if (c.inCall && name === 'dquote-call-bs-bypass') best = Math.min(best, 1);
       else if (!c.inCall && name === 'dquote-bs-bypass') best = Math.min(best, 1);
       else if (name === 'dquote-breakout' || name === 'dquote-call-breakout') best = Math.min(best, 2);
@@ -1113,6 +1131,7 @@ function jsAttemptPriorityForContexts(attempt, contexts) {
     } else if (c.kind === 'squote') {
       if (c.inCall && name === 'squote-call-breakout') best = Math.min(best, 0);
       else if (!c.inCall && name === 'squote-breakout') best = Math.min(best, 0);
+      else if (name === 'squote-arith-breakout') best = Math.min(best, 1);
       else if (c.inCall && name === 'squote-call-bs-bypass') best = Math.min(best, 1);
       else if (!c.inCall && name === 'squote-bs-bypass') best = Math.min(best, 1);
       else if (name === 'squote-breakout' || name === 'squote-call-breakout') best = Math.min(best, 2);
@@ -1206,7 +1225,7 @@ function jsSlotsProvablyInert(valExpr, pathExpr, exploitName, opts) {
 
   for (let i = 0; i < slotNodes.length; i++) {
     const c = contexts[i];
-    if (!c || (c.kind !== 'dquote' && c.kind !== 'squote')) return false;
+    if (!c || (c.kind !== 'dquote' && c.kind !== 'squote' && c.kind !== 'template')) return false;
     const marker = SLOT_MARKER_PREFIX + i + 'end';
     const pos = templateStr.indexOf(marker);
     if (pos < 0) return false;
@@ -1214,6 +1233,13 @@ function jsSlotsProvablyInert(valExpr, pathExpr, exploitName, opts) {
     let bs = 0;
     for (let k = pos - 1; k >= 0 && templateStr[k] === '\\'; k--) bs++;
     if (bs % 2 === 1) return false;
+    if (c.kind === 'template') {
+      const forbid = forbiddenChars(slotNodes[i], guards);
+      const prevCh = pos > 0 ? templateStr[pos - 1] : '';
+      const cannotInterp = prevCh === '$' ? forbid.has('{') : (forbid.has('$') || forbid.has('{'));
+      if (!(forbid.has('`') && forbid.has('\\') && cannotInterp)) return false;
+      continue;
+    }
     const quote = c.kind === 'dquote' ? '"' : "'";
     if (!slotCannotBreakJsString(slotNodes[i], quote, guards)) return false;
   }

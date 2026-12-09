@@ -872,6 +872,9 @@ function findOpenStmtEnd(source, openStart, loopStart) {
 //     with `__safeNav(...)` and blocks dangerous static URLs.
 //   * Emits all `textParts` (prefix/suffix text + expressions) without loss.
 function emitChildBlock(child, parentRef, jsSource, parentNs) {
+  if (child && child.tree) {
+    return emitTemplateTree(child.tree, parentRef, jsSource, parentNs);
+  }
   if (child.tag === 'script') {
     return [parentRef + '.appendChild(document.createComment("[inert script removed]"));'];
   }
@@ -921,6 +924,83 @@ function emitChildBlock(child, parentRef, jsSource, parentNs) {
   } else if (child.textExpr) {
     const textSrc = jsSource.slice(child.textExpr.start, child.textExpr.end);
     lines.push('__c.appendChild(document.createTextNode(' + textSrc + '));');
+  }
+  return lines;
+}
+
+// emitTemplateTree(rootNode, parentRef, jsSource, parentNs) — iterative
+// O(1)-stack emitter for arbitrary-depth nested dynamic HTML templates
+// (produced by `parseFragmentTree`). Neutralizes `<script>`, strips `on*` and
+// `srcdoc`, guards dynamic URL attributes with `__safeNav(...)`, preserves
+// SVG/MathML namespaces, and emits safe `createTextNode` for every text slot.
+function emitTemplateTree(rootNode, parentRef, jsSource, parentNs) {
+  const lines = [];
+  let varCounter = 0;
+  const stack = [{ node: rootNode, parent: parentRef, ns: parentNs || null }];
+  while (stack.length > 0) {
+    const { node, parent, ns } = stack.pop();
+    if (!node) continue;
+    if (node.type === 'text') {
+      for (const p of node.parts || []) {
+        if (p.kind === 'literal') {
+          if (p.value !== '') {
+            lines.push(parent + '.appendChild(document.createTextNode(' +
+              JSON.stringify(p.value) + '));');
+          }
+        } else if (p.kind === 'expr') {
+          lines.push(parent + '.appendChild(document.createTextNode(' +
+            jsSource.slice(p.start, p.end) + '));');
+        }
+      }
+      continue;
+    }
+    if (node.type === 'comment') {
+      lines.push(parent + '.appendChild(document.createComment(' +
+        JSON.stringify(node.text || '') + '));');
+      continue;
+    }
+    if (node.type === 'element') {
+      if (node.tag === 'script') {
+        lines.push(parent + '.appendChild(document.createComment("[inert script removed]"));');
+        continue;
+      }
+      const elemNs = elementNsFor(node.tag, ns);
+      const varName = '__c' + (varCounter++);
+      lines.push('var ' + varName + ' = ' + createElementCall(node.tag, node.tagRaw, elemNs) + ';');
+      const seenAttrs = new Set();
+      for (const attr of node.attrs || []) {
+        const name = String(attr.name || '').toLowerCase();
+        if (seenAttrs.has(name)) continue;
+        seenAttrs.add(name);
+        if (isEventAttr(name) || name === 'srcdoc') {
+          lines.push('/* [blocked: unsafe attribute ' + JSON.stringify(name) + '] */');
+          continue;
+        }
+        const emitName = (elemNs === SVG_NS && attr.nameRaw) ? attr.nameRaw : name;
+        if (attr.parts.length === 1 && attr.parts[0].kind === 'literal') {
+          emitStaticAttrLines(varName, { name, nameRaw: attr.nameRaw, value: attr.parts[0].value }, lines, elemNs);
+          continue;
+        }
+        const pieces = attr.parts.map(p => {
+          if (p.kind === 'literal') return JSON.stringify(p.value);
+          return '(' + jsSource.slice(p.start, p.end) + ')';
+        });
+        const valExpr = pieces.join(' + ');
+        if (isUrlAttr(name)) {
+          lines.push('var __u = __safeNav(' + valExpr + ');');
+          lines.push('if (__u !== undefined) ' + varName + '.setAttribute(' +
+            JSON.stringify(emitName) + ', __u);');
+        } else {
+          lines.push(varName + '.setAttribute(' + JSON.stringify(emitName) + ', ' + valExpr + ');');
+        }
+      }
+      lines.push(parent + '.appendChild(' + varName + ');');
+      const nextNs = childNsFor(node.tag, elemNs);
+      const kids = node.children || [];
+      for (let i = kids.length - 1; i >= 0; i--) {
+        stack.push({ node: kids[i], parent: varName, ns: nextNs });
+      }
+    }
   }
   return lines;
 }

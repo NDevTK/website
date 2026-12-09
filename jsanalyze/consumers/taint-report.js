@@ -98,11 +98,11 @@ const DEFAULT_DELIVERY_EMITTERS = {
       '  w.postMessage(' + jsRepr(value) + ', "*");',
     ],
   }),
-  'postMessage:origin': () => ({
+  'postMessage:origin': (value) => ({
     // The attacker can't choose origin — it's determined by
     // where the postMessage call is made from. Emit a note
-    // rather than an inert snippet.
-    note: '// NOTE: the flow requires a specific `event.origin`. ' +
+    // citing the synthesized origin rather than an inert snippet.
+    note: '// NOTE: the flow requires `event.origin` = ' + jsRepr(value) + '. ' +
           'Host the PoC on that origin (or use an iframe/popup ' +
           'from it) so `window.postMessage(..., "*")` delivers ' +
           'the expected origin.',
@@ -128,10 +128,11 @@ const DEFAULT_DELIVERY_EMITTERS = {
     // after opening throws `SecurityError` cross-origin.
     windowName: typeof value === 'string' ? value : JSON.stringify(value),
   }),
-  'referrer': () => ({
-    note: '// NOTE: the flow reads `document.referrer`. Host the ' +
-          'PoC page on the origin you want reported as referrer ' +
-          'and link (<a href>, Location header, etc.) to the ' +
+  'referrer': (value) => ({
+    note: '// NOTE: the flow reads `document.referrer` = ' + jsRepr(value) + '. ' +
+          'Serve the PoC page at that URL (with `Referrer-Policy: unsafe-url`, ' +
+          'or rewrite the attacker URL via `history.replaceState(null, "", ...)`) ' +
+          'and navigate via a link (<a href>, Location header, etc.) to the ' +
           'target URL below.',
   }),
   'network-response': (value, ctx) => ({
@@ -1421,6 +1422,8 @@ const SYMBOLIC_DECODER_TAGS = [
   { tag: '(js.atob ', op: 'atob' },
   { tag: '(js.decodeURIComponent ', op: 'decodeURIComponent' },
   { tag: '(js.decodeURI ', op: 'decodeURI' },
+  { tag: '(js.encodeURIComponent ', op: 'encodeURIComponent' },
+  { tag: '(js.encodeURI ', op: 'encodeURI' },
 ];
 
 function hasSymbolicDecoder(expr) {
@@ -1458,6 +1461,24 @@ function encodeDecoderCandidatesForPoc(op, decoded) {
       candidates.push(decoded);
     }
     return candidates;
+  }
+  if (op === 'encodeURIComponent' || op === 'encodeURI') {
+    const allowedRe = op === 'encodeURIComponent'
+      ? /^[A-Za-z0-9\-_.!~*'()%]*$/
+      : /^[A-Za-z0-9\-_.!~*'();/?:@&=+$,#%]*$/;
+    if (!allowedRe.test(decoded)) return null;
+    try {
+      const raw = op === 'encodeURIComponent'
+        ? decodeURIComponent(decoded)
+        : decodeURI(decoded);
+      const roundTrip = op === 'encodeURIComponent'
+        ? encodeURIComponent(raw)
+        : encodeURI(raw);
+      if (roundTrip !== decoded) return null;
+      return [raw];
+    } catch (_) {
+      return null;
+    }
   }
   return null;
 }
@@ -1540,7 +1561,7 @@ function buildBrowserSourceInvariants(formula, symbolTable) {
       reqPrefix = '?';
     } else if (meta.prop === 'pathname' && meta.delivery === 'location-pathname') {
       reqPrefix = '/';
-    } else if (meta.delivery === 'postMessage:origin') {
+    } else if (meta.delivery === 'postMessage:origin' || meta.delivery === 'referrer') {
       reqPrefix = 'https://';
     }
     if (!reqPrefix) continue;
@@ -2443,9 +2464,11 @@ function buildReproducer(flow, pocRecord, db, options) {
 
   // Build the victim URL safely without corrupting hostname or #hash.
   const urlSearch = urlSearchParts.length > 0 ? urlSearchParts.join('&') : null;
+  const hasUrlDelivery = urlHash != null || urlSearch != null || urlPath != null || urlFull != null;
   const url = urlFull != null
     ? urlFull
     : assembleVictimUrl(contextUrl, urlPath, urlSearch, urlHash);
+  pocRecord.exploitUrl = hasUrlDelivery ? url : null;
 
   const openCall = windowName != null
     ? 'window.open(' + jsRepr(url) + ', ' + jsRepr(windowName) + ')'

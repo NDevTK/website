@@ -1788,6 +1788,7 @@ const DEFAULT_TYPE_DB = {
         { name: 'iframe-breakout',     trigger: 'contains', payload: '</iframe><img src=x onerror=alert(1)>' },
         { name: 'comment-breakout',    trigger: 'contains', payload: '--><img src=x onerror=alert(1)>' },
         { name: 'iframe-js-url',       trigger: 'contains', payload: 'javascript:alert(1)' },
+        { name: 'html-squote-arith',   trigger: 'contains', payload: "'-alert(1)-'" },
       ],
     },
     // document.write / writeln: streaming parser; <script> DOES
@@ -1807,6 +1808,7 @@ const DEFAULT_TYPE_DB = {
         { name: 'script-breakout',   trigger: 'contains', payload: '</script><script>alert(1)</script>' },
         { name: 'comment-breakout',  trigger: 'contains', payload: '--><script>alert(1)</script>' },
         { name: 'iframe-js-url',     trigger: 'contains', payload: 'javascript:alert(1)' },
+        { name: 'html-squote-arith', trigger: 'contains', payload: "'-alert(1)-'" },
       ],
     },
     // URL-valued sinks (location.href, iframe.src, anchor.href,
@@ -1843,6 +1845,8 @@ const DEFAULT_TYPE_DB = {
         { name: 'embedded-semi',          trigger: 'contains', payload: ';alert(1);' },
         { name: 'dquote-breakout',        trigger: 'contains', payload: '";alert(1);//' },
         { name: 'squote-breakout',        trigger: 'contains', payload: "';alert(1);//" },
+        { name: 'squote-arith-breakout',  trigger: 'contains', payload: "'-alert(1)-'" },
+        { name: 'dquote-arith-breakout',  trigger: 'contains', payload: '"-alert(1)-"' },
         { name: 'dquote-call-breakout',   trigger: 'contains', payload: '");alert(1);//' },
         { name: 'squote-call-breakout',   trigger: 'contains', payload: "');alert(1);//" },
         { name: 'tpl-interp-breakout',    trigger: 'contains', payload: '${alert(1)}' },
@@ -4962,6 +4966,7 @@ function extractAppend(jsSource, stmts, assignStmt, assignIdx,
             ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
             : null,
           textParts: parsed.textParts || null,
+          tree: parsed.tree || null,
         },
         rangeStart: assignStmt.start,
         rangeEnd: assignStmt.end,
@@ -5620,6 +5625,7 @@ function collectAccumAppends(rootNode, varName, out) {
             ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
             : null,
           textParts: parsed.textParts || null,
+          tree: parsed.tree || null,
         } : null,
       });
       continue;
@@ -5782,6 +5788,7 @@ function parseMapJoinCall(callNode) {
       attrs: parsed.childAttrs,
       textExpr: parsed.textExpr ? { start: parsed.textExpr.start, end: parsed.textExpr.end } : null,
       textParts: parsed.textParts || null,
+      tree: parsed.tree || null,
     };
   }
 
@@ -5881,6 +5888,7 @@ function parseReduceCall(callNode) {
       attrs: parsed.childAttrs,
       textExpr: parsed.textExpr ? { start: parsed.textExpr.start, end: parsed.textExpr.end } : null,
       textParts: parsed.textParts || null,
+      tree: parsed.tree || null,
     };
   }
 
@@ -6151,7 +6159,7 @@ function parseLoopBodyFragments(rawFrags) {
     state = 'children';
     const afterGt = afterTagName.slice(firstGt + 1);
     if (afterGt.length > 0) {
-      if (afterGt.indexOf('<') >= 0) return null;
+      if (afterGt.indexOf('<') >= 0) return parseFragmentTree(rawFrags);
       textParts.push({ kind: 'literal', value: html.decodeEntities(afterGt, false) });
     }
   } else {
@@ -6277,13 +6285,167 @@ function parseLoopBodyFragments(rawFrags) {
           i++;
           continue;
         }
-        return null;
+        // Nested HTML markup inside a single root element (e.g.
+        // `<div class="card"><h3>${title}</h3><a href="${u}">${label}</a></div>`):
+        // delegate to HTML5-parser-backed `parseFragmentTree`.
+        return parseFragmentTree(rawFrags);
       }
       return null;
     }
     i++;
   }
-  return null;
+  return parseFragmentTree(rawFrags);
+}
+
+// parseFragmentTree — parse an arbitrary-depth single-root dynamic HTML
+// template (e.g. `<div class="card"><h3>${t}</h3><a href="${u}">${b}</a></div>`)
+// using the real HTML5 parser with unique ASCII-letter slot sentinels.
+function parseFragmentTree(rawFrags) {
+  const frags = [];
+  for (const f of rawFrags) {
+    if (f.kind === 'lit' && frags.length > 0 && frags[frags.length - 1].kind === 'lit') {
+      frags[frags.length - 1] = { kind: 'lit', value: frags[frags.length - 1].value + f.value };
+    } else {
+      frags.push(f);
+    }
+  }
+  if (frags.length < 2) return null;
+  let allLits = '';
+  const exprs = [];
+  for (const f of frags) {
+    if (f.kind === 'lit') allLits += f.value;
+    else if (f.kind === 'expr') exprs.push({ start: f.start, end: f.end });
+  }
+  if (exprs.length === 0) return null;
+
+  let slotPrefix = 'jsanalyzetplslot';
+  while (allLits.indexOf(slotPrefix) !== -1) slotPrefix += 'x';
+
+  let joined = '';
+  let exprIdx = 0;
+  for (const f of frags) {
+    if (f.kind === 'lit') joined += f.value;
+    else joined += slotPrefix + (exprIdx++) + 'end';
+  }
+
+  const trimmed = joined.trim();
+  const openM = trimmed.match(/^<([a-z][a-z0-9-]*)([\s>/]|$)/i);
+  if (!openM) return null;
+  const parsed = html.parse(trimmed);
+  if (!parsed || !Array.isArray(parsed.children) || parsed.children.length !== 1) return null;
+  const rootElem = parsed.children[0];
+  if (!rootElem || rootElem.type !== 'element') return null;
+  if (rootElem.tag !== openM[1].toLowerCase()) return null;
+  if (!html.VOID_ELEMENTS.has(rootElem.tag)) {
+    const closeRe = new RegExp('</' + rootElem.tag.replace(/-/g, '\\-') + '\\s*>$', 'i');
+    if (!closeRe.test(trimmed)) return null;
+  }
+
+  const slotRe = new RegExp(slotPrefix + '(\\d+)end', 'g');
+  const seenCounts = new Array(exprs.length).fill(0);
+  const RAW_TEXT_TAGS = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext']);
+
+  const splitParts = (str) => {
+    const parts = [];
+    let last = 0;
+    slotRe.lastIndex = 0;
+    let m;
+    while ((m = slotRe.exec(str)) !== null) {
+      if (m.index > last) {
+        parts.push({ kind: 'literal', value: str.slice(last, m.index) });
+      }
+      const idx = parseInt(m[1], 10);
+      if (!(idx >= 0 && idx < exprs.length)) return null;
+      seenCounts[idx]++;
+      parts.push({ kind: 'expr', start: exprs[idx].start, end: exprs[idx].end });
+      last = m.index + m[0].length;
+    }
+    if (last < str.length) {
+      parts.push({ kind: 'literal', value: str.slice(last) });
+    }
+    return parts;
+  };
+
+  // Iterative O(1)-stack conversion of HTML AST into template tree.
+  const rootHolder = { out: null };
+  const stack = [{ src: rootElem, target: rootHolder, key: 'out', inRawText: false }];
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    const n = frame.src;
+    if (!n) return null;
+    if (n.type === 'text') {
+      const txt = String(n.value != null ? n.value : (n.text || ''));
+      if (frame.inRawText) {
+        if (txt.indexOf(slotPrefix) !== -1) return null;
+        frame.target.push({ type: 'text', parts: [{ kind: 'literal', value: txt }] });
+        continue;
+      }
+      const parts = splitParts(txt);
+      if (!parts) return null;
+      if (parts.length > 0) {
+        frame.target.push({ type: 'text', parts });
+      }
+      continue;
+    }
+    if (n.type === 'comment') {
+      const cText = String(n.value != null ? n.value : (n.text || ''));
+      if (cText.indexOf(slotPrefix) !== -1) return null;
+      frame.target.push({ type: 'comment', text: cText });
+      continue;
+    }
+    if (n.type === 'element') {
+      if (n.tag.indexOf(slotPrefix) !== -1 ||
+          (n.tagRaw && n.tagRaw.indexOf(slotPrefix) !== -1)) {
+        return null;
+      }
+      const attrs = [];
+      for (const a of n.attrList || []) {
+        const aName = String(a.name || '');
+        const aNameRaw = String(a.nameRaw || aName);
+        if (aName.indexOf(slotPrefix) !== -1 || aNameRaw.indexOf(slotPrefix) !== -1) {
+          return null;
+        }
+        const aVal = a.value == null ? '' : String(a.value);
+        const parts = splitParts(aVal);
+        if (!parts) return null;
+        attrs.push({
+          name: aName.toLowerCase(),
+          nameRaw: aNameRaw,
+          parts: parts.length > 0 ? parts : [{ kind: 'literal', value: '' }],
+        });
+      }
+      const outElem = {
+        type: 'element',
+        tag: n.tag,
+        tagRaw: n.tagRaw || n.tag,
+        attrs,
+        children: [],
+      };
+      if (frame.key === 'out') frame.target.out = outElem;
+      else frame.target.push(outElem);
+
+      const childRawText = frame.inRawText || RAW_TEXT_TAGS.has(n.tag);
+      const kids = n.children || [];
+      for (let ci = kids.length - 1; ci >= 0; ci--) {
+        stack.push({ src: kids[ci], target: outElem.children, key: null, inRawText: childRawText });
+      }
+      continue;
+    }
+    return null;
+  }
+
+  for (let i = 0; i < seenCounts.length; i++) {
+    if (seenCounts[i] !== 1) return null;
+  }
+  if (!rootHolder.out) return null;
+
+  return {
+    childTag: rootHolder.out.tag,
+    childAttrs: rootHolder.out.attrs,
+    textExpr: null,
+    textParts: null,
+    tree: rootHolder.out,
+  };
 }
 
 function finalizeChildShape(childTag, childAttrs, textParts) {
@@ -6364,6 +6526,7 @@ function extractCallArgTemplate(jsSource, callPos, argIndex, filename, cache) {
             ? { start: parsed.textExpr.start, end: parsed.textExpr.end }
             : null,
           textParts: parsed.textParts || null,
+          tree: parsed.tree || null,
         },
       };
     }
@@ -20654,8 +20817,9 @@ function computeBinOp(op, a, b, loc) {
     const aStr = a.value;
     const isUrlAttrSlot = /(?:<(?:iframe|frame|embed)\b[^>]*\bsrc|<object\b[^>]*\bdata|<a\b[^>]*\bhref|<form\b[^>]*\baction)\s*=\s*["']?$/i.test(aStr);
     const isScriptBodySlot = /<script\b[^>]*>$/i.test(aStr);
+    const isEventHandlerAttrSlot = /<[a-z][a-z0-9-]*\b[^>]*\bon[a-z]+\s*=\s*(?:"[^"]*|'[^']*)$/i.test(aStr);
     if ((isUrlAttrSlot && (!b.sanitizedFor || !b.sanitizedFor.has('url'))) ||
-        (isScriptBodySlot && (!b.sanitizedFor || !b.sanitizedFor.has('code')))) {
+        ((isScriptBodySlot || isEventHandlerAttrSlot) && (!b.sanitizedFor || !b.sanitizedFor.has('code')))) {
       const nextSan = new Set(mergedSan);
       nextSan.delete('html');
       mergedSan = nextSan.size > 0 ? nextSan : null;
@@ -26021,7 +26185,39 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
         }
         return { state, value: D.concrete(undefined, undefined, loc) };
       }
+      if (m === 'has') {
+        const keyArg = unwrapPromiseValue(effectiveArgs[0]);
+        if (keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
+          const slot = 'p:' + String(keyArg.value);
+          if (mCell.fields && hasOwn(mCell.fields, slot)) {
+            return { state, value: D.concrete(true, 'boolean', loc) };
+          }
+          if (!mCell.fields || (!mCell.fields.__tainted__ && !mCell.fields.__any__)) {
+            return { state, value: D.concrete(false, 'boolean', loc) };
+          }
+        }
+        return { state, value: D.opaque([], 'Bool', loc) };
+      }
       if (m === 'toString') {
+        const fields = mCell.fields || Object.create(null);
+        if (!fields.__tainted__ && !fields.__any__ && typeof URLSearchParams === 'function') {
+          let allConcrete = true;
+          const sp = new URLSearchParams();
+          for (const k in fields) {
+            if (!k.startsWith('p:')) continue;
+            const fv = fields[k];
+            if (fv && fv.kind === D.V.CONCRETE && fv.value !== undefined) {
+              sp.append(k.slice(2), String(fv.value));
+            } else {
+              allConcrete = false;
+              break;
+            }
+          }
+          if (allConcrete) {
+            const reachedC = collectReachableHeapTaint(state, [tv]);
+            return { state, value: D.concrete(sp.toString(), 'string', loc, reachedC.labels) };
+          }
+        }
         const vals = [tv];
         if (mCell.fields) {
           for (const k in mCell.fields) {
@@ -26169,8 +26365,8 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     }
   }
 
-  // --- 4e. URLSearchParams.prototype.get(name) named query-param model ---
-  if (tv.typeName === 'URLSearchParams' && m === 'get') {
+  // --- 4e. URLSearchParams.prototype.get(name) / getAll(name) named query-param model ---
+  if (tv.typeName === 'URLSearchParams' && (m === 'get' || m === 'getAll')) {
     const keyArg = unwrapPromiseValue(effectiveArgs[0]);
     if (keyArg && keyArg.kind === D.V.CONCRETE && typeof keyArg.value === 'string' && keyArg.value.length > 0) {
       const paramName = keyArg.value;
@@ -26186,15 +26382,23 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
         }
       }
       if (storedVal) {
+        if (m === 'getAll') {
+          const arr = allocArrayFromValues(ctx, state, instr, 'spga', [storedVal], 1, loc);
+          return { state: arr.state, value: arr.ref };
+        }
         return { state, value: storedVal };
       }
       if (isFromSafeHeap) {
+        if (m === 'getAll') {
+          const arr = allocArrayFromValues(ctx, state, instr, 'spga', [], 0, loc);
+          return { state: arr.state, value: arr.ref };
+        }
         return { state, value: D.concrete(null, 'null', loc) };
       }
       const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
       const assumption = ctx.assumptions.raise(
         REASONS.ATTACKER_INPUT,
-        'URLSearchParams.get(' + JSON.stringify(paramName) + ') reads attacker-controlled query parameter',
+        'URLSearchParams.' + m + '(' + JSON.stringify(paramName) + ') reads attacker-controlled query parameter',
         loc,
         { affects: paramName, chain: chainIds.length > 0 ? chainIds : undefined }
       );
@@ -26202,10 +26406,14 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
       const deliv = 'location-search';
       recordSourceDelivery(ctx, 'url', deliv, assumption.id, paramName);
       const sym = allocSourceSym(
-        ctx, 'url', loc, 'URLSearchParams.get:' + paramName, 'String', 'page',
-        { delivery: deliv, queryParam: paramName, typeName: 'URLSearchParams', prop: 'get' }
+        ctx, 'url', loc, 'URLSearchParams.' + m + ':' + paramName, 'String', 'page',
+        { delivery: deliv, queryParam: paramName, typeName: 'URLSearchParams', prop: m }
       );
       const out = D.withFormula(D.opaque(chainIds, 'String', loc, ['url']), sym);
+      if (m === 'getAll') {
+        const arr = allocArrayFromValues(ctx, state, instr, 'spga', [out], null, loc);
+        return { state: arr.state, value: arr.ref };
+      }
       return { state, value: out };
     }
   }
@@ -26595,21 +26803,53 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
     }
   }
 
-  // --- 8. Concrete String.prototype.at(idx) ---
-  if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string' && m === 'at') {
-    const idxArg = unwrapPromiseValue(effectiveArgs[0]);
-    const idx = (idxArg && idxArg.kind === D.V.CONCRETE && typeof idxArg.value === 'number')
-      ? Math.trunc(idxArg.value)
-      : (effectiveArgs.length === 0 ? 0 : null);
-    if (idx !== null) {
-      const realIdx = idx < 0 ? tv.value.length + idx : idx;
-      if (realIdx < 0 || realIdx >= tv.value.length) {
-        return { state, value: D.concrete(undefined, undefined, loc) };
+  // --- 8. Concrete String.prototype.at / padStart / padEnd / repeat ---
+  if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string') {
+    if (m === 'at') {
+      const idxArg = unwrapPromiseValue(effectiveArgs[0]);
+      const idx = (idxArg && idxArg.kind === D.V.CONCRETE && typeof idxArg.value === 'number')
+        ? Math.trunc(idxArg.value)
+        : (effectiveArgs.length === 0 ? 0 : null);
+      if (idx !== null) {
+        const realIdx = idx < 0 ? tv.value.length + idx : idx;
+        if (realIdx < 0 || realIdx >= tv.value.length) {
+          return { state, value: D.concrete(undefined, undefined, loc) };
+        }
+        let ch = D.concrete(tv.value[realIdx], 'string', loc, tv.labels);
+        if (tv.assumptionIds) ch = D.withAssumptionIds(ch, tv.assumptionIds);
+        if (tv.sanitizedFor) ch = D.withSanitizedFor(ch, tv.sanitizedFor);
+        return { state, value: ch };
       }
-      let ch = D.concrete(tv.value[realIdx], 'string', loc, tv.labels);
-      if (tv.assumptionIds) ch = D.withAssumptionIds(ch, tv.assumptionIds);
-      if (tv.sanitizedFor) ch = D.withSanitizedFor(ch, tv.sanitizedFor);
-      return { state, value: ch };
+    }
+    if (m === 'padStart' || m === 'padEnd') {
+      const lenArg = unwrapPromiseValue(effectiveArgs[0]);
+      const padArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+      if (lenArg && lenArg.kind === D.V.CONCRETE && typeof lenArg.value === 'number' &&
+          Number.isFinite(lenArg.value) && lenArg.value >= 0 && lenArg.value <= 4096 &&
+          (!padArg || padArg.kind === D.V.CONCRETE)) {
+        const padStr = (padArg && padArg.value !== undefined) ? String(padArg.value) : ' ';
+        const padded = m === 'padStart'
+          ? tv.value.padStart(lenArg.value, padStr)
+          : tv.value.padEnd(lenArg.value, padStr);
+        const labels = padArg ? D.unionLabels(tv, padArg) : tv.labels;
+        let out = D.concrete(padded, 'string', loc, labels);
+        if (tv.assumptionIds) out = D.withAssumptionIds(out, tv.assumptionIds);
+        if (tv.sanitizedFor && (!padArg || !padArg.labels || padArg.labels.size === 0)) {
+          out = D.withSanitizedFor(out, tv.sanitizedFor);
+        }
+        return { state, value: out };
+      }
+    }
+    if (m === 'repeat') {
+      const cntArg = unwrapPromiseValue(effectiveArgs[0]);
+      if (cntArg && cntArg.kind === D.V.CONCRETE && typeof cntArg.value === 'number' &&
+          Number.isFinite(cntArg.value) && cntArg.value >= 0 &&
+          Math.trunc(cntArg.value) * tv.value.length <= 4096) {
+        let out = D.concrete(tv.value.repeat(Math.trunc(cntArg.value)), 'string', loc, tv.labels);
+        if (tv.assumptionIds) out = D.withAssumptionIds(out, tv.assumptionIds);
+        if (tv.sanitizedFor) out = D.withSanitizedFor(out, tv.sanitizedFor);
+        return { state, value: out };
+      }
     }
   }
 
@@ -28211,6 +28451,48 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
     }
     const reached = collectReachableHeapTaint(state, [arg]);
     let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+    const argF = formulaForValue(ctx, arg, loc);
+    if (argF && argF.expr && argF.stringResult) {
+      out = D.withFormula(out, {
+        expr: '(js.' + opName + ' ' + argF.expr + ')',
+        sorts: argF.sorts || Object.create(null),
+        isBool: false,
+        stringResult: true,
+      });
+    }
+    return { state, value: out };
+  }
+
+  if ((callee && callee.typeName === 'GlobalEncodeURIComponent') ||
+      (callee && callee.typeName === 'GlobalEncodeURI') ||
+      ((effectiveName === 'encodeURIComponent' || effectiveName === 'encodeURI') && isWinThis)) {
+    const isComponent = (callee && callee.typeName === 'GlobalEncodeURIComponent') ||
+      effectiveName === 'encodeURIComponent';
+    const opName = isComponent ? 'encodeURIComponent' : 'encodeURI';
+    const sanList = isComponent ? ['html', 'url', 'navigation'] : ['html'];
+    const arg = unwrapPromiseValue(effectiveArgs[0]);
+    if (!arg || arg.kind === D.V.BOTTOM) {
+      return { state, value: D.opaque([], 'String', loc) };
+    }
+    // Concrete folding (guard against lone UTF-16 surrogates without try/catch — D13).
+    if (arg.kind === D.V.CONCRETE && typeof arg.value === 'string' && !/[\uD800-\uDFFF]/.test(arg.value)) {
+      const encoded = isComponent ? encodeURIComponent(arg.value) : encodeURI(arg.value);
+      let out = D.concrete(encoded, 'string', loc, arg.labels);
+      if (arg.assumptionIds && arg.assumptionIds.length > 0) {
+        out = D.withAssumptionIds(out, arg.assumptionIds);
+      }
+      if (arg.labels && arg.labels.size > 0) {
+        out = D.withSanitizedFor(out, sanList);
+      }
+      return { state, value: out };
+    }
+    const reached = collectReachableHeapTaint(state, [arg]);
+    let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+    if (reached.labels && reached.labels.size > 0) {
+      const mergedSan = new Set(arg.sanitizedFor || []);
+      for (let i = 0; i < sanList.length; i++) mergedSan.add(sanList[i]);
+      out = D.withSanitizedFor(out, mergedSan);
+    }
     const argF = formulaForValue(ctx, arg, loc);
     if (argF && argF.expr && argF.stringResult) {
       out = D.withFormula(out, {
@@ -35349,6 +35631,9 @@ function findOpenStmtEnd(source, openStart, loopStart) {
 //     with `__safeNav(...)` and blocks dangerous static URLs.
 //   * Emits all `textParts` (prefix/suffix text + expressions) without loss.
 function emitChildBlock(child, parentRef, jsSource, parentNs) {
+  if (child && child.tree) {
+    return emitTemplateTree(child.tree, parentRef, jsSource, parentNs);
+  }
   if (child.tag === 'script') {
     return [parentRef + '.appendChild(document.createComment("[inert script removed]"));'];
   }
@@ -35398,6 +35683,83 @@ function emitChildBlock(child, parentRef, jsSource, parentNs) {
   } else if (child.textExpr) {
     const textSrc = jsSource.slice(child.textExpr.start, child.textExpr.end);
     lines.push('__c.appendChild(document.createTextNode(' + textSrc + '));');
+  }
+  return lines;
+}
+
+// emitTemplateTree(rootNode, parentRef, jsSource, parentNs) — iterative
+// O(1)-stack emitter for arbitrary-depth nested dynamic HTML templates
+// (produced by `parseFragmentTree`). Neutralizes `<script>`, strips `on*` and
+// `srcdoc`, guards dynamic URL attributes with `__safeNav(...)`, preserves
+// SVG/MathML namespaces, and emits safe `createTextNode` for every text slot.
+function emitTemplateTree(rootNode, parentRef, jsSource, parentNs) {
+  const lines = [];
+  let varCounter = 0;
+  const stack = [{ node: rootNode, parent: parentRef, ns: parentNs || null }];
+  while (stack.length > 0) {
+    const { node, parent, ns } = stack.pop();
+    if (!node) continue;
+    if (node.type === 'text') {
+      for (const p of node.parts || []) {
+        if (p.kind === 'literal') {
+          if (p.value !== '') {
+            lines.push(parent + '.appendChild(document.createTextNode(' +
+              JSON.stringify(p.value) + '));');
+          }
+        } else if (p.kind === 'expr') {
+          lines.push(parent + '.appendChild(document.createTextNode(' +
+            jsSource.slice(p.start, p.end) + '));');
+        }
+      }
+      continue;
+    }
+    if (node.type === 'comment') {
+      lines.push(parent + '.appendChild(document.createComment(' +
+        JSON.stringify(node.text || '') + '));');
+      continue;
+    }
+    if (node.type === 'element') {
+      if (node.tag === 'script') {
+        lines.push(parent + '.appendChild(document.createComment("[inert script removed]"));');
+        continue;
+      }
+      const elemNs = elementNsFor(node.tag, ns);
+      const varName = '__c' + (varCounter++);
+      lines.push('var ' + varName + ' = ' + createElementCall(node.tag, node.tagRaw, elemNs) + ';');
+      const seenAttrs = new Set();
+      for (const attr of node.attrs || []) {
+        const name = String(attr.name || '').toLowerCase();
+        if (seenAttrs.has(name)) continue;
+        seenAttrs.add(name);
+        if (isEventAttr(name) || name === 'srcdoc') {
+          lines.push('/* [blocked: unsafe attribute ' + JSON.stringify(name) + '] */');
+          continue;
+        }
+        const emitName = (elemNs === SVG_NS && attr.nameRaw) ? attr.nameRaw : name;
+        if (attr.parts.length === 1 && attr.parts[0].kind === 'literal') {
+          emitStaticAttrLines(varName, { name, nameRaw: attr.nameRaw, value: attr.parts[0].value }, lines, elemNs);
+          continue;
+        }
+        const pieces = attr.parts.map(p => {
+          if (p.kind === 'literal') return JSON.stringify(p.value);
+          return '(' + jsSource.slice(p.start, p.end) + ')';
+        });
+        const valExpr = pieces.join(' + ');
+        if (isUrlAttr(name)) {
+          lines.push('var __u = __safeNav(' + valExpr + ');');
+          lines.push('if (__u !== undefined) ' + varName + '.setAttribute(' +
+            JSON.stringify(emitName) + ', __u);');
+        } else {
+          lines.push(varName + '.setAttribute(' + JSON.stringify(emitName) + ', ' + valExpr + ');');
+        }
+      }
+      lines.push(parent + '.appendChild(' + varName + ');');
+      const nextNs = childNsFor(node.tag, elemNs);
+      const kids = node.children || [];
+      for (let i = kids.length - 1; i >= 0; i--) {
+        stack.push({ node: kids[i], parent: varName, ns: nextNs });
+      }
+    }
   }
   return lines;
 }
@@ -37298,6 +37660,18 @@ function forbiddenChars(n, guards) {
         base = acc === null ? new Set() : setMinusChars(acc, litChars);
         break;
       }
+      case 'js.encodeURIComponent': {
+        // RFC 3986 encodeURIComponent NEVER emits HTML/JS/URL delimiters other
+        // than [A-Za-z0-9\-_.!~*'()%]; notably `'` `(` `)` `-` ARE emitted!
+        for (const ch of '<>"\\;/:=&?#$`{}[] \t\n\r\f\v') base.add(ch);
+        break;
+      }
+      case 'js.encodeURI': {
+        // RFC 3986 encodeURI preserves URL syntax (`:/?#[]@!$&'()*+,;=`) while
+        // always percent-encoding `<>"\`{}[]` and ASCII whitespace.
+        for (const ch of '<>"\\`{}[] \t\n\r\f\v') base.add(ch);
+        break;
+      }
       case 'ite':
         if (a.length === 3) {
           const t = a[1].lit !== undefined ? null : forbiddenChars(a[1], guards);
@@ -37609,6 +37983,8 @@ function evalNode(n, env) {
     case 'js.trimEnd': return str(0) ? args[0].trimEnd() : UNSUPPORTED;
     case 'js.decodeURIComponent': return str(0) ? safeDecode(decodeURIComponent, args[0]) : UNSUPPORTED;
     case 'js.decodeURI': return str(0) ? safeDecode(decodeURI, args[0]) : UNSUPPORTED;
+    case 'js.encodeURIComponent': return str(0) ? safeDecode(encodeURIComponent, args[0]) : UNSUPPORTED;
+    case 'js.encodeURI': return str(0) ? safeDecode(encodeURI, args[0]) : UNSUPPORTED;
     case 'js.atob':
       return str(0) && typeof globalThis.atob === 'function'
         ? safeDecode(globalThis.atob, args[0]) : UNSUPPORTED;
@@ -37685,7 +38061,8 @@ function htmlPocExecutes(html, exploitName, depth) {
     }
     for (const name of Object.keys(attrs)) {
       if (name.startsWith('on') && attrs[name].indexOf(CANARY) >= 0 &&
-          handlerAutoFires(tag, name, attrs)) {
+          handlerAutoFires(tag, name, attrs) &&
+          jsCodePocExecutes(attrs[name])) {
         return true;
       }
     }
@@ -37870,7 +38247,9 @@ function attemptPriorityForContexts(attempt, contexts) {
     } else if (c.kind === 'raw') {
       if (p.toLowerCase().startsWith('</' + c.tag + '>')) best = Math.min(best, 0);
     } else if (c.kind === 'attr') {
-      if (c.isJsUrlAttr && p.toLowerCase().startsWith('javascript:')) {
+      if (c.attr && c.attr.startsWith('on') && attempt.name === 'html-squote-arith') {
+        best = Math.min(best, 0);
+      } else if (c.isJsUrlAttr && p.toLowerCase().startsWith('javascript:')) {
         best = Math.min(best, 0);
       }
       if (c.quoted === '"') {
@@ -38121,6 +38500,7 @@ function jsAttemptPriorityForContexts(attempt, contexts) {
     } else if (c.kind === 'dquote') {
       if (c.inCall && name === 'dquote-call-breakout') best = Math.min(best, 0);
       else if (!c.inCall && name === 'dquote-breakout') best = Math.min(best, 0);
+      else if (name === 'dquote-arith-breakout') best = Math.min(best, 1);
       else if (c.inCall && name === 'dquote-call-bs-bypass') best = Math.min(best, 1);
       else if (!c.inCall && name === 'dquote-bs-bypass') best = Math.min(best, 1);
       else if (name === 'dquote-breakout' || name === 'dquote-call-breakout') best = Math.min(best, 2);
@@ -38128,6 +38508,7 @@ function jsAttemptPriorityForContexts(attempt, contexts) {
     } else if (c.kind === 'squote') {
       if (c.inCall && name === 'squote-call-breakout') best = Math.min(best, 0);
       else if (!c.inCall && name === 'squote-breakout') best = Math.min(best, 0);
+      else if (name === 'squote-arith-breakout') best = Math.min(best, 1);
       else if (c.inCall && name === 'squote-call-bs-bypass') best = Math.min(best, 1);
       else if (!c.inCall && name === 'squote-bs-bypass') best = Math.min(best, 1);
       else if (name === 'squote-breakout' || name === 'squote-call-breakout') best = Math.min(best, 2);
@@ -38221,7 +38602,7 @@ function jsSlotsProvablyInert(valExpr, pathExpr, exploitName, opts) {
 
   for (let i = 0; i < slotNodes.length; i++) {
     const c = contexts[i];
-    if (!c || (c.kind !== 'dquote' && c.kind !== 'squote')) return false;
+    if (!c || (c.kind !== 'dquote' && c.kind !== 'squote' && c.kind !== 'template')) return false;
     const marker = SLOT_MARKER_PREFIX + i + 'end';
     const pos = templateStr.indexOf(marker);
     if (pos < 0) return false;
@@ -38229,6 +38610,13 @@ function jsSlotsProvablyInert(valExpr, pathExpr, exploitName, opts) {
     let bs = 0;
     for (let k = pos - 1; k >= 0 && templateStr[k] === '\\'; k--) bs++;
     if (bs % 2 === 1) return false;
+    if (c.kind === 'template') {
+      const forbid = forbiddenChars(slotNodes[i], guards);
+      const prevCh = pos > 0 ? templateStr[pos - 1] : '';
+      const cannotInterp = prevCh === '$' ? forbid.has('{') : (forbid.has('$') || forbid.has('{'));
+      if (!(forbid.has('`') && forbid.has('\\') && cannotInterp)) return false;
+      continue;
+    }
     const quote = c.kind === 'dquote' ? '"' : "'";
     if (!slotCannotBreakJsString(slotNodes[i], quote, guards)) return false;
   }
@@ -38358,11 +38746,11 @@ const DEFAULT_DELIVERY_EMITTERS = {
       '  w.postMessage(' + jsRepr(value) + ', "*");',
     ],
   }),
-  'postMessage:origin': () => ({
+  'postMessage:origin': (value) => ({
     // The attacker can't choose origin — it's determined by
     // where the postMessage call is made from. Emit a note
-    // rather than an inert snippet.
-    note: '// NOTE: the flow requires a specific `event.origin`. ' +
+    // citing the synthesized origin rather than an inert snippet.
+    note: '// NOTE: the flow requires `event.origin` = ' + jsRepr(value) + '. ' +
           'Host the PoC on that origin (or use an iframe/popup ' +
           'from it) so `window.postMessage(..., "*")` delivers ' +
           'the expected origin.',
@@ -38388,10 +38776,11 @@ const DEFAULT_DELIVERY_EMITTERS = {
     // after opening throws `SecurityError` cross-origin.
     windowName: typeof value === 'string' ? value : JSON.stringify(value),
   }),
-  'referrer': () => ({
-    note: '// NOTE: the flow reads `document.referrer`. Host the ' +
-          'PoC page on the origin you want reported as referrer ' +
-          'and link (<a href>, Location header, etc.) to the ' +
+  'referrer': (value) => ({
+    note: '// NOTE: the flow reads `document.referrer` = ' + jsRepr(value) + '. ' +
+          'Serve the PoC page at that URL (with `Referrer-Policy: unsafe-url`, ' +
+          'or rewrite the attacker URL via `history.replaceState(null, "", ...)`) ' +
+          'and navigate via a link (<a href>, Location header, etc.) to the ' +
           'target URL below.',
   }),
   'network-response': (value, ctx) => ({
@@ -39681,6 +40070,8 @@ const SYMBOLIC_DECODER_TAGS = [
   { tag: '(js.atob ', op: 'atob' },
   { tag: '(js.decodeURIComponent ', op: 'decodeURIComponent' },
   { tag: '(js.decodeURI ', op: 'decodeURI' },
+  { tag: '(js.encodeURIComponent ', op: 'encodeURIComponent' },
+  { tag: '(js.encodeURI ', op: 'encodeURI' },
 ];
 
 function hasSymbolicDecoder(expr) {
@@ -39718,6 +40109,24 @@ function encodeDecoderCandidatesForPoc(op, decoded) {
       candidates.push(decoded);
     }
     return candidates;
+  }
+  if (op === 'encodeURIComponent' || op === 'encodeURI') {
+    const allowedRe = op === 'encodeURIComponent'
+      ? /^[A-Za-z0-9\-_.!~*'()%]*$/
+      : /^[A-Za-z0-9\-_.!~*'();/?:@&=+$,#%]*$/;
+    if (!allowedRe.test(decoded)) return null;
+    try {
+      const raw = op === 'encodeURIComponent'
+        ? decodeURIComponent(decoded)
+        : decodeURI(decoded);
+      const roundTrip = op === 'encodeURIComponent'
+        ? encodeURIComponent(raw)
+        : encodeURI(raw);
+      if (roundTrip !== decoded) return null;
+      return [raw];
+    } catch (_) {
+      return null;
+    }
   }
   return null;
 }
@@ -39800,7 +40209,7 @@ function buildBrowserSourceInvariants(formula, symbolTable) {
       reqPrefix = '?';
     } else if (meta.prop === 'pathname' && meta.delivery === 'location-pathname') {
       reqPrefix = '/';
-    } else if (meta.delivery === 'postMessage:origin') {
+    } else if (meta.delivery === 'postMessage:origin' || meta.delivery === 'referrer') {
       reqPrefix = 'https://';
     }
     if (!reqPrefix) continue;
@@ -40703,9 +41112,11 @@ function buildReproducer(flow, pocRecord, db, options) {
 
   // Build the victim URL safely without corrupting hostname or #hash.
   const urlSearch = urlSearchParts.length > 0 ? urlSearchParts.join('&') : null;
+  const hasUrlDelivery = urlHash != null || urlSearch != null || urlPath != null || urlFull != null;
   const url = urlFull != null
     ? urlFull
     : assembleVictimUrl(contextUrl, urlPath, urlSearch, urlHash);
+  pocRecord.exploitUrl = hasUrlDelivery ? url : null;
 
   const openCall = windowName != null
     ? 'window.open(' + jsRepr(url) + ', ' + jsRepr(windowName) + ')'

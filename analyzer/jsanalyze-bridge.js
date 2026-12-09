@@ -259,6 +259,7 @@
           // the sink is behind a state machine, not directly
           // reachable.
           prerequisites: f.poc.prerequisites || [],
+          exploitUrl: f.poc.exploitUrl || null,
           reproducer: f.poc.reproducer || null,
           note:       f.poc.note || null,
         } : null,
