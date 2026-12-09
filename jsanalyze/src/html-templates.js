@@ -177,11 +177,70 @@ function parseAst(source) {
 // the block IS walked, so the consumer can match records
 // by position and merge taint / template info from the
 // trace when available.
+// True iff `initNode` definitely evaluates to a plain non-DOM JS object/array/primitive.
+function isPlainNonDomInit(initNode) {
+  if (!initNode) return false;
+  if (initNode.type === 'ObjectExpression' || initNode.type === 'ArrayExpression' ||
+      initNode.type === 'Literal' || initNode.type === 'TemplateLiteral' ||
+      initNode.type === 'ArrowFunctionExpression' || initNode.type === 'FunctionExpression') {
+    return true;
+  }
+  if (initNode.type === 'CallExpression' && initNode.callee &&
+      initNode.callee.type === 'MemberExpression' && !initNode.callee.computed &&
+      initNode.callee.object && initNode.callee.object.type === 'Identifier' &&
+      initNode.callee.object.name === 'Object' &&
+      initNode.callee.property && initNode.callee.property.type === 'Identifier' &&
+      (initNode.callee.property.name === 'create' || initNode.callee.property.name === 'fromEntries')) {
+    return true;
+  }
+  return false;
+}
+
+// Check whether a receiver expression is statically known to be a plain non-DOM
+// object in the current lexical scope stack (used for uncalled helper functions
+// that the abstract walker did not execute).
+function isKnownNonDomReceiver(recvNode, scopeStack) {
+  if (!recvNode) return false;
+  if (isPlainNonDomInit(recvNode)) return true;
+  if (recvNode.type !== 'Identifier') return false;
+  const name = recvNode.name;
+  for (let i = scopeStack.length - 1; i >= 0; i--) {
+    if (scopeStack[i].has(name)) {
+      return scopeStack[i].get(name) === 'non-dom';
+    }
+  }
+  return false;
+}
+
 function findAllAssignments(jsSource, filename, astCache) {
   const ast = getAst(jsSource, filename, astCache);
   if (!ast) return [];
   const sites = [];
-  walkAll(ast, (node, parent, grandparent) => {
+  const scopeStack = [new Map()];
+  const stack = [{ node: ast, parent: null, grandparent: null }];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (item.kind === 'pop_scope') {
+      scopeStack.pop();
+      continue;
+    }
+    const { node, parent, grandparent } = item;
+    if (!node || typeof node.type !== 'string') continue;
+
+    if (node.type === 'VariableDeclarator' && node.id && node.id.type === 'Identifier') {
+      const curScope = scopeStack[scopeStack.length - 1];
+      curScope.set(node.id.name, isPlainNonDomInit(node.init) ? 'non-dom' : 'unknown');
+    } else if (node.type === 'AssignmentExpression' && node.operator === '=' &&
+               node.left && node.left.type === 'Identifier') {
+      // Reassignment may change a previously non-DOM binding to a DOM element.
+      for (let si = scopeStack.length - 1; si >= 0; si--) {
+        if (scopeStack[si].has(node.left.name)) {
+          if (!isPlainNonDomInit(node.right)) scopeStack[si].set(node.left.name, 'unknown');
+          break;
+        }
+      }
+    }
+
     const context = (parent && parent.type === 'ExpressionStatement')
       ? {
           parentType: 'ExpressionStatement',
@@ -195,15 +254,6 @@ function findAllAssignments(jsSource, filename, astCache) {
           stmtStart: node.start,
           stmtEnd: node.end,
         };
-    // Member-expression assignment: `el.innerHTML = …` /
-    // `el.outerHTML = …` / `el.innerHTML += …`.
-    //
-    // The site's pos/endPos match the INNER
-    // AssignmentExpression, not the enclosing
-    // ExpressionStatement, so they align with the
-    // location the transfer function records on
-    // trace.innerHtmlAssignments (which excludes the
-    // trailing semicolon).
     if (node.type === 'AssignmentExpression' &&
         (node.operator === '=' || node.operator === '+=')) {
       const lhs = node.left;
@@ -211,31 +261,59 @@ function findAllAssignments(jsSource, filename, astCache) {
           !lhs.computed && lhs.property && lhs.property.type === 'Identifier') {
         const name = lhs.property.name;
         if (name === 'innerHTML' || name === 'outerHTML') {
-          sites.push(Object.assign(locOf(node, name, filename), context));
-          return;
+          if (!isKnownNonDomReceiver(lhs.object, scopeStack)) {
+            sites.push(Object.assign(locOf(node, name, filename), context));
+          }
         }
       }
     }
-    // Method call: `el.insertAdjacentHTML(pos, html)` /
-    // `document.write(html)` / `document.writeln(html)`.
-    // Same inner-CallExpression alignment as above.
     if (node.type === 'CallExpression') {
       const callee = node.callee;
       if (callee && callee.type === 'MemberExpression' &&
           !callee.computed && callee.property &&
           callee.property.type === 'Identifier') {
         const m = callee.property.name;
-        if (m === 'insertAdjacentHTML') {
-          sites.push(Object.assign(locOf(node, 'insertAdjacentHTML', filename), context));
-          return;
-        }
-        if (m === 'write' || m === 'writeln') {
-          sites.push(Object.assign(locOf(node, m, filename), context));
-          return;
+        if (m === 'insertAdjacentHTML' || m === 'write' || m === 'writeln') {
+          if (!isKnownNonDomReceiver(callee.object, scopeStack)) {
+            sites.push(Object.assign(locOf(node, m, filename), context));
+          }
         }
       }
     }
-  });
+
+    const pushesScope = node.type === 'BlockStatement' ||
+      node.type === 'FunctionDeclaration' ||
+      node.type === 'FunctionExpression' ||
+      node.type === 'ArrowFunctionExpression';
+    if (pushesScope) {
+      scopeStack.push(new Map());
+      if (Array.isArray(node.params)) {
+        const sc = scopeStack[scopeStack.length - 1];
+        for (const p of node.params) {
+          if (p && p.type === 'Identifier') sc.set(p.name, 'unknown');
+        }
+      }
+      stack.push({ kind: 'pop_scope' });
+    }
+    const keys = Object.keys(node);
+    for (let ki = keys.length - 1; ki >= 0; ki--) {
+      const key = keys[ki];
+      if (key === 'type' || key === 'start' || key === 'end' ||
+          key === 'loc' || key === 'range' || key === 'parent') continue;
+      const child = node[key];
+      if (!child) continue;
+      if (Array.isArray(child)) {
+        for (let ci = child.length - 1; ci >= 0; ci--) {
+          const c = child[ci];
+          if (c && typeof c === 'object' && typeof c.type === 'string') {
+            stack.push({ node: c, parent: node, grandparent: parent });
+          }
+        }
+      } else if (typeof child === 'object' && typeof child.type === 'string') {
+        stack.push({ node: child, parent: node, grandparent: parent });
+      }
+    }
+  }
   return sites;
 }
 
@@ -2579,14 +2657,32 @@ function findAllHtmlSinkCalls(jsSource, filename, cache) {
   const ast = parseAst(jsSource, filename, cache);
   if (!ast) return [];
   const out = [];
-  const stack = [ast];
+  const scopeStack = [new Map()];
+  const stack = [{ n: ast }];
   while (stack.length > 0) {
-    const n = stack.pop();
+    const item = stack.pop();
+    if (item.kind === 'pop_scope') {
+      scopeStack.pop();
+      continue;
+    }
+    const n = item.n;
     if (!n || typeof n !== 'object') continue;
+    if (n.type === 'VariableDeclarator' && n.id && n.id.type === 'Identifier') {
+      scopeStack[scopeStack.length - 1].set(n.id.name, isPlainNonDomInit(n.init) ? 'non-dom' : 'unknown');
+    } else if (n.type === 'AssignmentExpression' && n.operator === '=' &&
+               n.left && n.left.type === 'Identifier') {
+      for (let si = scopeStack.length - 1; si >= 0; si--) {
+        if (scopeStack[si].has(n.left.name)) {
+          if (!isPlainNonDomInit(n.right)) scopeStack[si].set(n.left.name, 'unknown');
+          break;
+        }
+      }
+    }
     if (n.type === 'CallExpression' && n.callee && n.callee.type === 'MemberExpression' &&
         !n.callee.computed && n.callee.property && n.callee.property.type === 'Identifier') {
       const mName = n.callee.property.name;
-      if (mName === 'insertAdjacentHTML' || mName === 'setHTMLUnsafe' || mName === 'createContextualFragment') {
+      if ((mName === 'insertAdjacentHTML' || mName === 'setHTMLUnsafe' || mName === 'createContextualFragment') &&
+          !isKnownNonDomReceiver(n.callee.object, scopeStack)) {
         const posLit = (mName === 'insertAdjacentHTML' && Array.isArray(n.arguments) && n.arguments.length >= 2)
           ? isPureStringLiteral(n.arguments[0])
           : null;
@@ -2598,16 +2694,32 @@ function findAllHtmlSinkCalls(jsSource, filename, cache) {
         });
       }
     }
-    for (const key in n) {
-      if (key === 'loc' || key === 'range') continue;
+    const pushesScope = n.type === 'BlockStatement' ||
+      n.type === 'FunctionDeclaration' ||
+      n.type === 'FunctionExpression' ||
+      n.type === 'ArrowFunctionExpression';
+    if (pushesScope) {
+      scopeStack.push(new Map());
+      if (Array.isArray(n.params)) {
+        const sc = scopeStack[scopeStack.length - 1];
+        for (const p of n.params) {
+          if (p && p.type === 'Identifier') sc.set(p.name, 'unknown');
+        }
+      }
+      stack.push({ kind: 'pop_scope' });
+    }
+    const keys = Object.keys(n);
+    for (let ki = keys.length - 1; ki >= 0; ki--) {
+      const key = keys[ki];
+      if (key === 'loc' || key === 'range' || key === 'type' || key === 'start' || key === 'end') continue;
       const v = n[key];
       if (!v || typeof v !== 'object') continue;
       if (Array.isArray(v)) {
         for (let i = v.length - 1; i >= 0; i--) {
-          if (v[i] && typeof v[i] === 'object') stack.push(v[i]);
+          if (v[i] && typeof v[i] === 'object') stack.push({ n: v[i] });
         }
       } else if (v.type) {
-        stack.push(v);
+        stack.push({ n: v });
       }
     }
   }

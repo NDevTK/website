@@ -1694,41 +1694,25 @@ function convertJsFile(jsSource, trace, filename) {
     }
   }
 
-  // --- 3. eval(dynamic) / window.eval / new Function(dynamic) → blocked -
-  // --- 4. document.write(literal) → createTextNode ---------------------
-  // --- 4b. setAttribute("on..."/"href"/"src"/...) static & untyped guard
+  // --- 3. eval / Function / timers / document.write / setAttribute (TypeDB-resolved) -
+  // Track every walked call position whose TypeDB resolution did NOT classify it
+  // as an HTML call sink, so Step 5's uncalled-function AST fallback never
+  // rewrites plain-object methods like `buf.insertAdjacentHTML(...)`.
+  const walkedNonDomCallSites = new Set();
   for (const c of trace.calls || []) {
     if (!matchesFile(c.site)) continue;
-    const text = c.callee.text;
-    const calleeValType = c.callee.value && c.callee.value.typeName;
-    const isEval = text === 'eval' ||
-      text === 'Window.eval' ||
-      calleeValType === 'GlobalEval' ||
-      (c.callee.methodName === 'eval' && c.callee.typeName === 'Window') ||
-      (c.callee.calleeName === 'eval' && !c.callee.typeName);
-    const isFunctionCtor = text === 'Function' ||
-      text === 'Window.Function' ||
-      calleeValType === 'GlobalFunctionCtor' ||
-      (c.callee.methodName === 'Function' && c.callee.typeName === 'Window') ||
-      (c.callee.calleeName === 'Function' && (!c.callee.typeName || c.callee.typeName === 'GlobalFunctionCtor'));
-    const timerName = (text === 'setTimeout' || text === 'Window.setTimeout' ||
-      calleeValType === 'GlobalSetTimeout' ||
-      ((c.callee.calleeName === 'setTimeout' || c.callee.methodName === 'setTimeout') &&
-       (!c.callee.typeName || c.callee.typeName === 'Window' || c.callee.typeName === 'GlobalSetTimeout')))
-      ? 'setTimeout'
-      : ((text === 'setInterval' || text === 'Window.setInterval' ||
-          calleeValType === 'GlobalSetInterval' ||
-          ((c.callee.calleeName === 'setInterval' || c.callee.methodName === 'setInterval') &&
-           (!c.callee.typeName || c.callee.typeName === 'Window' || c.callee.typeName === 'GlobalSetInterval')))
-        ? 'setInterval'
-        : null);
-    const isDocWrite =
-      text === 'Document.write' || text === 'document.write' ||
-      text === 'Document.writeln' || text === 'document.writeln';
-    const isDocWriteln =
-      text === 'Document.writeln' || text === 'document.writeln';
-    const isSetAttr = c.callee.methodName === 'setAttribute';
-    const isSetAttrNS = c.callee.methodName === 'setAttributeNS';
+    const dcMeta = c.resolved && c.resolved.domConvert;
+    if (!dcMeta || dcMeta.kind !== 'html-call') {
+      walkedNonDomCallSites.add(c.site.pos + ':' + c.site.endPos);
+    }
+    if (!dcMeta) continue;
+    const isEval = dcMeta.kind === 'eval';
+    const isFunctionCtor = dcMeta.kind === 'function-ctor';
+    const timerName = dcMeta.kind === 'timer' ? dcMeta.timerName : null;
+    const isDocWrite = dcMeta.kind === 'doc-write';
+    const isDocWriteln = isDocWrite && !!dcMeta.newline;
+    const isSetAttr = dcMeta.kind === 'set-attribute' && !dcMeta.ns;
+    const isSetAttrNS = dcMeta.kind === 'set-attribute' && !!dcMeta.ns;
 
     if (isEval) {
       const arg0 = c.args[0];
@@ -1903,18 +1887,15 @@ function convertJsFile(jsSource, trace, filename) {
   }
 
   // --- 5. insertAdjacentHTML / setHTMLUnsafe / createContextualFragment -
-  // Combine traced calls with AST-discovered calls in uncalled/exported
-  // helper functions (deduplicated by `pos:endPos`).
+  // Combine TypeDB-resolved traced calls with AST-discovered calls in
+  // uncalled/exported helper functions (excluding walked non-DOM calls).
   const htmlSinkCalls = [];
   const seenHtmlSinkCallKeys = new Set();
   for (const c of trace.calls || []) {
     if (!matchesFile(c.site)) continue;
-    const methodName = c.callee && c.callee.methodName;
-    if (methodName !== 'insertAdjacentHTML' &&
-        methodName !== 'setHTMLUnsafe' &&
-        methodName !== 'createContextualFragment') {
-      continue;
-    }
+    const dcMeta = c.resolved && c.resolved.domConvert;
+    if (!dcMeta || dcMeta.kind !== 'html-call') continue;
+    const methodName = dcMeta.method;
     const key = c.site.pos + ':' + c.site.endPos;
     if (seenHtmlSinkCallKeys.has(key)) continue;
     seenHtmlSinkCallKeys.add(key);
@@ -1924,7 +1905,7 @@ function convertJsFile(jsSource, trace, filename) {
     const astCalls = HtmlTemplates.findAllHtmlSinkCalls(jsSource, filename || '<input>.js', astCache);
     for (const ac of astCalls) {
       const key = ac.pos + ':' + ac.endPos;
-      if (seenHtmlSinkCallKeys.has(key)) continue;
+      if (seenHtmlSinkCallKeys.has(key) || walkedNonDomCallSites.has(key)) continue;
       seenHtmlSinkCallKeys.add(key);
       const synthArgs = ac.methodName === 'insertAdjacentHTML'
         ? [ac.posLit !== null ? { kind: 'concrete', value: ac.posLit } : null, null]

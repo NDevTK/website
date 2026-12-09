@@ -972,7 +972,12 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
         if (prefVal && prefVal.kind === D.V.CONCRETE && typeof prefVal.value === 'string' &&
             (/^https?:\/\//i.test(prefVal.value) || prefVal.value.startsWith('/') || prefVal.value.startsWith('#'))) {
           const targetVal = D.getReg(state, def.thisArg);
-          if (targetVal && targetVal.labels && targetVal.labels.size > 0) {
+          const isStringReceiver = !!(targetVal && (
+            (targetVal.kind === D.V.CONCRETE && typeof targetVal.value === 'string') ||
+            targetVal.kind === D.V.STR_PATTERN ||
+            (targetVal.kind === D.V.OPAQUE && (targetVal.typeName === 'String' || (targetVal.formula && targetVal.formula.stringResult)))
+          ));
+          if (isStringReceiver && targetVal.labels && targetVal.labels.size > 0) {
             const merged = new Set(targetVal.sanitizedFor || []);
             merged.add('url');
             merged.add('navigation');
@@ -1159,8 +1164,11 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
         }
         for (const [regId, d] of defs) {
           if (d && d.op === OP.CALL && d.methodName === 'parse' &&
-              d.args && d.args.length >= 1 && trustedDataRegs.has(d.args[0])) {
-            trustedDataRegs.add(regId);
+              d.thisArg != null && d.args && d.args.length >= 1 && trustedDataRegs.has(d.args[0])) {
+            const recvV = D.getReg(next, d.thisArg);
+            if (recvV && recvV.globalName === 'JSON') {
+              trustedDataRegs.add(regId);
+            }
           }
         }
         for (const regId of trustedDataRegs) {
@@ -1363,8 +1371,11 @@ function refineUrlObjectSafeProtocol(state, defs, uReg, litProtocol) {
       const rDef = defs.get(curRawReg);
       if (rDef && rDef.op === OP.CALL && rDef.calleeName === 'String' &&
           rDef.args && rDef.args.length >= 1) {
-        curRawReg = rDef.args[0];
-        continue;
+        const calleeV = rDef.callee != null ? D.getReg(state, rDef.callee) : null;
+        if (!calleeV || calleeV.kind !== D.V.CLOSURE) {
+          curRawReg = rDef.args[0];
+          continue;
+        }
       }
       break;
     }

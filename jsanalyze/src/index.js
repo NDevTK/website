@@ -889,7 +889,7 @@ async function analyze(input, options) {
       if (!a) return b;
       if (!b) return a;
       if (a.kind === D.V.OBJECT && b.kind === D.V.OBJECT && a.objId === b.objId &&
-          (a.props || b.props)) {
+          (a.props || b.props || a.entries || b.entries)) {
         const base = D.join(a, b);
         const pa = a.props || Object.create(null);
         const pb = b.props || Object.create(null);
@@ -900,7 +900,20 @@ async function analyze(input, options) {
         for (const k in pb) {
           if (mergedProps[k] === undefined) mergedProps[k] = pb[k];
         }
-        return Object.freeze(Object.assign({}, base, { props: Object.freeze(mergedProps) }));
+        const extra = { props: Object.freeze(mergedProps) };
+        if (a.entries || b.entries) {
+          const emap = new Map();
+          for (const e of (a.entries || [])) {
+            emap.set(e.key, emap.has(e.key) ? joinSnappedValue(emap.get(e.key), e.value) : e.value);
+          }
+          for (const e of (b.entries || [])) {
+            emap.set(e.key, emap.has(e.key) ? joinSnappedValue(emap.get(e.key), e.value) : e.value);
+          }
+          const mergedEntries = [];
+          for (const [k, v] of emap.entries()) mergedEntries.push(Object.freeze({ key: k, value: v }));
+          extra.entries = Object.freeze(mergedEntries);
+        }
+        return Object.freeze(Object.assign({}, base, extra));
       }
       return D.join(a, b);
     }
@@ -924,6 +937,21 @@ async function analyze(input, options) {
         prev.args = nextArgs;
         if (c.thisArg) {
           prev.thisArg = prev.thisArg ? D.join(prev.thisArg, c.thisArg) : c.thisArg;
+        }
+        if (c.resolved) {
+          const pr = prev.resolved;
+          if (!pr) {
+            prev.resolved = c.resolved;
+          } else {
+            prev.resolved = Object.freeze({
+              isUserClosure: !!(pr.isUserClosure && c.resolved.isUserClosure),
+              targetType: pr.targetType || c.resolved.targetType || null,
+              prop: pr.prop || c.resolved.prop || null,
+              network: pr.network || c.resolved.network || null,
+              csp: pr.csp || c.resolved.csp || null,
+              domConvert: pr.domConvert || c.resolved.domConvert || null,
+            });
+          }
         }
         prev.pathFormula = D.joinPaths(prev.pathFormula, c.pathFormula);
       } else {

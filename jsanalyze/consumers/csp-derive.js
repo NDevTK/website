@@ -79,52 +79,6 @@ function isJsScriptAttrs(attrs) {
   return JS_SCRIPT_TYPES.has(mime);
 }
 
-// Match a CallInfo record to its connect-src / worker-src URL argument index,
-// qualifying `open` and `register` strictly by receiver type so `window.open`,
-// `indexedDB.open`, `caches.open`, and arbitrary `app.register` never inject
-// bogus `*` wildcards into CSP directives.
-function matchConnectUrlArgIdx(callee) {
-  if (!callee) return -1;
-  const text = callee.text || '';
-  const typeName = callee.typeName || null;
-  const methodName = callee.methodName || null;
-  const calleeName = callee.calleeName || null;
-  if (text === 'fetch' || text === 'Window.fetch' ||
-      (calleeName === 'fetch' && (!typeName || typeName === 'Window' || typeName === 'GlobalFetch')) ||
-      (methodName === 'fetch' && typeName === 'Window')) return 0;
-  if (text === 'Request' || text === 'Window.Request' ||
-      (calleeName === 'Request' && (!typeName || typeName === 'Window' || typeName === 'GlobalRequestCtor'))) return 0;
-  if (text === 'Navigator.sendBeacon' || text === 'navigator.sendBeacon' ||
-      (methodName === 'sendBeacon' && typeName === 'Navigator')) return 0;
-  if (text === 'WebSocket' || text === 'Window.WebSocket' ||
-      (calleeName === 'WebSocket' && (!typeName || typeName === 'Window' || typeName === 'GlobalWebSocketCtor'))) return 0;
-  if (text === 'EventSource' || text === 'Window.EventSource' ||
-      (calleeName === 'EventSource' && (!typeName || typeName === 'Window' || typeName === 'GlobalEventSourceCtor'))) return 0;
-  if (text === 'XMLHttpRequest.open' ||
-      (methodName === 'open' && typeName === 'XMLHttpRequest')) return 1;
-  return -1;
-}
-
-function matchWorkerUrlArgIdx(callee) {
-  if (!callee) return -1;
-  const text = callee.text || '';
-  const typeName = callee.typeName || null;
-  const methodName = callee.methodName || null;
-  const calleeName = callee.calleeName || null;
-  if (text === 'Worker' || text === 'Window.Worker' ||
-      (calleeName === 'Worker' && (!typeName || typeName === 'Window' || typeName === 'GlobalWorkerCtor'))) return 0;
-  if (text === 'SharedWorker' || text === 'Window.SharedWorker' ||
-      (calleeName === 'SharedWorker' && (!typeName || typeName === 'Window' || typeName === 'GlobalSharedWorkerCtor'))) return 0;
-  if (text === 'ServiceWorkerContainer.register' ||
-      (methodName === 'register' && typeName === 'ServiceWorkerContainer')) return 0;
-  return -1;
-}
-
-function isDynamicImportCall(callee) {
-  if (!callee) return false;
-  return callee.text === 'import' || (callee.calleeName === 'import' && !callee.typeName);
-}
-
 function isDefinitelyCallableValue(v) {
   if (!v) return false;
   if (v.kind === 'closure') return true;
@@ -277,102 +231,76 @@ async function derive(input, options) {
     }
   }
 
-  // --- 1. Call sites: network / worker / eval / import / doc.write / insertAdjacentHTML
-  for (const c of trace.calls || []) {
-    const callee = c.callee || {};
-    const text = callee.text || '';
-    const methodName = callee.methodName || null;
-    const calleeName = callee.calleeName || null;
-    const typeName = callee.typeName || null;
+  const directiveSets = {
+    'script-src': scriptSrc,
+    'connect-src': connectSrc,
+    'worker-src': workerSrc,
+    'frame-src': frameSrc,
+    'img-src': imgSrc,
+    'style-src': styleSrc,
+    'font-src': fontSrc,
+    'media-src': mediaSrc,
+    'object-src': objectSrc,
+  };
 
-    const connectIdx = matchConnectUrlArgIdx(callee);
-    if (connectIdx >= 0) {
-      const arg = c.args[connectIdx];
-      if (arg && arg.kind === 'object' && arg.typeName === 'Request') {
-        const props = arg.props || arg.fields || null;
-        addOrigins(props && props.url ? props.url : arg, connectSrc, sources['connect-src'], c.site);
-      } else if (arg && arg.kind === 'disjunct' && Array.isArray(arg.variants)) {
-        for (const v of arg.variants) {
-          if (v && v.kind === 'object' && v.typeName === 'Request') {
-            const props = v.props || v.fields || null;
-            addOrigins(props && props.url ? props.url : v, connectSrc, sources['connect-src'], c.site);
+  // --- 1. Call sites: purely TypeDB-driven via `c.resolved.csp` (no name matching) ---
+  for (const c of trace.calls || []) {
+    const cspMeta = c.resolved && c.resolved.csp;
+    if (!cspMeta) continue;
+
+    if (cspMeta.directive) {
+      const targetSet = directiveSets[cspMeta.directive];
+      const targetSources = sources[cspMeta.directive];
+      if (targetSet && targetSources) {
+        if (cspMeta.allArgs) {
+          for (const sArg of c.args || []) {
+            addOrigins(sArg, targetSet, targetSources, c.site);
+          }
+        } else if (typeof cspMeta.urlArg === 'number') {
+          const arg = c.args && c.args[cspMeta.urlArg];
+          if (cspMeta.directive === 'connect-src' && arg && arg.kind === 'object' && arg.typeName === 'Request') {
+            const props = arg.props || arg.fields || null;
+            addOrigins(props && props.url ? props.url : arg, targetSet, targetSources, c.site);
+          } else if (cspMeta.directive === 'connect-src' && arg && arg.kind === 'disjunct' && Array.isArray(arg.variants)) {
+            for (const v of arg.variants) {
+              if (v && v.kind === 'object' && v.typeName === 'Request') {
+                const props = v.props || v.fields || null;
+                addOrigins(props && props.url ? props.url : v, targetSet, targetSources, c.site);
+              } else {
+                addOrigins(v, targetSet, targetSources, c.site);
+              }
+            }
           } else {
-            addOrigins(v, connectSrc, sources['connect-src'], c.site);
+            addOrigins(arg, targetSet, targetSources, c.site);
           }
         }
-      } else {
-        addOrigins(arg, connectSrc, sources['connect-src'], c.site);
       }
-      continue;
     }
 
-    const workerIdx = matchWorkerUrlArgIdx(callee);
-    if (workerIdx >= 0) {
-      addOrigins(c.args[workerIdx], workerSrc, sources['worker-src'], c.site);
-      continue;
-    }
-
-    if (isDynamicImportCall(callee)) {
-      addOrigins(c.args[0], scriptSrc, sources['script-src'], c.site);
-      continue;
-    }
-
-    if (text === 'importScripts' || text === 'Window.importScripts' ||
-        calleeName === 'importScripts' ||
-        (methodName === 'importScripts' && (!typeName || typeName === 'Window'))) {
-      for (const sArg of c.args || []) {
-        addOrigins(sArg, scriptSrc, sources['script-src'], c.site);
-      }
-      continue;
-    }
-
-    if (text === 'Document.write' || text === 'Document.writeln' ||
-        text === 'document.write' || text === 'document.writeln' ||
-        methodName === 'insertAdjacentHTML' ||
-        methodName === 'setHTMLUnsafe') {
+    if (cspMeta.unsafeInline) {
       needsUnsafeInline = true;
     }
 
-    if (typeName === 'TrustedTypePolicyFactory' && methodName === 'createPolicy') {
-      const nameArg = c.args && c.args[0];
+    if (typeof cspMeta.trustedTypesPolicyArg === 'number') {
+      const nameArg = c.args && c.args[cspMeta.trustedTypesPolicyArg];
       if (nameArg && nameArg.kind === 'concrete' && typeof nameArg.value === 'string' && nameArg.value.trim()) {
         const pname = nameArg.value.trim();
         trustedTypes.add(pname);
         sources['trusted-types'].push({ origin: pname, site: c.site, source: 'trusted-types' });
       }
-      continue;
     }
 
-    if (typeName === 'CSSStyleSheet' &&
-        (methodName === 'insertRule' || methodName === 'replace' || methodName === 'replaceSync')) {
-      needsUnsafeInline = true;
-      const cssArg = c.args && c.args[0];
+    if (typeof cspMeta.cssTextArg === 'number') {
+      const cssArg = c.args && c.args[cspMeta.cssTextArg];
       if (cssArg && cssArg.kind === 'concrete' && typeof cssArg.value === 'string') {
         addCssTextOrigins(cssArg.value, c.site, 'css-api');
       }
     }
 
-    // unsafe-eval detection: eval, window.eval, indirect (0, eval),
-    // Function, and setTimeout/setInterval when arg0 is a string OR
-    // a non-callable opaque/dynamic value.
-    const calleeValType = callee.value && callee.value.typeName;
-    const isEval = text === 'eval' || text === 'Window.eval' ||
-      calleeValType === 'GlobalEval' ||
-      (calleeName === 'eval' && (!typeName || typeName === 'Window' || typeName === 'GlobalEval')) ||
-      (methodName === 'eval' && typeName === 'Window');
-    const isFuncCtor = text === 'Function' || text === 'Window.Function' ||
-      calleeValType === 'GlobalFunctionCtor' ||
-      (calleeName === 'Function' && (!typeName || typeName === 'Window' || typeName === 'GlobalFunctionCtor')) ||
-      (methodName === 'Function' && typeName === 'Window');
-    if (isEval || isFuncCtor) {
+    if (cspMeta.unsafeEval) {
       needsUnsafeEval = true;
-    } else if (text === 'setTimeout' || text === 'setInterval' ||
-               text === 'Window.setTimeout' || text === 'Window.setInterval' ||
-               calleeValType === 'GlobalSetTimeout' || calleeValType === 'GlobalSetInterval' ||
-               ((calleeName === 'setTimeout' || calleeName === 'setInterval' ||
-                 methodName === 'setTimeout' || methodName === 'setInterval') &&
-                (!typeName || typeName === 'Window' || typeName === 'GlobalSetTimeout' || typeName === 'GlobalSetInterval'))) {
-      const arg0 = c.args[0];
+    } else if (typeof cspMeta.unsafeEvalIfNonCallableArg === 'number') {
+      const arg0 = c.args && c.args[cspMeta.unsafeEvalIfNonCallableArg];
       if (arg0 && !isDefinitelyCallableValue(arg0)) {
         if ((arg0.kind === 'concrete' && typeof arg0.value === 'string') ||
             arg0.kind === 'strPattern' ||

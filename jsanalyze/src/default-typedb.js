@@ -295,15 +295,25 @@ const DEFAULT_TYPE_DB = {
         // document.write / writeln: streaming parser DOES execute
         // script tags in the written chunk — different exec
         // context from innerHTML.
-        write:   { args: [{ sink: 'html', exploit: 'html-document-write' }], restSink: { sink: 'html', exploit: 'html-document-write' } },
-        writeln: { args: [{ sink: 'html', exploit: 'html-document-write' }], restSink: { sink: 'html', exploit: 'html-document-write' } },
+        write: {
+          args: [{ sink: 'html', exploit: 'html-document-write' }],
+          restSink: { sink: 'html', exploit: 'html-document-write' },
+          csp: { unsafeInline: true },
+          domConvert: { kind: 'doc-write', newline: false },
+        },
+        writeln: {
+          args: [{ sink: 'html', exploit: 'html-document-write' }],
+          restSink: { sink: 'html', exploit: 'html-document-write' },
+          csp: { unsafeInline: true },
+          domConvert: { kind: 'doc-write', newline: true },
+        },
       },
     },
     CSSStyleSheet: {
       methods: {
-        insertRule:  { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }, {}] },
-        replace:     { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }], returnType: 'Promise', innerType: 'CSSStyleSheet' },
-        replaceSync: { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }] },
+        insertRule:  { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }, {}], csp: { unsafeInline: true, cssTextArg: 0 } },
+        replace:     { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }], returnType: 'Promise', innerType: 'CSSStyleSheet', csp: { unsafeInline: true, cssTextArg: 0 } },
+        replaceSync: { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }], csp: { unsafeInline: true, cssTextArg: 0 } },
       },
     },
     GlobalCSSStyleSheetCtor: {
@@ -328,7 +338,11 @@ const DEFAULT_TYPE_DB = {
     },
     Range: {
       methods: {
-        createContextualFragment: { args: [{ sink: 'html', exploit: 'html-innerHTML' }], returnType: 'DocumentFragment' },
+        createContextualFragment: {
+          args: [{ sink: 'html', exploit: 'html-innerHTML' }],
+          returnType: 'DocumentFragment',
+          domConvert: { kind: 'html-call', method: 'createContextualFragment', argIndex: 0 },
+        },
       },
     },
     DOMParser: {
@@ -355,13 +369,21 @@ const DEFAULT_TYPE_DB = {
         clipboard:     { readType: 'Clipboard' },
       },
       methods: {
-        sendBeacon: { args: [{}, {}] },
+        sendBeacon: {
+          args: [{}, {}],
+          network: { api: 'Beacon', urlArg: 0, bodyArg: 1 },
+          csp: { directive: 'connect-src', urlArg: 0 },
+        },
       },
     },
     ServiceWorkerContainer: {
       extends: 'EventTarget',
       methods: {
-        register: { args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }, {}], returnType: 'Promise' },
+        register: {
+          args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }, {}],
+          returnType: 'Promise',
+          csp: { directive: 'worker-src', urlArg: 0 },
+        },
       },
     },
     Window: {
@@ -383,25 +405,51 @@ const DEFAULT_TYPE_DB = {
         self:           { readType: 'Window' },
         frames:         { readType: 'Window' },
         globalThis:     { readType: 'Window' },
+        fetch:          { readType: 'GlobalFetch' },
+        Request:        { readType: 'GlobalRequestCtor' },
+        WebSocket:      { readType: 'GlobalWebSocketCtor' },
+        EventSource:    { readType: 'GlobalEventSourceCtor' },
+        Worker:         { readType: 'GlobalWorkerCtor' },
+        SharedWorker:   { readType: 'GlobalSharedWorkerCtor' },
+        XMLHttpRequest: { readType: 'GlobalXMLHttpRequestCtor' },
       },
       methods: {
-        eval: { args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }] },
+        eval: {
+          args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
+          csp: { unsafeEval: true },
+          domConvert: { kind: 'eval' },
+        },
         Function: {
           args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
           restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
+          csp: { unsafeEval: true },
+          domConvert: { kind: 'function-ctor' },
         },
         open: { args: [{ sink: 'navigation', severity: 'medium', exploit: 'url-javascript-scheme' }], returnType: 'Window' },
         postMessage: {},
         importScripts: {
           args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }],
           restSink: { sink: 'url', severity: 'high', exploit: 'url-script' },
+          csp: { directive: 'script-src', allArgs: true },
         },
         // setTimeout / setInterval: arg 0 is either a string
         // (code sink — unsafe-eval path) OR a callback
         // function. The callback variant needs interprocedural
         // walking so any sink inside the timer body shows up.
-        setTimeout:  { args: [{ sink: 'code', exploit: 'js-expression' }], callbackArgs: [0], callbackExtraArgsFrom: 2 },
-        setInterval: { args: [{ sink: 'code', exploit: 'js-expression' }], callbackArgs: [0], callbackExtraArgsFrom: 2 },
+        setTimeout: {
+          args: [{ sink: 'code', exploit: 'js-expression' }],
+          callbackArgs: [0],
+          callbackExtraArgsFrom: 2,
+          csp: { unsafeEvalIfNonCallableArg: 0 },
+          domConvert: { kind: 'timer', timerName: 'setTimeout' },
+        },
+        setInterval: {
+          args: [{ sink: 'code', exploit: 'js-expression' }],
+          callbackArgs: [0],
+          callbackExtraArgsFrom: 2,
+          csp: { unsafeEvalIfNonCallableArg: 0 },
+          domConvert: { kind: 'timer', timerName: 'setInterval' },
+        },
         clearTimeout:  {},
         clearInterval: {},
         queueMicrotask: { args: [{}], callbackArgs: [0] },
@@ -442,7 +490,11 @@ const DEFAULT_TYPE_DB = {
         adoptedStyleSheets: { readType: 'StyleSheetList' },
       },
       methods: {
-        setHTMLUnsafe:    { args: [{ sink: 'html', exploit: 'html-innerHTML' }] },
+        setHTMLUnsafe: {
+          args: [{ sink: 'html', exploit: 'html-innerHTML' }],
+          csp: { unsafeInline: true },
+          domConvert: { kind: 'html-call', method: 'setHTMLUnsafe', argIndex: 0 },
+        },
         getElementById:   { returnType: 'HTMLElement', domIdentity: 'arg:0' },
         querySelector:    { returnType: 'HTMLElement', domIdentity: 'arg:0' },
         querySelectorAll: { returnType: 'NodeList' },
@@ -479,8 +531,16 @@ const DEFAULT_TYPE_DB = {
         previousElementSibling: { readType: 'HTMLElement' },
       },
       methods: {
-        insertAdjacentHTML: { args: [{}, { sink: 'html', exploit: 'html-innerHTML' }] },
-        setHTMLUnsafe:      { args: [{ sink: 'html', exploit: 'html-innerHTML' }] },
+        insertAdjacentHTML: {
+          args: [{}, { sink: 'html', exploit: 'html-innerHTML' }],
+          csp: { unsafeInline: true },
+          domConvert: { kind: 'html-call', method: 'insertAdjacentHTML', argIndex: 1 },
+        },
+        setHTMLUnsafe: {
+          args: [{ sink: 'html', exploit: 'html-innerHTML' }],
+          csp: { unsafeInline: true },
+          domConvert: { kind: 'html-call', method: 'setHTMLUnsafe', argIndex: 0 },
+        },
         attachShadow:       { args: [{}], returnType: 'ShadowRoot' },
         setAttribute: {
           // arg[0] is the attribute name, arg[1] is its value. The
@@ -492,10 +552,12 @@ const DEFAULT_TYPE_DB = {
           // so there's one source of truth.
           args: [{ sinkIfArgEquals: { arg: 1, values: null } }, {}],
           domStateWrite: { nameArg: 0, valueArg: 1, prefix: 'attr:' },
+          domConvert: { kind: 'set-attribute', ns: false },
         },
         setAttributeNS: {
           args: [{}, { sinkIfArgEquals: { arg: 2, values: null } }, {}],
           domStateWrite: { nameArg: 1, valueArg: 2, prefix: 'attr:' },
+          domConvert: { kind: 'set-attribute', ns: true },
         },
         removeAttribute: { args: [{}] },
         getAttribute:    {
@@ -711,9 +773,19 @@ const DEFAULT_TYPE_DB = {
         statusText:   {},
       },
       methods: {
-        open:            { args: [{}, {}] },
-        send:            { args: [{}] },
-        setRequestHeader:{ args: [{}, {}] },
+        open: {
+          args: [{}, {}],
+          network: { api: 'XMLHttpRequest', urlArg: 1, methodArg: 0 },
+          csp: { directive: 'connect-src', urlArg: 1 },
+        },
+        send: {
+          args: [{}],
+          network: { api: 'XMLHttpRequest', xhrOp: 'send' },
+        },
+        setRequestHeader: {
+          args: [{}, {}],
+          network: { api: 'XMLHttpRequest', xhrOp: 'setRequestHeader' },
+        },
         getResponseHeader: { args: [{}], returnType: 'String' },
         abort:           {},
       },
@@ -779,26 +851,46 @@ const DEFAULT_TYPE_DB = {
 
     // --- Global callables ---
     GlobalEval: {
-      call: { args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }] },
+      call: {
+        args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
+        csp: { unsafeEval: true },
+        domConvert: { kind: 'eval' },
+      },
     },
     GlobalFunctionCtor: {
       construct: {
         args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
         restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
+        csp: { unsafeEval: true },
+        domConvert: { kind: 'function-ctor' },
       },
       call: {
         args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
         restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
+        csp: { unsafeEval: true },
+        domConvert: { kind: 'function-ctor' },
       },
     },
     GlobalSetTimeout: {
       // Arg 0 is either a code-string (sink: 'code') or a
       // callback function. callbackArgs: [0] tells the engine
       // to walk the callback when it's a function value.
-      call: { args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }, {}], callbackArgs: [0], callbackExtraArgsFrom: 2 },
+      call: {
+        args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }, {}],
+        callbackArgs: [0],
+        callbackExtraArgsFrom: 2,
+        csp: { unsafeEvalIfNonCallableArg: 0 },
+        domConvert: { kind: 'timer', timerName: 'setTimeout' },
+      },
     },
     GlobalSetInterval: {
-      call: { args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }, {}], callbackArgs: [0], callbackExtraArgsFrom: 2 },
+      call: {
+        args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }, {}],
+        callbackArgs: [0],
+        callbackExtraArgsFrom: 2,
+        csp: { unsafeEvalIfNonCallableArg: 0 },
+        domConvert: { kind: 'timer', timerName: 'setInterval' },
+      },
     },
     GlobalFetch: {
       // `fetch(...)` returns Promise<Response>. The walker
@@ -808,7 +900,13 @@ const DEFAULT_TYPE_DB = {
       // itself (matches the legacy TAINT_SOURCE_CALLS
       // behaviour that treats the call result as attacker-
       // influenced data).
-      call: { source: 'network', returnType: 'Promise', innerType: 'Response' },
+      call: {
+        source: 'network',
+        returnType: 'Promise',
+        innerType: 'Response',
+        network: { api: 'fetch', urlArg: 0, initArg: 1 },
+        csp: { directive: 'connect-src', urlArg: 0 },
+      },
     },
     GlobalXMLHttpRequestCtor: {
       construct: { source: 'network', returnType: 'XMLHttpRequest' },
@@ -820,10 +918,20 @@ const DEFAULT_TYPE_DB = {
       construct: { returnType: 'FileReader' },
     },
     GlobalWebSocketCtor: {
-      construct: { source: 'network', returnType: 'WebSocket' },
+      construct: {
+        source: 'network',
+        returnType: 'WebSocket',
+        network: { api: 'WebSocket', urlArg: 0 },
+        csp: { directive: 'connect-src', urlArg: 0 },
+      },
     },
     GlobalEventSourceCtor: {
-      construct: { source: 'network', returnType: 'EventSource' },
+      construct: {
+        source: 'network',
+        returnType: 'EventSource',
+        network: { api: 'EventSource', urlArg: 0 },
+        csp: { directive: 'connect-src', urlArg: 0 },
+      },
     },
     GlobalURLCtor: {
       construct: { returnType: 'URL' },
@@ -844,12 +952,14 @@ const DEFAULT_TYPE_DB = {
       call: {
         args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }],
         restSink: { sink: 'url', severity: 'high', exploit: 'url-script' },
+        csp: { directive: 'script-src', allArgs: true },
       },
     },
     GlobalImport: {
       call: {
         args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }],
         returnType: 'Promise',
+        csp: { directive: 'script-src', urlArg: 0 },
       },
     },
     GlobalURLSearchParamsCtor: {
@@ -978,7 +1088,11 @@ const DEFAULT_TYPE_DB = {
       },
     },
     GlobalWorkerCtor: {
-      construct: { args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }], returnType: 'Worker' },
+      construct: {
+        args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }],
+        returnType: 'Worker',
+        csp: { directive: 'worker-src', urlArg: 0 },
+      },
     },
     IDBObjectStore: {
       methods: {
@@ -1088,7 +1202,11 @@ const DEFAULT_TYPE_DB = {
       },
     },
     GlobalRequestCtor: {
-      construct: { returnType: 'Request' },
+      construct: {
+        returnType: 'Request',
+        network: { api: 'Request', urlArg: 0, initArg: 1 },
+        csp: { directive: 'connect-src', urlArg: 0 },
+      },
     },
     SharedWorker: {
       extends: 'EventTarget',
@@ -1097,6 +1215,7 @@ const DEFAULT_TYPE_DB = {
       construct: {
         returnType: 'SharedWorker',
         args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }, {}],
+        csp: { directive: 'worker-src', urlArg: 0 },
       },
     },
     MessageChannel: {
@@ -1128,7 +1247,7 @@ const DEFAULT_TYPE_DB = {
         defaultPolicy: { readType: 'TrustedTypePolicy' },
       },
       methods: {
-        createPolicy: { args: [{}, {}], returnType: 'TrustedTypePolicy' },
+        createPolicy: { args: [{}, {}], returnType: 'TrustedTypePolicy', csp: { trustedTypesPolicyArg: 0 } },
         isHTML:       { args: [{}], returnType: 'Bool' },
         isScript:     { args: [{}], returnType: 'Bool' },
         isScriptURL:  { args: [{}], returnType: 'Bool' },

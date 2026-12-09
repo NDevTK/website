@@ -248,7 +248,7 @@ function resolveCallDescriptor(db, instr, callee, thisValue, isConstruct) {
       }
     }
   }
-  if (instr && instr.calleeName && (!callee || callee.kind !== D.V.CLOSURE)) {
+  if (instr && instr.calleeName && (!callee || (callee.kind !== D.V.CLOSURE && callee.globalName === instr.calleeName))) {
     const rootType = dbRoot(db, instr.calleeName);
     if (rootType) {
       const td = dbType(db, rootType);
@@ -3194,15 +3194,30 @@ function snapshotCallArg(state, val, seenObjIds) {
     if (!cell || !cell.fields) return val;
     seenObjIds.add(val.objId);
     const props = Object.create(null);
+    let entries = null;
+    const pairPrefix = cell.kind === 'Headers' ? 'h:'
+      : (cell.kind === 'FormData' ? 'f:'
+        : (cell.kind === 'URLSearchParams' ? 'p:' : null));
+    if (pairPrefix) entries = [];
     for (const k in cell.fields) {
       if (k.startsWith('__proto_') || k === '__parent__' || k === '__ownerUrl__' ||
           k === '__tainted__' || k === '__proxyTarget__' || k === '__proxyHandler__' ||
           k === '__any__' || k === '__keys__' || k === '__peerPort__' || k === '__channelName__' ||
-          k === '__urlParamsBacked__') continue;
-      props[k] = snapshotCallArg(state, cell.fields[k], seenObjIds);
+          k === '__urlParamsBacked__' || k === '__opaqueSource__' || k === '__restOmit__' ||
+          k === '__splitSource__' || k === '__splitSep__' || k === '__blobContent__' ||
+          k === '__blobMimeKnown__') continue;
+      const snappedVal = snapshotCallArg(state, cell.fields[k], seenObjIds);
+      if (pairPrefix && k.startsWith(pairPrefix)) {
+        const cleanKey = k.slice(pairPrefix.length);
+        entries.push(Object.freeze({ key: cleanKey, value: snappedVal }));
+      } else {
+        props[k] = snappedVal;
+      }
     }
     seenObjIds.delete(val.objId);
-    return Object.freeze(Object.assign({}, val, { props: Object.freeze(props) }));
+    const extra = { props: Object.freeze(props) };
+    if (entries) extra.entries = Object.freeze(entries);
+    return Object.freeze(Object.assign({}, val, extra));
   }
   if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
     let changed = false;
@@ -3217,7 +3232,7 @@ function snapshotCallArg(state, val, seenObjIds) {
   return val;
 }
 
-function recordCallSite(ctx, instr, callee, thisValue, argValues, loc, state) {
+function recordCallSite(ctx, instr, callee, thisValue, argValues, loc, state, isConstruct) {
   if (!ctx.calls) return;
   const effMethod = instr.methodName || (callee && callee.boundMethod && callee.boundMethod.methodName) || null;
   const effType = (thisValue && thisValue.typeName) ||
@@ -3228,6 +3243,81 @@ function recordCallSite(ctx, instr, callee, thisValue, argValues, loc, state) {
   const snappedArgs = state && state.heap
     ? argValues.map(a => snapshotCallArg(state, a, new Set()))
     : argValues.slice();
+
+  // TypeDB-driven API classification (single source of truth for all consumers —
+  // eliminates bare string name-matching FPs on shadowed globals or plain objects).
+  const calleeVariants = callee ? D.disjunctVariants(callee) : [null];
+  const thisVariants = thisValue ? D.disjunctVariants(thisValue) : [null];
+  const allUserClosures = calleeVariants.length > 0 &&
+    calleeVariants.every(cv => cv && cv.kind === D.V.CLOSURE);
+  let resolvedMeta = null;
+  if (!allUserClosures && ctx.typeDB) {
+    let targetType = null;
+    let prop = null;
+    let network = null;
+    let csp = null;
+    let domConvert = null;
+    for (const cv of calleeVariants) {
+      if (cv && cv.kind === D.V.CLOSURE) continue;
+      for (const tv of thisVariants) {
+        const res = resolveCallDescriptor(ctx.typeDB, instr, cv, tv, !!isConstruct);
+        if (res && res.desc) {
+          if (!targetType) targetType = res.targetType || null;
+          if (!prop) prop = res.prop || null;
+          if (!network && res.desc.network) network = res.desc.network;
+          if (!csp && res.desc.csp) csp = res.desc.csp;
+          if (!domConvert && res.desc.domConvert) domConvert = res.desc.domConvert;
+          continue;
+        }
+        // Sound fallback for untyped opaque/top receivers (e.g. HTML id globals or
+        // unannotated DOM element parameters like `a.setAttribute("href", tainted)`):
+        // ONLY when the receiver is truly unknown (`Opaque(typeName:null)` or `Top`)
+        // — NEVER for plain JS Objects, primitives, or user Closures!
+        if (!isConstruct && instr && instr.methodName && tv &&
+            ((tv.kind === D.V.OPAQUE && !tv.typeName) || tv.kind === D.V.TOP)) {
+          const domOwners = (instr.methodName === 'createContextualFragment')
+            ? ['Range']
+            : ((instr.methodName === 'setAttribute' || instr.methodName === 'setAttributeNS' ||
+                instr.methodName === 'insertAdjacentHTML' || instr.methodName === 'setHTMLUnsafe')
+              ? ['Element']
+              : null);
+          if (domOwners) {
+            for (const owner of domOwners) {
+              const d = TDB.lookupMethod(ctx.typeDB, owner, instr.methodName);
+              if (d) {
+                if (!targetType) targetType = owner;
+                if (!prop) prop = instr.methodName;
+                if (!csp && d.csp) csp = d.csp;
+                if (!domConvert && d.domConvert) domConvert = d.domConvert;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (targetType || network || csp || domConvert) {
+      resolvedMeta = Object.freeze({
+        isUserClosure: false,
+        targetType,
+        prop,
+        network: network || null,
+        csp: csp || null,
+        domConvert: domConvert || null,
+      });
+    }
+  }
+  if (!resolvedMeta) {
+    resolvedMeta = Object.freeze({
+      isUserClosure: allUserClosures,
+      targetType: null,
+      prop: null,
+      network: null,
+      csp: null,
+      domConvert: null,
+    });
+  }
+
   ctx.calls.push({
     callee: {
       text,
@@ -3238,6 +3328,8 @@ function recordCallSite(ctx, instr, callee, thisValue, argValues, loc, state) {
       // labels/assumptionIds without a second lookup.
       value: callee || null,
     },
+    resolved: resolvedMeta,
+    isConstruct: !!isConstruct,
     args: snappedArgs,
     thisArg: thisValue || null,
     site: loc,
@@ -11502,7 +11594,7 @@ async function applyConstructCore(ctx, state, instr, ctorValue, effectiveArgs, l
     args: instr.args,
     spreadAt: instr.spreadAt,
   };
-  recordCallSite(ctx, newInstr, ctorValue, null, effectiveArgs, loc, state);
+  recordCallSite(ctx, newInstr, ctorValue, null, effectiveArgs, loc, state, true);
   recordStringLiteralArgs(ctx, newInstr, ctorValue, null, effectiveArgs, loc);
 
   // Classify constructor sinks (`new Function("a", h)`, `new Worker(h)`, etc.).

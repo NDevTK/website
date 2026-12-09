@@ -66,43 +66,19 @@
 const { analyze } = require('../src/index.js');
 const TDB = require('../src/default-typedb.js');
 
-// Match a CallInfo record to its network API descriptor while qualifying
-// ambiguous method names (`open`, `sendBeacon`) by receiver type so
-// `window.open`, `indexedDB.open`, `caches.open`, and arbitrary `obj.open`
-// are NEVER misclassified as XMLHttpRequest.
-function matchFetchApi(callee) {
-  if (!callee) return null;
-  const text = callee.text || '';
-  const typeName = callee.typeName || null;
-  const methodName = callee.methodName || null;
-  const calleeName = callee.calleeName || null;
-
-  if (text === 'fetch' || text === 'Window.fetch' ||
-      (calleeName === 'fetch' && (!typeName || typeName === 'Window' || typeName === 'GlobalFetch')) ||
-      (methodName === 'fetch' && typeName === 'Window')) {
-    return { api: 'fetch', urlArgIdx: 0, initArgIdx: 1 };
-  }
-  if (text === 'Request' || text === 'Window.Request' ||
-      (calleeName === 'Request' && (!typeName || typeName === 'Window' || typeName === 'GlobalRequestCtor'))) {
-    return { api: 'Request', urlArgIdx: 0, initArgIdx: 1 };
-  }
-  if (text === 'XMLHttpRequest.open' ||
-      (methodName === 'open' && typeName === 'XMLHttpRequest')) {
-    return { api: 'XMLHttpRequest', urlArgIdx: 1, methodArgIdx: 0 };
-  }
-  if (text === 'Navigator.sendBeacon' || text === 'navigator.sendBeacon' ||
-      (methodName === 'sendBeacon' && typeName === 'Navigator')) {
-    return { api: 'Beacon', urlArgIdx: 0, bodyArgIdx: 1 };
-  }
-  if (text === 'WebSocket' || text === 'Window.WebSocket' ||
-      (calleeName === 'WebSocket' && (!typeName || typeName === 'Window' || typeName === 'GlobalWebSocketCtor'))) {
-    return { api: 'WebSocket', urlArgIdx: 0 };
-  }
-  if (text === 'EventSource' || text === 'Window.EventSource' ||
-      (calleeName === 'EventSource' && (!typeName || typeName === 'Window' || typeName === 'GlobalEventSourceCtor'))) {
-    return { api: 'EventSource', urlArgIdx: 0 };
-  }
-  return null;
+// Read the TypeDB-resolved network descriptor attached to `CallInfo.resolved`
+// by the engine. Never matches bare function/method names (so shadowed local
+// functions like `function fetch()` or `function Request()` produce zero FPs).
+function matchFetchApi(callInfo) {
+  const net = callInfo && callInfo.resolved && callInfo.resolved.network;
+  if (!net || net.xhrOp) return null;
+  return {
+    api: net.api,
+    urlArgIdx: net.urlArg,
+    initArgIdx: net.initArg,
+    methodArgIdx: net.methodArg,
+    bodyArgIdx: net.bodyArg,
+  };
 }
 
 async function trace(input, options) {
@@ -119,13 +95,11 @@ async function trace(input, options) {
   const xhrHeadersByObjId = new Map();
   const xhrBodyByObjId = new Map();
   for (const c of t.calls || []) {
-    const callee = c.callee || {};
+    const net = c.resolved && c.resolved.network;
+    if (!net || net.api !== 'XMLHttpRequest' || !net.xhrOp) continue;
     const objId = c.thisArg && c.thisArg.kind === 'object' ? c.thisArg.objId : null;
     if (!objId) continue;
-    const isXhr = callee.typeName === 'XMLHttpRequest' ||
-      (callee.text && callee.text.startsWith('XMLHttpRequest.'));
-    if (!isXhr) continue;
-    if (callee.methodName === 'setRequestHeader' || callee.text === 'XMLHttpRequest.setRequestHeader') {
+    if (net.xhrOp === 'setRequestHeader') {
       const k = concreteString(c.args && c.args[0]);
       const v = concreteString(c.args && c.args[1]);
       if (k != null && v != null) {
@@ -133,7 +107,7 @@ async function trace(input, options) {
         if (!map) { map = Object.create(null); xhrHeadersByObjId.set(objId, map); }
         map[k] = v;
       }
-    } else if (callee.methodName === 'send' || callee.text === 'XMLHttpRequest.send') {
+    } else if (net.xhrOp === 'send') {
       if (c.args && c.args.length > 0 && c.args[0] &&
           !(c.args[0].kind === 'concrete' && (c.args[0].value === null || c.args[0].value === undefined))) {
         xhrBodyByObjId.set(objId, c.args[0]);
@@ -143,7 +117,7 @@ async function trace(input, options) {
 
   const out = [];
   for (const c of t.calls || []) {
-    const desc = matchFetchApi(c.callee);
+    const desc = matchFetchApi(c);
     if (!desc) continue;
 
     const rawUrlArg = c.args[desc.urlArgIdx] || null;
@@ -404,9 +378,16 @@ function readInitFieldRaw(initValue, fieldName) {
 
 function canonicalizeHeaders(headersValue) {
   if (!headersValue || headersValue.kind !== 'object') return null;
+  const out = {};
+  if (headersValue.typeName === 'Headers' && Array.isArray(headersValue.entries)) {
+    for (const ent of headersValue.entries) {
+      const concrete = concreteString(ent.value);
+      if (concrete != null) out[ent.key] = concrete;
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  }
   const props = headersValue.props || headersValue.fields || null;
   if (!props) return null;
-  const out = {};
   if (headersValue.typeName === 'Array') {
     // Array of `[name, value]` tuples.
     for (const idx in props) {
@@ -418,12 +399,6 @@ function canonicalizeHeaders(headersValue) {
       const k = concreteString(ep['0']);
       const v = concreteString(ep['1']);
       if (k != null && v != null) out[k] = v;
-    }
-  } else if (headersValue.typeName === 'Headers') {
-    for (const k in props) {
-      if (!k.startsWith('h:')) continue;
-      const concrete = concreteString(props[k]);
-      if (concrete != null) out[k.slice(2)] = concrete;
     }
   } else {
     for (const k in props) {
@@ -438,19 +413,17 @@ function canonicalizeHeaders(headersValue) {
 
 function canonicalizeFormData(bodyValue) {
   if (!bodyValue || bodyValue.kind !== 'object' || bodyValue.typeName !== 'FormData') return null;
-  const props = bodyValue.props || bodyValue.fields || null;
-  if (!props) return null;
+  if (!Array.isArray(bodyValue.entries)) return null;
   const out = {};
-  for (const k in props) {
-    if (!k.startsWith('f:')) continue;
-    const v = props[k];
+  for (const ent of bodyValue.entries) {
+    const v = ent.value;
     const concrete = concreteString(v);
     if (concrete != null) {
-      out[k.slice(2)] = concrete;
+      out[ent.key] = concrete;
     } else if (v && v.labels && (v.labels.size > 0 || (Array.isArray(v.labels) && v.labels.length > 0))) {
-      out[k.slice(2)] = '<tainted:' + valueLabels(v).join(',') + '>';
+      out[ent.key] = '<tainted:' + valueLabels(v).join(',') + '>';
     } else {
-      out[k.slice(2)] = '<dynamic>';
+      out[ent.key] = '<dynamic>';
     }
   }
   return Object.keys(out).length > 0 ? out : null;

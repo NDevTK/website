@@ -767,15 +767,25 @@ const DEFAULT_TYPE_DB = {
         // document.write / writeln: streaming parser DOES execute
         // script tags in the written chunk — different exec
         // context from innerHTML.
-        write:   { args: [{ sink: 'html', exploit: 'html-document-write' }], restSink: { sink: 'html', exploit: 'html-document-write' } },
-        writeln: { args: [{ sink: 'html', exploit: 'html-document-write' }], restSink: { sink: 'html', exploit: 'html-document-write' } },
+        write: {
+          args: [{ sink: 'html', exploit: 'html-document-write' }],
+          restSink: { sink: 'html', exploit: 'html-document-write' },
+          csp: { unsafeInline: true },
+          domConvert: { kind: 'doc-write', newline: false },
+        },
+        writeln: {
+          args: [{ sink: 'html', exploit: 'html-document-write' }],
+          restSink: { sink: 'html', exploit: 'html-document-write' },
+          csp: { unsafeInline: true },
+          domConvert: { kind: 'doc-write', newline: true },
+        },
       },
     },
     CSSStyleSheet: {
       methods: {
-        insertRule:  { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }, {}] },
-        replace:     { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }], returnType: 'Promise', innerType: 'CSSStyleSheet' },
-        replaceSync: { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }] },
+        insertRule:  { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }, {}], csp: { unsafeInline: true, cssTextArg: 0 } },
+        replace:     { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }], returnType: 'Promise', innerType: 'CSSStyleSheet', csp: { unsafeInline: true, cssTextArg: 0 } },
+        replaceSync: { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }], csp: { unsafeInline: true, cssTextArg: 0 } },
       },
     },
     GlobalCSSStyleSheetCtor: {
@@ -800,7 +810,11 @@ const DEFAULT_TYPE_DB = {
     },
     Range: {
       methods: {
-        createContextualFragment: { args: [{ sink: 'html', exploit: 'html-innerHTML' }], returnType: 'DocumentFragment' },
+        createContextualFragment: {
+          args: [{ sink: 'html', exploit: 'html-innerHTML' }],
+          returnType: 'DocumentFragment',
+          domConvert: { kind: 'html-call', method: 'createContextualFragment', argIndex: 0 },
+        },
       },
     },
     DOMParser: {
@@ -827,13 +841,21 @@ const DEFAULT_TYPE_DB = {
         clipboard:     { readType: 'Clipboard' },
       },
       methods: {
-        sendBeacon: { args: [{}, {}] },
+        sendBeacon: {
+          args: [{}, {}],
+          network: { api: 'Beacon', urlArg: 0, bodyArg: 1 },
+          csp: { directive: 'connect-src', urlArg: 0 },
+        },
       },
     },
     ServiceWorkerContainer: {
       extends: 'EventTarget',
       methods: {
-        register: { args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }, {}], returnType: 'Promise' },
+        register: {
+          args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }, {}],
+          returnType: 'Promise',
+          csp: { directive: 'worker-src', urlArg: 0 },
+        },
       },
     },
     Window: {
@@ -855,25 +877,51 @@ const DEFAULT_TYPE_DB = {
         self:           { readType: 'Window' },
         frames:         { readType: 'Window' },
         globalThis:     { readType: 'Window' },
+        fetch:          { readType: 'GlobalFetch' },
+        Request:        { readType: 'GlobalRequestCtor' },
+        WebSocket:      { readType: 'GlobalWebSocketCtor' },
+        EventSource:    { readType: 'GlobalEventSourceCtor' },
+        Worker:         { readType: 'GlobalWorkerCtor' },
+        SharedWorker:   { readType: 'GlobalSharedWorkerCtor' },
+        XMLHttpRequest: { readType: 'GlobalXMLHttpRequestCtor' },
       },
       methods: {
-        eval: { args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }] },
+        eval: {
+          args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
+          csp: { unsafeEval: true },
+          domConvert: { kind: 'eval' },
+        },
         Function: {
           args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
           restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
+          csp: { unsafeEval: true },
+          domConvert: { kind: 'function-ctor' },
         },
         open: { args: [{ sink: 'navigation', severity: 'medium', exploit: 'url-javascript-scheme' }], returnType: 'Window' },
         postMessage: {},
         importScripts: {
           args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }],
           restSink: { sink: 'url', severity: 'high', exploit: 'url-script' },
+          csp: { directive: 'script-src', allArgs: true },
         },
         // setTimeout / setInterval: arg 0 is either a string
         // (code sink — unsafe-eval path) OR a callback
         // function. The callback variant needs interprocedural
         // walking so any sink inside the timer body shows up.
-        setTimeout:  { args: [{ sink: 'code', exploit: 'js-expression' }], callbackArgs: [0], callbackExtraArgsFrom: 2 },
-        setInterval: { args: [{ sink: 'code', exploit: 'js-expression' }], callbackArgs: [0], callbackExtraArgsFrom: 2 },
+        setTimeout: {
+          args: [{ sink: 'code', exploit: 'js-expression' }],
+          callbackArgs: [0],
+          callbackExtraArgsFrom: 2,
+          csp: { unsafeEvalIfNonCallableArg: 0 },
+          domConvert: { kind: 'timer', timerName: 'setTimeout' },
+        },
+        setInterval: {
+          args: [{ sink: 'code', exploit: 'js-expression' }],
+          callbackArgs: [0],
+          callbackExtraArgsFrom: 2,
+          csp: { unsafeEvalIfNonCallableArg: 0 },
+          domConvert: { kind: 'timer', timerName: 'setInterval' },
+        },
         clearTimeout:  {},
         clearInterval: {},
         queueMicrotask: { args: [{}], callbackArgs: [0] },
@@ -914,7 +962,11 @@ const DEFAULT_TYPE_DB = {
         adoptedStyleSheets: { readType: 'StyleSheetList' },
       },
       methods: {
-        setHTMLUnsafe:    { args: [{ sink: 'html', exploit: 'html-innerHTML' }] },
+        setHTMLUnsafe: {
+          args: [{ sink: 'html', exploit: 'html-innerHTML' }],
+          csp: { unsafeInline: true },
+          domConvert: { kind: 'html-call', method: 'setHTMLUnsafe', argIndex: 0 },
+        },
         getElementById:   { returnType: 'HTMLElement', domIdentity: 'arg:0' },
         querySelector:    { returnType: 'HTMLElement', domIdentity: 'arg:0' },
         querySelectorAll: { returnType: 'NodeList' },
@@ -951,8 +1003,16 @@ const DEFAULT_TYPE_DB = {
         previousElementSibling: { readType: 'HTMLElement' },
       },
       methods: {
-        insertAdjacentHTML: { args: [{}, { sink: 'html', exploit: 'html-innerHTML' }] },
-        setHTMLUnsafe:      { args: [{ sink: 'html', exploit: 'html-innerHTML' }] },
+        insertAdjacentHTML: {
+          args: [{}, { sink: 'html', exploit: 'html-innerHTML' }],
+          csp: { unsafeInline: true },
+          domConvert: { kind: 'html-call', method: 'insertAdjacentHTML', argIndex: 1 },
+        },
+        setHTMLUnsafe: {
+          args: [{ sink: 'html', exploit: 'html-innerHTML' }],
+          csp: { unsafeInline: true },
+          domConvert: { kind: 'html-call', method: 'setHTMLUnsafe', argIndex: 0 },
+        },
         attachShadow:       { args: [{}], returnType: 'ShadowRoot' },
         setAttribute: {
           // arg[0] is the attribute name, arg[1] is its value. The
@@ -964,10 +1024,12 @@ const DEFAULT_TYPE_DB = {
           // so there's one source of truth.
           args: [{ sinkIfArgEquals: { arg: 1, values: null } }, {}],
           domStateWrite: { nameArg: 0, valueArg: 1, prefix: 'attr:' },
+          domConvert: { kind: 'set-attribute', ns: false },
         },
         setAttributeNS: {
           args: [{}, { sinkIfArgEquals: { arg: 2, values: null } }, {}],
           domStateWrite: { nameArg: 1, valueArg: 2, prefix: 'attr:' },
+          domConvert: { kind: 'set-attribute', ns: true },
         },
         removeAttribute: { args: [{}] },
         getAttribute:    {
@@ -1183,9 +1245,19 @@ const DEFAULT_TYPE_DB = {
         statusText:   {},
       },
       methods: {
-        open:            { args: [{}, {}] },
-        send:            { args: [{}] },
-        setRequestHeader:{ args: [{}, {}] },
+        open: {
+          args: [{}, {}],
+          network: { api: 'XMLHttpRequest', urlArg: 1, methodArg: 0 },
+          csp: { directive: 'connect-src', urlArg: 1 },
+        },
+        send: {
+          args: [{}],
+          network: { api: 'XMLHttpRequest', xhrOp: 'send' },
+        },
+        setRequestHeader: {
+          args: [{}, {}],
+          network: { api: 'XMLHttpRequest', xhrOp: 'setRequestHeader' },
+        },
         getResponseHeader: { args: [{}], returnType: 'String' },
         abort:           {},
       },
@@ -1251,26 +1323,46 @@ const DEFAULT_TYPE_DB = {
 
     // --- Global callables ---
     GlobalEval: {
-      call: { args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }] },
+      call: {
+        args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
+        csp: { unsafeEval: true },
+        domConvert: { kind: 'eval' },
+      },
     },
     GlobalFunctionCtor: {
       construct: {
         args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
         restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
+        csp: { unsafeEval: true },
+        domConvert: { kind: 'function-ctor' },
       },
       call: {
         args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
         restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
+        csp: { unsafeEval: true },
+        domConvert: { kind: 'function-ctor' },
       },
     },
     GlobalSetTimeout: {
       // Arg 0 is either a code-string (sink: 'code') or a
       // callback function. callbackArgs: [0] tells the engine
       // to walk the callback when it's a function value.
-      call: { args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }, {}], callbackArgs: [0], callbackExtraArgsFrom: 2 },
+      call: {
+        args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }, {}],
+        callbackArgs: [0],
+        callbackExtraArgsFrom: 2,
+        csp: { unsafeEvalIfNonCallableArg: 0 },
+        domConvert: { kind: 'timer', timerName: 'setTimeout' },
+      },
     },
     GlobalSetInterval: {
-      call: { args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }, {}], callbackArgs: [0], callbackExtraArgsFrom: 2 },
+      call: {
+        args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }, {}],
+        callbackArgs: [0],
+        callbackExtraArgsFrom: 2,
+        csp: { unsafeEvalIfNonCallableArg: 0 },
+        domConvert: { kind: 'timer', timerName: 'setInterval' },
+      },
     },
     GlobalFetch: {
       // `fetch(...)` returns Promise<Response>. The walker
@@ -1280,7 +1372,13 @@ const DEFAULT_TYPE_DB = {
       // itself (matches the legacy TAINT_SOURCE_CALLS
       // behaviour that treats the call result as attacker-
       // influenced data).
-      call: { source: 'network', returnType: 'Promise', innerType: 'Response' },
+      call: {
+        source: 'network',
+        returnType: 'Promise',
+        innerType: 'Response',
+        network: { api: 'fetch', urlArg: 0, initArg: 1 },
+        csp: { directive: 'connect-src', urlArg: 0 },
+      },
     },
     GlobalXMLHttpRequestCtor: {
       construct: { source: 'network', returnType: 'XMLHttpRequest' },
@@ -1292,10 +1390,20 @@ const DEFAULT_TYPE_DB = {
       construct: { returnType: 'FileReader' },
     },
     GlobalWebSocketCtor: {
-      construct: { source: 'network', returnType: 'WebSocket' },
+      construct: {
+        source: 'network',
+        returnType: 'WebSocket',
+        network: { api: 'WebSocket', urlArg: 0 },
+        csp: { directive: 'connect-src', urlArg: 0 },
+      },
     },
     GlobalEventSourceCtor: {
-      construct: { source: 'network', returnType: 'EventSource' },
+      construct: {
+        source: 'network',
+        returnType: 'EventSource',
+        network: { api: 'EventSource', urlArg: 0 },
+        csp: { directive: 'connect-src', urlArg: 0 },
+      },
     },
     GlobalURLCtor: {
       construct: { returnType: 'URL' },
@@ -1316,12 +1424,14 @@ const DEFAULT_TYPE_DB = {
       call: {
         args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }],
         restSink: { sink: 'url', severity: 'high', exploit: 'url-script' },
+        csp: { directive: 'script-src', allArgs: true },
       },
     },
     GlobalImport: {
       call: {
         args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }],
         returnType: 'Promise',
+        csp: { directive: 'script-src', urlArg: 0 },
       },
     },
     GlobalURLSearchParamsCtor: {
@@ -1450,7 +1560,11 @@ const DEFAULT_TYPE_DB = {
       },
     },
     GlobalWorkerCtor: {
-      construct: { args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }], returnType: 'Worker' },
+      construct: {
+        args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }],
+        returnType: 'Worker',
+        csp: { directive: 'worker-src', urlArg: 0 },
+      },
     },
     IDBObjectStore: {
       methods: {
@@ -1560,7 +1674,11 @@ const DEFAULT_TYPE_DB = {
       },
     },
     GlobalRequestCtor: {
-      construct: { returnType: 'Request' },
+      construct: {
+        returnType: 'Request',
+        network: { api: 'Request', urlArg: 0, initArg: 1 },
+        csp: { directive: 'connect-src', urlArg: 0 },
+      },
     },
     SharedWorker: {
       extends: 'EventTarget',
@@ -1569,6 +1687,7 @@ const DEFAULT_TYPE_DB = {
       construct: {
         returnType: 'SharedWorker',
         args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }, {}],
+        csp: { directive: 'worker-src', urlArg: 0 },
       },
     },
     MessageChannel: {
@@ -1600,7 +1719,7 @@ const DEFAULT_TYPE_DB = {
         defaultPolicy: { readType: 'TrustedTypePolicy' },
       },
       methods: {
-        createPolicy: { args: [{}, {}], returnType: 'TrustedTypePolicy' },
+        createPolicy: { args: [{}, {}], returnType: 'TrustedTypePolicy', csp: { trustedTypesPolicyArg: 0 } },
         isHTML:       { args: [{}], returnType: 'Bool' },
         isScript:     { args: [{}], returnType: 'Bool' },
         isScriptURL:  { args: [{}], returnType: 'Bool' },
@@ -4711,11 +4830,70 @@ function parseAst(source) {
 // the block IS walked, so the consumer can match records
 // by position and merge taint / template info from the
 // trace when available.
+// True iff `initNode` definitely evaluates to a plain non-DOM JS object/array/primitive.
+function isPlainNonDomInit(initNode) {
+  if (!initNode) return false;
+  if (initNode.type === 'ObjectExpression' || initNode.type === 'ArrayExpression' ||
+      initNode.type === 'Literal' || initNode.type === 'TemplateLiteral' ||
+      initNode.type === 'ArrowFunctionExpression' || initNode.type === 'FunctionExpression') {
+    return true;
+  }
+  if (initNode.type === 'CallExpression' && initNode.callee &&
+      initNode.callee.type === 'MemberExpression' && !initNode.callee.computed &&
+      initNode.callee.object && initNode.callee.object.type === 'Identifier' &&
+      initNode.callee.object.name === 'Object' &&
+      initNode.callee.property && initNode.callee.property.type === 'Identifier' &&
+      (initNode.callee.property.name === 'create' || initNode.callee.property.name === 'fromEntries')) {
+    return true;
+  }
+  return false;
+}
+
+// Check whether a receiver expression is statically known to be a plain non-DOM
+// object in the current lexical scope stack (used for uncalled helper functions
+// that the abstract walker did not execute).
+function isKnownNonDomReceiver(recvNode, scopeStack) {
+  if (!recvNode) return false;
+  if (isPlainNonDomInit(recvNode)) return true;
+  if (recvNode.type !== 'Identifier') return false;
+  const name = recvNode.name;
+  for (let i = scopeStack.length - 1; i >= 0; i--) {
+    if (scopeStack[i].has(name)) {
+      return scopeStack[i].get(name) === 'non-dom';
+    }
+  }
+  return false;
+}
+
 function findAllAssignments(jsSource, filename, astCache) {
   const ast = getAst(jsSource, filename, astCache);
   if (!ast) return [];
   const sites = [];
-  walkAll(ast, (node, parent, grandparent) => {
+  const scopeStack = [new Map()];
+  const stack = [{ node: ast, parent: null, grandparent: null }];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (item.kind === 'pop_scope') {
+      scopeStack.pop();
+      continue;
+    }
+    const { node, parent, grandparent } = item;
+    if (!node || typeof node.type !== 'string') continue;
+
+    if (node.type === 'VariableDeclarator' && node.id && node.id.type === 'Identifier') {
+      const curScope = scopeStack[scopeStack.length - 1];
+      curScope.set(node.id.name, isPlainNonDomInit(node.init) ? 'non-dom' : 'unknown');
+    } else if (node.type === 'AssignmentExpression' && node.operator === '=' &&
+               node.left && node.left.type === 'Identifier') {
+      // Reassignment may change a previously non-DOM binding to a DOM element.
+      for (let si = scopeStack.length - 1; si >= 0; si--) {
+        if (scopeStack[si].has(node.left.name)) {
+          if (!isPlainNonDomInit(node.right)) scopeStack[si].set(node.left.name, 'unknown');
+          break;
+        }
+      }
+    }
+
     const context = (parent && parent.type === 'ExpressionStatement')
       ? {
           parentType: 'ExpressionStatement',
@@ -4729,15 +4907,6 @@ function findAllAssignments(jsSource, filename, astCache) {
           stmtStart: node.start,
           stmtEnd: node.end,
         };
-    // Member-expression assignment: `el.innerHTML = …` /
-    // `el.outerHTML = …` / `el.innerHTML += …`.
-    //
-    // The site's pos/endPos match the INNER
-    // AssignmentExpression, not the enclosing
-    // ExpressionStatement, so they align with the
-    // location the transfer function records on
-    // trace.innerHtmlAssignments (which excludes the
-    // trailing semicolon).
     if (node.type === 'AssignmentExpression' &&
         (node.operator === '=' || node.operator === '+=')) {
       const lhs = node.left;
@@ -4745,31 +4914,59 @@ function findAllAssignments(jsSource, filename, astCache) {
           !lhs.computed && lhs.property && lhs.property.type === 'Identifier') {
         const name = lhs.property.name;
         if (name === 'innerHTML' || name === 'outerHTML') {
-          sites.push(Object.assign(locOf(node, name, filename), context));
-          return;
+          if (!isKnownNonDomReceiver(lhs.object, scopeStack)) {
+            sites.push(Object.assign(locOf(node, name, filename), context));
+          }
         }
       }
     }
-    // Method call: `el.insertAdjacentHTML(pos, html)` /
-    // `document.write(html)` / `document.writeln(html)`.
-    // Same inner-CallExpression alignment as above.
     if (node.type === 'CallExpression') {
       const callee = node.callee;
       if (callee && callee.type === 'MemberExpression' &&
           !callee.computed && callee.property &&
           callee.property.type === 'Identifier') {
         const m = callee.property.name;
-        if (m === 'insertAdjacentHTML') {
-          sites.push(Object.assign(locOf(node, 'insertAdjacentHTML', filename), context));
-          return;
-        }
-        if (m === 'write' || m === 'writeln') {
-          sites.push(Object.assign(locOf(node, m, filename), context));
-          return;
+        if (m === 'insertAdjacentHTML' || m === 'write' || m === 'writeln') {
+          if (!isKnownNonDomReceiver(callee.object, scopeStack)) {
+            sites.push(Object.assign(locOf(node, m, filename), context));
+          }
         }
       }
     }
-  });
+
+    const pushesScope = node.type === 'BlockStatement' ||
+      node.type === 'FunctionDeclaration' ||
+      node.type === 'FunctionExpression' ||
+      node.type === 'ArrowFunctionExpression';
+    if (pushesScope) {
+      scopeStack.push(new Map());
+      if (Array.isArray(node.params)) {
+        const sc = scopeStack[scopeStack.length - 1];
+        for (const p of node.params) {
+          if (p && p.type === 'Identifier') sc.set(p.name, 'unknown');
+        }
+      }
+      stack.push({ kind: 'pop_scope' });
+    }
+    const keys = Object.keys(node);
+    for (let ki = keys.length - 1; ki >= 0; ki--) {
+      const key = keys[ki];
+      if (key === 'type' || key === 'start' || key === 'end' ||
+          key === 'loc' || key === 'range' || key === 'parent') continue;
+      const child = node[key];
+      if (!child) continue;
+      if (Array.isArray(child)) {
+        for (let ci = child.length - 1; ci >= 0; ci--) {
+          const c = child[ci];
+          if (c && typeof c === 'object' && typeof c.type === 'string') {
+            stack.push({ node: c, parent: node, grandparent: parent });
+          }
+        }
+      } else if (typeof child === 'object' && typeof child.type === 'string') {
+        stack.push({ node: child, parent: node, grandparent: parent });
+      }
+    }
+  }
   return sites;
 }
 
@@ -7113,14 +7310,32 @@ function findAllHtmlSinkCalls(jsSource, filename, cache) {
   const ast = parseAst(jsSource, filename, cache);
   if (!ast) return [];
   const out = [];
-  const stack = [ast];
+  const scopeStack = [new Map()];
+  const stack = [{ n: ast }];
   while (stack.length > 0) {
-    const n = stack.pop();
+    const item = stack.pop();
+    if (item.kind === 'pop_scope') {
+      scopeStack.pop();
+      continue;
+    }
+    const n = item.n;
     if (!n || typeof n !== 'object') continue;
+    if (n.type === 'VariableDeclarator' && n.id && n.id.type === 'Identifier') {
+      scopeStack[scopeStack.length - 1].set(n.id.name, isPlainNonDomInit(n.init) ? 'non-dom' : 'unknown');
+    } else if (n.type === 'AssignmentExpression' && n.operator === '=' &&
+               n.left && n.left.type === 'Identifier') {
+      for (let si = scopeStack.length - 1; si >= 0; si--) {
+        if (scopeStack[si].has(n.left.name)) {
+          if (!isPlainNonDomInit(n.right)) scopeStack[si].set(n.left.name, 'unknown');
+          break;
+        }
+      }
+    }
     if (n.type === 'CallExpression' && n.callee && n.callee.type === 'MemberExpression' &&
         !n.callee.computed && n.callee.property && n.callee.property.type === 'Identifier') {
       const mName = n.callee.property.name;
-      if (mName === 'insertAdjacentHTML' || mName === 'setHTMLUnsafe' || mName === 'createContextualFragment') {
+      if ((mName === 'insertAdjacentHTML' || mName === 'setHTMLUnsafe' || mName === 'createContextualFragment') &&
+          !isKnownNonDomReceiver(n.callee.object, scopeStack)) {
         const posLit = (mName === 'insertAdjacentHTML' && Array.isArray(n.arguments) && n.arguments.length >= 2)
           ? isPureStringLiteral(n.arguments[0])
           : null;
@@ -7132,16 +7347,32 @@ function findAllHtmlSinkCalls(jsSource, filename, cache) {
         });
       }
     }
-    for (const key in n) {
-      if (key === 'loc' || key === 'range') continue;
+    const pushesScope = n.type === 'BlockStatement' ||
+      n.type === 'FunctionDeclaration' ||
+      n.type === 'FunctionExpression' ||
+      n.type === 'ArrowFunctionExpression';
+    if (pushesScope) {
+      scopeStack.push(new Map());
+      if (Array.isArray(n.params)) {
+        const sc = scopeStack[scopeStack.length - 1];
+        for (const p of n.params) {
+          if (p && p.type === 'Identifier') sc.set(p.name, 'unknown');
+        }
+      }
+      stack.push({ kind: 'pop_scope' });
+    }
+    const keys = Object.keys(n);
+    for (let ki = keys.length - 1; ki >= 0; ki--) {
+      const key = keys[ki];
+      if (key === 'loc' || key === 'range' || key === 'type' || key === 'start' || key === 'end') continue;
       const v = n[key];
       if (!v || typeof v !== 'object') continue;
       if (Array.isArray(v)) {
         for (let i = v.length - 1; i >= 0; i--) {
-          if (v[i] && typeof v[i] === 'object') stack.push(v[i]);
+          if (v[i] && typeof v[i] === 'object') stack.push({ n: v[i] });
         }
       } else if (v.type) {
-        stack.push(v);
+        stack.push({ n: v });
       }
     }
   }
@@ -8974,7 +9205,7 @@ async function analyze(input, options) {
       if (!a) return b;
       if (!b) return a;
       if (a.kind === D.V.OBJECT && b.kind === D.V.OBJECT && a.objId === b.objId &&
-          (a.props || b.props)) {
+          (a.props || b.props || a.entries || b.entries)) {
         const base = D.join(a, b);
         const pa = a.props || Object.create(null);
         const pb = b.props || Object.create(null);
@@ -8985,7 +9216,20 @@ async function analyze(input, options) {
         for (const k in pb) {
           if (mergedProps[k] === undefined) mergedProps[k] = pb[k];
         }
-        return Object.freeze(Object.assign({}, base, { props: Object.freeze(mergedProps) }));
+        const extra = { props: Object.freeze(mergedProps) };
+        if (a.entries || b.entries) {
+          const emap = new Map();
+          for (const e of (a.entries || [])) {
+            emap.set(e.key, emap.has(e.key) ? joinSnappedValue(emap.get(e.key), e.value) : e.value);
+          }
+          for (const e of (b.entries || [])) {
+            emap.set(e.key, emap.has(e.key) ? joinSnappedValue(emap.get(e.key), e.value) : e.value);
+          }
+          const mergedEntries = [];
+          for (const [k, v] of emap.entries()) mergedEntries.push(Object.freeze({ key: k, value: v }));
+          extra.entries = Object.freeze(mergedEntries);
+        }
+        return Object.freeze(Object.assign({}, base, extra));
       }
       return D.join(a, b);
     }
@@ -9009,6 +9253,21 @@ async function analyze(input, options) {
         prev.args = nextArgs;
         if (c.thisArg) {
           prev.thisArg = prev.thisArg ? D.join(prev.thisArg, c.thisArg) : c.thisArg;
+        }
+        if (c.resolved) {
+          const pr = prev.resolved;
+          if (!pr) {
+            prev.resolved = c.resolved;
+          } else {
+            prev.resolved = Object.freeze({
+              isUserClosure: !!(pr.isUserClosure && c.resolved.isUserClosure),
+              targetType: pr.targetType || c.resolved.targetType || null,
+              prop: pr.prop || c.resolved.prop || null,
+              network: pr.network || c.resolved.network || null,
+              csp: pr.csp || c.resolved.csp || null,
+              domConvert: pr.domConvert || c.resolved.domConvert || null,
+            });
+          }
         }
         prev.pathFormula = D.joinPaths(prev.pathFormula, c.pathFormula);
       } else {
@@ -20938,7 +21197,7 @@ function resolveCallDescriptor(db, instr, callee, thisValue, isConstruct) {
       }
     }
   }
-  if (instr && instr.calleeName && (!callee || callee.kind !== D.V.CLOSURE)) {
+  if (instr && instr.calleeName && (!callee || (callee.kind !== D.V.CLOSURE && callee.globalName === instr.calleeName))) {
     const rootType = dbRoot(db, instr.calleeName);
     if (rootType) {
       const td = dbType(db, rootType);
@@ -23884,15 +24143,30 @@ function snapshotCallArg(state, val, seenObjIds) {
     if (!cell || !cell.fields) return val;
     seenObjIds.add(val.objId);
     const props = Object.create(null);
+    let entries = null;
+    const pairPrefix = cell.kind === 'Headers' ? 'h:'
+      : (cell.kind === 'FormData' ? 'f:'
+        : (cell.kind === 'URLSearchParams' ? 'p:' : null));
+    if (pairPrefix) entries = [];
     for (const k in cell.fields) {
       if (k.startsWith('__proto_') || k === '__parent__' || k === '__ownerUrl__' ||
           k === '__tainted__' || k === '__proxyTarget__' || k === '__proxyHandler__' ||
           k === '__any__' || k === '__keys__' || k === '__peerPort__' || k === '__channelName__' ||
-          k === '__urlParamsBacked__') continue;
-      props[k] = snapshotCallArg(state, cell.fields[k], seenObjIds);
+          k === '__urlParamsBacked__' || k === '__opaqueSource__' || k === '__restOmit__' ||
+          k === '__splitSource__' || k === '__splitSep__' || k === '__blobContent__' ||
+          k === '__blobMimeKnown__') continue;
+      const snappedVal = snapshotCallArg(state, cell.fields[k], seenObjIds);
+      if (pairPrefix && k.startsWith(pairPrefix)) {
+        const cleanKey = k.slice(pairPrefix.length);
+        entries.push(Object.freeze({ key: cleanKey, value: snappedVal }));
+      } else {
+        props[k] = snappedVal;
+      }
     }
     seenObjIds.delete(val.objId);
-    return Object.freeze(Object.assign({}, val, { props: Object.freeze(props) }));
+    const extra = { props: Object.freeze(props) };
+    if (entries) extra.entries = Object.freeze(entries);
+    return Object.freeze(Object.assign({}, val, extra));
   }
   if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
     let changed = false;
@@ -23907,7 +24181,7 @@ function snapshotCallArg(state, val, seenObjIds) {
   return val;
 }
 
-function recordCallSite(ctx, instr, callee, thisValue, argValues, loc, state) {
+function recordCallSite(ctx, instr, callee, thisValue, argValues, loc, state, isConstruct) {
   if (!ctx.calls) return;
   const effMethod = instr.methodName || (callee && callee.boundMethod && callee.boundMethod.methodName) || null;
   const effType = (thisValue && thisValue.typeName) ||
@@ -23918,6 +24192,81 @@ function recordCallSite(ctx, instr, callee, thisValue, argValues, loc, state) {
   const snappedArgs = state && state.heap
     ? argValues.map(a => snapshotCallArg(state, a, new Set()))
     : argValues.slice();
+
+  // TypeDB-driven API classification (single source of truth for all consumers —
+  // eliminates bare string name-matching FPs on shadowed globals or plain objects).
+  const calleeVariants = callee ? D.disjunctVariants(callee) : [null];
+  const thisVariants = thisValue ? D.disjunctVariants(thisValue) : [null];
+  const allUserClosures = calleeVariants.length > 0 &&
+    calleeVariants.every(cv => cv && cv.kind === D.V.CLOSURE);
+  let resolvedMeta = null;
+  if (!allUserClosures && ctx.typeDB) {
+    let targetType = null;
+    let prop = null;
+    let network = null;
+    let csp = null;
+    let domConvert = null;
+    for (const cv of calleeVariants) {
+      if (cv && cv.kind === D.V.CLOSURE) continue;
+      for (const tv of thisVariants) {
+        const res = resolveCallDescriptor(ctx.typeDB, instr, cv, tv, !!isConstruct);
+        if (res && res.desc) {
+          if (!targetType) targetType = res.targetType || null;
+          if (!prop) prop = res.prop || null;
+          if (!network && res.desc.network) network = res.desc.network;
+          if (!csp && res.desc.csp) csp = res.desc.csp;
+          if (!domConvert && res.desc.domConvert) domConvert = res.desc.domConvert;
+          continue;
+        }
+        // Sound fallback for untyped opaque/top receivers (e.g. HTML id globals or
+        // unannotated DOM element parameters like `a.setAttribute("href", tainted)`):
+        // ONLY when the receiver is truly unknown (`Opaque(typeName:null)` or `Top`)
+        // — NEVER for plain JS Objects, primitives, or user Closures!
+        if (!isConstruct && instr && instr.methodName && tv &&
+            ((tv.kind === D.V.OPAQUE && !tv.typeName) || tv.kind === D.V.TOP)) {
+          const domOwners = (instr.methodName === 'createContextualFragment')
+            ? ['Range']
+            : ((instr.methodName === 'setAttribute' || instr.methodName === 'setAttributeNS' ||
+                instr.methodName === 'insertAdjacentHTML' || instr.methodName === 'setHTMLUnsafe')
+              ? ['Element']
+              : null);
+          if (domOwners) {
+            for (const owner of domOwners) {
+              const d = TDB.lookupMethod(ctx.typeDB, owner, instr.methodName);
+              if (d) {
+                if (!targetType) targetType = owner;
+                if (!prop) prop = instr.methodName;
+                if (!csp && d.csp) csp = d.csp;
+                if (!domConvert && d.domConvert) domConvert = d.domConvert;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (targetType || network || csp || domConvert) {
+      resolvedMeta = Object.freeze({
+        isUserClosure: false,
+        targetType,
+        prop,
+        network: network || null,
+        csp: csp || null,
+        domConvert: domConvert || null,
+      });
+    }
+  }
+  if (!resolvedMeta) {
+    resolvedMeta = Object.freeze({
+      isUserClosure: allUserClosures,
+      targetType: null,
+      prop: null,
+      network: null,
+      csp: null,
+      domConvert: null,
+    });
+  }
+
   ctx.calls.push({
     callee: {
       text,
@@ -23928,6 +24277,8 @@ function recordCallSite(ctx, instr, callee, thisValue, argValues, loc, state) {
       // labels/assumptionIds without a second lookup.
       value: callee || null,
     },
+    resolved: resolvedMeta,
+    isConstruct: !!isConstruct,
     args: snappedArgs,
     thisArg: thisValue || null,
     site: loc,
@@ -32192,7 +32543,7 @@ async function applyConstructCore(ctx, state, instr, ctorValue, effectiveArgs, l
     args: instr.args,
     spreadAt: instr.spreadAt,
   };
-  recordCallSite(ctx, newInstr, ctorValue, null, effectiveArgs, loc, state);
+  recordCallSite(ctx, newInstr, ctorValue, null, effectiveArgs, loc, state, true);
   recordStringLiteralArgs(ctx, newInstr, ctorValue, null, effectiveArgs, loc);
 
   // Classify constructor sinks (`new Function("a", h)`, `new Worker(h)`, etc.).
@@ -35099,7 +35450,12 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
         if (prefVal && prefVal.kind === D.V.CONCRETE && typeof prefVal.value === 'string' &&
             (/^https?:\/\//i.test(prefVal.value) || prefVal.value.startsWith('/') || prefVal.value.startsWith('#'))) {
           const targetVal = D.getReg(state, def.thisArg);
-          if (targetVal && targetVal.labels && targetVal.labels.size > 0) {
+          const isStringReceiver = !!(targetVal && (
+            (targetVal.kind === D.V.CONCRETE && typeof targetVal.value === 'string') ||
+            targetVal.kind === D.V.STR_PATTERN ||
+            (targetVal.kind === D.V.OPAQUE && (targetVal.typeName === 'String' || (targetVal.formula && targetVal.formula.stringResult)))
+          ));
+          if (isStringReceiver && targetVal.labels && targetVal.labels.size > 0) {
             const merged = new Set(targetVal.sanitizedFor || []);
             merged.add('url');
             merged.add('navigation');
@@ -35286,8 +35642,11 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
         }
         for (const [regId, d] of defs) {
           if (d && d.op === OP.CALL && d.methodName === 'parse' &&
-              d.args && d.args.length >= 1 && trustedDataRegs.has(d.args[0])) {
-            trustedDataRegs.add(regId);
+              d.thisArg != null && d.args && d.args.length >= 1 && trustedDataRegs.has(d.args[0])) {
+            const recvV = D.getReg(next, d.thisArg);
+            if (recvV && recvV.globalName === 'JSON') {
+              trustedDataRegs.add(regId);
+            }
           }
         }
         for (const regId of trustedDataRegs) {
@@ -35490,8 +35849,11 @@ function refineUrlObjectSafeProtocol(state, defs, uReg, litProtocol) {
       const rDef = defs.get(curRawReg);
       if (rDef && rDef.op === OP.CALL && rDef.calleeName === 'String' &&
           rDef.args && rDef.args.length >= 1) {
-        curRawReg = rDef.args[0];
-        continue;
+        const calleeV = rDef.callee != null ? D.getReg(state, rDef.callee) : null;
+        if (!calleeV || calleeV.kind !== D.V.CLOSURE) {
+          curRawReg = rDef.args[0];
+          continue;
+        }
       }
       break;
     }
@@ -36607,52 +36969,6 @@ function isJsScriptAttrs(attrs) {
   return JS_SCRIPT_TYPES.has(mime);
 }
 
-// Match a CallInfo record to its connect-src / worker-src URL argument index,
-// qualifying `open` and `register` strictly by receiver type so `window.open`,
-// `indexedDB.open`, `caches.open`, and arbitrary `app.register` never inject
-// bogus `*` wildcards into CSP directives.
-function matchConnectUrlArgIdx(callee) {
-  if (!callee) return -1;
-  const text = callee.text || '';
-  const typeName = callee.typeName || null;
-  const methodName = callee.methodName || null;
-  const calleeName = callee.calleeName || null;
-  if (text === 'fetch' || text === 'Window.fetch' ||
-      (calleeName === 'fetch' && (!typeName || typeName === 'Window' || typeName === 'GlobalFetch')) ||
-      (methodName === 'fetch' && typeName === 'Window')) return 0;
-  if (text === 'Request' || text === 'Window.Request' ||
-      (calleeName === 'Request' && (!typeName || typeName === 'Window' || typeName === 'GlobalRequestCtor'))) return 0;
-  if (text === 'Navigator.sendBeacon' || text === 'navigator.sendBeacon' ||
-      (methodName === 'sendBeacon' && typeName === 'Navigator')) return 0;
-  if (text === 'WebSocket' || text === 'Window.WebSocket' ||
-      (calleeName === 'WebSocket' && (!typeName || typeName === 'Window' || typeName === 'GlobalWebSocketCtor'))) return 0;
-  if (text === 'EventSource' || text === 'Window.EventSource' ||
-      (calleeName === 'EventSource' && (!typeName || typeName === 'Window' || typeName === 'GlobalEventSourceCtor'))) return 0;
-  if (text === 'XMLHttpRequest.open' ||
-      (methodName === 'open' && typeName === 'XMLHttpRequest')) return 1;
-  return -1;
-}
-
-function matchWorkerUrlArgIdx(callee) {
-  if (!callee) return -1;
-  const text = callee.text || '';
-  const typeName = callee.typeName || null;
-  const methodName = callee.methodName || null;
-  const calleeName = callee.calleeName || null;
-  if (text === 'Worker' || text === 'Window.Worker' ||
-      (calleeName === 'Worker' && (!typeName || typeName === 'Window' || typeName === 'GlobalWorkerCtor'))) return 0;
-  if (text === 'SharedWorker' || text === 'Window.SharedWorker' ||
-      (calleeName === 'SharedWorker' && (!typeName || typeName === 'Window' || typeName === 'GlobalSharedWorkerCtor'))) return 0;
-  if (text === 'ServiceWorkerContainer.register' ||
-      (methodName === 'register' && typeName === 'ServiceWorkerContainer')) return 0;
-  return -1;
-}
-
-function isDynamicImportCall(callee) {
-  if (!callee) return false;
-  return callee.text === 'import' || (callee.calleeName === 'import' && !callee.typeName);
-}
-
 function isDefinitelyCallableValue(v) {
   if (!v) return false;
   if (v.kind === 'closure') return true;
@@ -36805,102 +37121,76 @@ async function derive(input, options) {
     }
   }
 
-  // --- 1. Call sites: network / worker / eval / import / doc.write / insertAdjacentHTML
-  for (const c of trace.calls || []) {
-    const callee = c.callee || {};
-    const text = callee.text || '';
-    const methodName = callee.methodName || null;
-    const calleeName = callee.calleeName || null;
-    const typeName = callee.typeName || null;
+  const directiveSets = {
+    'script-src': scriptSrc,
+    'connect-src': connectSrc,
+    'worker-src': workerSrc,
+    'frame-src': frameSrc,
+    'img-src': imgSrc,
+    'style-src': styleSrc,
+    'font-src': fontSrc,
+    'media-src': mediaSrc,
+    'object-src': objectSrc,
+  };
 
-    const connectIdx = matchConnectUrlArgIdx(callee);
-    if (connectIdx >= 0) {
-      const arg = c.args[connectIdx];
-      if (arg && arg.kind === 'object' && arg.typeName === 'Request') {
-        const props = arg.props || arg.fields || null;
-        addOrigins(props && props.url ? props.url : arg, connectSrc, sources['connect-src'], c.site);
-      } else if (arg && arg.kind === 'disjunct' && Array.isArray(arg.variants)) {
-        for (const v of arg.variants) {
-          if (v && v.kind === 'object' && v.typeName === 'Request') {
-            const props = v.props || v.fields || null;
-            addOrigins(props && props.url ? props.url : v, connectSrc, sources['connect-src'], c.site);
+  // --- 1. Call sites: purely TypeDB-driven via `c.resolved.csp` (no name matching) ---
+  for (const c of trace.calls || []) {
+    const cspMeta = c.resolved && c.resolved.csp;
+    if (!cspMeta) continue;
+
+    if (cspMeta.directive) {
+      const targetSet = directiveSets[cspMeta.directive];
+      const targetSources = sources[cspMeta.directive];
+      if (targetSet && targetSources) {
+        if (cspMeta.allArgs) {
+          for (const sArg of c.args || []) {
+            addOrigins(sArg, targetSet, targetSources, c.site);
+          }
+        } else if (typeof cspMeta.urlArg === 'number') {
+          const arg = c.args && c.args[cspMeta.urlArg];
+          if (cspMeta.directive === 'connect-src' && arg && arg.kind === 'object' && arg.typeName === 'Request') {
+            const props = arg.props || arg.fields || null;
+            addOrigins(props && props.url ? props.url : arg, targetSet, targetSources, c.site);
+          } else if (cspMeta.directive === 'connect-src' && arg && arg.kind === 'disjunct' && Array.isArray(arg.variants)) {
+            for (const v of arg.variants) {
+              if (v && v.kind === 'object' && v.typeName === 'Request') {
+                const props = v.props || v.fields || null;
+                addOrigins(props && props.url ? props.url : v, targetSet, targetSources, c.site);
+              } else {
+                addOrigins(v, targetSet, targetSources, c.site);
+              }
+            }
           } else {
-            addOrigins(v, connectSrc, sources['connect-src'], c.site);
+            addOrigins(arg, targetSet, targetSources, c.site);
           }
         }
-      } else {
-        addOrigins(arg, connectSrc, sources['connect-src'], c.site);
       }
-      continue;
     }
 
-    const workerIdx = matchWorkerUrlArgIdx(callee);
-    if (workerIdx >= 0) {
-      addOrigins(c.args[workerIdx], workerSrc, sources['worker-src'], c.site);
-      continue;
-    }
-
-    if (isDynamicImportCall(callee)) {
-      addOrigins(c.args[0], scriptSrc, sources['script-src'], c.site);
-      continue;
-    }
-
-    if (text === 'importScripts' || text === 'Window.importScripts' ||
-        calleeName === 'importScripts' ||
-        (methodName === 'importScripts' && (!typeName || typeName === 'Window'))) {
-      for (const sArg of c.args || []) {
-        addOrigins(sArg, scriptSrc, sources['script-src'], c.site);
-      }
-      continue;
-    }
-
-    if (text === 'Document.write' || text === 'Document.writeln' ||
-        text === 'document.write' || text === 'document.writeln' ||
-        methodName === 'insertAdjacentHTML' ||
-        methodName === 'setHTMLUnsafe') {
+    if (cspMeta.unsafeInline) {
       needsUnsafeInline = true;
     }
 
-    if (typeName === 'TrustedTypePolicyFactory' && methodName === 'createPolicy') {
-      const nameArg = c.args && c.args[0];
+    if (typeof cspMeta.trustedTypesPolicyArg === 'number') {
+      const nameArg = c.args && c.args[cspMeta.trustedTypesPolicyArg];
       if (nameArg && nameArg.kind === 'concrete' && typeof nameArg.value === 'string' && nameArg.value.trim()) {
         const pname = nameArg.value.trim();
         trustedTypes.add(pname);
         sources['trusted-types'].push({ origin: pname, site: c.site, source: 'trusted-types' });
       }
-      continue;
     }
 
-    if (typeName === 'CSSStyleSheet' &&
-        (methodName === 'insertRule' || methodName === 'replace' || methodName === 'replaceSync')) {
-      needsUnsafeInline = true;
-      const cssArg = c.args && c.args[0];
+    if (typeof cspMeta.cssTextArg === 'number') {
+      const cssArg = c.args && c.args[cspMeta.cssTextArg];
       if (cssArg && cssArg.kind === 'concrete' && typeof cssArg.value === 'string') {
         addCssTextOrigins(cssArg.value, c.site, 'css-api');
       }
     }
 
-    // unsafe-eval detection: eval, window.eval, indirect (0, eval),
-    // Function, and setTimeout/setInterval when arg0 is a string OR
-    // a non-callable opaque/dynamic value.
-    const calleeValType = callee.value && callee.value.typeName;
-    const isEval = text === 'eval' || text === 'Window.eval' ||
-      calleeValType === 'GlobalEval' ||
-      (calleeName === 'eval' && (!typeName || typeName === 'Window' || typeName === 'GlobalEval')) ||
-      (methodName === 'eval' && typeName === 'Window');
-    const isFuncCtor = text === 'Function' || text === 'Window.Function' ||
-      calleeValType === 'GlobalFunctionCtor' ||
-      (calleeName === 'Function' && (!typeName || typeName === 'Window' || typeName === 'GlobalFunctionCtor')) ||
-      (methodName === 'Function' && typeName === 'Window');
-    if (isEval || isFuncCtor) {
+    if (cspMeta.unsafeEval) {
       needsUnsafeEval = true;
-    } else if (text === 'setTimeout' || text === 'setInterval' ||
-               text === 'Window.setTimeout' || text === 'Window.setInterval' ||
-               calleeValType === 'GlobalSetTimeout' || calleeValType === 'GlobalSetInterval' ||
-               ((calleeName === 'setTimeout' || calleeName === 'setInterval' ||
-                 methodName === 'setTimeout' || methodName === 'setInterval') &&
-                (!typeName || typeName === 'Window' || typeName === 'GlobalSetTimeout' || typeName === 'GlobalSetInterval'))) {
-      const arg0 = c.args[0];
+    } else if (typeof cspMeta.unsafeEvalIfNonCallableArg === 'number') {
+      const arg0 = c.args && c.args[cspMeta.unsafeEvalIfNonCallableArg];
       if (arg0 && !isDefinitelyCallableValue(arg0)) {
         if ((arg0.kind === 'concrete' && typeof arg0.value === 'string') ||
             arg0.kind === 'strPattern' ||
@@ -39030,41 +39320,25 @@ function convertJsFile(jsSource, trace, filename) {
     }
   }
 
-  // --- 3. eval(dynamic) / window.eval / new Function(dynamic) → blocked -
-  // --- 4. document.write(literal) → createTextNode ---------------------
-  // --- 4b. setAttribute("on..."/"href"/"src"/...) static & untyped guard
+  // --- 3. eval / Function / timers / document.write / setAttribute (TypeDB-resolved) -
+  // Track every walked call position whose TypeDB resolution did NOT classify it
+  // as an HTML call sink, so Step 5's uncalled-function AST fallback never
+  // rewrites plain-object methods like `buf.insertAdjacentHTML(...)`.
+  const walkedNonDomCallSites = new Set();
   for (const c of trace.calls || []) {
     if (!matchesFile(c.site)) continue;
-    const text = c.callee.text;
-    const calleeValType = c.callee.value && c.callee.value.typeName;
-    const isEval = text === 'eval' ||
-      text === 'Window.eval' ||
-      calleeValType === 'GlobalEval' ||
-      (c.callee.methodName === 'eval' && c.callee.typeName === 'Window') ||
-      (c.callee.calleeName === 'eval' && !c.callee.typeName);
-    const isFunctionCtor = text === 'Function' ||
-      text === 'Window.Function' ||
-      calleeValType === 'GlobalFunctionCtor' ||
-      (c.callee.methodName === 'Function' && c.callee.typeName === 'Window') ||
-      (c.callee.calleeName === 'Function' && (!c.callee.typeName || c.callee.typeName === 'GlobalFunctionCtor'));
-    const timerName = (text === 'setTimeout' || text === 'Window.setTimeout' ||
-      calleeValType === 'GlobalSetTimeout' ||
-      ((c.callee.calleeName === 'setTimeout' || c.callee.methodName === 'setTimeout') &&
-       (!c.callee.typeName || c.callee.typeName === 'Window' || c.callee.typeName === 'GlobalSetTimeout')))
-      ? 'setTimeout'
-      : ((text === 'setInterval' || text === 'Window.setInterval' ||
-          calleeValType === 'GlobalSetInterval' ||
-          ((c.callee.calleeName === 'setInterval' || c.callee.methodName === 'setInterval') &&
-           (!c.callee.typeName || c.callee.typeName === 'Window' || c.callee.typeName === 'GlobalSetInterval')))
-        ? 'setInterval'
-        : null);
-    const isDocWrite =
-      text === 'Document.write' || text === 'document.write' ||
-      text === 'Document.writeln' || text === 'document.writeln';
-    const isDocWriteln =
-      text === 'Document.writeln' || text === 'document.writeln';
-    const isSetAttr = c.callee.methodName === 'setAttribute';
-    const isSetAttrNS = c.callee.methodName === 'setAttributeNS';
+    const dcMeta = c.resolved && c.resolved.domConvert;
+    if (!dcMeta || dcMeta.kind !== 'html-call') {
+      walkedNonDomCallSites.add(c.site.pos + ':' + c.site.endPos);
+    }
+    if (!dcMeta) continue;
+    const isEval = dcMeta.kind === 'eval';
+    const isFunctionCtor = dcMeta.kind === 'function-ctor';
+    const timerName = dcMeta.kind === 'timer' ? dcMeta.timerName : null;
+    const isDocWrite = dcMeta.kind === 'doc-write';
+    const isDocWriteln = isDocWrite && !!dcMeta.newline;
+    const isSetAttr = dcMeta.kind === 'set-attribute' && !dcMeta.ns;
+    const isSetAttrNS = dcMeta.kind === 'set-attribute' && !!dcMeta.ns;
 
     if (isEval) {
       const arg0 = c.args[0];
@@ -39239,18 +39513,15 @@ function convertJsFile(jsSource, trace, filename) {
   }
 
   // --- 5. insertAdjacentHTML / setHTMLUnsafe / createContextualFragment -
-  // Combine traced calls with AST-discovered calls in uncalled/exported
-  // helper functions (deduplicated by `pos:endPos`).
+  // Combine TypeDB-resolved traced calls with AST-discovered calls in
+  // uncalled/exported helper functions (excluding walked non-DOM calls).
   const htmlSinkCalls = [];
   const seenHtmlSinkCallKeys = new Set();
   for (const c of trace.calls || []) {
     if (!matchesFile(c.site)) continue;
-    const methodName = c.callee && c.callee.methodName;
-    if (methodName !== 'insertAdjacentHTML' &&
-        methodName !== 'setHTMLUnsafe' &&
-        methodName !== 'createContextualFragment') {
-      continue;
-    }
+    const dcMeta = c.resolved && c.resolved.domConvert;
+    if (!dcMeta || dcMeta.kind !== 'html-call') continue;
+    const methodName = dcMeta.method;
     const key = c.site.pos + ':' + c.site.endPos;
     if (seenHtmlSinkCallKeys.has(key)) continue;
     seenHtmlSinkCallKeys.add(key);
@@ -39260,7 +39531,7 @@ function convertJsFile(jsSource, trace, filename) {
     const astCalls = HtmlTemplates.findAllHtmlSinkCalls(jsSource, filename || '<input>.js', astCache);
     for (const ac of astCalls) {
       const key = ac.pos + ':' + ac.endPos;
-      if (seenHtmlSinkCallKeys.has(key)) continue;
+      if (seenHtmlSinkCallKeys.has(key) || walkedNonDomCallSites.has(key)) continue;
       seenHtmlSinkCallKeys.add(key);
       const synthArgs = ac.methodName === 'insertAdjacentHTML'
         ? [ac.posLit !== null ? { kind: 'concrete', value: ac.posLit } : null, null]
@@ -39670,43 +39941,19 @@ module.exports = {
 const { analyze } = require('../src/index.js');
 const TDB = require('../src/default-typedb.js');
 
-// Match a CallInfo record to its network API descriptor while qualifying
-// ambiguous method names (`open`, `sendBeacon`) by receiver type so
-// `window.open`, `indexedDB.open`, `caches.open`, and arbitrary `obj.open`
-// are NEVER misclassified as XMLHttpRequest.
-function matchFetchApi(callee) {
-  if (!callee) return null;
-  const text = callee.text || '';
-  const typeName = callee.typeName || null;
-  const methodName = callee.methodName || null;
-  const calleeName = callee.calleeName || null;
-
-  if (text === 'fetch' || text === 'Window.fetch' ||
-      (calleeName === 'fetch' && (!typeName || typeName === 'Window' || typeName === 'GlobalFetch')) ||
-      (methodName === 'fetch' && typeName === 'Window')) {
-    return { api: 'fetch', urlArgIdx: 0, initArgIdx: 1 };
-  }
-  if (text === 'Request' || text === 'Window.Request' ||
-      (calleeName === 'Request' && (!typeName || typeName === 'Window' || typeName === 'GlobalRequestCtor'))) {
-    return { api: 'Request', urlArgIdx: 0, initArgIdx: 1 };
-  }
-  if (text === 'XMLHttpRequest.open' ||
-      (methodName === 'open' && typeName === 'XMLHttpRequest')) {
-    return { api: 'XMLHttpRequest', urlArgIdx: 1, methodArgIdx: 0 };
-  }
-  if (text === 'Navigator.sendBeacon' || text === 'navigator.sendBeacon' ||
-      (methodName === 'sendBeacon' && typeName === 'Navigator')) {
-    return { api: 'Beacon', urlArgIdx: 0, bodyArgIdx: 1 };
-  }
-  if (text === 'WebSocket' || text === 'Window.WebSocket' ||
-      (calleeName === 'WebSocket' && (!typeName || typeName === 'Window' || typeName === 'GlobalWebSocketCtor'))) {
-    return { api: 'WebSocket', urlArgIdx: 0 };
-  }
-  if (text === 'EventSource' || text === 'Window.EventSource' ||
-      (calleeName === 'EventSource' && (!typeName || typeName === 'Window' || typeName === 'GlobalEventSourceCtor'))) {
-    return { api: 'EventSource', urlArgIdx: 0 };
-  }
-  return null;
+// Read the TypeDB-resolved network descriptor attached to `CallInfo.resolved`
+// by the engine. Never matches bare function/method names (so shadowed local
+// functions like `function fetch()` or `function Request()` produce zero FPs).
+function matchFetchApi(callInfo) {
+  const net = callInfo && callInfo.resolved && callInfo.resolved.network;
+  if (!net || net.xhrOp) return null;
+  return {
+    api: net.api,
+    urlArgIdx: net.urlArg,
+    initArgIdx: net.initArg,
+    methodArgIdx: net.methodArg,
+    bodyArgIdx: net.bodyArg,
+  };
 }
 
 async function trace(input, options) {
@@ -39723,13 +39970,11 @@ async function trace(input, options) {
   const xhrHeadersByObjId = new Map();
   const xhrBodyByObjId = new Map();
   for (const c of t.calls || []) {
-    const callee = c.callee || {};
+    const net = c.resolved && c.resolved.network;
+    if (!net || net.api !== 'XMLHttpRequest' || !net.xhrOp) continue;
     const objId = c.thisArg && c.thisArg.kind === 'object' ? c.thisArg.objId : null;
     if (!objId) continue;
-    const isXhr = callee.typeName === 'XMLHttpRequest' ||
-      (callee.text && callee.text.startsWith('XMLHttpRequest.'));
-    if (!isXhr) continue;
-    if (callee.methodName === 'setRequestHeader' || callee.text === 'XMLHttpRequest.setRequestHeader') {
+    if (net.xhrOp === 'setRequestHeader') {
       const k = concreteString(c.args && c.args[0]);
       const v = concreteString(c.args && c.args[1]);
       if (k != null && v != null) {
@@ -39737,7 +39982,7 @@ async function trace(input, options) {
         if (!map) { map = Object.create(null); xhrHeadersByObjId.set(objId, map); }
         map[k] = v;
       }
-    } else if (callee.methodName === 'send' || callee.text === 'XMLHttpRequest.send') {
+    } else if (net.xhrOp === 'send') {
       if (c.args && c.args.length > 0 && c.args[0] &&
           !(c.args[0].kind === 'concrete' && (c.args[0].value === null || c.args[0].value === undefined))) {
         xhrBodyByObjId.set(objId, c.args[0]);
@@ -39747,7 +39992,7 @@ async function trace(input, options) {
 
   const out = [];
   for (const c of t.calls || []) {
-    const desc = matchFetchApi(c.callee);
+    const desc = matchFetchApi(c);
     if (!desc) continue;
 
     const rawUrlArg = c.args[desc.urlArgIdx] || null;
@@ -40008,9 +40253,16 @@ function readInitFieldRaw(initValue, fieldName) {
 
 function canonicalizeHeaders(headersValue) {
   if (!headersValue || headersValue.kind !== 'object') return null;
+  const out = {};
+  if (headersValue.typeName === 'Headers' && Array.isArray(headersValue.entries)) {
+    for (const ent of headersValue.entries) {
+      const concrete = concreteString(ent.value);
+      if (concrete != null) out[ent.key] = concrete;
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  }
   const props = headersValue.props || headersValue.fields || null;
   if (!props) return null;
-  const out = {};
   if (headersValue.typeName === 'Array') {
     // Array of `[name, value]` tuples.
     for (const idx in props) {
@@ -40022,12 +40274,6 @@ function canonicalizeHeaders(headersValue) {
       const k = concreteString(ep['0']);
       const v = concreteString(ep['1']);
       if (k != null && v != null) out[k] = v;
-    }
-  } else if (headersValue.typeName === 'Headers') {
-    for (const k in props) {
-      if (!k.startsWith('h:')) continue;
-      const concrete = concreteString(props[k]);
-      if (concrete != null) out[k.slice(2)] = concrete;
     }
   } else {
     for (const k in props) {
@@ -40042,19 +40288,17 @@ function canonicalizeHeaders(headersValue) {
 
 function canonicalizeFormData(bodyValue) {
   if (!bodyValue || bodyValue.kind !== 'object' || bodyValue.typeName !== 'FormData') return null;
-  const props = bodyValue.props || bodyValue.fields || null;
-  if (!props) return null;
+  if (!Array.isArray(bodyValue.entries)) return null;
   const out = {};
-  for (const k in props) {
-    if (!k.startsWith('f:')) continue;
-    const v = props[k];
+  for (const ent of bodyValue.entries) {
+    const v = ent.value;
     const concrete = concreteString(v);
     if (concrete != null) {
-      out[k.slice(2)] = concrete;
+      out[ent.key] = concrete;
     } else if (v && v.labels && (v.labels.size > 0 || (Array.isArray(v.labels) && v.labels.length > 0))) {
-      out[k.slice(2)] = '<tainted:' + valueLabels(v).join(',') + '>';
+      out[ent.key] = '<tainted:' + valueLabels(v).join(',') + '>';
     } else {
-      out[k.slice(2)] = '<dynamic>';
+      out[ent.key] = '<dynamic>';
     }
   }
   return Object.keys(out).length > 0 ? out : null;
