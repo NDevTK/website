@@ -24,17 +24,50 @@ const tests = [
       assertEqual(typeof api.parse, 'function');
       assert(api.query && typeof api.query === 'object');
       assert(api.smt && typeof api.smt.parseSmtExpr === 'function');
+      assert(api.smt && typeof api.smt.serializeSmtAst === 'function');
+      assert(api.smt && typeof api.smt.rewriteSmtAst === 'function');
       assert(api.smt && typeof api.smt.extractStaticPrefix === 'function');
       assert(api.smt && typeof api.smt.extractConcatPattern === 'function');
       assert(api.smt && typeof api.smt.evalSmtString === 'function');
       assert(api.z3 && typeof api.z3.checkPathSat === 'function');
       assert(api.z3 && typeof api.z3.getModelWithStatus === 'function');
+      assert(api.z3 && typeof api.z3.solveWitness === 'function');
       assert(api.html && typeof api.html.tokenize === 'function');
       assert(api.defaultTypeDB && typeof api.defaultTypeDB === 'object');
       assertEqual(typeof api.resetCache, 'function');
       assertEqual(typeof api.AssumptionTracker, 'function');
       assert(api.REASONS && typeof api.REASONS === 'object');
       assert(api.DEFAULT_ACCEPT instanceof Set);
+    },
+  },
+  {
+    name: 'boundary: consumer-agnostic semantic effects in TypeDB, modular src/transfer/, and lazy trace.getRewriteData()',
+    async fn() {
+      const tdbSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'default-typedb.js'), 'utf8');
+      assert(!/^\s*(?:network|csp|domConvert):\s*\{/m.test(tdbSrc),
+        'default-typedb.js must use consumer-agnostic semantic `effect:` descriptors');
+
+      const transferDir = path.join(__dirname, '..', 'src', 'transfer');
+      for (const sub of ['operators.js', 'selectors.js', 'builtins.js', 'construct.js']) {
+        assert(fs.existsSync(path.join(transferDir, sub)),
+          'expected modular src/transfer/' + sub);
+      }
+
+      const trace = await analyze('fetch("https://api.example/x"); eval(location.hash); document.body.innerHTML = "<b>hi</b>";');
+      assertEqual(typeof trace.solveWitness, 'function', 'Trace must expose trace.solveWitness()');
+      assertEqual(typeof trace.getRewriteData, 'function', 'Trace must expose lazy trace.getRewriteData()');
+      assertEqual(trace.htmlSites, undefined, 'analyze() must not eagerly attach htmlSites before getRewriteData()');
+      assertEqual(trace.htmlCallSites, undefined, 'analyze() must not eagerly attach htmlCallSites before getRewriteData()');
+
+      const effects = trace.calls
+        .map(c => c.resolved && c.resolved.effect && c.resolved.effect.kind)
+        .filter(Boolean);
+      assert(effects.includes('network-request'), 'fetch must resolve to network-request effect');
+      assert(effects.includes('code-eval'), 'eval must resolve to code-eval effect');
+
+      const rw = trace.getRewriteData();
+      assert(Array.isArray(rw.htmlSites) && rw.htmlSites.length === 1, 'lazy getRewriteData() must extract htmlSites');
+      assertEqual(trace.getRewriteData(), rw, 'getRewriteData() must memoize per trace');
     },
   },
   {
