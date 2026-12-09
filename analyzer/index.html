@@ -605,6 +605,18 @@ header .hint { color: #888; font-size: 0.78rem; }
 .filter-pill.poc-ready.active    { background: #e74c3c33; color: #ff8a7d; border-color: #e74c3c; }
 .filter-pill.refuted-pill        { border-color: #2ecc7155; color: #7ad9a1; }
 .filter-pill.refuted-pill.active { background: #2ecc7122; color: #2ecc71; border-color: #2ecc71; }
+.finding-search {
+  background: #25292e;
+  color: #eee;
+  border: 1px solid #353a41;
+  border-radius: 3px;
+  font-size: 0.7rem;
+  padding: 0.14rem 0.45rem;
+  width: 155px;
+  outline: none;
+}
+.finding-search:focus { border-color: #317EFB; }
+.finding-search::placeholder { color: #6a6f75; }
 .refuted-box {
   border-bottom: 1px solid #2a2e33;
   background: #171b1f;
@@ -712,6 +724,7 @@ body.drag-over::after {
     <option value="jwt-decoder">Demo: JWT (split + atob + JSON) &amp; Cookie</option>
     <option value="security-guards">Demo: Regex Guards, URL Protocol &amp; Escapers</option>
     <option value="trusted-types">Demo: Trusted Types, Allowlists &amp; Map-Join</option>
+    <option value="eval-and-svg">Demo: eval Context PoCs, URL.hostname &amp; SVG</option>
   </select>
   <button id="resetDemo" class="secondary" title="Restore the selected interactive demo">Reset Demo</button>
   <span id="folderName" class="status"></span>

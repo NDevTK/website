@@ -342,6 +342,58 @@
           ].join('\n'),
         },
       },
+      'eval-and-svg': {
+        label: 'Demo: eval Context PoCs, URL.hostname & SVG',
+        primary: 'eval-demo.js',
+        files: {
+          'index.html': [
+            '<!DOCTYPE html>',
+            '<html>',
+            '<body>',
+            '  <div id="chart"></div>',
+            '  <div id="list"></div>',
+            '  <div id="safe"></div>',
+            '  <script src="eval-demo.js"></script>',
+            '</body>',
+            '</html>',
+          ].join('\n'),
+          'eval-demo.js': [
+            'const raw = location.hash.slice(1);',
+            '',
+            '// 1. Vulnerable: eval inside double quotes -> Acorn-verified ";alert(1);// breakout',
+            'eval(\'const greeting = "\' + raw + \'";\');',
+            '',
+            '// 2. Vulnerable: incomplete JS quote escaper (forgot \\\\) -> \\";alert(1);// bypass',
+            'eval(\'var label = "\' + raw.replace(/"/g, \'\\\\"\') + \'";\');',
+            '',
+            '// 3. Inert: proper backslash-before-quote escaper (JS context oracle proves unsolvable)',
+            'eval(\'var safe = "\' + raw.replace(/\\\\/g, \'\\\\\\\\\').replace(/"/g, \'\\\\"\') + \'";\');',
+            '',
+            '// 4. Vulnerable: URL.hostname allowlist bypassed by javascript://trusted.example/%0aalert(1)',
+            'const nextUrl = new URL(raw, location.href);',
+            'if (nextUrl.hostname === "trusted.example") {',
+            '  location.href = nextUrl.href;',
+            '}',
+            '',
+            '// 5. Safe: Object.hasOwn, dictionary allowlist & startsWith("https://") (0 false positives)',
+            'const ALLOWED = { overview: true, profile: true };',
+            'if (Object.hasOwn(ALLOWED, raw) && ALLOWED[raw]) {',
+            '  document.getElementById("safe").innerHTML = "<b>" + raw + "</b>";',
+            '}',
+            'if (raw.startsWith("https://")) {',
+            '  location.href = raw;',
+            '}',
+            '',
+            '// 6. Safe DOM conversion: SVG createElementNS + Array.reduce() HTML loop',
+            'function renderChart(pts) {',
+            '  document.getElementById("chart").innerHTML = \'<svg viewBox="0 0 100 100">\' + pts.map(p => \'<circle cx="\' + p.x + \'" cy="\' + p.y + \'" r="4"></circle>\').join("") + \'</svg>\';',
+            '}',
+            'function renderRows(rows) {',
+            '  document.getElementById("list").innerHTML = rows.reduce((acc, r) => acc + "<li>" + r.name + "</li>", "<ul>") + "</ul>";',
+            '}',
+          ].join('\n'),
+        },
+      },
     };
 
     var editor = monaco.editor.create(document.getElementById('editor'), {
@@ -390,6 +442,7 @@
     var activeFileOnly = false;
     var activePocOnly = false;
     var showRefutedFlows = false;
+    var findingFilterQuery = '';
     var fileFilterQuery = '';
     var contextUrl = '';  // forwarded to the taint-report consumer's PoC builder
     var initTimer = null;
@@ -1224,10 +1277,16 @@
         container.appendChild(hint);
         return;
       }
+      var allFindings = taintResults.findings;
+      if (allFindings.length <= 1) findingFilterQuery = '';
+      var prevActive = document.activeElement;
+      var restoreSearchFocus = !!(prevActive && prevActive.className === 'finding-search');
+      var prevSelStart = restoreSearchFocus ? prevActive.selectionStart : null;
+      var prevSelEnd = restoreSearchFocus ? prevActive.selectionEnd : null;
+
       container.replaceChildren();
       if (banner) container.appendChild(banner);
 
-      var allFindings = taintResults.findings;
       var sevCounts = { critical: 0, high: 0, medium: 0, low: 0 };
       var pocReadyCount = 0;
       for (var ci = 0; ci < allFindings.length; ci++) {
@@ -1315,13 +1374,34 @@
       var barSpacer = document.createElement('span');
       barSpacer.className = 'spacer';
       bar.appendChild(barSpacer);
+      var findingSearchEl = null;
+      if (allFindings.length > 1) {
+        findingSearchEl = document.createElement('input');
+        findingSearchEl.type = 'search';
+        findingSearchEl.className = 'finding-search';
+        findingSearchEl.placeholder = 'Filter findings…';
+        findingSearchEl.setAttribute('aria-label', 'Filter findings');
+        findingSearchEl.value = findingFilterQuery;
+        findingSearchEl.addEventListener('input', function () {
+          findingFilterQuery = findingSearchEl.value || '';
+          renderTaint();
+        });
+        bar.appendChild(findingSearchEl);
+      }
       bar.appendChild(createExportJsonButton());
       bar.appendChild(createExportSarifButton());
       container.appendChild(bar);
+      if (restoreSearchFocus && findingSearchEl) {
+        findingSearchEl.focus();
+        if (prevSelStart != null && prevSelEnd != null) {
+          findingSearchEl.setSelectionRange(prevSelStart, prevSelEnd);
+        }
+      }
       if (showRefutedFlows && refutedList.length > 0) {
         container.appendChild(buildRefutedBox(refutedList));
       }
 
+      var fQuery = findingFilterQuery.trim().toLowerCase();
       var f = allFindings.filter(function (item) {
         if (activeSeverityFilter !== 'all' && (item.severity || 'medium') !== activeSeverityFilter) {
           return false;
@@ -1331,6 +1411,15 @@
         }
         if (activeFileOnly && activeFile && activeFile.path && item.file !== activeFile.path) {
           return false;
+        }
+        if (fQuery) {
+          var hay = [
+            item.file || '',
+            (item.sources || []).join(' '),
+            item.sink ? (item.sink.prop || '') + ' ' + (item.sink.kind || '') + ' ' + (item.sink.elementTag || '') : '',
+            item.poc ? (item.poc.verdict || '') + ' ' + (item.poc.attempt || '') + ' ' + (item.poc.payload || '') : '',
+          ].join(' ').toLowerCase();
+          if (hay.indexOf(fQuery) === -1) return false;
         }
         return true;
       });
@@ -2266,6 +2355,7 @@
       activeFileOnly = false;
       activePocOnly = false;
       showRefutedFlows = false;
+      findingFilterQuery = '';
       nextFindingCursor = -1;
       fileFilterQuery = '';
       if (fileFilterInput) fileFilterInput.value = '';

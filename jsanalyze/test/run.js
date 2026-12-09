@@ -77,6 +77,7 @@ const testFiles = [
   'url-protocol-return-precision.test.js',
   'html-context-oracle.test.js',
   'allowlists-trustedtypes-mapjoin.test.js',
+  'js-oracle-dict-svg-reduce.test.js',
 ];
 
 async function main() {

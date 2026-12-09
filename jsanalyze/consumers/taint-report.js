@@ -46,10 +46,21 @@ const PocOracle = require('./poc-oracle.js');
 // mathematical primitives of the string theory Z3 implements
 // — no user-facing choices encoded here.
 const TRIGGERS = {
-  contains: (val, payload) => SMT.mkContains(val, SMT.mkConst(payload)),
-  equals:   (val, payload) => SMT.mkCmp('===', val, SMT.mkConst(payload)),
-  prefixof: (val, payload) => SMT.mkPrefixOf(SMT.mkConst(payload), val),
-  suffixof: (val, payload) => SMT.mkSuffixOf(SMT.mkConst(payload), val),
+  contains:       (val, payload) => SMT.mkContains(val, SMT.mkConst(payload)),
+  equals:         (val, payload) => SMT.mkCmp('===', val, SMT.mkConst(payload)),
+  prefixof:       (val, payload) => SMT.mkPrefixOf(SMT.mkConst(payload), val),
+  suffixof:       (val, payload) => SMT.mkSuffixOf(SMT.mkConst(payload), val),
+  jsUrlAuthority: (val) => {
+    const hostSym = SMT.mkSym('__uauth_host', 'String');
+    const urlForm = SMT.mkConcat(
+      SMT.mkConst('javascript://'),
+      SMT.mkConcat(hostSym, SMT.mkConst('/%0aalert(1)'))
+    );
+    return SMT.mkAnd(
+      SMT.mkCmp('===', val, urlForm),
+      SMT.mkCmp('>', SMT.mkLength(hostSym), SMT.mkConst(0))
+    );
+  },
 };
 
 // Default per-delivery JS emitters. Each takes (value, ctx) —
@@ -262,14 +273,34 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       note: 'HTML context oracle proved every symbolic body slot cannot open a tag (< is eliminated/forbidden)',
     };
   }
-  const orderedAttempts = (PocOracle.HTML_ORACLE_EXPLOITS.has(exploitName) && val && val.expr)
+  const isHtmlOracle = PocOracle.HTML_ORACLE_EXPLOITS.has(exploitName);
+  const isJsOracle = PocOracle.JS_ORACLE_EXPLOITS.has(exploitName);
+  const isFunctionSink = !!(flow && flow.sink &&
+    (flow.sink.targetType === 'GlobalFunction' ||
+     (typeof flow.sink.prop === 'string' && flow.sink.prop.startsWith('Function.'))));
+  if (val && val.expr && isJsOracle &&
+      PocOracle.jsSlotsProvablyInert(val.expr, basePath ? basePath.expr : null, exploitName, { allowReturn: isFunctionSink })) {
+    return {
+      verdict: 'unsolvable',
+      payload: null,
+      bindings: null,
+      deliveries: [],
+      prerequisites: [],
+      attempt: null,
+      witness: null,
+      note: 'JS context oracle proved every symbolic string-literal slot cannot break out of its enclosing quote',
+    };
+  }
+  const orderedAttempts = (isHtmlOracle && val && val.expr)
     ? PocOracle.prioritizeHtmlAttempts(attempts, val.expr)
-    : attempts;
+    : (isJsOracle && val && val.expr)
+      ? PocOracle.prioritizeJsAttempts(attempts, val.expr)
+      : attempts;
   const stripSynthHelperSyms = (model) => {
     if (!model) return model;
     const out = Object.create(null);
     for (const k of Object.keys(model)) {
-      if (k.startsWith('__rpre_') || k.startsWith('__cpre_')) continue;
+      if (k.startsWith('__rpre_') || k.startsWith('__cpre_') || k === '__uauth_host') continue;
       out[k] = model[k];
     }
     return out;
@@ -339,10 +370,57 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     const solveWithPreferredBrowserInv = async (candFormula) => {
       const inv = buildBrowserSourceInvariants(candFormula, symbolTable);
       if (inv) {
-        const preferred = SMT.mkAnd(candFormula, inv);
+        // Sound `slice(1)` elimination when the browser source carries a known
+        // 1-char prefix (`#` for hash, `?` for search, `/` for pathname):
+        //   prefixof(P, X) ∧ substr(X, 1, len(X) - 1)  <=>  X = P ++ tail
+        // Rewriting `substr(X, 1, len(X) - 1)` to a fresh `|__sl1_X|` avoids
+        // slow Z3 `str.substr`/`str.len` interactions on warm solvers.
+        let simpFormula = candFormula;
+        const sl1Syms = [];
+        if (candFormula && typeof candFormula.expr === 'string' &&
+            candFormula.expr.indexOf('(str.substr ') !== -1 && symbolTable && candFormula.sorts) {
+          let expr = candFormula.expr;
+          let sorts = null;
+          const extraEqs = [];
+          for (const symName of Object.keys(candFormula.sorts)) {
+            if (candFormula.sorts[symName] !== 'String') continue;
+            const meta = symbolTable[symName];
+            if (!meta) continue;
+            let pfx = null;
+            if (meta.prop === 'hash' && meta.delivery === 'location-fragment') pfx = '#';
+            else if (meta.prop === 'search' && meta.delivery === 'location-search' && !meta.queryParam) pfx = '?';
+            else if (meta.prop === 'pathname' && meta.delivery === 'location-pathname') pfx = '/';
+            if (!pfx) continue;
+            const qSym = SMT._internals.quoteName(symName);
+            const subPat = '(str.substr ' + qSym + ' 1 (- (str.len ' + qSym + ') 1))';
+            if (expr.indexOf(subPat) === -1) continue;
+            const tailSym = '__sl1_' + sl1Syms.length;
+            sl1Syms.push(tailSym);
+            if (!sorts) sorts = Object.assign(Object.create(null), candFormula.sorts);
+            sorts[tailSym] = 'String';
+            expr = expr.split(subPat).join('|' + tailSym + '|');
+            extraEqs.push('(= ' + qSym + ' (str.++ ' + SMT.mkConst(pfx).expr + ' |' + tailSym + '|))');
+          }
+          if (extraEqs.length > 0) {
+            simpFormula = {
+              expr: '(and ' + expr + ' ' + extraEqs.join(' ') + ')',
+              sorts,
+              isBool: true,
+            };
+          }
+        }
+        const preferred = sl1Syms.length > 0 ? simpFormula : SMT.mkAnd(candFormula, inv);
         if (preferred && !preferred.incompatible) {
           const prefRes = await solveCandidate(preferred);
           if (prefRes && prefRes.status === 'sat' && prefRes.model) {
+            if (sl1Syms.length > 0) {
+              const clean = Object.create(null);
+              for (const k of Object.keys(prefRes.model)) {
+                if (k.startsWith('__sl1_')) continue;
+                clean[k] = prefRes.model[k];
+              }
+              return { status: 'sat', model: clean };
+            }
             return prefRes;
           }
         }
@@ -442,6 +520,40 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       }
     }
     if (!res && val && val.expr && attempt.trigger === 'contains' &&
+        val.expr.indexOf('(str.replace_all ') !== -1) {
+      // Exact preimage strengthening for `str.replace_all` chains:
+      // e.g. `replace(/"/g, '\\"')` with `payload = '\\\\";alert(1);//'`
+      // inverts to `INNER = '\\";alert(1);//'` (verified by forward simulation).
+      const raSegs = PocOracle.replaceAllSegments(val.expr);
+      for (let ri = 0; ri < raSegs.length && !res; ri++) {
+        const rs = raSegs[ri];
+        let pre = attempt.payload;
+        for (let oi = rs.ops.length - 1; oi >= 0; oi--) {
+          const { needle, repl } = rs.ops[oi];
+          if (repl.length > 0 && pre.indexOf(repl) >= 0) {
+            pre = pre.split(repl).join(needle);
+          }
+        }
+        if (pre === attempt.payload) continue;
+        let sim = pre;
+        for (let oi = 0; oi < rs.ops.length; oi++) {
+          sim = sim.split(rs.ops[oi].needle).join(rs.ops[oi].repl);
+        }
+        if (sim !== attempt.payload) continue;
+        const innerF = { expr: rs.innerExpr, sorts: val.sorts || Object.create(null), isBool: false, stringResult: true };
+        let cand = SMT.mkCmp('===', innerF, SMT.mkConst(pre));
+        if (basePath) cand = SMT.mkAnd(basePath, cand);
+        if (splitGuards) cand = SMT.mkAnd(cand, splitGuards);
+        if (cand && !cand.incompatible) {
+          const raRes = await solveWithPreferredBrowserInv(cand);
+          if (raRes && raRes.status === 'sat' && raRes.model) {
+            res = raRes;
+            triedCleanStrengthen = true;
+          }
+        }
+      }
+    }
+    if (!res && val && val.expr && attempt.trigger === 'contains' &&
         (hasNegContainsGuard || solveFormula.expr.indexOf('(str.replace_all ') !== -1)) {
       triedCleanStrengthen = true;
       // Sound strengthening: `opaqueSegment = payload` implies
@@ -506,31 +618,30 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
         }
       }
     }
-    if (witness !== null && PocOracle.HTML_ORACLE_EXPLOITS.has(exploitName) && val && val.expr) {
+    if (witness !== null && (isHtmlOracle || isJsOracle) && val && val.expr) {
       // Concrete post-solve verification: `contains` only proves the payload
-      // reaches the sink string, not that it executes in the parsed markup.
+      // reaches the sink string, not that it executes in the parsed HTML or JS.
+      const oracleExecutes = (c) => isHtmlOracle
+        ? PocOracle.htmlPocExecutes(c, exploitName)
+        : PocOracle.jsCodePocExecutes(c, { allowReturn: isFunctionSink });
       let concrete = PocOracle.evalSmtString(val.expr, witness);
-      if (concrete !== null && PocOracle.htmlPocExecutes(concrete, exploitName) === false &&
+      if (concrete !== null && oracleExecutes(concrete) === false &&
           attempt.trigger === 'contains' && !triedCleanStrengthen) {
-        // Z3 is free to pad `contains` with HTML-breaking noise (`<a`, `<!--`).
+        // Z3 is free to pad `contains` with syntax-breaking noise (`<a`, `"`, `/*`).
         // Retry once with clean segment equality / noise-free prefix before
-        // rejecting this attempt as inert in the surrounding HTML context.
+        // rejecting this attempt as inert in the surrounding context.
         const segs = PocOracle.viableOpaqueSegments(val.expr, attempt.payload, basePath ? basePath.expr : null);
         const retryTargets = segs.length > 0 ? segs : [val.expr];
         let recovered = null;
         for (let si = 0; si < retryTargets.length && !recovered; si++) {
           const segF = { expr: retryTargets[si], sorts: val.sorts || Object.create(null), isBool: false, stringResult: true };
           const preSym = SMT.mkSym('__cpre_' + si, 'String');
-          const cleanPre = SMT.mkAnd(
-            SMT.mkNot(SMT.mkContains(preSym, SMT.mkConst('<'))),
-            SMT.mkAnd(
-              SMT.mkNot(SMT.mkContains(preSym, SMT.mkConst('>'))),
-              SMT.mkAnd(
-                SMT.mkNot(SMT.mkContains(preSym, SMT.mkConst('"'))),
-                SMT.mkNot(SMT.mkContains(preSym, SMT.mkConst("'")))
-              )
-            )
-          );
+          const cleanChars = isHtmlOracle ? ['<', '>', '"', "'"] : ['"', "'", '`', '\\', '/', '\n', '\r'];
+          let cleanPre = null;
+          for (const mc of cleanChars) {
+            const g = SMT.mkNot(SMT.mkContains(preSym, SMT.mkConst(mc)));
+            cleanPre = cleanPre ? SMT.mkAnd(cleanPre, g) : g;
+          }
           const shapes = [
             TRIGGERS.equals(segF, attempt.payload),
             SMT.mkAnd(SMT.mkCmp('===', segF, SMT.mkConcat(preSym, SMT.mkConst(attempt.payload))), cleanPre),
@@ -544,7 +655,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
             if (rr && rr.status === 'sat' && rr.model) {
               const cleaned = stripSynthHelperSyms(rr.model);
               const c2 = PocOracle.evalSmtString(val.expr, cleaned);
-              if (c2 === null || PocOracle.htmlPocExecutes(c2, exploitName) !== false) {
+              if (c2 === null || oracleExecutes(c2) !== false) {
                 recovered = cleaned;
                 concrete = c2;
                 break;
@@ -556,9 +667,10 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
           witness = recovered;
         }
       }
-      if (concrete !== null && PocOracle.htmlPocExecutes(concrete, exploitName) === false) {
+      if (concrete !== null && oracleExecutes(concrete) === false) {
         hadContextRejection = true;
-        notes.push(attempt.name + ': REJECTED by HTML context oracle (inert in rendered markup ' +
+        notes.push(attempt.name + ': REJECTED by ' + (isHtmlOracle ? 'HTML' : 'JS') +
+          ' context oracle (inert in rendered code ' +
           JSON.stringify(concrete.length > 120 ? concrete.slice(0, 120) + '…' : concrete) + ')');
         continue;
       }
@@ -585,10 +697,18 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       }
       continue;
     }
+    if (witness !== null && witness.__uauth_host !== undefined) {
+      witness = stripSynthHelperSyms(witness);
+    }
     const split = witnessToBindings(witness, flow, sourceSchema, symbolTable);
+    let finalPayload = attempt.payload;
+    if (attempt.trigger === 'jsUrlAuthority' && val && val.expr) {
+      const evaluated = PocOracle.evalSmtString(val.expr, witness);
+      if (evaluated) finalPayload = evaluated;
+    }
     return {
       verdict: 'synthesised',
-      payload: attempt.payload,
+      payload: finalPayload,
       bindings: split.bindings,
       deliveries: split.deliveries,
       prerequisites: split.prerequisites,
@@ -870,18 +990,23 @@ function pathForbidsPayloadSubstr(basePath, valExpr, payload) {
 
 function hasUrlProtocolOp(expr) {
   return typeof expr === 'string' &&
-    (expr.indexOf('(js.urlProtocol ') !== -1 || expr.indexOf('(js.urlOrigin ') !== -1);
+    (expr.indexOf('(js.urlProtocol ') !== -1 ||
+     expr.indexOf('(js.urlOrigin ') !== -1 ||
+     expr.indexOf('(js.urlHostname ') !== -1 ||
+     expr.indexOf('(js.urlHost ') !== -1);
 }
 
-// Replace every `(js.urlProtocol INNER)` and `(js.urlOrigin INNER)` with fresh
-// string symbols constrained by exact WHATWG URL Standard scheme/origin axioms
-// (`javascript:`, `data:`, `vbscript:` -> origin `"null"` and exact scheme;
-// `http:`/`https:` prefix consistency), then delegate to `solveInner` and strip
-// the synthetic symbols.
+// Replace every `(js.urlProtocol INNER)`, `(js.urlOrigin INNER)`,
+// `(js.urlHostname INNER)`, and `(js.urlHost INNER)` with fresh string symbols
+// constrained by exact WHATWG URL Standard axioms (including
+// `javascript://host/%0aalert(1)` authority hostname parsing), then delegate
+// to `solveInner` and strip the synthetic symbols.
 async function solveWithUrlProtocolAxioms(formula, solveInner) {
   const TAGS = [
     { tag: '(js.urlProtocol ', kind: 'protocol', prefix: '__uproto_' },
-    { tag: '(js.urlOrigin ', kind: 'origin', prefix: '__uorig_' },
+    { tag: '(js.urlOrigin ',   kind: 'origin',   prefix: '__uorig_' },
+    { tag: '(js.urlHostname ', kind: 'hostname', prefix: '__uhostn_' },
+    { tag: '(js.urlHost ',     kind: 'host',     prefix: '__uhost_' },
   ];
   let cur = formula.expr;
   const keyToSym = new Map();
@@ -943,31 +1068,102 @@ async function solveWithUrlProtocolAxioms(formula, solveInner) {
     sorts[e.symName] = 'String';
     const symTok = '|' + e.symName + '|';
     const lowerInner = '(js.toLowerCase ' + e.innerExpr + ')';
+    const authEqNeedle = '(= ' + e.innerExpr + ' (str.++ "javascript://" (str.++ |__uauth_host| "/%0aalert(1)")))';
+    const isAuthForm = cur.indexOf(authEqNeedle) !== -1;
     if (e.kind === 'protocol') {
-      axioms.push('(=> (str.prefixof "javascript:" ' + lowerInner + ') (= ' + symTok + ' "javascript:"))');
-      axioms.push('(=> (str.prefixof "data:" ' + lowerInner + ') (= ' + symTok + ' "data:"))');
-      axioms.push('(=> (str.prefixof "vbscript:" ' + lowerInner + ') (= ' + symTok + ' "vbscript:"))');
-      axioms.push('(=> (str.prefixof "https://" ' + lowerInner + ') (= ' + symTok + ' "https:"))');
-      axioms.push('(=> (str.prefixof "http://" ' + lowerInner + ') (= ' + symTok + ' "http:"))');
+      if (isAuthForm) {
+        axioms.push('(= ' + symTok + ' "javascript:")');
+      } else {
+        axioms.push('(=> (str.prefixof "javascript:" ' + lowerInner + ') (= ' + symTok + ' "javascript:"))');
+        axioms.push('(=> (str.prefixof "data:" ' + lowerInner + ') (= ' + symTok + ' "data:"))');
+        axioms.push('(=> (str.prefixof "vbscript:" ' + lowerInner + ') (= ' + symTok + ' "vbscript:"))');
+        axioms.push('(=> (str.prefixof "https://" ' + lowerInner + ') (= ' + symTok + ' "https:"))');
+        axioms.push('(=> (str.prefixof "http://" ' + lowerInner + ') (= ' + symTok + ' "http:"))');
+      }
+    } else if (e.kind === 'origin') {
+      if (isAuthForm) {
+        axioms.push('(= ' + symTok + ' "null")');
+      } else {
+        axioms.push('(=> (str.prefixof "javascript:" ' + lowerInner + ') (= ' + symTok + ' "null"))');
+        axioms.push('(=> (str.prefixof "data:" ' + lowerInner + ') (= ' + symTok + ' "null"))');
+        axioms.push('(=> (str.prefixof "vbscript:" ' + lowerInner + ') (= ' + symTok + ' "null"))');
+        axioms.push('(=> (str.prefixof "https://" ' + lowerInner + ') (str.prefixof "https://" ' + symTok + '))');
+        axioms.push('(=> (str.prefixof "http://" ' + lowerInner + ') (str.prefixof "http://" ' + symTok + '))');
+      }
     } else {
-      axioms.push('(=> (str.prefixof "javascript:" ' + lowerInner + ') (= ' + symTok + ' "null"))');
-      axioms.push('(=> (str.prefixof "data:" ' + lowerInner + ') (= ' + symTok + ' "null"))');
-      axioms.push('(=> (str.prefixof "vbscript:" ' + lowerInner + ') (= ' + symTok + ' "null"))');
-      axioms.push('(=> (str.prefixof "https://" ' + lowerInner + ') (str.prefixof "https://" ' + symTok + '))');
-      axioms.push('(=> (str.prefixof "http://" ' + lowerInner + ') (str.prefixof "http://" ' + symTok + '))');
+      // WHATWG URL hostname / host axioms:
+      //   - `javascript:` without `//` and `data:` have empty host/hostname (`""`).
+      //   - When the trigger fixes `INNER = "javascript://" + __uauth_host + "/%0aalert(1)"`,
+      //     `__uauth_host` is already lowercase DNS/host-port charset so `hostname`/`host`
+      //     equals `__uauth_host` directly (and `hostname` restricts out `:`).
+      if (isAuthForm) {
+        axioms.push('(= ' + symTok + ' |__uauth_host|)');
+      } else {
+        axioms.push('(=> (and (str.prefixof "javascript:" ' + lowerInner + ') (not (str.prefixof "javascript://" ' + lowerInner + '))) (= ' + symTok + ' ""))');
+        axioms.push('(=> (str.prefixof "data:" ' + lowerInner + ') (= ' + symTok + ' ""))');
+        axioms.push('(=> (and (str.prefixof "vbscript:" ' + lowerInner + ') (not (str.prefixof "vbscript://" ' + lowerInner + '))) (= ' + symTok + ' ""))');
+      }
     }
   }
-  const nextExpr = '(and ' + cur + ' ' + axioms.join(' ') + ')';
-  const res = await solveInner({ expr: nextExpr, sorts, isBool: true });
-  if (res && res.status === 'sat' && res.model) {
+  const hasAuthHost = entries.some(e => e.kind === 'hostname' || e.kind === 'host') &&
+    cur.indexOf('|__uauth_host|') !== -1;
+  const needNoColon = entries.some(e => e.kind === 'hostname');
+  const hostCegarGuards = [];
+  const seenHostGuards = new Set();
+  for (let round = 0; round < (hasAuthHost ? 4 : 1); round++) {
+    const allAx = axioms.concat(hostCegarGuards);
+    const nextExpr = '(and ' + cur + ' ' + allAx.join(' ') + ')';
+    const res = await solveInner({ expr: nextExpr, sorts, isBool: true });
+    if (!res || res.status !== 'sat' || !res.model) {
+      return res;
+    }
+    if (hasAuthHost && typeof res.model.__uauth_host === 'string') {
+      const h = res.model.__uauth_host;
+      let badChar = null;
+      if (h !== h.toLowerCase()) {
+        for (let ci = 0; ci < h.length; ci++) {
+          if (h[ci] !== h[ci].toLowerCase()) { badChar = h[ci]; break; }
+        }
+      }
+      if (!badChar) {
+        const forbidden = needNoColon ? '/?#: \t\r\n@' : '/?# \t\r\n@';
+        for (let ci = 0; ci < h.length; ci++) {
+          if (forbidden.indexOf(h[ci]) !== -1) { badChar = h[ci]; break; }
+        }
+      }
+      if (!badChar && typeof URL === 'function') {
+        let validHost = false;
+        try {
+          const parsed = new URL('javascript://' + h + '/%0aalert(1)');
+          validHost = parsed.protocol === 'javascript:' &&
+            (needNoColon ? parsed.hostname === h : parsed.host === h);
+        } catch (_) {}
+        if (!validHost) {
+          for (let ci = 0; ci < h.length; ci++) {
+            if (!/[a-z0-9.:-]/.test(h[ci])) { badChar = h[ci]; break; }
+          }
+        }
+      }
+      if (badChar) {
+        const g = '(not (str.contains |__uauth_host| ' + SMT.mkConst(badChar).expr + '))';
+        if (!seenHostGuards.has(g)) {
+          seenHostGuards.add(g);
+          hostCegarGuards.push(g);
+          continue;
+        }
+        return { status: 'unknown', model: null };
+      }
+    }
     const clean = Object.create(null);
     for (const k of Object.keys(res.model)) {
-      if (k.startsWith('__uproto_') || k.startsWith('__uorig_')) continue;
+      if (k.startsWith('__uproto_') || k.startsWith('__uorig_') ||
+          k.startsWith('__uhostn_') || k.startsWith('__uhost_') ||
+          k.startsWith('__utail_')) continue;
       clean[k] = res.model[k];
     }
     return { status: 'sat', model: clean };
   }
-  return res;
+  return { status: 'unknown', model: null };
 }
 
 const SYMBOLIC_NORMALIZER_TAGS = [

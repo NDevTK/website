@@ -1320,6 +1320,104 @@ function parseMapJoinCall(callNode) {
   };
 }
 
+// Match `arrayExpr.reduce((acc, item, ...) => acc + '<tag>...</tag>', initLit)`
+// where `initLit` is a concrete string literal (`''` or an opening tag like `'<ul>'`).
+function parseReduceCall(callNode) {
+  if (!callNode || callNode.type !== 'CallExpression') return null;
+  const callee = callNode.callee;
+  if (!callee || callee.type !== 'MemberExpression' || callee.computed ||
+      !callee.property || callee.property.type !== 'Identifier' ||
+      callee.property.name !== 'reduce') {
+    return null;
+  }
+  if (!Array.isArray(callNode.arguments) || callNode.arguments.length !== 2) return null;
+  const cb = callNode.arguments[0];
+  const initLit = isPureStringLiteral(callNode.arguments[1]);
+  if (initLit === null) return null;
+  if (!cb || (cb.type !== 'ArrowFunctionExpression' && cb.type !== 'FunctionExpression')) return null;
+  if (cb.async || cb.generator) return null;
+  if (!Array.isArray(cb.params) || cb.params.length < 2) return null;
+  const accParam = cb.params[0];
+  if (!accParam || accParam.type !== 'Identifier') return null;
+  const accName = accParam.name;
+
+  let retExpr = null;
+  let prefixRange = null;
+  if (cb.body && cb.body.type === 'BlockStatement') {
+    const body = cb.body.body || [];
+    if (body.length === 0) return null;
+    const last = body[body.length - 1];
+    if (!last || last.type !== 'ReturnStatement' || !last.argument) return null;
+    for (let i = 0; i < body.length - 1; i++) {
+      let bad = false;
+      walkAll(body[i], (n) => {
+        if (n.type === 'ReturnStatement') bad = true;
+        if (n.type === 'Identifier' && n.name === accName) bad = true;
+      });
+      if (bad) return null;
+    }
+    retExpr = last.argument;
+    if (body.length > 1) {
+      prefixRange = { start: body[0].start, end: last.start };
+    }
+  } else {
+    retExpr = cb.body;
+  }
+  if (!retExpr) return null;
+
+  const parts = flattenConcatNodes(retExpr);
+  if (!parts || parts.length < 2) return null;
+  // Skip any leading empty template quasi (`${acc}<li>...</li>` starts with `lit:''`).
+  let startIdx = 0;
+  while (startIdx < parts.length && parts[startIdx].kind === 'lit' && parts[startIdx].value === '') {
+    startIdx++;
+  }
+  if (startIdx >= parts.length || parts[startIdx].kind !== 'expr') return null;
+  const firstExpr = parts[startIdx].node;
+  if (!firstExpr || firstExpr.type !== 'Identifier' || firstExpr.name !== accName) return null;
+
+  // Remaining fragments after `acc + ...` must NOT reference `accName`.
+  const restParts = parts.slice(startIdx + 1);
+  if (restParts.length === 0) return null;
+  for (let i = 0; i < restParts.length; i++) {
+    if (restParts[i].kind === 'expr' && referencesIdentifier(restParts[i].node, accName)) {
+      return null;
+    }
+  }
+
+  let nodes = null;
+  let child = null;
+  const allLit = restParts.every(p => p.kind === 'lit');
+  if (allLit) {
+    nodes = html.parse(restParts.map(p => p.value).join(''));
+  } else {
+    const frags = restParts.map(p => (
+      p.kind === 'lit'
+        ? { kind: 'lit', value: p.value }
+        : { kind: 'expr', start: p.node.start, end: p.node.end }
+    ));
+    const parsed = parseLoopBodyFragments(frags);
+    if (!parsed) return null;
+    child = {
+      tag: parsed.childTag,
+      attrs: parsed.childAttrs,
+      textExpr: parsed.textExpr ? { start: parsed.textExpr.start, end: parsed.textExpr.end } : null,
+      textParts: parsed.textParts || null,
+    };
+  }
+
+  return {
+    arrayExpr: { start: callee.object.start, end: callee.object.end },
+    thisArgExpr: null,
+    params: cb.params.slice(1).map(p => ({ start: p.start, end: p.end })),
+    isArrow: cb.type === 'ArrowFunctionExpression',
+    prefixRange,
+    nodes,
+    child,
+    initLit,
+  };
+}
+
 function extractMapLoop(jsSource, assignStmt, receiverNode, rhs, operator, targetProp) {
   if (!rhs) return null;
   const prop = targetProp || 'innerHTML';
@@ -1327,7 +1425,8 @@ function extractMapLoop(jsSource, assignStmt, receiverNode, rhs, operator, targe
   let outer = null;
 
   if (rhs.type === 'CallExpression') {
-    mapInfo = parseMapJoinCall(rhs);
+    mapInfo = parseMapJoinCall(rhs) || parseReduceCall(rhs);
+    if (mapInfo && mapInfo.initLit) return null; // unclosed opening tag in bare reduce
   } else if ((rhs.type === 'BinaryExpression' && rhs.operator === '+') ||
              rhs.type === 'TemplateLiteral') {
     const parts = flattenConcatNodes(rhs);
@@ -1340,11 +1439,12 @@ function extractMapLoop(jsSource, assignStmt, receiverNode, rhs, operator, targe
       }
     }
     if (exprIdx < 0) return null;
-    mapInfo = parseMapJoinCall(parts[exprIdx].node);
+    mapInfo = parseMapJoinCall(parts[exprIdx].node) || parseReduceCall(parts[exprIdx].node);
     if (!mapInfo) return null;
 
     let openLit = '';
     for (let i = 0; i < exprIdx; i++) openLit += parts[i].value;
+    if (mapInfo.initLit) openLit += mapInfo.initLit;
     let closeLit = '';
     for (let i = exprIdx + 1; i < parts.length; i++) closeLit += parts[i].value;
     if (openLit.length > 0 || closeLit.length > 0) {
@@ -1361,7 +1461,7 @@ function extractMapLoop(jsSource, assignStmt, receiverNode, rhs, operator, targe
       }
       const closeMatch = closeLit.trim().match(/^<\/([a-z][a-z0-9-]*)\s*>$/i);
       if (!closeMatch || closeMatch[1].toLowerCase() !== outerElem.tag) return null;
-      outer = { tag: outerElem.tag, attrList: outerElem.attrList || [] };
+      outer = { tag: outerElem.tag, tagRaw: outerElem.tagRaw || outerElem.tag, attrList: outerElem.attrList || [] };
     }
   }
 

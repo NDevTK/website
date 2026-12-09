@@ -1151,10 +1151,71 @@ function applyConst(ctx, state, instr) {
 
 // --- BinOp --------------------------------------------------------------
 
+const OBJECT_PROTO_KEYS = [
+  'constructor', 'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable',
+  'toLocaleString', 'toString', 'valueOf', '__proto__',
+  '__defineGetter__', '__defineSetter__', '__lookupGetter__', '__lookupSetter__',
+];
+
+function extractExactOwnObjectKeys(state, objVal) {
+  if (!objVal || objVal.kind !== D.V.OBJECT || !objVal.objId || !state.heap) return null;
+  const variants = D.disjunctVariants(objVal);
+  if (variants.length !== 1) return null;
+  const cell = D.overlayGet(state.heap, objVal.objId);
+  if (!cell || !cell.fields) return null;
+  if (cell.kind !== 'object' && cell.kind !== 'Object' && cell.kind !== 'Array') return null;
+  const fields = cell.fields;
+  if (fields.__any__ || fields.__widened__ || fields.__urlParamsBacked__) return null;
+  const keys = [];
+  for (const k in fields) {
+    if (k === 'length' && cell.kind === 'Array') continue;
+    if (k.startsWith('__') && k.endsWith('__')) continue;
+    keys.push(k);
+  }
+  return { keys, nullProto: !!cell.nullProto };
+}
+
+function evalObjectHasKey(state, objVal, keyVal, includeProto, loc) {
+  const info = extractExactOwnObjectKeys(state, objVal);
+  if (!info) return null;
+  const allKeys = (includeProto && !info.nullProto)
+    ? info.keys.concat(OBJECT_PROTO_KEYS)
+    : info.keys;
+  const kv = unwrapPromiseValue(keyVal);
+  if (kv && kv.kind === D.V.CONCRETE && kv.value != null &&
+      (typeof kv.value === 'string' || typeof kv.value === 'number' || typeof kv.value === 'boolean')) {
+    const ks = String(kv.value);
+    const has = allKeys.indexOf(ks) !== -1;
+    let out = D.concrete(has, 'boolean', loc);
+    out = D.withFormula(out, SMT.mkConst(has));
+    return out;
+  }
+  const keyF = extractValueFormula(kv);
+  if (keyF && !keyF.incompatible) {
+    if (allKeys.length === 0) {
+      return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+    }
+    let disj = null;
+    for (let i = 0; i < allKeys.length; i++) {
+      const eqF = SMT.mkCmp('===', keyF, SMT.mkConst(allKeys[i]));
+      if (!eqF || eqF.incompatible) { disj = null; break; }
+      disj = disj ? SMT.mkOr(disj, eqF) : eqF;
+    }
+    if (disj && !disj.incompatible) {
+      return D.withFormula(D.opaque([], 'Bool', loc), disj);
+    }
+  }
+  return null;
+}
+
 function applyBinOp(ctx, state, instr) {
   const left = D.getReg(state, instr.left);
   const right = D.getReg(state, instr.right);
   const loc = instrLoc(ctx, instr);
+  if (instr.operator === 'in') {
+    const inRes = evalObjectHasKey(state, right, left, true, loc);
+    if (inRes) return D.setReg(state, instr.dest, inRes);
+  }
   const result = computeBinOp(instr.operator, left, right, loc);
   return D.setReg(state, instr.dest, result);
 }
@@ -2604,7 +2665,7 @@ async function indexLookupForVariant(ctx, state, obj, instr, loc) {
         joined = joined ? D.join(joined, upv) : upv;
       }
       if (joined) {
-        if (isArrayCell) {
+        if (isArrayCell || cell.kind === 'Object' || cell.kind === 'object') {
           joined = D.join(joined, D.concrete(undefined, undefined, loc));
         }
         const a = ctx.assumptions.raise(
@@ -5784,10 +5845,17 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
         if (objChainIds.length > 0) ref = D.withAssumptionIds(ref, objChainIds);
         return { state, value: ref };
       }
+      case 'hasOwn': {
+        const objArg = unwrapPromiseValue(effectiveArgs[0]);
+        const keyArg = unwrapPromiseValue(effectiveArgs[1]);
+        const resVal = evalObjectHasKey(state, objArg, keyArg, false, loc);
+        return { state, value: resVal || D.opaque([], 'Bool', loc) };
+      }
       case 'create': {
         const proto = unwrapPromiseValue(effectiveArgs[0]);
         const objId = siteObjId(ctx, state, instr, 'oc');
         const fields = Object.create(null);
+        const isNullProto = !!(proto && proto.kind === D.V.CONCRETE && proto.value === null);
         if (proto && proto.kind === D.V.OBJECT && proto.objId) {
           const pc = D.overlayGet(state.heap, proto.objId);
           if (pc && pc.fields) {
@@ -5795,7 +5863,11 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
           }
         }
         const cell = Object.freeze({
-          kind: 'object', fields: Object.freeze(fields), typeName: null, origin: loc,
+          kind: 'object',
+          fields: Object.freeze(fields),
+          typeName: null,
+          origin: loc,
+          nullProto: isNullProto,
         });
         state = writeHeapCell(state, objId, cell);
         return { state, value: D.objectRef(objId, null, loc) };
@@ -5953,6 +6025,12 @@ async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, 
       }
       return { state, value: D.opaque([], 'Bool', loc) };
     }
+  }
+
+  // --- 4b1. Object.prototype.hasOwnProperty (`obj.hasOwnProperty(k)`) ---
+  if (m === 'hasOwnProperty' && effectiveArgs.length >= 1) {
+    const resVal = evalObjectHasKey(state, tv, effectiveArgs[0], false, loc);
+    if (resVal) return { state, value: resVal };
   }
 
   // --- 4b2. EventTarget.dispatchEvent(ev) ---
@@ -7875,6 +7953,8 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
     let hrefVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
     let protoVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
     let originVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
+    let hostnameVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
+    let hostVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
     if (rawF && rawF.expr && rawF.stringResult) {
       hrefVal = D.withFormula(hrefVal, rawF);
       protoVal = D.withFormula(protoVal, {
@@ -7889,10 +7969,24 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         isBool: false,
         stringResult: true,
       });
+      hostnameVal = D.withFormula(hostnameVal, {
+        expr: '(js.urlHostname ' + rawF.expr + ')',
+        sorts: rawF.sorts || Object.create(null),
+        isBool: false,
+        stringResult: true,
+      });
+      hostVal = D.withFormula(hostVal, {
+        expr: '(js.urlHost ' + rawF.expr + ')',
+        sorts: rawF.sorts || Object.create(null),
+        isBool: false,
+        stringResult: true,
+      });
     }
     urlFields.href = hrefVal;
     urlFields.protocol = protoVal;
     urlFields.origin = originVal;
+    urlFields.hostname = hostnameVal;
+    urlFields.host = hostVal;
     urlFields.search = D.opaque(reached.chainIds, 'String', loc, urlLabels);
     urlFields.hash = D.opaque(reached.chainIds, 'String', loc, urlLabels);
     urlFields.pathname = D.opaque(reached.chainIds, 'String', loc, urlLabels);

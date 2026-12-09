@@ -868,7 +868,19 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
   const def = defs.get(curReg);
   if (!def) return state;
 
-  // --- Anchored validation regex refinement (`re.test(s)` / `s.match(re)`)
+  // --- Dictionary truthiness allowlist (`if (OK[k])`) ---
+  if (def.op === OP.GET_INDEX && curTaken === true) {
+    const objVal = D.getReg(state, def.object);
+    const allowedKeys = extractExactConcreteObjectKeys(state, objVal, { truthyOnly: true, includeProto: true });
+    if (allowedKeys !== null) {
+      return refineByConcreteAllowlist(state, defs, def.key, allowedKeys);
+    }
+    return state;
+  }
+
+  // --- Anchored validation regex refinement (`re.test(s)` / `s.match(re)`),
+  //     safe URL prefix (`s.startsWith('https://')`),
+  //     Object.hasOwn / hasOwnProperty allowlists,
   //     and collection allowlist refinement (`arr.includes(x)` / `set.has(x)` / `map.has(x)`) ---
   if (def.op === OP.CALL && curTaken === true) {
     // 1. Anchored regex validation (`re.test(s)` / `s.match(re)`):
@@ -898,7 +910,54 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
         }
       }
     }
-    // 2. Collection membership allowlist (`arr.includes(x)` / `set.has(x)` / `map.has(x)`):
+    // 2. Safe URL prefix check (`s.startsWith('https://')` / `'http://'` / `'/'` / `'#'`):
+    if (def.methodName === 'startsWith' && def.thisArg != null && def.args && def.args.length >= 1) {
+      const posArg = def.args.length >= 2 ? D.getReg(state, def.args[1]) : null;
+      const posZero = !posArg ||
+        (posArg.kind === D.V.CONCRETE && (posArg.value === 0 || posArg.value === undefined));
+      if (posZero) {
+        const prefVal = D.getReg(state, def.args[0]);
+        if (prefVal && prefVal.kind === D.V.CONCRETE && typeof prefVal.value === 'string' &&
+            (/^https?:\/\//i.test(prefVal.value) || prefVal.value.startsWith('/') || prefVal.value.startsWith('#'))) {
+          const targetVal = D.getReg(state, def.thisArg);
+          if (targetVal && targetVal.labels && targetVal.labels.size > 0) {
+            const merged = new Set(targetVal.sanitizedFor || []);
+            merged.add('url');
+            merged.add('navigation');
+            return D.setReg(state, def.thisArg, D.withSanitizedFor(targetVal, merged));
+          }
+        }
+      }
+    }
+    // 3. Object own-key allowlist (`Object.hasOwn(obj, k)`, `obj.hasOwnProperty(k)`,
+    //    `Object.prototype.hasOwnProperty.call(obj, k)`):
+    let hasOwnObjReg = null;
+    let hasOwnKeyReg = null;
+    if (def.methodName === 'hasOwn' && def.thisArg != null && def.args && def.args.length >= 2) {
+      const recvVal = D.getReg(state, def.thisArg);
+      if (recvVal && recvVal.globalName === 'Object') {
+        hasOwnObjReg = def.args[0];
+        hasOwnKeyReg = def.args[1];
+      }
+    } else if (def.methodName === 'hasOwnProperty' && def.thisArg != null && def.args && def.args.length >= 1) {
+      hasOwnObjReg = def.thisArg;
+      hasOwnKeyReg = def.args[0];
+    } else if (def.methodName === 'call' && def.thisArg != null && def.args && def.args.length >= 2) {
+      const fnDef = defs.get(def.thisArg);
+      if (fnDef && fnDef.op === OP.GET_PROP && fnDef.propName === 'hasOwnProperty') {
+        hasOwnObjReg = def.args[0];
+        hasOwnKeyReg = def.args[1];
+      }
+    }
+    if (hasOwnObjReg != null && hasOwnKeyReg != null) {
+      const ownKeys = extractExactConcreteObjectKeys(
+        state, D.getReg(state, hasOwnObjReg), { includeProto: false }
+      );
+      if (ownKeys !== null) {
+        return refineByConcreteAllowlist(state, defs, hasOwnKeyReg, ownKeys);
+      }
+    }
+    // 4. Collection membership allowlist (`arr.includes(x)` / `set.has(x)` / `map.has(x)`):
     if ((def.methodName === 'includes' || def.methodName === 'has') &&
         def.thisArg != null && def.args && def.args.length >= 1) {
       const recvVal = D.getReg(state, def.thisArg);
@@ -912,6 +971,17 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
   if (def.op !== OP.BIN_OP) return state;
   taken = curTaken;
   const op = def.operator;
+
+  // --- `key in obj` object-dictionary allowlist refinement ---
+  if (op === 'in' && taken === true) {
+    const allowedKeys = extractExactConcreteObjectKeys(
+      state, D.getReg(state, def.right), { includeProto: true }
+    );
+    if (allowedKeys !== null) {
+      return refineByConcreteAllowlist(state, defs, def.left, allowedKeys);
+    }
+    return state;
+  }
 
   // --- instanceof refinement ---
   if (op === 'instanceof') {
@@ -1068,6 +1138,18 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
       state = refineUrlObjectSafeProtocol(state, defs, varDef.object, lit);
     } else if (varDef.propName === 'origin' && /^https?:\/\/[^/?#]+$/i.test(lit)) {
       state = refineUrlObjectSafeProtocol(state, defs, varDef.object, null);
+    }
+  }
+
+  // Dictionary exact-value allowlist: `if (OK[k] === true)` / `if (OK[k] === 1)`
+  // (primitive equality excludes Object.prototype function methods).
+  if (varDef && varDef.op === OP.GET_INDEX &&
+      op === '===' && taken && lit !== undefined) {
+    const allowedKeys = extractExactConcreteObjectKeys(
+      state, D.getReg(state, varDef.object), { equalsLit: lit, includeProto: false }
+    );
+    if (allowedKeys !== null) {
+      state = refineByConcreteAllowlist(state, defs, varDef.key, allowedKeys);
     }
   }
 
@@ -1250,6 +1332,47 @@ function sanitizesForConcreteAllowlist(allowedVals) {
   return out;
 }
 
+const WORKLIST_OBJECT_PROTO_KEYS = [
+  'constructor', 'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable',
+  'toLocaleString', 'toString', 'valueOf', '__proto__',
+  '__defineGetter__', '__defineSetter__', '__lookupGetter__', '__lookupSetter__',
+];
+
+// Extract the exact finite list of concrete own keys from an exact non-widened
+// plain object heap cell. Supports:
+//   - `truthyOnly`: skip own keys whose stored value is concrete falsy (`if (OK[k])`)
+//   - `equalsLit`:  skip own keys whose stored value cannot equal `equalsLit` (`if (OK[k] === true)`)
+//   - `includeProto`: append standard `Object.prototype` keys unless `cell.nullProto` is true
+function extractExactConcreteObjectKeys(state, objVal, opts) {
+  if (!objVal || objVal.kind !== D.V.OBJECT || !objVal.objId || !state.heap) return null;
+  if (D.disjunctVariants(objVal).length !== 1) return null;
+  const cell = D.overlayGet(state.heap, objVal.objId);
+  if (!cell || !cell.fields || (cell.kind !== 'object' && cell.kind !== 'Object')) return null;
+  const fields = cell.fields;
+  if (fields.__any__ || fields.__widened__ || fields.__urlParamsBacked__) return null;
+  const keys = [];
+  const hasEqFilter = opts && Object.prototype.hasOwnProperty.call(opts, 'equalsLit');
+  for (const k in fields) {
+    if (k.startsWith('__') && k.endsWith('__')) continue;
+    const v = fields[k];
+    if (opts && opts.truthyOnly) {
+      if (v && v.kind === D.V.CONCRETE && !v.value) continue;
+    }
+    if (hasEqFilter) {
+      if (v && v.kind === D.V.CONCRETE && v.value !== opts.equalsLit) continue;
+    }
+    keys.push(k);
+  }
+  if (opts && opts.includeProto && !cell.nullProto) {
+    for (let i = 0; i < WORKLIST_OBJECT_PROTO_KEYS.length; i++) {
+      if (keys.indexOf(WORKLIST_OBJECT_PROTO_KEYS[i]) === -1) {
+        keys.push(WORKLIST_OBJECT_PROTO_KEYS[i]);
+      }
+    }
+  }
+  return keys;
+}
+
 function refineByConcreteAllowlist(state, defs, targetReg, allowedVals) {
   if (targetReg == null || !Array.isArray(allowedVals)) return state;
   const targetVal = D.getReg(state, targetReg);
@@ -1259,14 +1382,18 @@ function refineByConcreteAllowlist(state, defs, targetReg, allowedVals) {
   }
   const tDef = defs.get(targetReg);
   if (tDef && tDef.op === OP.GET_PROP && tDef.propName === 'protocol') {
-    const allSafeProto = allowedVals.every(v => v === 'http:' || v === 'https:');
+    // WHATWG URL.protocol always ends with ':'; non-colon Object.prototype
+    // keys (e.g. 'toString') can never match a URL's protocol.
+    const colonVals = allowedVals.filter(v => typeof v === 'string' && v.endsWith(':'));
+    const allSafeProto = colonVals.length > 0 && colonVals.every(v => v === 'http:' || v === 'https:');
     if (allSafeProto) {
       state = refineUrlObjectSafeProtocol(
-        state, defs, tDef.object, allowedVals.length === 1 ? allowedVals[0] : null
+        state, defs, tDef.object, colonVals.length === 1 ? colonVals[0] : null
       );
     }
   } else if (tDef && tDef.op === OP.GET_PROP && tDef.propName === 'origin') {
-    const allSafeOrigin = allowedVals.every(v => typeof v === 'string' && /^https?:\/\/[^/?#]+$/i.test(v));
+    const origVals = allowedVals.filter(v => typeof v === 'string' && v.indexOf('://') !== -1);
+    const allSafeOrigin = origVals.length > 0 && origVals.every(v => /^https?:\/\/[^/?#]+$/i.test(v));
     if (allSafeOrigin) {
       state = refineUrlObjectSafeProtocol(state, defs, tDef.object, null);
     }

@@ -677,10 +677,35 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
 
 // --- JS-side conversion -------------------------------------------------
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
+
+function elementNsFor(tag, parentNs) {
+  if (tag === 'svg') return SVG_NS;
+  if (tag === 'math') return MATHML_NS;
+  return parentNs || null;
+}
+
+function childNsFor(tag, elemNs) {
+  if (elemNs === SVG_NS && (tag === 'foreignobject' || tag === 'desc' || tag === 'title')) {
+    return null;
+  }
+  return elemNs;
+}
+
+function createElementCall(tag, tagRaw, ns) {
+  if (ns) {
+    const emitTag = (ns === SVG_NS && tagRaw) ? tagRaw : tag;
+    return 'document.createElementNS(' + JSON.stringify(ns) + ', ' + JSON.stringify(emitTag) + ')';
+  }
+  return 'document.createElement(' + JSON.stringify(tag) + ')';
+}
+
 // emitStaticAttrLines(varName, attr) — emit a safe setAttribute call for a
-// static HTML attribute, stripping inline on* handlers, srcdoc, and dangerous
-// javascript:/vbscript:/data:text/html URLs.
-function emitStaticAttrLines(varName, attr, lines) {
+// static HTML/SVG attribute, stripping inline on* handlers, srcdoc, and dangerous
+// javascript:/vbscript:/data:text/html URLs. Preserves original attribute case
+// for SVG attributes (e.g. `viewBox`, `preserveAspectRatio`).
+function emitStaticAttrLines(varName, attr, lines, ns) {
   const name = String(attr.name || '').toLowerCase();
   if (isEventAttr(name) || name === 'srcdoc') {
     lines.push('/* [blocked: unsafe attribute ' + JSON.stringify(name) + '] */');
@@ -690,11 +715,12 @@ function emitStaticAttrLines(varName, attr, lines) {
     lines.push('/* [blocked: unsafe URL attribute ' + JSON.stringify(name) + '] */');
     return;
   }
-  lines.push(varName + '.setAttribute(' + JSON.stringify(name) +
+  const emitName = (ns === SVG_NS && attr.nameRaw) ? attr.nameRaw : name;
+  lines.push(varName + '.setAttribute(' + JSON.stringify(emitName) +
     ', ' + JSON.stringify(attr.value) + ');');
 }
 
-// emitDomCalls(node, receiverExpr, depth?, varCounter?)
+// emitDomCalls(node, receiverExpr, depth?, varCounter?, initialNs?)
 //
 // Iterative O(1)-stack DOM-call emitter. Given an HtmlNode (fragment or
 // element) and a JS receiver expression, returns imperative DOM calls that
@@ -704,17 +730,19 @@ function emitStaticAttrLines(varName, attr, lines) {
 //     `<script>` inserted via innerHTML as inert; converting to createElement
 //     would escalate it into live script execution!).
 //   * Strips inline `on*` event attributes, `srcdoc`, and dangerous URLs.
-function emitDomCalls(rootNode, receiverExpr, depth, varCounter) {
+//   * Uses `document.createElementNS` for `<svg>` and `<math>` subtrees.
+function emitDomCalls(rootNode, receiverExpr, depth, varCounter, initialNs) {
   if (!rootNode) return '';
   if (!varCounter) varCounter = { n: 0 };
   const lines = [];
   const stack = [];
   const initChildren = rootNode.children || [];
+  const startNs = initialNs || null;
   for (let i = initChildren.length - 1; i >= 0; i--) {
-    stack.push({ child: initChildren[i], parent: receiverExpr });
+    stack.push({ child: initChildren[i], parent: receiverExpr, ns: startNs });
   }
   while (stack.length > 0) {
-    const { child, parent } = stack.pop();
+    const { child, parent, ns } = stack.pop();
     if (!child) continue;
     if (child.type === 'text') {
       if (child.value === '') continue;
@@ -735,19 +763,20 @@ function emitDomCalls(rootNode, receiverExpr, depth, varCounter) {
       lines.push(parent + '.appendChild(document.createComment("[inert script removed]"));');
       continue;
     }
+    const elemNs = elementNsFor(child.tag, ns);
+    const nextNs = childNsFor(child.tag, elemNs);
     const varName = '__n' + (varCounter.n++);
-    lines.push('var ' + varName + ' = document.createElement(' +
-      JSON.stringify(child.tag) + ');');
+    lines.push('var ' + varName + ' = ' + createElementCall(child.tag, child.tagRaw, elemNs) + ';');
     const seenAttrs = new Set();
     for (const attr of child.attrList || []) {
       if (seenAttrs.has(attr.name)) continue;
       seenAttrs.add(attr.name);
-      emitStaticAttrLines(varName, attr, lines);
+      emitStaticAttrLines(varName, attr, lines, elemNs);
     }
     lines.push(parent + '.appendChild(' + varName + ');');
     const grand = child.children || [];
     for (let i = grand.length - 1; i >= 0; i--) {
-      stack.push({ child: grand[i], parent: varName });
+      stack.push({ child: grand[i], parent: varName, ns: nextNs });
     }
   }
   return lines.join('\n');
@@ -842,12 +871,13 @@ function findOpenStmtEnd(source, openStart, loopStart) {
 //   * Guards dynamic URL attributes (`href`/`src`/`action`/`formaction`/`data`)
 //     with `__safeNav(...)` and blocks dangerous static URLs.
 //   * Emits all `textParts` (prefix/suffix text + expressions) without loss.
-function emitChildBlock(child, parentRef, jsSource) {
+function emitChildBlock(child, parentRef, jsSource, parentNs) {
   if (child.tag === 'script') {
     return [parentRef + '.appendChild(document.createComment("[inert script removed]"));'];
   }
+  const elemNs = elementNsFor(child.tag, parentNs);
   const lines = [];
-  lines.push('var __c = document.createElement(' + JSON.stringify(child.tag) + ');');
+  lines.push('var __c = ' + createElementCall(child.tag, child.tagRaw, elemNs) + ';');
   const seenAttrs = new Set();
   for (const attr of child.attrs || []) {
     const name = String(attr.name || '').toLowerCase();
@@ -857,8 +887,9 @@ function emitChildBlock(child, parentRef, jsSource) {
       lines.push('/* [blocked: unsafe attribute ' + JSON.stringify(name) + '] */');
       continue;
     }
+    const emitName = (elemNs === SVG_NS && attr.nameRaw) ? attr.nameRaw : name;
     if (attr.parts.length === 1 && attr.parts[0].kind === 'literal') {
-      emitStaticAttrLines('__c', { name, value: attr.parts[0].value }, lines);
+      emitStaticAttrLines('__c', { name, nameRaw: attr.nameRaw, value: attr.parts[0].value }, lines, elemNs);
       continue;
     }
     const pieces = attr.parts.map(p => {
@@ -869,9 +900,9 @@ function emitChildBlock(child, parentRef, jsSource) {
     if (isUrlAttr(name)) {
       lines.push('var __u = __safeNav(' + valExpr + ');');
       lines.push('if (__u !== undefined) __c.setAttribute(' +
-        JSON.stringify(name) + ', __u);');
+        JSON.stringify(emitName) + ', __u);');
     } else {
-      lines.push('__c.setAttribute(' + JSON.stringify(name) + ', ' + valExpr + ');');
+      lines.push('__c.setAttribute(' + JSON.stringify(emitName) + ', ' + valExpr + ');');
     }
   }
   lines.push(parentRef + '.appendChild(__c);');
@@ -1133,6 +1164,7 @@ function emitFromTemplate(jsSource, ih) {
       pre.push(receiver + '.replaceChildren();');
     }
     let parentRef;
+    let outerNs = null;
     if (tmpl.outer) {
       if (tmpl.outer.tag === 'script') {
         pre.push(targetRef + '.appendChild(document.createComment("[inert script removed]"));');
@@ -1145,15 +1177,17 @@ function emitFromTemplate(jsSource, ih) {
           singleSite: false,
         };
       }
-      pre.push('var __p = document.createElement(' + JSON.stringify(tmpl.outer.tag) + ');');
+      outerNs = elementNsFor(tmpl.outer.tag, null);
+      pre.push('var __p = ' + createElementCall(tmpl.outer.tag, tmpl.outer.tagRaw, outerNs) + ';');
       const seenAttrs = new Set();
       for (const a of tmpl.outer.attrList || []) {
         if (seenAttrs.has(a.name)) continue;
         seenAttrs.add(a.name);
-        emitStaticAttrLines('__p', a, pre);
+        emitStaticAttrLines('__p', a, pre, outerNs);
       }
       pre.push(targetRef + '.appendChild(__p);');
       parentRef = '__p';
+      outerNs = childNsFor(tmpl.outer.tag, outerNs);
     } else {
       parentRef = targetRef;
     }
@@ -1166,7 +1200,7 @@ function emitFromTemplate(jsSource, ih) {
     for (const site of sites) {
       loopSrc += jsSource.slice(cursor, site.start);
       const indent = detectLineIndent(jsSource, site.start);
-      const childLines = emitChildBlock(site.child, parentRef, jsSource);
+      const childLines = emitChildBlock(site.child, parentRef, jsSource, outerNs);
       loopSrc += childLines.join('\n' + indent);
       cursor = site.end;
     }
@@ -1205,6 +1239,7 @@ function emitFromTemplate(jsSource, ih) {
       pre.push(receiver + '.replaceChildren();');
     }
     let parentRef;
+    let outerNs = null;
     if (tmpl.outer) {
       if (tmpl.outer.tag === 'script') {
         pre.push(targetRef + '.appendChild(document.createComment("[inert script removed]"));');
@@ -1217,15 +1252,17 @@ function emitFromTemplate(jsSource, ih) {
           singleSite: true,
         };
       }
-      pre.push('var __p = document.createElement(' + JSON.stringify(tmpl.outer.tag) + ');');
+      outerNs = elementNsFor(tmpl.outer.tag, null);
+      pre.push('var __p = ' + createElementCall(tmpl.outer.tag, tmpl.outer.tagRaw, outerNs) + ';');
       const seenAttrs = new Set();
       for (const a of tmpl.outer.attrList || []) {
         if (seenAttrs.has(a.name)) continue;
         seenAttrs.add(a.name);
-        emitStaticAttrLines('__p', a, pre);
+        emitStaticAttrLines('__p', a, pre, outerNs);
       }
       pre.push(targetRef + '.appendChild(__p);');
       parentRef = '__p';
+      outerNs = childNsFor(tmpl.outer.tag, outerNs);
     } else {
       parentRef = targetRef;
     }
@@ -1243,12 +1280,12 @@ function emitFromTemplate(jsSource, ih) {
       }
     }
     if (tmpl.nodes) {
-      const domBody = emitDomCalls(tmpl.nodes, parentRef);
+      const domBody = emitDomCalls(tmpl.nodes, parentRef, 0, null, outerNs);
       if (domBody) {
         for (const l of domBody.split('\n')) bodyLines.push('  ' + l);
       }
     } else if (tmpl.child) {
-      for (const l of emitChildBlock(tmpl.child, parentRef, jsSource)) {
+      for (const l of emitChildBlock(tmpl.child, parentRef, jsSource, outerNs)) {
         bodyLines.push('  ' + l);
       }
     } else {

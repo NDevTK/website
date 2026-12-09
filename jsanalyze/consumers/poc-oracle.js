@@ -471,6 +471,45 @@ function singleReplaceSegments(valExpr) {
   return out;
 }
 
+// Extract top-level opaque `(str.replace_all ...)` chains from `valExpr`.
+// Each entry carries `{ innerExpr, ops }` where `ops` lists `{ needle, repl }`
+// from innermost to outermost. Used for sound exact-preimage strengthening
+// (e.g. inverting `replace(/"/g, '\\"')` on `\\";alert(1);//` -> `\";alert(1);//`).
+function replaceAllSegments(valExpr) {
+  if (typeof valExpr !== 'string' || valExpr.indexOf('(str.replace_all ') < 0) return [];
+  const valNode = parseSmtTree(valExpr);
+  if (!valNode) return [];
+  const out = [];
+  const seen = new Set();
+  const walk = (n) => {
+    if (!n) return;
+    if (n.op === 'str.++') {
+      for (const p of n.args) walk(p);
+      return;
+    }
+    if (n.op === 'str.replace_all') {
+      const ops = [];
+      let cur = n;
+      while (cur && cur.op === 'str.replace_all' && cur.args.length === 3 &&
+             cur.args[1].lit !== undefined && cur.args[1].lit.length > 0 &&
+             cur.args[2].lit !== undefined) {
+        ops.unshift({ needle: cur.args[1].lit, repl: cur.args[2].lit });
+        cur = cur.args[0];
+      }
+      if (ops.length > 0) {
+        const innerExpr = nodeToSmt(cur);
+        const key = innerExpr + '\0' + ops.map(o => o.needle + '\x01' + o.repl).join('\x02');
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push({ segExpr: nodeToSmt(n), innerExpr, ops });
+        }
+      }
+    }
+  };
+  walk(valNode);
+  return out;
+}
+
 // --- 2. Concrete SMT evaluation ---------------------------------------------
 
 const UNSUPPORTED = Symbol('unsupported');
@@ -853,16 +892,350 @@ function prioritizeHtmlAttempts(attempts, valExpr) {
     .map(x => x.a);
 }
 
+// --- 5. JS code context oracle & attempt prioritizer ------------------------
+//
+// Concrete post-solve oracle for `eval`, `new Function`, `setTimeout(str)`,
+// `setInterval(str)`, and inline event-handler attributes (`js-expression`).
+// Parses the evaluated JS code string with the vendored Acorn parser and
+// walks the ESTree AST iteratively to verify that an executed `alert(1)` call
+// actually exists (rejecting syntax errors, code trapped inside string
+// literals/comments, and uninvoked function declarations).
+
+const JS_ORACLE_EXPLOITS = new Set(['js-expression']);
+
+let _acornRef = null;
+function getAcorn() {
+  if (_acornRef) return _acornRef;
+  if (typeof globalThis !== 'undefined' && globalThis.acorn && typeof globalThis.acorn.parse === 'function') {
+    _acornRef = globalThis.acorn;
+    return _acornRef;
+  }
+  if (typeof require === 'function') {
+    try {
+      const mod = require('../vendor/acorn.js');
+      if (mod && typeof mod.parse === 'function') {
+        _acornRef = mod;
+        return _acornRef;
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
+function isAlertCanaryCall(node) {
+  if (!node || node.type !== 'CallExpression') return false;
+  const callee = node.callee;
+  let isAlert = false;
+  if (callee && callee.type === 'Identifier' && callee.name === 'alert') {
+    isAlert = true;
+  } else if (callee && callee.type === 'MemberExpression' && !callee.computed &&
+             callee.property && callee.property.type === 'Identifier' && callee.property.name === 'alert' &&
+             callee.object && callee.object.type === 'Identifier' &&
+             (callee.object.name === 'window' || callee.object.name === 'self' || callee.object.name === 'globalThis')) {
+    isAlert = true;
+  }
+  if (!isAlert) return false;
+  const args = node.arguments || [];
+  return args.length >= 1 && args[0] && args[0].type === 'Literal' && args[0].value === 1;
+}
+
+// Does `code` parse as valid JavaScript and execute `alert(1)`?
+// Returns `null` if Acorn is unavailable (callers skip the oracle),
+// `true` if valid and executes `alert(1)`, `false` otherwise.
+function jsCodePocExecutes(code, opts) {
+  if (typeof code !== 'string') return null;
+  const acorn = getAcorn();
+  if (!acorn) return null;
+  const allowReturn = !!(opts && opts.allowReturn);
+  let ast = null;
+  try {
+    ast = acorn.parse(code, {
+      ecmaVersion: 'latest',
+      sourceType: 'script',
+      allowReturnOutsideFunction: allowReturn,
+    });
+  } catch (_) {
+    return false;
+  }
+  if (!ast) return false;
+
+  // Iterative AST walk over executed regions. Bodies of uninvoked
+  // FunctionDeclaration / FunctionExpression / ArrowFunctionExpression are
+  // NOT entered unless the function is immediately invoked as an IIFE.
+  const stack = [ast];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (isAlertCanaryCall(node)) return true;
+
+    if (node.type === 'CallExpression' && node.callee &&
+        (node.callee.type === 'FunctionExpression' || node.callee.type === 'ArrowFunctionExpression')) {
+      if (node.callee.body) stack.push(node.callee.body);
+      if (Array.isArray(node.arguments)) {
+        for (let i = 0; i < node.arguments.length; i++) stack.push(node.arguments[i]);
+      }
+      continue;
+    }
+    if (node.type === 'FunctionDeclaration' ||
+        node.type === 'FunctionExpression' ||
+        node.type === 'ArrowFunctionExpression') {
+      continue;
+    }
+
+    const keys = Object.keys(node);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'range') continue;
+      const v = node[k];
+      if (!v || typeof v !== 'object') continue;
+      if (Array.isArray(v)) {
+        for (let j = 0; j < v.length; j++) {
+          if (v[j] && typeof v[j] === 'object' && v[j].type) stack.push(v[j]);
+        }
+      } else if (v.type) {
+        stack.push(v);
+      }
+    }
+  }
+  return false;
+}
+
+// Classify the JS lexical context(s) of every symbolic slot in `valExpr`.
+// Used only to prioritize context-matching breakout attempts first (sound).
+function classifyJsContexts(valExpr) {
+  if (typeof valExpr !== 'string') return [];
+  const valNode = parseSmtTree(valExpr);
+  if (!valNode) return [];
+  const { templateStr, slotNodes, hasLit } = buildTemplateWithSlots(valNode);
+  if (!hasLit || slotNodes.length === 0) return [{ kind: 'top', inCall: false }];
+
+  const contexts = [];
+  let state = 'code'; // 'code' | 'dquote' | 'squote' | 'template' | 'line-comment' | 'block-comment'
+  let parenDepth = 0;
+  let tplBraceStack = [];
+  let braceDepth = 0;
+  let i = 0;
+  const n = templateStr.length;
+
+  while (i < n) {
+    if (templateStr.startsWith(SLOT_MARKER_PREFIX, i)) {
+      const m = templateStr.slice(i).match(/^jsanalyzeslot\d+end/);
+      if (m) {
+        if (state === 'dquote') contexts.push({ kind: 'dquote', inCall: parenDepth > 0 });
+        else if (state === 'squote') contexts.push({ kind: 'squote', inCall: parenDepth > 0 });
+        else if (state === 'template') contexts.push({ kind: 'template', inCall: parenDepth > 0 });
+        else if (state === 'line-comment') contexts.push({ kind: 'line-comment', inCall: parenDepth > 0 });
+        else if (state === 'block-comment') contexts.push({ kind: 'block-comment', inCall: parenDepth > 0 });
+        else contexts.push({ kind: parenDepth > 0 ? 'expr' : 'top', inCall: parenDepth > 0 });
+        i += m[0].length;
+        continue;
+      }
+    }
+    const ch = templateStr[i];
+    const nx = i + 1 < n ? templateStr[i + 1] : '';
+    if (state === 'dquote') {
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === '"' || ch === '\n' || ch === '\r') state = 'code';
+      i++;
+      continue;
+    }
+    if (state === 'squote') {
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === "'" || ch === '\n' || ch === '\r') state = 'code';
+      i++;
+      continue;
+    }
+    if (state === 'template') {
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === '`') { state = 'code'; i++; continue; }
+      if (ch === '$' && nx === '{') {
+        tplBraceStack.push(braceDepth);
+        braceDepth++;
+        state = 'code';
+        i += 2;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (state === 'line-comment') {
+      if (ch === '\n' || ch === '\r') state = 'code';
+      i++;
+      continue;
+    }
+    if (state === 'block-comment') {
+      if (ch === '*' && nx === '/') { state = 'code'; i += 2; continue; }
+      i++;
+      continue;
+    }
+    if (ch === '"') { state = 'dquote'; i++; continue; }
+    if (ch === "'") { state = 'squote'; i++; continue; }
+    if (ch === '`') { state = 'template'; i++; continue; }
+    if (ch === '/' && nx === '/') { state = 'line-comment'; i += 2; continue; }
+    if (ch === '/' && nx === '*') { state = 'block-comment'; i += 2; continue; }
+    if (ch === '(') { parenDepth++; i++; continue; }
+    if (ch === ')') { if (parenDepth > 0) parenDepth--; i++; continue; }
+    if (ch === '{') { braceDepth++; i++; continue; }
+    if (ch === '}') {
+      if (braceDepth > 0) braceDepth--;
+      if (tplBraceStack.length > 0 && tplBraceStack[tplBraceStack.length - 1] === braceDepth) {
+        tplBraceStack.pop();
+        state = 'template';
+      }
+      i++;
+      continue;
+    }
+    i++;
+  }
+  return contexts;
+}
+
+function jsAttemptPriorityForContexts(attempt, contexts) {
+  if (!contexts || contexts.length === 0) return 5;
+  const name = attempt.name || '';
+  const p = String(attempt.payload || '');
+  let best = 5;
+  for (const c of contexts) {
+    if (c.kind === 'top') {
+      if (name === 'alert-canary') best = Math.min(best, 0);
+      else if (name === 'embedded-semi' || name === 'arg-alert') best = Math.min(best, 1);
+    } else if (c.kind === 'expr') {
+      if (name === 'arg-alert' || name === 'alert-canary') best = Math.min(best, 0);
+      else if (name === 'paren-breakout') best = Math.min(best, 1);
+      else if (name === 'embedded-semi') best = Math.min(best, 2);
+    } else if (c.kind === 'dquote') {
+      if (c.inCall && name === 'dquote-call-breakout') best = Math.min(best, 0);
+      else if (!c.inCall && name === 'dquote-breakout') best = Math.min(best, 0);
+      else if (c.inCall && name === 'dquote-call-bs-bypass') best = Math.min(best, 1);
+      else if (!c.inCall && name === 'dquote-bs-bypass') best = Math.min(best, 1);
+      else if (name === 'dquote-breakout' || name === 'dquote-call-breakout') best = Math.min(best, 2);
+      else if (name === 'dquote-bs-bypass' || name === 'dquote-call-bs-bypass') best = Math.min(best, 2);
+    } else if (c.kind === 'squote') {
+      if (c.inCall && name === 'squote-call-breakout') best = Math.min(best, 0);
+      else if (!c.inCall && name === 'squote-breakout') best = Math.min(best, 0);
+      else if (c.inCall && name === 'squote-call-bs-bypass') best = Math.min(best, 1);
+      else if (!c.inCall && name === 'squote-bs-bypass') best = Math.min(best, 1);
+      else if (name === 'squote-breakout' || name === 'squote-call-breakout') best = Math.min(best, 2);
+      else if (name === 'squote-bs-bypass' || name === 'squote-call-bs-bypass') best = Math.min(best, 2);
+    } else if (c.kind === 'template') {
+      if (name === 'tpl-interp-breakout') best = Math.min(best, 0);
+      else if (name === 'tpl-close-breakout') best = Math.min(best, 1);
+    } else if (c.kind === 'line-comment') {
+      if (p.startsWith('\n')) best = Math.min(best, 0);
+    } else if (c.kind === 'block-comment') {
+      if (p.startsWith('*/')) best = Math.min(best, 0);
+    }
+  }
+  return best;
+}
+
+function prioritizeJsAttempts(attempts, valExpr) {
+  if (!Array.isArray(attempts) || attempts.length <= 1 || typeof valExpr !== 'string') {
+    return attempts;
+  }
+  const contexts = classifyJsContexts(valExpr);
+  if (contexts.length === 0) return attempts;
+  return attempts
+    .map((a, idx) => ({ a, idx, prio: jsAttemptPriorityForContexts(a, contexts) }))
+    .sort((x, y) => (x.prio - y.prio) || (x.idx - y.idx))
+    .map(x => x.a);
+}
+
+// Sound check: does `slotNode` provably prevent closing a JS `quote` (`"` or `'`)
+// string literal? True iff either:
+//   (a) `quote` is strictly forbidden in `slotNode` (e.g. `replace(/"/g, '')` or
+//       `not(contains(T, "\""))`) AND `\\` is strictly forbidden (so it cannot
+//       escape the closing literal quote to merge two string literals!), OR
+//   (b) `slotNode` is a `str.replace_all` chain that escapes `\\` -> `\\\\`
+//       BEFORE escaping `quote` -> `\\` + `quote`, with no later replacement
+//       re-introducing `\\` or `quote`.
+function slotCannotBreakJsString(slotNode, quote, guards) {
+  const forbid = forbiddenChars(slotNode, guards);
+  if (forbid.has(quote) && forbid.has('\\')) return true;
+  if (slotNode && slotNode.op === 'str.replace_all') {
+    const ops = [];
+    let cur = slotNode;
+    while (cur && cur.op === 'str.replace_all' && cur.args.length === 3 &&
+           cur.args[1].lit !== undefined && cur.args[1].lit.length > 0 &&
+           cur.args[2].lit !== undefined) {
+      ops.unshift({ needle: cur.args[1].lit, repl: cur.args[2].lit });
+      cur = cur.args[0];
+    }
+    let bsDoubled = false;
+    let quoteEscaped = false;
+    for (let i = 0; i < ops.length; i++) {
+      const { needle, repl } = ops[i];
+      if (needle === '\\' && repl === '\\\\') {
+        bsDoubled = true;
+        // Re-doubling backslashes after quote escaping would turn `\"` into `\\"`.
+        quoteEscaped = false;
+      } else if (needle === '\\' && repl.indexOf('\\') < 0 && repl.indexOf(quote) < 0) {
+        bsDoubled = true;
+      } else if (needle === quote && repl === '\\' + quote && bsDoubled) {
+        quoteEscaped = true;
+      } else if (needle === quote && repl.indexOf(quote) < 0 && repl.indexOf('\\') < 0) {
+        quoteEscaped = true;
+      } else {
+        if (repl.indexOf('\\') >= 0) bsDoubled = false;
+        if (repl.indexOf(quote) >= 0) quoteEscaped = false;
+      }
+    }
+    if (bsDoubled && quoteEscaped) return true;
+  }
+  return false;
+}
+
+// Sound fast-path proof for JS string contexts (mirrors `htmlSlotsProvablyInert`):
+// returns true ONLY when every symbolic slot in `valExpr` sits strictly inside
+// a `"..."` or `'...'` JS string literal (preceded by an even number of `\\`),
+// every slot provably cannot break out of its enclosing quote, and the literal
+// template itself does not already execute `alert(1)`.
+function jsSlotsProvablyInert(valExpr, pathExpr, exploitName, opts) {
+  if (!JS_ORACLE_EXPLOITS.has(exploitName)) return false;
+  const valNode = parseSmtTree(valExpr);
+  if (!valNode) return false;
+  const { templateStr, slotNodes, hasLit } = buildTemplateWithSlots(valNode);
+  if (!hasLit || slotNodes.length === 0) return false;
+  if (jsCodePocExecutes(templateStr, opts) !== false) return false;
+
+  const contexts = classifyJsContexts(valExpr);
+  if (contexts.length !== slotNodes.length) return false;
+
+  const guards = new Map();
+  if (pathExpr) collectCharGuards(parseSmtTree(pathExpr), guards);
+
+  for (let i = 0; i < slotNodes.length; i++) {
+    const c = contexts[i];
+    if (!c || (c.kind !== 'dquote' && c.kind !== 'squote')) return false;
+    const marker = SLOT_MARKER_PREFIX + i + 'end';
+    const pos = templateStr.indexOf(marker);
+    if (pos < 0) return false;
+    // Count consecutive `\` immediately before the slot in the literal template.
+    let bs = 0;
+    for (let k = pos - 1; k >= 0 && templateStr[k] === '\\'; k--) bs++;
+    if (bs % 2 === 1) return false;
+    const quote = c.kind === 'dquote' ? '"' : "'";
+    if (!slotCannotBreakJsString(slotNodes[i], quote, guards)) return false;
+  }
+  return true;
+}
+
 module.exports = {
   parseSmtTree,
   segmentAlphabetForbidsPayload,
   payloadCanOccur,
   viableOpaqueSegments,
   singleReplaceSegments,
+  replaceAllSegments,
   evalSmtString,
   htmlPocExecutes,
   classifyHtmlContexts,
   htmlSlotsProvablyInert,
   prioritizeHtmlAttempts,
   HTML_ORACLE_EXPLOITS,
+  jsCodePocExecutes,
+  classifyJsContexts,
+  jsSlotsProvablyInert,
+  prioritizeJsAttempts,
+  JS_ORACLE_EXPLOITS,
 };
