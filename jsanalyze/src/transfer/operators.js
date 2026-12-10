@@ -206,10 +206,23 @@ function computeBinOp(op, a, b, loc) {
   // unique runtime singletons, so equality against them is exact.
   if ((op === '===' || op === '!==' || op === '==' || op === '!=') &&
       a && a.kind === D.V.OBJECT && b && b.kind === D.V.OBJECT &&
-      a.objId && b.objId &&
-      (a.objId.startsWith('builtin:') || b.objId.startsWith('builtin:'))) {
-    const eq = a.objId === b.objId;
-    return attach(D.concrete((op === '===' || op === '==') ? eq : !eq, 'boolean', loc));
+      a.objId && b.objId) {
+    if (a.objId !== b.objId) {
+      // Distinct heap allocation sites never share runtime object identity.
+      const isEqOp = (op === '===' || op === '==');
+      return attach(D.concrete(!isEqOp, 'boolean', loc));
+    }
+    if (a.objId.startsWith('builtin:') ||
+        (a.typeName && a.typeName.startsWith('class:') && !a.objId.includes('@'))) {
+      const isEqOp = (op === '===' || op === '==');
+      return attach(D.concrete(isEqOp, 'boolean', loc));
+    }
+  }
+  if ((op === '===' || op === '!==' || op === '==' || op === '!=') &&
+      a && a.kind === D.V.CLOSURE && b && b.kind === D.V.CLOSURE &&
+      a.functionId && b.functionId && a.functionId !== b.functionId) {
+    const isEqOp = (op === '===' || op === '==');
+    return attach(D.concrete(!isEqOp, 'boolean', loc));
   }
 
   // Disjoint type identity: a plain heap Object literal (`{}`) can never be
@@ -561,21 +574,19 @@ function buildBinOpFormula(op, a, b) {
 // would be modelled separately when exception flow is
 // implemented.
 function evalJsBinOp(op, a, b) {
-  // Arithmetic and bitwise ops throw if exactly one operand is
-  // a BigInt and the other is not.
+  // Arithmetic and bitwise ops throw TypeError if exactly one operand is
+  // a BigInt and the other is not — EXCEPT `+` with a string, which
+  // performs string concatenation per ECMA-262 §13.15.3 (`1n + "a" === "1a"`).
   const aIsBig = typeof a === 'bigint';
   const bIsBig = typeof b === 'bigint';
   const mixedBigint = aIsBig !== bIsBig;
+  if (op === '+' && ((aIsBig && typeof b === 'string') || (bIsBig && typeof a === 'string'))) {
+    return String(a) + String(b);
+  }
   const arithLike = op === '+' || op === '-' || op === '*' || op === '/'
     || op === '%' || op === '**' || op === '&' || op === '|' || op === '^'
     || op === '<<' || op === '>>' || op === '>>>';
   if (arithLike && mixedBigint) return undefined;
-  // `+` on BigInt + string also throws; `+` on number + string is
-  // concatenation which is fine. Only the BigInt-string case is
-  // dangerous.
-  if (op === '+' && ((aIsBig && typeof b === 'string') || (bIsBig && typeof a === 'string'))) {
-    return undefined;
-  }
   switch (op) {
     case '+': return a + b;
     case '-': return a - b;
@@ -588,8 +599,8 @@ function evalJsBinOp(op, a, b) {
       if (aIsBig && b === 0n) return undefined;
       return a % b;
     case '**':
-      // Negative BigInt exponents throw.
-      if (bIsBig && b < 0n) return undefined;
+      // Negative BigInt exponents throw RangeError; avoid runaway allocations.
+      if (bIsBig && (b < 0n || b > 1024n)) return undefined;
       return a ** b;
     case '==': return a == b;   // eslint-disable-line eqeqeq
     case '!=': return a != b;   // eslint-disable-line eqeqeq
@@ -603,14 +614,13 @@ function evalJsBinOp(op, a, b) {
     case '|': return aIsBig ? (a | b) : ((a | b) | 0);
     case '^': return aIsBig ? (a ^ b) : ((a ^ b) | 0);
     case '<<':
-      // BigInt shifts can throw on negative shifts too.
-      if (aIsBig && b < 0n) return undefined;
+      if (aIsBig && (b < -1024n || b > 1024n)) return undefined;
       return a << b;
     case '>>':
-      if (aIsBig && b < 0n) return undefined;
+      if (aIsBig && (b < -1024n || b > 1024n)) return undefined;
       return a >> b;
     case '>>>':
-      // BigInt doesn't support unsigned right shift — throws.
+      // BigInt doesn't support unsigned right shift — throws TypeError.
       if (aIsBig) return undefined;
       return a >>> b;
     case '&&': return a && b;
@@ -620,6 +630,65 @@ function evalJsBinOp(op, a, b) {
     case 'instanceof': return undefined;  // requires type system
     default: return undefined;
   }
+}
+
+// Classify whether a binary operation definitely throws or may throw
+// a runtime JS exception (TypeError / RangeError). Returns null when
+// the operation cannot throw, or `{ kind: 'definite'|'may', errorType }`.
+function binOpThrowInfo(op, a, b) {
+  if (!a || !b || a.kind === D.V.BOTTOM || b.kind === D.V.BOTTOM) return null;
+  if (op === 'in') {
+    if (b.kind === D.V.CONCRETE) {
+      return { kind: 'definite', errorType: 'TypeError' };
+    }
+    if (b.kind === D.V.INTERVAL || b.kind === D.V.STR_PATTERN || b.kind === D.V.ONE_OF) {
+      return { kind: 'definite', errorType: 'TypeError' };
+    }
+    if (b.kind === D.V.OPAQUE || b.kind === D.V.TOP) {
+      const tn = b.typeName;
+      if (tn === 'String' || tn === 'Number' || tn === 'Boolean' || tn === 'BigInt' || tn === 'Symbol') {
+        return { kind: 'definite', errorType: 'TypeError' };
+      }
+      if (!tn) return { kind: 'may', errorType: 'TypeError' };
+    }
+    if (b.kind === D.V.DISJUNCT && Array.isArray(b.variants)) {
+      let allThrow = true;
+      let anyThrow = false;
+      for (const v of b.variants) {
+        const ti = binOpThrowInfo(op, a, v);
+        if (ti) anyThrow = true;
+        if (!ti || ti.kind !== 'definite') allThrow = false;
+      }
+      if (anyThrow) return { kind: allThrow ? 'definite' : 'may', errorType: 'TypeError' };
+    }
+    return null;
+  }
+  if (op === 'instanceof') {
+    if (b.kind === D.V.CONCRETE || b.kind === D.V.INTERVAL || b.kind === D.V.STR_PATTERN) {
+      return { kind: 'definite', errorType: 'TypeError' };
+    }
+    if (b.kind === D.V.OPAQUE && !b.typeName) {
+      return { kind: 'may', errorType: 'TypeError' };
+    }
+    return null;
+  }
+  if (a.kind === D.V.CONCRETE && b.kind === D.V.CONCRETE) {
+    const aIsBig = typeof a.value === 'bigint';
+    const bIsBig = typeof b.value === 'bigint';
+    if (aIsBig || bIsBig) {
+      if (op === '+' && ((aIsBig && typeof b.value === 'string') || (bIsBig && typeof a.value === 'string'))) {
+        return null;
+      }
+      const arithLike = op === '+' || op === '-' || op === '*' || op === '/'
+        || op === '%' || op === '**' || op === '&' || op === '|' || op === '^'
+        || op === '<<' || op === '>>' || op === '>>>';
+      if (arithLike && aIsBig !== bIsBig) return { kind: 'definite', errorType: 'TypeError' };
+      if ((op === '/' || op === '%') && bIsBig && b.value === 0n) return { kind: 'definite', errorType: 'RangeError' };
+      if (op === '**' && bIsBig && b.value < 0n) return { kind: 'definite', errorType: 'RangeError' };
+      if (op === '>>>' && aIsBig) return { kind: 'definite', errorType: 'TypeError' };
+    }
+  }
+  return null;
 }
 
 // applySmtCallOp — build an SMT formula for a call's return value
@@ -813,6 +882,7 @@ module.exports = {
   computeIntervalBinOp,
   buildBinOpFormula,
   evalJsBinOp,
+  binOpThrowInfo,
   resolveJsSliceIndex,
   applySmtCallOp,
 };

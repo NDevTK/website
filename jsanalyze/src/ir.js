@@ -137,6 +137,33 @@ function newRegister(module) {
 }
 
 // Attach a location to the next instruction emitted on `block`.
+const MAY_THROW_BIN_OPS = new Set([
+  'in', 'instanceof', '+', '-', '*', '/', '%', '**', '&', '|', '^', '<<', '>>', '>>>',
+]);
+
+function instrMayThrowAtRuntime(instr) {
+  switch (instr.op) {
+    case OP.CALL:
+    case OP.NEW:
+    case OP.GET_PROP:
+    case OP.SET_PROP:
+    case OP.GET_INDEX:
+    case OP.SET_INDEX:
+    case OP.DELETE_PROP:
+    case OP.DELETE_INDEX:
+    case OP.GET_GLOBAL:
+    case OP.SET_GLOBAL:
+    case OP.YIELD:
+      return true;
+    case OP.CAST:
+      return instr.castKind === 'await' || instr.castKind === 'forOfItems';
+    case OP.BIN_OP:
+      return MAY_THROW_BIN_OPS.has(instr.operator);
+    default:
+      return false;
+  }
+}
+
 function emit(module, block, instr, loc) {
   instr._id = module.nextInstrId++;
   if (loc) module.sourceMap.set(instr._id, loc);
@@ -154,6 +181,7 @@ function emit(module, block, instr, loc) {
         ' after its terminator ' + block.terminator.op
       );
     }
+    if (instrMayThrowAtRuntime(instr)) block._hasMayThrow = true;
     block.instructions.push(instr);
   }
   return instr;
@@ -883,6 +911,9 @@ function finalizeModule(module, ctx, entry) {
     }
   }
 
+  // Dispose any top-level `using` / `await using` resources before program exit.
+  emitDisposeDownToDepth(ctx, 0);
+
   // Ensure the top-level function has an exit block: any fall-through
   // at the end of the program becomes an implicit `Return(undefined)`.
   if (ctx.currentBlock && !ctx.currentBlock.terminator) {
@@ -897,6 +928,9 @@ function finalizeModule(module, ctx, entry) {
   topFn.cfg.exit = ctx.currentBlock ? ctx.currentBlock.id : entry.id;
   recordFinalSlotRegs(topFn, ctx.scope);
   topFn._finalScope = snapshotFinalBindings(ctx.scope);
+  if (ctx._moduleExports) module._moduleExports = ctx._moduleExports;
+  if (ctx._moduleExportBoxed) module._moduleExportBoxed = ctx._moduleExportBoxed;
+  if (ctx._projectFileSet) module._projectFileSet = ctx._projectFileSet;
 
   // Ensure every reachable or dead block across every function
   // has a terminator (blocks created by afterStmtStep after the
@@ -1091,8 +1125,10 @@ function stepStmtTask(ctx, task) {
       return;
     }
     case 'block_exit': {
-      if (ctx.fn && ctx.scope.frames.length > 0) {
-        recordDyingFrameSlots(ctx.fn, ctx.scope.frames[ctx.scope.frames.length - 1]);
+      if (ctx.scope.frames.length > 0) {
+        const dying = ctx.scope.frames[ctx.scope.frames.length - 1];
+        emitDisposeForFrame(ctx, dying);
+        if (ctx.fn) recordDyingFrameSlots(ctx.fn, dying);
       }
       popFrame(ctx.scope);
       return;
@@ -1111,8 +1147,10 @@ function stepStmtTask(ctx, task) {
       return;
     }
     case 'module_exit': {
-      if (ctx.fn && ctx.scope.frames.length > 0) {
-        recordDyingFrameSlots(ctx.fn, ctx.scope.frames[ctx.scope.frames.length - 1]);
+      if (ctx.scope.frames.length > 0) {
+        const dying = ctx.scope.frames[ctx.scope.frames.length - 1];
+        emitDisposeForFrame(ctx, dying);
+        if (ctx.fn) recordDyingFrameSlots(ctx.fn, dying);
       }
       popFrame(ctx.scope);
       return;
@@ -1169,6 +1207,9 @@ function stepStmtTask(ctx, task) {
     case 'finish_try_body':      return finishTryBodyStep(ctx, task);
     case 'finish_try_catch':     return finishTryCatchStep(ctx, task);
     case 'finish_try_finally':   return finishTryFinallyStep(ctx, task);
+    case 'leave_with':
+      if (ctx._withStack && ctx._withStack.length > 0) ctx._withStack.pop();
+      return;
     case 'begin_switch_case':    return beginSwitchCaseStep(ctx, task);
     case 'finish_switch':        return finishSwitchStep(ctx, task);
     case 'finish_switch_case':   return finishSwitchCaseStep(ctx, task);
@@ -1500,6 +1541,9 @@ function collectHoistedFunctionDecls(nodes, out) {
 }
 
 function afterStmtStep(ctx) {
+  if (ctx.currentBlock && isLiveOpenBlock(ctx.currentBlock) && ctx.currentBlock._hasMayThrow) {
+    emitTryThrowCheck(ctx, null);
+  }
   if (ctx.currentBlock && ctx.currentBlock.terminator) {
     const dead = createBlock(ctx.module);
     dead._dead = true;
@@ -1814,6 +1858,7 @@ function enqueueBlock(ctx, node) {
 
 function beginIf(ctx, node, loc) {
   const condReg = lowerExpression(ctx, node.test);
+  if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, loc);
   const predBlock = ctx.currentBlock;
   const predLive = isLiveOpenBlock(predBlock);
 
@@ -2004,6 +2049,33 @@ function findSuperCallInfo(stmts) {
   return { hasSuper, firstTopIdx };
 }
 
+function manglePrivateKey(ctx, propName) {
+  if (typeof propName !== 'string') return propName;
+  let prefix = '';
+  let suffix = '';
+  let raw = propName;
+  if (propName.startsWith('__get_#') && propName.endsWith('__')) {
+    prefix = '__get_';
+    suffix = '__';
+    raw = propName.slice(6, -2);
+  } else if (propName.startsWith('__set_#') && propName.endsWith('__')) {
+    prefix = '__set_';
+    suffix = '__';
+    raw = propName.slice(6, -2);
+  } else if (!propName.startsWith('#')) {
+    return propName;
+  }
+  const stack = ctx._privateScopeStack;
+  if (stack) {
+    for (let i = stack.length - 1; i >= 0; i--) {
+      if (stack[i] && stack[i].names && stack[i].names.has(raw)) {
+        return prefix + '__priv_' + stack[i].id + '_' + raw + suffix;
+      }
+    }
+  }
+  return propName;
+}
+
 function staticKeyNameOf(m) {
   if (!m || !m.key || m.computed) return null;
   if (m.key.type === 'Identifier') return m.key.name;
@@ -2032,8 +2104,16 @@ function emitClassFromParent(ctx, node, parentReg, loc) {
   const instanceMethods = [];
   const instanceFields = [];
   const staticItems = [];
+  const privateNames = new Set();
   for (const m of members) {
     if (!m) continue;
+    const rawKey = staticKeyNameOf(m);
+    if (rawKey) {
+      if (rawKey.startsWith('#')) privateNames.add(rawKey);
+      else if ((rawKey.startsWith('__get_#') || rawKey.startsWith('__set_#')) && rawKey.endsWith('__')) {
+        privateNames.add(rawKey.slice(6, -2));
+      }
+    }
     if (m.type === 'MethodDefinition' && m.kind === 'constructor') {
       ctorDef = m;
       continue;
@@ -2062,24 +2142,28 @@ function emitClassFromParent(ctx, node, parentReg, loc) {
     }
   }
 
+  let privateScope = null;
+  if (privateNames.size > 0) {
+    ctx._nextPrivateClassId = (ctx._nextPrivateClassId || 0) + 1;
+    privateScope = { id: 'c' + ctx._nextPrivateClassId, names: privateNames };
+  }
+  const outerPrivStack = ctx._privateScopeStack ? ctx._privateScopeStack.slice() : [];
+  const classPrivStack = privateScope ? outerPrivStack.concat([privateScope]) : outerPrivStack;
+  const savedPrivStack = ctx._privateScopeStack;
+  ctx._privateScopeStack = classPrivStack;
+
   // Build synthetic instance field assignments (`this.field = init`
-  // or `this[computedKey] = init`). Instance methods with static
-  // keys live on `classObjReg` as `__proto_<key>` and are installed
-  // onto instances root-to-leaf by `applyNew` before constructors run.
+  // or `this[computedKey] = init`). Instance methods live on
+  // `classObjReg` as `__proto_<key>` and are installed onto
+  // instances root-to-leaf by `applyNew` before constructors run.
   const instanceFieldAssigns = [];
   for (const m of instanceFields) {
     const valueNode = m.value || { type: 'Literal', value: undefined };
     const keyName = staticKeyNameOf(m);
     if (keyName != null) {
-      instanceFieldAssigns.push(mkExprStmt(mkAssignThis(keyName, valueNode, loc)));
+      instanceFieldAssigns.push(mkExprStmt(mkAssignThis(manglePrivateKey(ctx, keyName), valueNode, loc)));
     } else if (m.computed && m.key) {
       instanceFieldAssigns.push(mkExprStmt(mkAssignThisComputed(m.key, valueNode)));
-    }
-  }
-  // Computed instance methods fall back to `this[key] = fn` inside ctor.
-  for (const m of instanceMethods) {
-    if (m.computed && m.key && m.value) {
-      instanceFieldAssigns.push(mkExprStmt(mkAssignThisComputed(m.key, m.value)));
     }
   }
 
@@ -2155,6 +2239,7 @@ function emitClassFromParent(ctx, node, parentReg, loc) {
     superBindingName,
     hasExplicitSuper: superInfo.hasSuper,
     classExprSelf,
+    privateScopeStack: classPrivStack,
     origNode: ctorDef ? ctorDef.value : null,
   });
 
@@ -2173,23 +2258,43 @@ function emitClassFromParent(ctx, node, parentReg, loc) {
     }, loc);
   }
 
-  // Emit non-computed instance methods onto `classObjReg` under
-  // `__proto_<keyName>` so `applyNew` installs them root-to-leaf
-  // and `super.method()` resolves ancestor methods cleanly.
+  // Emit instance methods (both static-key and computed-key, including
+  // `[Symbol.iterator]()` and `get [k]()`) onto `classObjReg` under
+  // `__proto_<key>` at class-definition time so `applyNew` installs
+  // them root-to-leaf and `super` resolves ancestor methods cleanly.
   for (const m of instanceMethods) {
-    const keyName = staticKeyNameOf(m);
-    if (keyName == null || !m.value) continue;
+    if (!m.value) continue;
     const methodLoc = locFromNode(m, ctx.filename);
-    const methodReg = lowerFunctionExprNode(ctx, m.value, methodLoc, {
-      superBindingName,
-      classExprSelf,
-    });
-    emit(ctx.module, ctx.currentBlock, {
-      op: OP.SET_PROP,
-      object: classObjReg,
-      propName: '__proto_' + keyName,
-      value: methodReg,
-    }, methodLoc);
+    const keyName = staticKeyNameOf(m);
+    if (keyName != null) {
+      const mangledKey = manglePrivateKey(ctx, keyName);
+      const methodReg = lowerFunctionExprNode(ctx, m.value, methodLoc, {
+        superBindingName,
+        classExprSelf,
+        privateScopeStack: classPrivStack,
+      });
+      emit(ctx.module, ctx.currentBlock, {
+        op: OP.SET_PROP,
+        object: classObjReg,
+        propName: '__proto_' + mangledKey,
+        value: methodReg,
+      }, methodLoc);
+    } else if (m.computed && m.key) {
+      const keyReg = lowerExpression(ctx, m.key);
+      const methodReg = lowerFunctionExprNode(ctx, m.value, methodLoc, {
+        superBindingName,
+        classExprSelf,
+        privateScopeStack: classPrivStack,
+      });
+      emit(ctx.module, ctx.currentBlock, {
+        op: OP.SET_INDEX,
+        object: classObjReg,
+        key: keyReg,
+        value: methodReg,
+        isProtoMethod: true,
+        accessorKind: (m.kind === 'get' || m.kind === 'set') ? m.kind : null,
+      }, methodLoc);
+    }
   }
 
   // Emit static members and `static { ... }` blocks in source order.
@@ -2218,6 +2323,7 @@ function emitClassFromParent(ctx, node, parentReg, loc) {
         bindOuter: false,
         superBindingName,
         classExprSelf,
+        privateScopeStack: classPrivStack,
         origNode: m,
       });
       const callDest = newRegister(ctx.module);
@@ -2241,6 +2347,7 @@ function emitClassFromParent(ctx, node, parentReg, loc) {
       valueReg = lowerFunctionExprNode(ctx, m.value, itemLoc, {
         superBindingName,
         classExprSelf,
+        privateScopeStack: classPrivStack,
       });
     } else {
       valueReg = m.value ? lowerExpression(ctx, m.value) : emitUndefinedConst(ctx, itemLoc);
@@ -2251,7 +2358,7 @@ function emitClassFromParent(ctx, node, parentReg, loc) {
       emit(ctx.module, ctx.currentBlock, {
         op: OP.SET_PROP,
         object: classObjReg,
-        propName: keyName,
+        propName: manglePrivateKey(ctx, keyName),
         value: valueReg,
       }, itemLoc);
     } else if (m.computed && m.key) {
@@ -2261,10 +2368,12 @@ function emitClassFromParent(ctx, node, parentReg, loc) {
         object: classObjReg,
         key: keyReg,
         value: valueReg,
+        accessorKind: (m.kind === 'get' || m.kind === 'set') ? m.kind : null,
       }, itemLoc);
     }
   }
 
+  ctx._privateScopeStack = savedPrivStack;
   return classObjReg;
 }
 
@@ -2590,7 +2699,11 @@ function beginForInOf(ctx, node, loc) {
     const zeroReg = newRegister(ctx.module);
     const oneReg = newRegister(ctx.module);
     emit(ctx.module, predExitBlock, {
-      op: OP.CAST, castKind: isOf ? 'forOfItems' : 'forInKeys', dest: keysReg, source: iterReg,
+      op: OP.CAST,
+      castKind: isOf ? 'forOfItems' : 'forInKeys',
+      dest: keysReg,
+      source: iterReg,
+      forAwait: !!(isOf && node.await),
     }, loc);
     emit(ctx.module, predExitBlock, {
       op: OP.GET_PROP, dest: lenReg, object: keysReg, propName: 'length',
@@ -3175,42 +3288,105 @@ function finishDoWhileCondStep(ctx, task) {
   }
 }
 
-// Emit a conservative may-throw fork into the innermost enclosing
-// `catch` block before an abrupt completion (`return`, `break`,
-// `continue`) leaves its `try` body. This ensures `try { x = h;
-// foo(); return 1; } catch/e/ { sink(x); }` keeps `catch`
-// reachable and passes pre-return assignments into `catch`.
-function emitPreAbruptCatchFork(ctx, loc, targetCatchDepth) {
-  if (!isLiveOpenBlock(ctx.currentBlock)) return;
-  if (!ctx._catchStack || ctx._catchStack.length <= targetCatchDepth) return;
+function activeDirectCatch(ctx, minDepth) {
+  const floor = minDepth || 0;
+  if (!ctx._catchStack || ctx._catchStack.length <= floor) return null;
   const entry = ctx._catchStack[ctx._catchStack.length - 1];
-  if (!entry || !entry.isCatch || !entry.block) return;
+  if (!entry || !entry.isCatch || !entry.block) return null;
+  const finDepth = ctx._finallyStack ? ctx._finallyStack.length : 0;
+  if (finDepth > (entry.finallyDepth || 0)) return null;
+  return entry;
+}
 
-  const preBlock = ctx.currentBlock;
-  const contBlock = createBlock(ctx.module);
-  ctx.blocks.set(contBlock.id, contBlock);
+function activeDirectFinally(ctx) {
+  if (!ctx._finallyStack || ctx._finallyStack.length === 0) return null;
+  const entry = ctx._finallyStack[ctx._finallyStack.length - 1];
+  if (!entry || !entry.finallyBlock) return null;
+  // Only route directly to `finally` when it is strictly inside any active `catch`.
+  const catchEntry = (ctx._catchStack && ctx._catchStack.length > 0)
+    ? ctx._catchStack[ctx._catchStack.length - 1]
+    : null;
+  if (catchEntry && catchEntry.isCatch && ctx._finallyStack.length <= (catchEntry.finallyDepth || 0)) {
+    return null;
+  }
+  return entry;
+}
 
-  const condReg = newRegister(ctx.module);
-  emit(ctx.module, preBlock, {
-    op: OP.OPAQUE,
-    dest: condReg,
-    reason: REASONS.UNIMPLEMENTED,
-    details: 'try body may throw before abrupt exit — both catch and exit targets modeled',
-    affects: null,
-  }, loc);
-  emit(ctx.module, preBlock, {
-    op: OP.BRANCH,
-    cond: condReg,
-    trueTarget: entry.block.id,
-    falseTarget: contBlock.id,
-  }, loc);
-  addEdge(preBlock, entry.block);
-  addEdge(preBlock, contBlock);
-  entry.implicitCatchSources.push({
-    block: preBlock,
-    scope: snapshotScope(ctx.scope),
-  });
-  ctx.currentBlock = contBlock;
+// Emit a dynamic exception check right after potentially-throwing IR ops
+// inside a `try` block. The worklist evaluates `isTryThrowCheck`:
+//   * no throw / mayThrow -> folds to `false` (catch never visited)
+//   * definite throw      -> folds to `true`  (continuation pruned)
+//   * possible throw      -> opaque boolean   (both catch & continuation visited)
+function emitTryThrowCheck(ctx, loc, minCatchDepth) {
+  if (!isLiveOpenBlock(ctx.currentBlock)) return;
+  if (!ctx.currentBlock._hasMayThrow) return;
+  const catchEntry = activeDirectCatch(ctx, minCatchDepth);
+  if (catchEntry) {
+    const preBlock = ctx.currentBlock;
+    const contBlock = createBlock(ctx.module);
+    ctx.blocks.set(contBlock.id, contBlock);
+    const condReg = newRegister(ctx.module);
+    emit(ctx.module, preBlock, {
+      op: OP.OPAQUE,
+      dest: condReg,
+      isTryThrowCheck: true,
+      affects: null,
+    }, loc);
+    emit(ctx.module, preBlock, {
+      op: OP.BRANCH,
+      cond: condReg,
+      trueTarget: catchEntry.block.id,
+      falseTarget: contBlock.id,
+    }, loc);
+    addEdge(preBlock, catchEntry.block);
+    addEdge(preBlock, contBlock);
+    catchEntry.implicitCatchSources.push({
+      block: preBlock,
+      scope: snapshotScope(ctx.scope),
+    });
+    ctx.currentBlock = contBlock;
+    emit(ctx.module, contBlock, {
+      op: OP.OPAQUE,
+      dest: newRegister(ctx.module),
+      isCatchParam: true,
+      catchClearOnly: true,
+      affects: null,
+    }, loc);
+    return;
+  }
+  const finEntry = activeDirectFinally(ctx);
+  if (finEntry) {
+    const preBlock = ctx.currentBlock;
+    const contBlock = createBlock(ctx.module);
+    ctx.blocks.set(contBlock.id, contBlock);
+    const condReg = newRegister(ctx.module);
+    emit(ctx.module, preBlock, {
+      op: OP.OPAQUE,
+      dest: condReg,
+      isFinallyThrowCheck: true,
+      affects: null,
+    }, loc);
+    emit(ctx.module, preBlock, {
+      op: OP.BRANCH,
+      cond: condReg,
+      trueTarget: finEntry.finallyBlock.id,
+      falseTarget: contBlock.id,
+    }, loc);
+    addEdge(preBlock, finEntry.finallyBlock);
+    addEdge(preBlock, contBlock);
+    finEntry.throwExitPreds.push({
+      block: preBlock,
+      scope: snapshotScope(ctx.scope),
+    });
+    ctx.currentBlock = contBlock;
+  }
+}
+
+// Emit a dynamic exception check before an abrupt completion (`return`,
+// `break`, `continue`) leaves its `try` body if the current block has
+// un-checked potentially-throwing instructions.
+function emitPreAbruptCatchFork(ctx, loc, targetCatchDepth) {
+  emitTryThrowCheck(ctx, loc, targetCatchDepth);
 }
 
 function findBreakTarget(ctx, labelName) {
@@ -3423,46 +3599,25 @@ function beginTry(ctx, node, loc) {
   const mergeBlock = createBlock(ctx.module);
   ctx.blocks.set(mergeBlock.id, mergeBlock);
 
-  // If `catch` is present and the try body doesn't immediately
-  // start with an unconditional `throw`, emit an implicit runtime
-  // error register + may-throw entry branch from predBlock so
-  // pre-try values reach `catch` even if an early statement throws
-  // before a later assignment overwrites them.
+  // Define a zero-assumption sentinel register in `predBlock` for
+  // implicit catch Phi edges; `applyOpaqueInstr(isCatchParam)` resolves
+  // actual runtime/interprocedural thrown values from `__pendingThrown__`
+  // and only introduces an `Opaque('Error')` if the catch edge is taken.
   let implicitErrReg = null;
-  let predBranchedToCatch = false;
+  const predBranchedToCatch = false;
   if (isLiveOpenBlock(predBlock)) {
-    if (catchBlock && !tryStartsWithPureThrow(node.block)) {
+    if (catchBlock) {
       implicitErrReg = newRegister(ctx.module);
       emit(ctx.module, predBlock, {
-        op: OP.OPAQUE,
+        op: OP.CONST,
         dest: implicitErrReg,
-        reason: REASONS.ENVIRONMENTAL,
-        details: 'catch parameter binds an implicit runtime error from the try block',
-        affects: null,
+        value: '__JSANALYZE_IMPLICIT_ERR__',
       }, loc);
-      const entryCondReg = newRegister(ctx.module);
-      emit(ctx.module, predBlock, {
-        op: OP.OPAQUE,
-        dest: entryCondReg,
-        reason: REASONS.UNIMPLEMENTED,
-        details: 'try block may throw on entry — both catch and try targets modeled',
-        affects: null,
-      }, loc);
-      emit(ctx.module, predBlock, {
-        op: OP.BRANCH,
-        cond: entryCondReg,
-        trueTarget: catchBlock.id,
-        falseTarget: tryBlock.id,
-      }, loc);
-      addEdge(predBlock, catchBlock);
-      addEdge(predBlock, tryBlock);
-      predBranchedToCatch = true;
-    } else {
-      emit(ctx.module, predBlock, {
-        op: OP.JUMP, target: tryBlock.id,
-      }, loc);
-      addEdge(predBlock, tryBlock);
     }
+    emit(ctx.module, predBlock, {
+      op: OP.JUMP, target: tryBlock.id,
+    }, loc);
+    addEdge(predBlock, tryBlock);
   } else {
     tryBlock._dead = true;
   }
@@ -3472,7 +3627,12 @@ function beginTry(ctx, node, loc) {
   // `try`'s `finally` (the `finally` runs after `catch` instead).
   if (!ctx._finallyStack) ctx._finallyStack = [];
   if (node.finalizer) {
-    ctx._finallyStack.push({ finalizer: node.finalizer, loc });
+    ctx._finallyStack.push({
+      finalizer: node.finalizer,
+      finallyBlock,
+      throwExitPreds: [],
+      loc,
+    });
   }
   const tryFinallyDepth = ctx._finallyStack.length;
 
@@ -3538,15 +3698,14 @@ function finishTryBodyStep(ctx, task) {
   let tryExitBranchedToCatch = false;
   let tryNormalPred = tryExitBlock;
   if (tryFellThrough) {
-    if (task.catchBlock) {
+    if (task.catchBlock && tryExitBlock._hasMayThrow) {
       const tryNormalBlock = createBlock(ctx.module);
       ctx.blocks.set(tryNormalBlock.id, tryNormalBlock);
       const condReg = newRegister(ctx.module);
       emit(ctx.module, tryExitBlock, {
         op: OP.OPAQUE,
         dest: condReg,
-        reason: REASONS.UNIMPLEMENTED,
-        details: 'try body may throw — both catch and normal targets modeled',
+        isTryThrowCheck: true,
         affects: null,
       }, task.loc);
       emit(ctx.module, tryExitBlock, {
@@ -3573,6 +3732,15 @@ function finishTryBodyStep(ctx, task) {
       tryNormalPred = tryNormalBlock;
       tryExitBranchedToCatch = true;
     } else {
+      if (task.catchBlock) {
+        emit(ctx.module, tryExitBlock, {
+          op: OP.OPAQUE,
+          dest: newRegister(ctx.module),
+          isCatchParam: true,
+          catchClearOnly: true,
+          affects: null,
+        }, task.loc);
+      }
       emit(ctx.module, tryExitBlock, {
         op: OP.JUMP, target: normalTarget.id,
       }, task.loc);
@@ -3708,14 +3876,27 @@ function finishTryBodyStep(ctx, task) {
   // No catch — pop this try's finally from _finallyStack before
   // lowering the normal finally body (so statements inside finally
   // don't re-enter this same finally).
+  let poppedFinally = null;
   if (task.finalizer && ctx._finallyStack && ctx._finallyStack.length > 0) {
-    ctx._finallyStack.pop();
+    poppedFinally = ctx._finallyStack.pop();
   }
 
   if (task.finallyBlock) {
+    const finPreds = [];
+    if (tryFellThrough) {
+      finPreds.push({ block: tryExitBlock, scope: tryExitScope });
+    }
+    if (poppedFinally && poppedFinally.throwExitPreds && poppedFinally.throwExitPreds.length > 0) {
+      for (const tp of poppedFinally.throwExitPreds) {
+        finPreds.push({
+          block: tp.block,
+          scope: trimSnapshotToDepth(tp.scope, task.outerScopeDepth),
+        });
+      }
+    }
     ctx.currentBlock = task.finallyBlock;
     restoreScope(ctx.scope, tryFellThrough ? tryExitScope : task.entryScope);
-    if (!tryFellThrough) {
+    if (finPreds.length === 0) {
       // Try never completes normally (e.g. unconditional throw/return
       // whose abrupt exit already inlined `finally`). Mark normal
       // finallyBlock & mergeBlock unreachable so post-try code is dead.
@@ -3725,11 +3906,32 @@ function finishTryBodyStep(ctx, task) {
       ctx.currentBlock = task.mergeBlock;
       return;
     }
+    emitScopePhis(ctx, task.finallyBlock, finPreds, task.loc);
+    let savedThrowReg = null;
+    let savedDefReg = null;
+    if (poppedFinally && poppedFinally.throwExitPreds && poppedFinally.throwExitPreds.length > 0) {
+      savedThrowReg = newRegister(ctx.module);
+      emit(ctx.module, task.finallyBlock, {
+        op: OP.OPAQUE,
+        dest: savedThrowReg,
+        isFinallySaveThrow: true,
+        affects: null,
+      }, task.loc);
+      savedDefReg = newRegister(ctx.module);
+      emit(ctx.module, task.finallyBlock, {
+        op: OP.OPAQUE,
+        dest: savedDefReg,
+        isFinallySaveDef: true,
+        affects: null,
+      }, task.loc);
+    }
     ctx._work.push({
       kind: 'finish_try_finally',
       loc: task.loc,
       finallyBlock: task.finallyBlock,
       mergeBlock: task.mergeBlock,
+      savedThrowReg,
+      savedDefReg,
     });
     ctx._work.push({ kind: 'after_stmt' });
     ctx._work.push({ kind: 'lower_stmt', node: task.finalizer });
@@ -3806,10 +4008,75 @@ function finishTryCatchStep(ctx, task) {
 function finishTryFinallyStep(ctx, task) {
   const finallyExitBlock = ctx.currentBlock;
   if (isLiveOpenBlock(finallyExitBlock)) {
-    emit(ctx.module, finallyExitBlock, {
-      op: OP.JUMP, target: task.mergeBlock.id,
-    }, task.loc);
-    addEdge(finallyExitBlock, task.mergeBlock);
+    if (task.savedThrowReg != null) {
+      const outerCatch = activeDirectCatch(ctx);
+      const outerFin = !outerCatch ? activeDirectFinally(ctx) : null;
+      const condReg = newRegister(ctx.module);
+      emit(ctx.module, finallyExitBlock, {
+        op: OP.OPAQUE,
+        dest: condReg,
+        isPostFinallyThrowCheck: true,
+        savedThrowReg: task.savedThrowReg,
+        savedDefReg: task.savedDefReg,
+        toOuterCatch: !!outerCatch,
+        affects: null,
+      }, task.loc);
+      if (outerCatch) {
+        emit(ctx.module, finallyExitBlock, {
+          op: OP.BRANCH,
+          cond: condReg,
+          trueTarget: outerCatch.block.id,
+          falseTarget: task.mergeBlock.id,
+        }, task.loc);
+        addEdge(finallyExitBlock, outerCatch.block);
+        addEdge(finallyExitBlock, task.mergeBlock);
+        outerCatch.implicitCatchSources.push({
+          block: finallyExitBlock,
+          scope: snapshotScope(ctx.scope),
+        });
+      } else if (outerFin) {
+        emit(ctx.module, finallyExitBlock, {
+          op: OP.BRANCH,
+          cond: condReg,
+          trueTarget: outerFin.finallyBlock.id,
+          falseTarget: task.mergeBlock.id,
+        }, task.loc);
+        addEdge(finallyExitBlock, outerFin.finallyBlock);
+        addEdge(finallyExitBlock, task.mergeBlock);
+        outerFin.throwExitPreds.push({
+          block: finallyExitBlock,
+          scope: snapshotScope(ctx.scope),
+        });
+      } else {
+        const rethrowBlock = createBlock(ctx.module);
+        ctx.blocks.set(rethrowBlock.id, rethrowBlock);
+        emit(ctx.module, finallyExitBlock, {
+          op: OP.BRANCH,
+          cond: condReg,
+          trueTarget: rethrowBlock.id,
+          falseTarget: task.mergeBlock.id,
+        }, task.loc);
+        addEdge(finallyExitBlock, rethrowBlock);
+        addEdge(finallyExitBlock, task.mergeBlock);
+        const rethrowVal = newRegister(ctx.module);
+        emit(ctx.module, rethrowBlock, {
+          op: OP.OPAQUE,
+          dest: rethrowVal,
+          isRethrowValue: true,
+          savedThrowReg: task.savedThrowReg,
+          affects: null,
+        }, task.loc);
+        emit(ctx.module, rethrowBlock, {
+          op: OP.THROW,
+          value: rethrowVal,
+        }, task.loc);
+      }
+    } else {
+      emit(ctx.module, finallyExitBlock, {
+        op: OP.JUMP, target: task.mergeBlock.id,
+      }, task.loc);
+      addEdge(finallyExitBlock, task.mergeBlock);
+    }
   } else {
     task.mergeBlock._dead = true;
   }
@@ -3830,6 +4097,7 @@ function beginSwitch(ctx, node, loc) {
   ctx._pendingLabels = null;
 
   const discReg = lowerExpression(ctx, node.discriminant);
+  if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, loc);
   const predBlock = ctx.currentBlock;
   const outerScopeDepth = ctx.scope.frames.length;
   const preSwitchScope = snapshotScope(ctx.scope);
@@ -4090,13 +4358,22 @@ function finishSwitchStep(ctx, task) {
 }
 
 function lowerWith(ctx, node, loc) {
-  if (node.object) lowerExpression(ctx, node.object);
-  ctx.assumptions.raise(
-    REASONS.UNIMPLEMENTED,
-    'with statement — dynamic scope extension not modeled; identifier-as-property lookups through the with object fall back to the enclosing scope',
-    loc
-  );
+  let withObjReg = null;
+  if (node.object) {
+    const rawObjReg = lowerExpression(ctx, node.object);
+    withObjReg = newRegister(ctx.module);
+    emit(ctx.module, ctx.currentBlock, {
+      op: OP.CAST, castKind: 'withScope', dest: withObjReg, source: rawObjReg,
+    }, loc);
+    if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, loc);
+  }
   if (node.body) {
+    if (!ctx._withStack) ctx._withStack = [];
+    if (withObjReg != null) {
+      ctx._withStack.push({ objReg: withObjReg, scopeDepth: ctx.scope.frames.length });
+      ctx._work.push({ kind: 'leave_with' });
+    }
+    ctx._work.push({ kind: 'after_stmt' });
     ctx._work.push({ kind: 'lower_stmt', node: node.body });
   }
 }
@@ -4105,6 +4382,7 @@ function lowerThrow(ctx, node, loc) {
   let argReg = null;
   if (node.argument) {
     argReg = lowerExpression(ctx, node.argument);
+    if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, loc);
   } else {
     argReg = newRegister(ctx.module);
     emit(ctx.module, ctx.currentBlock, {
@@ -4680,10 +4958,87 @@ function assignDestructuringTarget(ctx, target, srcReg, loc) {
   destructureTargetIter(ctx, target, srcReg, true, BIND.VAR, loc);
 }
 
+function emitDisposeForFrame(ctx, frame) {
+  if (!frame || !frame._disposables || frame._disposables.length === 0) return;
+  if (!isLiveOpenBlock(ctx.currentBlock)) return;
+  // ES2026 Explicit Resource Management: dispose resources in reverse (LIFO) order.
+  for (let i = frame._disposables.length - 1; i >= 0; i--) {
+    const d = frame._disposables[i];
+    if (!d || d.reg == null || !isLiveOpenBlock(ctx.currentBlock)) continue;
+    const loc = d.loc || null;
+    const predBlock = ctx.currentBlock;
+    const callBlock = createBlock(ctx.module);
+    const doneBlock = createBlock(ctx.module);
+    ctx.blocks.set(callBlock.id, callBlock);
+    ctx.blocks.set(doneBlock.id, doneBlock);
+    // Check `resource != null` before looking up `[Symbol.dispose]` / `[Symbol.asyncDispose]`
+    const nullReg = newRegister(ctx.module);
+    emit(ctx.module, predBlock, { op: OP.CONST, dest: nullReg, value: null }, loc);
+    const notNullReg = newRegister(ctx.module);
+    emit(ctx.module, predBlock, {
+      op: OP.BIN_OP, dest: notNullReg, operator: '!=', left: d.reg, right: nullReg,
+    }, loc);
+    emit(ctx.module, predBlock, {
+      op: OP.BRANCH, cond: notNullReg, trueTarget: callBlock.id, falseTarget: doneBlock.id,
+    }, loc);
+    addEdge(predBlock, callBlock);
+    addEdge(predBlock, doneBlock);
+    ctx.currentBlock = callBlock;
+    const dispFnReg = newRegister(ctx.module);
+    emit(ctx.module, callBlock, {
+      op: OP.GET_PROP,
+      dest: dispFnReg,
+      object: d.reg,
+      propName: d.isAsync ? '__sym:asyncDispose' : '__sym:dispose',
+    }, loc);
+    const fnCallBlock = createBlock(ctx.module);
+    ctx.blocks.set(fnCallBlock.id, fnCallBlock);
+    emit(ctx.module, callBlock, {
+      op: OP.BRANCH, cond: dispFnReg, trueTarget: fnCallBlock.id, falseTarget: doneBlock.id,
+    }, loc);
+    addEdge(callBlock, fnCallBlock);
+    addEdge(callBlock, doneBlock);
+    ctx.currentBlock = fnCallBlock;
+    const callDest = newRegister(ctx.module);
+    const callInstr = {
+      op: OP.CALL,
+      dest: callDest,
+      callee: dispFnReg,
+      args: [],
+      thisArg: d.reg,
+      methodName: d.isAsync ? 'asyncDispose' : 'dispose',
+      calleeName: null,
+      spreadAt: null,
+    };
+    emit(ctx.module, fnCallBlock, callInstr, loc);
+    recordCallInstr(ctx, callInstr);
+    if (d.isAsync) {
+      const awDest = newRegister(ctx.module);
+      emit(ctx.module, fnCallBlock, {
+        op: OP.CAST, castKind: 'await', dest: awDest, source: callDest,
+      }, loc);
+    }
+    emitTryThrowCheck(ctx, loc);
+    if (isLiveOpenBlock(ctx.currentBlock)) {
+      emit(ctx.module, ctx.currentBlock, { op: OP.JUMP, target: doneBlock.id }, loc);
+      addEdge(ctx.currentBlock, doneBlock);
+    }
+    ctx.currentBlock = doneBlock;
+  }
+}
+
+function emitDisposeDownToDepth(ctx, targetDepth) {
+  if (!ctx.scope || !ctx.scope.frames) return;
+  for (let i = ctx.scope.frames.length - 1; i >= targetDepth; i--) {
+    emitDisposeForFrame(ctx, ctx.scope.frames[i]);
+  }
+}
+
 function lowerVarDecl(ctx, node, loc) {
   const declKind = node.kind || 'var';
-  const bindingKind = declKind === 'let' ? BIND.LET
-    : declKind === 'const' ? BIND.CONST
+  const isUsing = declKind === 'using' || declKind === 'await using';
+  const bindingKind = (declKind === 'const' || isUsing) ? BIND.CONST
+    : declKind === 'let' ? BIND.LET
     : BIND.VAR;
 
   for (const decl of node.declarations) {
@@ -4699,6 +5054,7 @@ function lowerVarDecl(ctx, node, loc) {
     let reg;
     if (decl.init) {
       reg = lowerExpression(ctx, decl.init);
+      if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, loc);
     } else {
       reg = newRegister(ctx.module);
       emit(ctx.module, ctx.currentBlock, {
@@ -4706,6 +5062,11 @@ function lowerVarDecl(ctx, node, loc) {
       }, loc);
     }
     bindDestructuringTarget(ctx, decl.id, reg, bindingKind, loc);
+    if (isUsing && ctx.scope.frames.length > 0) {
+      const topFrame = ctx.scope.frames[ctx.scope.frames.length - 1];
+      if (!topFrame._disposables) topFrame._disposables = [];
+      topFrame._disposables.push({ reg, isAsync: declKind === 'await using', loc });
+    }
   }
 }
 
@@ -4722,6 +5083,9 @@ function lowerReturn(ctx, node, loc) {
       op: OP.CONST, dest: reg, value: undefined,
     }, loc);
   }
+  // Dispose any `using` / `await using` resources declared in active frames
+  // before returning.
+  emitDisposeDownToDepth(ctx, 0);
   // If inside a `try` with a `catch`, fork a conservative may-throw
   // edge before returning so pre-return assignments reach `catch`.
   emitPreAbruptCatchFork(ctx, loc, 0);
@@ -4840,6 +5204,11 @@ function lowerFunctionDecl(ctx, node, loc, opts) {
     if (opts.superBindingName) fn._superBindingName = opts.superBindingName;
     if (opts.hasExplicitSuper) fn.hasExplicitSuper = true;
     if (opts.classExprSelf) fn._classExprSelf = opts.classExprSelf;
+    if (opts.privateScopeStack) fn._privateScopeStack = opts.privateScopeStack;
+    if (opts.isObjectMethod) fn._isObjectMethod = true;
+  }
+  if (!fn._privateScopeStack && ctx._privateScopeStack && ctx._privateScopeStack.length > 0) {
+    fn._privateScopeStack = ctx._privateScopeStack.slice();
   }
   const funcInstr = {
     op: OP.FUNC,
@@ -4910,6 +5279,8 @@ function enterFunctionStep(ctx, task) {
     _loopStack: ctx._loopStack,
     _finallyStack: ctx._finallyStack,
     _pendingLabels: ctx._pendingLabels,
+    _privateScopeStack: ctx._privateScopeStack,
+    _withStack: ctx._withStack,
   });
   const fn = task.fn;
   ctx.fn = fn;
@@ -4920,6 +5291,8 @@ function enterFunctionStep(ctx, task) {
   ctx._loopStack = [];
   ctx._finallyStack = [];
   ctx._pendingLabels = null;
+  ctx._privateScopeStack = fn._privateScopeStack ? fn._privateScopeStack.slice() : null;
+  ctx._withStack = [];
 
   // Named FunctionExpression: bind its own name inside its own
   // scope (BEFORE formal params so params shadow it per JS spec).
@@ -4963,6 +5336,7 @@ function enterFunctionStep(ctx, task) {
 // and restores the outer function's ctx state.
 function leaveFunctionStep(ctx, task) {
   const fn = task.fn;
+  emitDisposeDownToDepth(ctx, 0);
   if (isLiveOpenBlock(ctx.currentBlock)) {
     const undefReg = newRegister(ctx.module);
     emit(ctx.module, ctx.currentBlock, {
@@ -4988,6 +5362,8 @@ function leaveFunctionStep(ctx, task) {
   ctx._loopStack = saved._loopStack;
   ctx._finallyStack = saved._finallyStack;
   ctx._pendingLabels = saved._pendingLabels;
+  ctx._privateScopeStack = saved._privateScopeStack;
+  ctx._withStack = saved._withStack;
 }
 
 // snapshotFinalBindings — flatten a scope's frames into a
@@ -5047,13 +5423,15 @@ function lowerExpressionIter(ctx, root) {
         const rightReg = results.pop();
         const leftReg = results.pop();
         const dest = newRegister(ctx.module);
-        emit(ctx.module, ctx.currentBlock, {
+        const binInstr = {
           op: OP.BIN_OP,
           dest,
           operator: task.operator,
           left: leftReg,
           right: rightReg,
-        }, task.loc);
+        };
+        if (task.isPrivateIn) binInstr.isPrivateIn = true;
+        emit(ctx.module, ctx.currentBlock, binInstr, task.loc);
         results.push(dest);
         break;
       }
@@ -5073,7 +5451,7 @@ function lowerExpressionIter(ctx, root) {
         const objReg = results.pop();
         const dest = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
-          op: OP.GET_PROP, dest, object: objReg, propName: task.propName,
+          op: OP.GET_PROP, dest, object: objReg, propName: manglePrivateKey(ctx, task.propName),
         }, task.loc);
         results.push(dest);
         break;
@@ -5082,10 +5460,27 @@ function lowerExpressionIter(ctx, root) {
         const keyReg = results.pop();
         const objReg = results.pop();
         const dest = newRegister(ctx.module);
-        emit(ctx.module, ctx.currentBlock, {
-          op: OP.GET_INDEX, dest, object: objReg, key: keyReg,
-        }, task.loc);
+        const gi = { op: OP.GET_INDEX, dest, object: objReg, key: keyReg };
+        if (task.superProp) {
+          gi.superProp = true;
+          gi.superFallbackThis = task.superFallbackThis;
+          if (task.superIsProtoObj) gi.superIsProtoObj = true;
+        }
+        emit(ctx.module, ctx.currentBlock, gi, task.loc);
         results.push(dest);
+        break;
+      }
+      case 'emit_super_call_index': {
+        const keyReg = results.pop();
+        const dest = newRegister(ctx.module);
+        const gi = {
+          op: OP.GET_INDEX, dest, object: task.superReg, key: keyReg,
+          superProp: true, superFallbackThis: task.thisReg,
+        };
+        if (task.superIsProtoObj) gi.superIsProtoObj = true;
+        emit(ctx.module, ctx.currentBlock, gi, task.loc);
+        results.push(dest);
+        results.push(task.thisReg);
         break;
       }
       case 'emit_call': {
@@ -5106,9 +5501,11 @@ function lowerExpressionIter(ctx, root) {
           methodName: task.methodName || null,
           calleeName: task.calleeName || null,
           spreadAt: task.spreadAt && task.spreadAt.length > 0 ? task.spreadAt.slice() : null,
+          isSuperCtorCall: !!task.isSuperCtorCall,
         };
         emit(ctx.module, ctx.currentBlock, callInstr, task.loc);
         recordCallInstr(ctx, callInstr);
+        emitTryThrowCheck(ctx, task.loc);
         results.push(task.isSuperCtorCall && thisReg != null ? thisReg : dest);
         break;
       }
@@ -5128,7 +5525,7 @@ function lowerExpressionIter(ctx, root) {
         const objReg = results[results.length - 1];  // peek (leave `this` on stack)
         const dest = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
-          op: OP.GET_PROP, dest, object: objReg, propName: task.propName,
+          op: OP.GET_PROP, dest, object: objReg, propName: manglePrivateKey(ctx, task.propName),
         }, task.loc);
         // Swap: [..., this] → [..., callee, this] (callee below this for emit_call)
         const thisReg = results.pop();
@@ -5148,6 +5545,17 @@ function lowerExpressionIter(ctx, root) {
         };
         emit(ctx.module, ctx.currentBlock, newInstr, task.loc);
         recordCallInstr(ctx, newInstr);
+        emitTryThrowCheck(ctx, task.loc);
+        results.push(dest);
+        break;
+      }
+      case 'emit_await': {
+        const argReg = results.pop();
+        const dest = newRegister(ctx.module);
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.CAST, castKind: 'await', dest, source: argReg,
+        }, task.loc);
+        emitTryThrowCheck(ctx, task.loc);
         results.push(dest);
         break;
       }
@@ -5156,7 +5564,7 @@ function lowerExpressionIter(ctx, root) {
         emit(ctx.module, ctx.currentBlock, {
           op: OP.DELETE_PROP,
           object: objReg,
-          propName: task.propName,
+          propName: manglePrivateKey(ctx, task.propName),
         }, task.loc);
         const dest = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
@@ -5195,9 +5603,140 @@ function lowerExpressionIter(ctx, root) {
         results.push(classObjReg);
         break;
       }
+      case 'opt_chain_check': {
+        const ch = task.chainCtx;
+        const curReg = results[results.length - 1];
+        if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, task.loc);
+        const predBlock = ctx.currentBlock;
+        const entryScope = snapshotScope(ctx.scope);
+        if (isLiveOpenBlock(predBlock)) {
+          const nullReg = newRegister(ctx.module);
+          emit(ctx.module, predBlock, { op: OP.CONST, dest: nullReg, value: null }, task.loc);
+          const isNullReg = newRegister(ctx.module);
+          emit(ctx.module, predBlock, {
+            op: OP.BIN_OP, dest: isNullReg, operator: '==', left: curReg, right: nullReg,
+          }, task.loc);
+          const shortBlock = createBlock(ctx.module);
+          const contBlock = createBlock(ctx.module);
+          ctx.blocks.set(shortBlock.id, shortBlock);
+          ctx.blocks.set(contBlock.id, contBlock);
+          emit(ctx.module, predBlock, {
+            op: OP.BRANCH, cond: isNullReg, trueTarget: shortBlock.id, falseTarget: contBlock.id,
+          }, task.loc);
+          addEdge(predBlock, shortBlock);
+          addEdge(predBlock, contBlock);
+          const undefReg = newRegister(ctx.module);
+          emit(ctx.module, shortBlock, { op: OP.CONST, dest: undefReg, value: undefined }, task.loc);
+          emit(ctx.module, shortBlock, { op: OP.JUMP, target: ch.mergeBlock.id }, task.loc);
+          addEdge(shortBlock, ch.mergeBlock);
+          ch.shortPreds.push({ block: shortBlock, scope: entryScope, reg: undefReg });
+          ctx.currentBlock = contBlock;
+        }
+        break;
+      }
+      case 'opt_chain_step': {
+        const ch = task.chainCtx;
+        const link = task.link;
+        const linkLoc = locFromNode(link, ctx.filename);
+        if (link.type === 'MemberExpression') {
+          if (link.computed) {
+            const objReg = results[results.length - 1];
+            const linkState = { objReg };
+            tasks.push({ kind: 'opt_chain_finish_index', chainCtx: ch, linkState, loc: linkLoc });
+            tasks.push({ kind: 'visit', node: link.property });
+          } else {
+            const objReg = results.pop();
+            ch.prevThisReg = objReg;
+            const dest = newRegister(ctx.module);
+            emit(ctx.module, ctx.currentBlock, {
+              op: OP.GET_PROP, dest, object: objReg, propName: manglePrivateKey(ctx, link.property.name),
+            }, linkLoc);
+            results.push(dest);
+          }
+        } else if (link.type === 'CallExpression') {
+          const calleeReg = results.pop();
+          const hasThis = ch.prevThisReg != null;
+          const thisReg = ch.prevThisReg;
+          ch.prevThisReg = null;
+          const nArgs = link.arguments.length;
+          const spreadAt = [];
+          const argNodes = link.arguments.map((arg, i) => {
+            if (arg && arg.type === 'SpreadElement') {
+              spreadAt.push(i);
+              return arg.argument;
+            }
+            return arg;
+          });
+          let methodName = null;
+          if (hasThis && link.callee && link.callee.type === 'MemberExpression' &&
+              !link.callee.computed && link.callee.property) {
+            methodName = link.callee.property.name;
+          }
+          results.push(calleeReg);
+          if (hasThis) results.push(thisReg);
+          tasks.push({
+            kind: 'emit_call', nArgs, hasThis, loc: linkLoc,
+            methodName, calleeName: null, spreadAt,
+          });
+          for (let i = nArgs - 1; i >= 0; i--) {
+            tasks.push({ kind: 'visit', node: argNodes[i] });
+          }
+        }
+        break;
+      }
+      case 'opt_chain_finish_index': {
+        const ch = task.chainCtx;
+        const keyReg = results.pop();
+        const objReg = results.pop();
+        ch.prevThisReg = objReg;
+        const dest = newRegister(ctx.module);
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.GET_INDEX, dest, object: objReg, key: keyReg,
+        }, task.loc);
+        results.push(dest);
+        break;
+      }
+      case 'opt_chain_merge': {
+        const ch = task.chainCtx;
+        const normalReg = results.pop();
+        const normalExitBlock = ctx.currentBlock;
+        const normalScope = snapshotScope(ctx.scope);
+        const preds = [];
+        const valIncoming = [];
+        for (let i = 0; i < ch.shortPreds.length; i++) {
+          const sp = ch.shortPreds[i];
+          preds.push({ block: sp.block, scope: sp.scope });
+          valIncoming.push({ pred: sp.block.id, value: sp.reg });
+        }
+        if (isLiveOpenBlock(normalExitBlock)) {
+          emit(ctx.module, normalExitBlock, { op: OP.JUMP, target: ch.mergeBlock.id }, task.loc);
+          addEdge(normalExitBlock, ch.mergeBlock);
+          preds.push({ block: normalExitBlock, scope: normalScope });
+          valIncoming.push({ pred: normalExitBlock.id, value: normalReg });
+        }
+        ctx.currentBlock = ch.mergeBlock;
+        restoreScope(ctx.scope, ch.entryScope);
+        if (preds.length > 0) {
+          emitScopePhis(ctx, ch.mergeBlock, preds, task.loc);
+          if (valIncoming.length === 1) {
+            results.push(valIncoming[0].value);
+          } else {
+            const dest = newRegister(ctx.module);
+            emit(ctx.module, ch.mergeBlock, { op: OP.PHI, dest, incoming: valIncoming }, task.loc);
+            results.push(dest);
+          }
+        } else {
+          ch.mergeBlock._dead = true;
+          const undefReg = newRegister(ctx.module);
+          emit(ctx.module, ch.mergeBlock, { op: OP.CONST, dest: undefReg, value: undefined }, task.loc);
+          results.push(undefReg);
+        }
+        break;
+      }
       case 'cond_after_test': {
         const c = task.condCtx;
         const condReg = results.pop();
+        if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, task.loc);
         c.predBlock = ctx.currentBlock;
         const predLive = isLiveOpenBlock(c.predBlock);
         c.thenBlock = createBlock(ctx.module);
@@ -5286,6 +5825,7 @@ function lowerExpressionIter(ctx, root) {
       case 'logic_after_left': {
         const l = task.logicCtx;
         l.leftReg = results.pop();
+        if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, task.loc);
         l.predBlock = ctx.currentBlock;
         l.entryScope = snapshotScope(ctx.scope);
         const predLive = isLiveOpenBlock(l.predBlock);
@@ -5396,12 +5936,12 @@ function lowerExpressionIter(ctx, root) {
         for (let i = 0; i < task.nExprs; i++) {
           let dest = newRegister(ctx.module);
           emit(ctx.module, ctx.currentBlock, {
-            op: OP.BIN_OP, dest, operator: '+', left: acc, right: exprRegs[i],
+            op: OP.BIN_OP, dest, operator: '+', left: acc, right: exprRegs[i], isTemplateConcat: true,
           }, task.loc);
           acc = dest;
           dest = newRegister(ctx.module);
           emit(ctx.module, ctx.currentBlock, {
-            op: OP.BIN_OP, dest, operator: '+', left: acc, right: quasiRegs[i + 1],
+            op: OP.BIN_OP, dest, operator: '+', left: acc, right: quasiRegs[i + 1], isTemplateConcat: true,
           }, task.loc);
           acc = dest;
         }
@@ -5441,23 +5981,25 @@ function lowerExpressionIter(ctx, root) {
         }, task.loc);
         fields.set('length', lengthReg);
         const dest = newRegister(ctx.module);
-        emit(ctx.module, ctx.currentBlock, {
+        const allocInstr = {
           op: OP.ALLOC, dest, kind: 'Array', fields,
           spreads: spreadSources.length > 0 ? spreadSources : null,
-        }, task.loc);
+        };
+        if (task.templateRaw) allocInstr.templateRaw = task.templateRaw;
+        emit(ctx.module, ctx.currentBlock, allocInstr, task.loc);
         results.push(dest);
         break;
       }
       case 'emit_object_alloc': {
         const totalPops = task.kinds.reduce((n, k) => {
-          if (k === 'computed') return n + 2;
+          if (k === 'computed' || k === 'computed_get' || k === 'computed_set') return n + 2;
           return n + 1;
         }, 0);
         const popped = [];
         for (let i = 0; i < totalPops; i++) popped.unshift(results.pop());
         let pIdx = 0;
         const fields = new Map();
-        const computedPairs = [];   // [ { keyReg, valReg } ]
+        const computedPairs = [];   // [ { keyReg, valReg, accessorKind? } ]
         const spreadSources = [];   // [ reg ]
         const entries = [];         // source-ordered property/computed/spread entries
         for (let i = 0; i < task.kinds.length; i++) {
@@ -5471,11 +6013,13 @@ function lowerExpressionIter(ctx, root) {
             }
             continue;
           }
-          if (k === 'computed') {
+          if (k === 'computed' || k === 'computed_get' || k === 'computed_set') {
             const keyReg = popped[pIdx++];
             const valReg = popped[pIdx++];
-            computedPairs.push({ keyReg, valReg });
-            entries.push({ kind: 'computed', keyReg, valReg });
+            const accessorKind = k === 'computed_get' ? 'get' : (k === 'computed_set' ? 'set' : null);
+            const pair = accessorKind ? { keyReg, valReg, accessorKind } : { keyReg, valReg };
+            computedPairs.push(pair);
+            entries.push(Object.assign({ kind: 'computed' }, pair));
             continue;
           }
           if (k === 'spread') {
@@ -5496,26 +6040,84 @@ function lowerExpressionIter(ctx, root) {
         break;
       }
       case 'emit_assign': {
+        if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, task.loc);
         const rhsReg = results[results.length - 1];  // leave as final result
-        let existingBinding = lookupBinding(ctx.scope, task.name);
-        if (!existingBinding) {
-          tryCaptureFromOuterScope(ctx, task.name, task.loc);
-          existingBinding = lookupBinding(ctx.scope, task.name);
-        }
-        if (existingBinding && existingBinding.boxed) {
-          emitWriteBox(ctx, existingBinding.reg, rhsReg, task.loc);
-        } else if (!existingBinding || existingBinding.implicitGlobal) {
-          emit(ctx.module, ctx.currentBlock, {
-            op: OP.SET_GLOBAL,
-            name: task.name,
-            value: rhsReg,
-          }, task.loc);
-          if (task.name !== 'location' && task.name !== 'window' && task.name !== 'document') {
+        const performOuterAssign = () => {
+          let existingBinding = lookupBinding(ctx.scope, task.name);
+          if (!existingBinding) {
+            tryCaptureFromOuterScope(ctx, task.name, task.loc);
+            existingBinding = lookupBinding(ctx.scope, task.name);
+          }
+          if (existingBinding && existingBinding.boxed) {
+            emitWriteBox(ctx, existingBinding.reg, rhsReg, task.loc);
+          } else if (!existingBinding || existingBinding.implicitGlobal) {
+            emit(ctx.module, ctx.currentBlock, {
+              op: OP.SET_GLOBAL,
+              name: task.name,
+              value: rhsReg,
+            }, task.loc);
+            if (task.name !== 'location' && task.name !== 'window' && task.name !== 'document') {
+              updateName(ctx.scope, task.name, rhsReg);
+            }
+          } else {
             updateName(ctx.scope, task.name, rhsReg);
           }
-        } else {
-          updateName(ctx.scope, task.name, rhsReg);
+        };
+        if (ctx._withStack && ctx._withStack.length > 0 && isLiveOpenBlock(ctx.currentBlock)) {
+          let bindDepth = -1;
+          for (let fi = ctx.scope.frames.length - 1; fi >= 0; fi--) {
+            if (Object.prototype.hasOwnProperty.call(ctx.scope.frames[fi].bindings, task.name)) {
+              bindDepth = fi;
+              break;
+            }
+          }
+          const topWith = ctx._withStack[ctx._withStack.length - 1];
+          if (bindDepth < topWith.scopeDepth) {
+            const predBlock = ctx.currentBlock;
+            const entryScope = snapshotScope(ctx.scope);
+            const keyReg = newRegister(ctx.module);
+            emit(ctx.module, predBlock, { op: OP.CONST, dest: keyReg, value: task.name }, task.loc);
+            const hasReg = newRegister(ctx.module);
+            emit(ctx.module, predBlock, {
+              op: OP.BIN_OP, dest: hasReg, operator: 'in', left: keyReg, right: topWith.objReg, isWithCheck: true,
+            }, task.loc);
+            const hitBlock = createBlock(ctx.module);
+            const missBlock = createBlock(ctx.module);
+            const mergeBlock = createBlock(ctx.module);
+            ctx.blocks.set(hitBlock.id, hitBlock);
+            ctx.blocks.set(missBlock.id, missBlock);
+            ctx.blocks.set(mergeBlock.id, mergeBlock);
+            emit(ctx.module, predBlock, {
+              op: OP.BRANCH, cond: hasReg, trueTarget: hitBlock.id, falseTarget: missBlock.id,
+            }, task.loc);
+            addEdge(predBlock, hitBlock);
+            addEdge(predBlock, missBlock);
+            ctx.currentBlock = hitBlock;
+            emit(ctx.module, hitBlock, {
+              op: OP.SET_PROP, object: topWith.objReg, propName: task.name, value: rhsReg,
+            }, task.loc);
+            const hitScope = snapshotScope(ctx.scope);
+            emit(ctx.module, hitBlock, { op: OP.JUMP, target: mergeBlock.id }, task.loc);
+            addEdge(hitBlock, mergeBlock);
+            ctx.currentBlock = missBlock;
+            restoreScope(ctx.scope, entryScope);
+            performOuterAssign();
+            const missExitBlock = ctx.currentBlock;
+            const missScope = snapshotScope(ctx.scope);
+            if (isLiveOpenBlock(missExitBlock)) {
+              emit(ctx.module, missExitBlock, { op: OP.JUMP, target: mergeBlock.id }, task.loc);
+              addEdge(missExitBlock, mergeBlock);
+            }
+            ctx.currentBlock = mergeBlock;
+            restoreScope(ctx.scope, entryScope);
+            emitScopePhis(ctx, mergeBlock, [
+              { block: hitBlock, scope: hitScope },
+              { block: missExitBlock, scope: missScope },
+            ], task.loc);
+            break;
+          }
         }
+        performOuterAssign();
         break;
       }
       case 'emit_assign_compound': {
@@ -5606,6 +6208,7 @@ function lowerExpressionIter(ctx, root) {
         emit(ctx.module, ctx.currentBlock, {
           op: OP.YIELD, dest, value: valReg, delegate: !!task.delegate,
         }, task.loc);
+        emitTryThrowCheck(ctx, task.loc);
         results.push(dest);
         break;
       }
@@ -5627,18 +6230,20 @@ function lowerExpressionIter(ctx, root) {
         break;
       }
       case 'emit_set_prop': {
+        if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, task.loc);
         const valReg = results.pop();
         const objReg = results.pop();
         emit(ctx.module, ctx.currentBlock, {
           op: OP.SET_PROP,
           object: objReg,
-          propName: task.propName,
+          propName: manglePrivateKey(ctx, task.propName),
           value: valReg,
         }, task.loc);
         results.push(valReg);
         break;
       }
       case 'emit_set_index': {
+        if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, task.loc);
         const valReg = results.pop();
         const keyReg = results.pop();
         const objReg = results.pop();
@@ -5654,16 +6259,17 @@ function lowerExpressionIter(ctx, root) {
       case 'emit_set_prop_compound': {
         const rhsReg = results.pop();
         const objReg = results.pop();
+        const mProp = manglePrivateKey(ctx, task.propName);
         const oldReg = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
-          op: OP.GET_PROP, dest: oldReg, object: objReg, propName: task.propName,
+          op: OP.GET_PROP, dest: oldReg, object: objReg, propName: mProp,
         }, task.loc);
         const newReg = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
           op: OP.BIN_OP, dest: newReg, operator: task.op, left: oldReg, right: rhsReg,
         }, task.loc);
         emit(ctx.module, ctx.currentBlock, {
-          op: OP.SET_PROP, object: objReg, propName: task.propName, value: newReg,
+          op: OP.SET_PROP, object: objReg, propName: mProp, value: newReg,
         }, task.loc);
         results.push(newReg);
         break;
@@ -5688,9 +6294,10 @@ function lowerExpressionIter(ctx, root) {
       }
       case 'emit_update_member_prop': {
         const objReg = results.pop();
+        const mProp = manglePrivateKey(ctx, task.propName);
         const oldReg = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
-          op: OP.GET_PROP, dest: oldReg, object: objReg, propName: task.propName,
+          op: OP.GET_PROP, dest: oldReg, object: objReg, propName: mProp,
         }, task.loc);
         const oneReg = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
@@ -5701,7 +6308,7 @@ function lowerExpressionIter(ctx, root) {
           op: OP.BIN_OP, dest: newReg, operator: task.op, left: oldReg, right: oneReg,
         }, task.loc);
         emit(ctx.module, ctx.currentBlock, {
-          op: OP.SET_PROP, object: objReg, propName: task.propName, value: newReg,
+          op: OP.SET_PROP, object: objReg, propName: mProp, value: newReg,
         }, task.loc);
         results.push(task.prefix ? newReg : oldReg);
         break;
@@ -5781,6 +6388,103 @@ function emitThisExpr(ctx, loc) {
   return dest;
 }
 
+// Resolve `new.target` inside a regular function/constructor
+// (OP.GET_THIS with isNewTarget: true) or lexically from an enclosing
+// non-arrow function when referenced inside an arrow function.
+function emitNewTargetExpr(ctx, loc) {
+  if (ctx.fn && ctx.fn.isArrow && ctx._funcStack && ctx._funcStack.length > 0) {
+    let hostIdx = -1;
+    for (let i = ctx._funcStack.length - 1; i >= 0; i--) {
+      if (!ctx._funcStack[i].fn.isArrow) {
+        hostIdx = i;
+        break;
+      }
+    }
+    if (hostIdx >= 0 && ctx._funcStack[hostIdx].fn !== ctx.module.top) {
+      const hostFn = ctx._funcStack[hostIdx].fn;
+      const hostScope = ctx._funcStack[hostIdx].scope;
+      if (hostFn.newTargetReg == null) {
+        hostFn.newTargetReg = newRegister(ctx.module);
+      }
+      if (lookupBinding(hostScope, '__lexical_new_target__') == null) {
+        defineHoisted(hostScope, '__lexical_new_target__', hostFn.newTargetReg, BIND.CONST);
+      }
+      const capReg = tryCaptureFromOuterScope(ctx, '__lexical_new_target__', loc);
+      if (capReg != null) return capReg;
+    }
+  }
+  const dest = newRegister(ctx.module);
+  emit(ctx.module, ctx.currentBlock, { op: OP.GET_THIS, dest, isNewTarget: true }, loc);
+  return dest;
+}
+
+// Resolve `super` for either a class constructor/method (`isProtoObj: false`,
+// returning the parent class object register) or an object-literal method
+// (`isProtoObj: true`, returning `this.__proto__`).
+function resolveSuperTarget(ctx, loc) {
+  const superClassReg = resolveSuperClassReg(ctx, loc);
+  if (superClassReg != null) return { reg: superClassReg, isProtoObj: false };
+  let isObjMethod = !!(ctx.fn && ctx.fn._isObjectMethod);
+  if (!isObjMethod && ctx._funcStack) {
+    for (let i = ctx._funcStack.length - 1; i >= 0; i--) {
+      const f = ctx._funcStack[i].fn;
+      if (f && f._isObjectMethod) { isObjMethod = true; break; }
+      if (f && !f.isArrow) break;
+    }
+  }
+  if (isObjMethod) {
+    const thisReg = emitThisExpr(ctx, loc);
+    const protoReg = newRegister(ctx.module);
+    emit(ctx.module, ctx.currentBlock, {
+      op: OP.GET_PROP, dest: protoReg, object: thisReg, propName: '__proto__',
+    }, loc);
+    return { reg: protoReg, isProtoObj: true };
+  }
+  return null;
+}
+
+// Unwind an optional chain (`a?.b.c(x)?.[k]`) iteratively into its base
+// expression and ordered link list. Returns null if no link is optional.
+function unwindOptionalChain(node) {
+  const links = [];
+  let hasOpt = false;
+  let cur = node;
+  while (cur && (cur.type === 'MemberExpression' || cur.type === 'CallExpression')) {
+    if (cur.optional) hasOpt = true;
+    links.push(cur);
+    const next = cur.type === 'MemberExpression' ? cur.object : cur.callee;
+    if (next && next._paren) {
+      cur = next;
+      break;
+    }
+    cur = next;
+  }
+  if (!hasOpt) return null;
+  links.reverse();
+  return { root: cur, links };
+}
+
+function enqueueOptionalChain(ctx, chain, tasks, loc) {
+  const mergeBlock = createBlock(ctx.module);
+  ctx.blocks.set(mergeBlock.id, mergeBlock);
+  const chainCtx = {
+    mergeBlock,
+    entryScope: snapshotScope(ctx.scope),
+    shortPreds: [],
+    prevThisReg: null,
+  };
+  tasks.push({ kind: 'opt_chain_merge', chainCtx, loc });
+  for (let i = chain.links.length - 1; i >= 0; i--) {
+    const link = chain.links[i];
+    const linkLoc = locFromNode(link, ctx.filename);
+    tasks.push({ kind: 'opt_chain_step', chainCtx, link, loc: linkLoc });
+    if (link.optional) {
+      tasks.push({ kind: 'opt_chain_check', chainCtx, loc: linkLoc });
+    }
+  }
+  tasks.push({ kind: 'visit', node: chain.root });
+}
+
 // Resolve the parent class register for `super` / `super.method`
 // inside a class constructor or method (walking enclosing arrow
 // functions if `super` is referenced inside an arrow inside a method).
@@ -5822,28 +6526,84 @@ function visitNode(ctx, node, tasks, results) {
       return;
     }
     case 'Identifier': {
-      let binding = lookupBinding(ctx.scope, node.name);
-      if (binding && binding.reg != null) {
-        results.push(binding.boxed ? emitReadBox(ctx, binding.reg, loc) : binding.reg);
-        return;
-      }
-      if (node.name === 'arguments' && ctx.fn && !ctx.fn.isArrow && ctx.fn !== ctx.module.top) {
+      const resolveOuterIdent = () => {
+        let binding = lookupBinding(ctx.scope, node.name);
+        if (binding && binding.reg != null) {
+          return binding.boxed ? emitReadBox(ctx, binding.reg, loc) : binding.reg;
+        }
+        if (node.name === 'arguments' && ctx.fn && !ctx.fn.isArrow && ctx.fn !== ctx.module.top) {
+          const dest = newRegister(ctx.module);
+          emit(ctx.module, ctx.currentBlock, { op: OP.GET_ARGS, dest }, loc);
+          return dest;
+        }
+        const captured = tryCaptureFromOuterScope(ctx, node.name, loc);
+        if (captured != null) {
+          binding = lookupBinding(ctx.scope, node.name);
+          return (binding && binding.boxed) ? emitReadBox(ctx, captured, loc) : captured;
+        }
         const dest = newRegister(ctx.module);
-        emit(ctx.module, ctx.currentBlock, { op: OP.GET_ARGS, dest }, loc);
-        results.push(dest);
-        return;
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.GET_GLOBAL, dest, name: node.name,
+        }, loc);
+        return dest;
+      };
+      if (ctx._withStack && ctx._withStack.length > 0 && isLiveOpenBlock(ctx.currentBlock)) {
+        let bindDepth = -1;
+        for (let fi = ctx.scope.frames.length - 1; fi >= 0; fi--) {
+          if (Object.prototype.hasOwnProperty.call(ctx.scope.frames[fi].bindings, node.name)) {
+            bindDepth = fi;
+            break;
+          }
+        }
+        const activeWiths = [];
+        for (let wi = ctx._withStack.length - 1; wi >= 0; wi--) {
+          if (bindDepth < ctx._withStack[wi].scopeDepth) activeWiths.push(ctx._withStack[wi]);
+          else break;
+        }
+        if (activeWiths.length > 0) {
+          const mergeBlock = createBlock(ctx.module);
+          ctx.blocks.set(mergeBlock.id, mergeBlock);
+          const phiIncoming = [];
+          for (let wi = 0; wi < activeWiths.length; wi++) {
+            const wEntry = activeWiths[wi];
+            const checkBlock = ctx.currentBlock;
+            const keyReg = newRegister(ctx.module);
+            emit(ctx.module, checkBlock, { op: OP.CONST, dest: keyReg, value: node.name }, loc);
+            const hasReg = newRegister(ctx.module);
+            emit(ctx.module, checkBlock, {
+              op: OP.BIN_OP, dest: hasReg, operator: 'in', left: keyReg, right: wEntry.objReg, isWithCheck: true,
+            }, loc);
+            const hitBlock = createBlock(ctx.module);
+            const missBlock = createBlock(ctx.module);
+            ctx.blocks.set(hitBlock.id, hitBlock);
+            ctx.blocks.set(missBlock.id, missBlock);
+            emit(ctx.module, checkBlock, {
+              op: OP.BRANCH, cond: hasReg, trueTarget: hitBlock.id, falseTarget: missBlock.id,
+            }, loc);
+            addEdge(checkBlock, hitBlock);
+            addEdge(checkBlock, missBlock);
+            const hitReg = newRegister(ctx.module);
+            emit(ctx.module, hitBlock, {
+              op: OP.GET_PROP, dest: hitReg, object: wEntry.objReg, propName: node.name,
+            }, loc);
+            emit(ctx.module, hitBlock, { op: OP.JUMP, target: mergeBlock.id }, loc);
+            addEdge(hitBlock, mergeBlock);
+            phiIncoming.push({ pred: hitBlock.id, value: hitReg });
+            ctx.currentBlock = missBlock;
+          }
+          const outerReg = resolveOuterIdent();
+          const outerExitBlock = ctx.currentBlock;
+          emit(ctx.module, outerExitBlock, { op: OP.JUMP, target: mergeBlock.id }, loc);
+          addEdge(outerExitBlock, mergeBlock);
+          phiIncoming.push({ pred: outerExitBlock.id, value: outerReg });
+          ctx.currentBlock = mergeBlock;
+          const dest = newRegister(ctx.module);
+          emit(ctx.module, mergeBlock, { op: OP.PHI, dest, incoming: phiIncoming }, loc);
+          results.push(dest);
+          return;
+        }
       }
-      const captured = tryCaptureFromOuterScope(ctx, node.name, loc);
-      if (captured != null) {
-        binding = lookupBinding(ctx.scope, node.name);
-        results.push(binding && binding.boxed ? emitReadBox(ctx, captured, loc) : captured);
-        return;
-      }
-      const dest = newRegister(ctx.module);
-      emit(ctx.module, ctx.currentBlock, {
-        op: OP.GET_GLOBAL, dest, name: node.name,
-      }, loc);
-      results.push(dest);
+      results.push(resolveOuterIdent());
       return;
     }
     case 'Super': {
@@ -5859,12 +6619,39 @@ function visitNode(ctx, node, tasks, results) {
       results.push(emitThisExpr(ctx, loc));
       return;
     }
+    case 'MetaProperty': {
+      if (node.meta && node.meta.name === 'new' && node.property && node.property.name === 'target') {
+        results.push(emitNewTargetExpr(ctx, loc));
+        return;
+      }
+      if (node.meta && node.meta.name === 'import' && node.property && node.property.name === 'meta') {
+        const dest = newRegister(ctx.module);
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.GET_GLOBAL, dest, name: '__import_meta__', isImportMeta: true, moduleFile: ctx.filename || '',
+        }, loc);
+        results.push(dest);
+        return;
+      }
+      const dest = lowerUnimplementedExpr(ctx, node, loc);
+      results.push(dest);
+      return;
+    }
+    case 'PrivateIdentifier': {
+      const dest = newRegister(ctx.module);
+      emit(ctx.module, ctx.currentBlock, {
+        op: OP.CONST, dest, value: manglePrivateKey(ctx, node.name),
+      }, loc);
+      results.push(dest);
+      return;
+    }
     case 'AwaitExpression': {
+      tasks.push({ kind: 'emit_await', loc });
       tasks.push({ kind: 'visit', node: node.argument });
       return;
     }
     case 'BinaryExpression': {
-      tasks.push({ kind: 'emit_binop', operator: node.operator, loc });
+      const isPrivateIn = node.operator === 'in' && node.left && node.left.type === 'PrivateIdentifier';
+      tasks.push({ kind: 'emit_binop', operator: node.operator, isPrivateIn, loc });
       tasks.push({ kind: 'visit', node: node.right });
       tasks.push({ kind: 'visit', node: node.left });
       return;
@@ -5956,20 +6743,39 @@ function visitNode(ctx, node, tasks, results) {
       return;
     }
     case 'MemberExpression': {
-      if (node.object && node.object.type === 'Super' && !node.computed && node.property) {
-        const superReg = resolveSuperClassReg(ctx, loc);
+      const optChain = unwindOptionalChain(node);
+      if (optChain) {
+        enqueueOptionalChain(ctx, optChain, tasks, loc);
+        return;
+      }
+      if (node.object && node.object.type === 'Super' && node.property) {
+        const sup = resolveSuperTarget(ctx, loc);
         const thisReg = emitThisExpr(ctx, loc);
-        if (superReg != null) {
-          const dest = newRegister(ctx.module);
-          emit(ctx.module, ctx.currentBlock, {
-            op: OP.GET_PROP,
-            dest,
-            object: superReg,
-            propName: node.property.name,
+        if (sup != null) {
+          if (!node.computed) {
+            const dest = newRegister(ctx.module);
+            const gp = {
+              op: OP.GET_PROP,
+              dest,
+              object: sup.reg,
+              propName: node.property.name,
+              superProp: true,
+              superFallbackThis: thisReg,
+            };
+            if (sup.isProtoObj) gp.superIsProtoObj = true;
+            emit(ctx.module, ctx.currentBlock, gp, loc);
+            results.push(dest);
+            return;
+          }
+          tasks.push({
+            kind: 'emit_member_index',
             superProp: true,
             superFallbackThis: thisReg,
-          }, loc);
-          results.push(dest);
+            superIsProtoObj: sup.isProtoObj,
+            loc,
+          });
+          results.push(sup.reg);
+          tasks.push({ kind: 'visit', node: node.property });
           return;
         }
       }
@@ -6047,6 +6853,11 @@ function visitNode(ctx, node, tasks, results) {
       return;
     }
     case 'CallExpression': {
+      const optChain = unwindOptionalChain(node);
+      if (optChain) {
+        enqueueOptionalChain(ctx, optChain, tasks, loc);
+        return;
+      }
       const nArgs = node.arguments.length;
       const spreadAt = [];
       const argNodes = node.arguments.map((arg, i) => {
@@ -6078,33 +6889,52 @@ function visitNode(ctx, node, tasks, results) {
           return;
         }
       }
-      // `super.method(args)`: look up parent's `__proto_<method>`
-      // (falling back to `this.<method>`) and call with `thisArg = this`.
+      // `super.method(args)` / `super[expr](args)` (both class and object-literal methods):
       if (node.callee.type === 'MemberExpression' &&
           node.callee.object && node.callee.object.type === 'Super' &&
-          !node.callee.computed && node.callee.property) {
-        const superReg = resolveSuperClassReg(ctx, loc);
+          node.callee.property) {
+        const sup = resolveSuperTarget(ctx, loc);
         const thisReg = emitThisExpr(ctx, loc);
-        if (superReg != null) {
-          const propName = node.callee.property.name;
-          const methodReg = newRegister(ctx.module);
-          emit(ctx.module, ctx.currentBlock, {
-            op: OP.GET_PROP,
-            dest: methodReg,
-            object: superReg,
-            propName,
-            superProp: true,
-            superFallbackThis: thisReg,
-          }, loc);
-          results.push(methodReg);
-          results.push(thisReg);
+        if (sup != null) {
+          if (!node.callee.computed) {
+            const propName = node.callee.property.name;
+            const methodReg = newRegister(ctx.module);
+            const gp = {
+              op: OP.GET_PROP,
+              dest: methodReg,
+              object: sup.reg,
+              propName,
+              superProp: true,
+              superFallbackThis: thisReg,
+            };
+            if (sup.isProtoObj) gp.superIsProtoObj = true;
+            emit(ctx.module, ctx.currentBlock, gp, loc);
+            results.push(methodReg);
+            results.push(thisReg);
+            tasks.push({
+              kind: 'emit_call', nArgs, hasThis: true, loc,
+              methodName: propName, spreadAt,
+            });
+            for (let i = nArgs - 1; i >= 0; i--) {
+              tasks.push({ kind: 'visit', node: argNodes[i] });
+            }
+            return;
+          }
           tasks.push({
             kind: 'emit_call', nArgs, hasThis: true, loc,
-            methodName: propName, spreadAt,
+            methodName: null, spreadAt,
           });
           for (let i = nArgs - 1; i >= 0; i--) {
             tasks.push({ kind: 'visit', node: argNodes[i] });
           }
+          tasks.push({
+            kind: 'emit_super_call_index',
+            superReg: sup.reg,
+            thisReg,
+            superIsProtoObj: sup.isProtoObj,
+            loc,
+          });
+          tasks.push({ kind: 'visit', node: node.callee.property });
           return;
         }
       }
@@ -6185,7 +7015,9 @@ function visitNode(ctx, node, tasks, results) {
     }
     case 'FunctionExpression':
     case 'ArrowFunctionExpression': {
-      const dest = lowerFunctionExprNode(ctx, node, loc);
+      const dest = lowerFunctionExprNode(
+        ctx, node, loc, node._isObjectMethod ? { isObjectMethod: true } : null
+      );
       results.push(dest);
       return;
     }
@@ -6233,7 +7065,10 @@ function visitNode(ctx, node, tasks, results) {
           visitNodes.push(e);
         }
       }
-      tasks.push({ kind: 'emit_array_alloc', kinds, loc });
+      tasks.push({
+        kind: 'emit_array_alloc', kinds, loc,
+        templateRaw: node._templateRaw || null,
+      });
       for (let i = visitNodes.length - 1; i >= 0; i--) {
         tasks.push({ kind: 'visit', node: visitNodes[i] });
       }
@@ -6252,12 +7087,23 @@ function visitNode(ctx, node, tasks, results) {
           continue;
         }
         if (p.kind === 'get' || p.kind === 'set') {
+          if (p.value && p.value.type === 'FunctionExpression') p.value._isObjectMethod = true;
+          if (p.computed) {
+            kinds.push('computed_' + p.kind);
+            staticKeys.push(null);
+            visitNodes.push(p.key);
+            visitNodes.push(p.value);
+            continue;
+          }
           kinds.push('prop');
           const base = p.key.type === 'Identifier' ? p.key.name
             : p.key.type === 'Literal' ? String(p.key.value) : null;
           staticKeys.push(base ? '__' + p.kind + '_' + base + '__' : null);
           visitNodes.push(p.value);
           continue;
+        }
+        if (p.method && p.value && p.value.type === 'FunctionExpression') {
+          p.value._isObjectMethod = true;
         }
         if (p.computed) {
           kinds.push('computed');

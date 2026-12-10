@@ -335,13 +335,13 @@ function mkForStatement(init, test, update, body, startTok) {
 // `for (LEFT of RIGHT) BODY` / `for (LEFT in RIGHT) BODY`.
 // `left` is a VariableDeclaration (the declaring form) or an
 // arbitrary assignment target (the bare form).
-function mkForInOfStatement(isOf, left, right, body, startTok) {
+function mkForInOfStatement(isOf, left, right, body, startTok, isAwait) {
   return {
     type: isOf ? 'ForOfStatement' : 'ForInStatement',
     left,
     right,
     body,
-    await: false,
+    await: !!(isOf && isAwait),
     loc: startTok && startTok.loc && body && body.loc
       ? { start: startTok.loc.start, end: body.loc.end }
       : null,
@@ -719,6 +719,9 @@ function runExprMachine(lexer, rootMode) {
       ? frame.items[0]
       : mkSequenceExpression(frame.items);
     if (inner && frame.startTok) {
+      Object.defineProperty(inner, '_paren', {
+        value: true, configurable: true, writable: true,
+      });
       Object.defineProperty(inner, '_outerStart', {
         value: frame.startTok.start, configurable: true, writable: true,
       });
@@ -958,7 +961,7 @@ function runExprMachine(lexer, rootMode) {
       }
       if (t.type.label === 'template') {
         lexer.advance();
-        frame.quasis.push(mkTemplateElement(t.value || '', false, t));
+        frame.quasis.push(mkTemplateElement(t.value || '', false, t, t.raw != null ? t.raw : (t.value || '')));
         continue;
       }
       if (t.type.label === '${') {
@@ -1082,13 +1085,23 @@ function runExprMachine(lexer, rootMode) {
       const p = frame.pendingNew.pop();
       base = mkNew(base, [], p.tok, base);
     }
-    // Apply prefix unary/update operators innermost-first.
+    // Apply prefix unary/update/await operators innermost-first.
     while (frame.prefixes.length > 0) {
       const p = frame.prefixes.pop();
       if (p.kind === 'unary') {
         base = mkUnary(p.op, base, true, p.tok);
       } else if (p.kind === 'update_prefix') {
         base = mkUpdate(p.op, base, true, p.tok);
+      } else if (p.kind === 'await') {
+        base = {
+          type: 'AwaitExpression',
+          argument: base,
+          loc: p.tok && p.tok.loc && base && base.loc
+            ? { start: p.tok.loc.start, end: base.loc.end }
+            : (p.tok && p.tok.loc ? { start: p.tok.loc.start, end: p.tok.loc.end } : null),
+          start: p.tok ? p.tok.start : 0,
+          end: base ? base.end : (p.tok ? p.tok.end : 0),
+        };
       }
     }
     frames.pop();
@@ -1148,13 +1161,23 @@ function runExprMachine(lexer, rootMode) {
                 lexer.advance();
                 const metaTok = lexer.peek();
                 if (metaTok && metaTok.type.label === 'name') lexer.advance();
-                metaPrimary = mkIdentifier('new.target', t);
+                metaPrimary = {
+                  type: 'MetaProperty',
+                  meta: mkIdentifier('new', t),
+                  property: mkIdentifier((metaTok && metaTok.value) || 'target', metaTok || t),
+                  loc: t.loc && metaTok && metaTok.loc
+                    ? { start: t.loc.start, end: metaTok.loc.end }
+                    : (t.loc ? { start: t.loc.start, end: t.loc.end } : null),
+                  start: t.start,
+                  end: metaTok ? metaTok.end : t.end,
+                };
                 break;
               }
               pendingNew.push({ tok: t });
               continue;
             }
             if (t.type.label === 'name' && t.value === 'await' && isAwaitOperandStart(lexer)) {
+              prefixes.push({ kind: 'await', tok: t });
               lexer.advance();
               continue;
             }
@@ -1221,7 +1244,35 @@ function runExprMachine(lexer, rootMode) {
           if (label === 'import' && lexer.peek2() &&
               (lexer.peek2().type.label === '(' || lexer.peek2().type.label === '.')) {
             lexer.advance();
+            if (lexer.peek() && lexer.peek().type.label === '.') {
+              lexer.advance();
+              const propTok = lexer.peek();
+              if (propTok && propTok.type.label === 'name') lexer.advance();
+              deliver({
+                type: 'MetaProperty',
+                meta: mkIdentifier('import', t),
+                property: mkIdentifier((propTok && propTok.value) || 'meta', propTok || t),
+                loc: t.loc && propTok && propTok.loc
+                  ? { start: t.loc.start, end: propTok.loc.end }
+                  : (t.loc ? { start: t.loc.start, end: t.loc.end } : null),
+                start: t.start,
+                end: propTok ? propTok.end : t.end,
+              });
+              continue;
+            }
             deliver(mkIdentifier('import', t));
+            continue;
+          }
+          // ES2022 private brand check `#field in obj`:
+          if (label === 'privateId') {
+            lexer.advance();
+            deliver({
+              type: 'PrivateIdentifier',
+              name: '#' + (t.value || ''),
+              loc: t.loc ? { start: t.loc.start, end: t.loc.end } : null,
+              start: t.start,
+              end: t.end,
+            });
             continue;
           }
           if (label === 'name' && t.value === 'async' && isAsyncFunctionStart(lexer)) {
@@ -1403,6 +1454,8 @@ function runExprMachine(lexer, rootMode) {
                 q.value ? q.value.cooked : '',
                 JSON.stringify(q.value ? q.value.cooked : ''), frame.tagTok)),
               frame.tagTok, frame.tagTok);
+            strings._templateRaw = (curVal.quasis || []).map(q =>
+              q.value && q.value.raw != null ? q.value.raw : (q.value ? q.value.cooked : ''));
             opFrame.base = mkCall(opFrame.base, [strings].concat(curVal.expressions || []), curVal.end);
             runOperandPostfix(opFrame);
             break;
@@ -1457,10 +1510,8 @@ function runExprMachine(lexer, rootMode) {
               expect(lexer, ')');
               const body = parseClassMethodBody(lexer, false, false);
               const fnExpr = mkFunctionExpression(null, params, body, false, false, pm.openTok);
-              const label = '__' + pm.accessorKind + '_[' +
-                (curVal && curVal.type === 'Identifier' ? curVal.name : 'computed') + ']__';
               frame.properties.push(mkProperty(
-                mkIdentifier(label, pm.openTok), fnExpr, 'init', false, false, true, pm.tok));
+                curVal, fnExpr, pm.accessorKind, false, true, false, pm.tok));
               if (lexer.peek() && lexer.peek().type.label === ',') lexer.advance();
               stepObjectNext(frame);
             } else if (pm.kind === 'computed_key') {
@@ -1713,10 +1764,10 @@ function mkTemplateLiteral(quasis, expressions, startTok, endTok) {
   };
 }
 
-function mkTemplateElement(cooked, tail, tok) {
+function mkTemplateElement(cooked, tail, tok, raw) {
   return {
     type: 'TemplateElement',
-    value: { cooked, raw: cooked },
+    value: { cooked, raw: raw != null ? raw : cooked },
     tail: !!tail,
     loc: tok && tok.loc ? { start: tok.loc.start, end: tok.loc.end } : null,
     start: tok ? tok.start : 0,
@@ -1843,12 +1894,10 @@ function parseClassMember(lexer) {
         const params = parseParamList(lexer);
         expect(lexer, ')');
         const body = parseClassMethodBody(lexer, false, false);
-        const label = '__' + accessorKind + '_[' +
-          (keyExpr && keyExpr.type === 'Identifier' ? keyExpr.name : 'computed') + ']__';
         return mkMethodDefinition(
-          mkIdentifier(label, openTok),
+          keyExpr,
           mkFunctionExpression(null, params, body, false, false, openTok),
-          'method', isStatic, openTok);
+          accessorKind, isStatic, openTok, true);
       }
       if (next.type.label === 'name' || next.type.label === 'privateId' ||
           next.type.label === 'string' || next.type.label === 'num' ||
@@ -1881,12 +1930,10 @@ function parseClassMember(lexer) {
       const params = parseParamList(lexer);
       expect(lexer, ')');
       const body = parseClassMethodBody(lexer, isAsync, isGenerator);
-      const label = '[' + (keyExpr && keyExpr.type === 'Identifier'
-        ? keyExpr.name : 'computed') + ']';
       return mkMethodDefinition(
-        mkIdentifier(label, openTok),
+        keyExpr,
         mkFunctionExpression(null, params, body, isAsync, isGenerator, openTok),
-        'method', isStatic, openTok);
+        'method', isStatic, openTok, true);
     }
     let init = null;
     if (lexer.peek() && lexer.peek().type.label === '=') {
@@ -1984,14 +2031,14 @@ function mkStaticBlock(body, tok, endNode) {
   };
 }
 
-function mkMethodDefinition(key, value, kind, isStatic, tok) {
+function mkMethodDefinition(key, value, kind, isStatic, tok, computed) {
   return {
     type: 'MethodDefinition',
     key,
     value,                         // FunctionExpression
     kind,                          // 'method' | 'constructor' | 'get' | 'set'
     static: !!isStatic,
-    computed: false,
+    computed: !!computed,
     loc: tok && tok.loc && value && value.loc
       ? { start: tok.loc.start, end: value.loc.end }
       : null,
@@ -2581,6 +2628,17 @@ function isLetDeclarationStart(lexer) {
   return false;
 }
 
+// ES2026 Explicit Resource Management: `using x = ...` (no LineTerminator
+// between `using` and binding identifier; excludes `using = ...`, `using(...)`,
+// `using.foo`, `using of ...`, `using in ...`).
+function isUsingDeclarationStart(lexer) {
+  if (lexer.hasNewlineBeforePeek2()) return false;
+  const next = lexer.peek2();
+  if (!next || next.type.label !== 'name') return false;
+  if (next.value === 'in' || next.value === 'of') return false;
+  return true;
+}
+
 function parseStatement(lexer) {
   const tasks = [{ kind: 'parse_stmt' }];
   const outputs = [];
@@ -2715,18 +2773,36 @@ function beginStatement(lexer, tasks, outputs) {
     return;
   }
   if (label === 'var' || label === 'const' ||
-      (label === 'name' && t.value === 'let' && isLetDeclarationStart(lexer))) {
-    // `let` is a contextual keyword — lex.js tokenizes it as
-    // 'name'. We only treat it as a declaration when the next
-    // token can legally follow `let` in a VariableDeclaration
-    // context (an Identifier, `[`, or `{` for destructuring).
-    // In expression position (`let + 1`, `let.foo`) it remains a
-    // plain identifier reference.
+      (label === 'name' && t.value === 'let' && isLetDeclarationStart(lexer)) ||
+      (label === 'name' && t.value === 'using' && isUsingDeclarationStart(lexer))) {
     const kind = label === 'var' ? 'var'
       : label === 'const' ? 'const'
+      : t.value === 'using' ? 'using'
       : 'let';
     lexer.advance();
     parseVarDeclarations(lexer, kind, t, outputs);
+    return;
+  }
+  if (label === 'name' && t.value === 'await' &&
+      !lexer.hasNewlineBeforePeek2() &&
+      lexer.peek2() && lexer.peek2().type.label === 'name' &&
+      lexer.peek2().value === 'using') {
+    lexer.advance(); // consume `await`
+    if (isUsingDeclarationStart(lexer)) {
+      lexer.advance(); // consume `using`
+      parseVarDeclarations(lexer, 'await using', t, outputs);
+      return;
+    }
+    // Fallback: expression statement `await using(...)` / `await using;`
+    const argExpr = parseCommaExpression(lexer);
+    const semiTok = (lexer.peek() && lexer.peek().type.label === ';') ? lexer.advance() : null;
+    outputs.push(mkExpressionStatement({
+      type: 'AwaitExpression',
+      argument: argExpr,
+      loc: t.loc && argExpr && argExpr.loc ? { start: t.loc.start, end: argExpr.loc.end } : null,
+      start: t.start,
+      end: argExpr ? argExpr.end : t.end,
+    }, semiTok));
     return;
   }
   if (label === 'if') {
@@ -2832,15 +2908,14 @@ function beginStatement(lexer, tasks, outputs) {
   // --- for / for-in / for-of loop ---
   if (label === 'for') {
     lexer.advance();
-    // `for await (… of …)` — async iteration. The `await` only
-    // affects WHEN each value arrives, not which values the loop
-    // sees, so it is dropped and the loop lowers like any other
-    // for-of. Rejecting it failed the whole file, which is how
-    // `for await (const entry of dirHandle.values())` erased
-    // every finding in the analyzer's own UI source.
+    // `for await (… of …)` — async iteration. Preserve `await: true` on
+    // the ForOfStatement so IR lowering and transfer unwrap awaited items
+    // and consult `Symbol.asyncIterator` first.
+    let isForAwait = false;
     if (lexer.peek() && lexer.peek().type.label === 'name' &&
         lexer.peek().value === 'await') {
       lexer.advance();
+      isForAwait = true;
     }
     expect(lexer, '(');
     // Parse the init slot. It may be:
@@ -2890,7 +2965,7 @@ function beginStatement(lexer, tasks, outputs) {
       // into the header.
       const right = parseCommaExpression(lexer);
       expect(lexer, ')');
-      tasks.push({ kind: 'finish_for_in_of', startTok: t, left: init, right, isOf });
+      tasks.push({ kind: 'finish_for_in_of', startTok: t, left: init, right, isOf, isAwait: isForAwait });
       tasks.push({ kind: 'parse_stmt' });
       return;
     }
@@ -3876,7 +3951,7 @@ function parseVarDeclarationsInFor(lexer, kind, kindTok, outputs) {
 function finishForInOf(task, outputs) {
   const body = outputs.pop();
   outputs.push(mkForInOfStatement(
-    task.isOf, task.left, task.right, body, task.startTok));
+    task.isOf, task.left, task.right, body, task.startTok, !!task.isAwait));
 }
 
 function finishFuncDecl(task, outputs) {

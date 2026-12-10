@@ -60,12 +60,16 @@ const tests = [
     },
   },
   {
-    name: 'Wave4: tainted source in catch flows past try/catch',
+    name: 'Wave4: tainted source in catch flows past try/catch when try may throw, pruned when try cannot throw',
     fn: async () => {
-      const t = await analyze(
+      const tMay = await analyze(
+        'var x = "safe"; try { maybeThrow(); x = "ok"; } catch (e) { x = location.hash; } document.body.innerHTML = x;',
+        { typeDB: TDB });
+      assertEqual(tMay.taintFlows.length, 1);
+      const tPure = await analyze(
         'var x = "safe"; try { x = "ok"; } catch (e) { x = location.hash; } document.body.innerHTML = x;',
         { typeDB: TDB });
-      assertEqual(t.taintFlows.length, 1);
+      assertEqual(tPure.taintFlows.length, 0);
     },
   },
   {

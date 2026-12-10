@@ -757,8 +757,8 @@ async function analyze(input, options) {
     if (!src || (src.indexOf('import') < 0 && src.indexOf('export') < 0)) continue;
     const foundSpecs = scanStaticModuleSpecifiers(src, fn);
     for (let si = 0; si < foundSpecs.length; si++) {
-      const { spec, pos: impPos, endPos: impEndPos } = foundSpecs[si];
-      if (!spec) continue;
+      const { spec, pos: impPos, endPos: impEndPos, isDynamic } = foundSpecs[si];
+      if (!spec || isDynamic) continue;
       if (resolveRelativeModulePath(fn, spec, workingFiles)) continue;
       const impSite = remapLocation({
         file: fn,
@@ -1665,21 +1665,73 @@ function scanStaticModuleSpecifiers(src, fn) {
       tok = lex.getToken();
       continue;
     }
-    if (depth === 0 && (lbl === 'import' || lbl === 'export')) {
+    if (lbl === 'import') {
       const startPos = tok.start;
-      const isImport = lbl === 'import';
       let t = lex.getToken();
-      // Skip dynamic `import(...)` and `import.meta`.
-      if (isImport && t && (t.type.label === '(' || t.type.label === '.')) {
+      // Dynamic `import("literal")` (at any nesting depth): record with
+      // `isDynamic: true` so local project modules stay in the same ES group.
+      if (t && t.type.label === '(') {
+        const argTok = lex.getToken();
+        if (argTok && argTok.type.label === 'string' && typeof argTok.value === 'string') {
+          const afterArg = lex.getToken();
+          if (afterArg && (afterArg.type.label === ')' || afterArg.type.label === ',')) {
+            specs.push({
+              spec: argTok.value,
+              pos: startPos,
+              endPos: afterArg.end,
+              specStart: argTok.start,
+              specEnd: argTok.end,
+              isDynamic: true,
+            });
+          }
+          tok = afterArg;
+          continue;
+        }
+        tok = argTok;
+        continue;
+      }
+      if (depth > 0 || (t && t.type.label === '.')) {
         tok = t;
         continue;
       }
       // Bare side-effect import: `import "spec"`.
-      if (isImport && t && t.type.label === 'string' && typeof t.value === 'string') {
+      if (t && t.type.label === 'string' && typeof t.value === 'string') {
         specs.push({ spec: t.value, pos: startPos, endPos: t.end, specStart: t.start, specEnd: t.end });
         tok = lex.getToken();
         continue;
       }
+      let clauseBrace = 0;
+      while (t && t.type.label !== 'eof') {
+        const tl = t.type.label;
+        if (tl === '{') { clauseBrace++; t = lex.getToken(); continue; }
+        if (tl === '}') {
+          if (clauseBrace > 0) { clauseBrace--; t = lex.getToken(); continue; }
+          break;
+        }
+        if (clauseBrace === 0) {
+          if (tl === 'name' && t.value === 'from') {
+            const sTok = lex.getToken();
+            if (sTok && sTok.type.label === 'string' && typeof sTok.value === 'string') {
+              specs.push({ spec: sTok.value, pos: startPos, endPos: sTok.end, specStart: sTok.start, specEnd: sTok.end });
+            }
+            t = lex.getToken();
+            break;
+          }
+          if (tl === ';' || tl === '=' || tl === '(' ||
+              tl === 'function' || tl === 'class' || tl === 'var' ||
+              tl === 'let' || tl === 'const' || tl === 'default' ||
+              tl === 'import' || tl === 'export') {
+            break;
+          }
+        }
+        t = lex.getToken();
+      }
+      tok = t;
+      continue;
+    }
+    if (depth === 0 && lbl === 'export') {
+      const startPos = tok.start;
+      let t = lex.getToken();
       let clauseBrace = 0;
       while (t && t.type.label !== 'eof') {
         const tl = t.type.label;

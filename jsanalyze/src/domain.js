@@ -3656,6 +3656,52 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
   if (cell.proto === null || (a.nullProto && b.nullProto)) {
     cell.nullProto = true;
   }
+  if (a.classChain && b.classChain && a.classChain === b.classChain) {
+    cell.classChain = a.classChain;
+  } else if (a.classChain && !b.classChain) {
+    cell.classChain = a.classChain;
+  } else if (b.classChain && !a.classChain) {
+    cell.classChain = b.classChain;
+  }
+  if (a.nonEnum || b.nonEnum) {
+    const mergedNE = new Set();
+    if (a.nonEnum) {
+      for (const k of a.nonEnum) {
+        if ((b.nonEnum && b.nonEnum.has(k)) || !Object.prototype.hasOwnProperty.call(b.fields, k)) {
+          mergedNE.add(k);
+        }
+      }
+    }
+    if (b.nonEnum) {
+      for (const k of b.nonEnum) {
+        if ((a.nonEnum && a.nonEnum.has(k)) || !Object.prototype.hasOwnProperty.call(a.fields, k)) {
+          mergedNE.add(k);
+        }
+      }
+    }
+    if (mergedNE.size > 0) cell.nonEnum = Object.freeze(mergedNE);
+  }
+  if (a.nonWritable || b.nonWritable) {
+    const mergedNW = new Set();
+    if (a.nonWritable) {
+      for (const k of a.nonWritable) {
+        if ((b.nonWritable && b.nonWritable.has(k)) || !Object.prototype.hasOwnProperty.call(b.fields, k)) {
+          mergedNW.add(k);
+        }
+      }
+    }
+    if (b.nonWritable) {
+      for (const k of b.nonWritable) {
+        if ((a.nonWritable && a.nonWritable.has(k)) || !Object.prototype.hasOwnProperty.call(a.fields, k)) {
+          mergedNW.add(k);
+        }
+      }
+    }
+    if (mergedNW.size > 0) cell.nonWritable = Object.freeze(mergedNW);
+  }
+  if (a.frozen && b.frozen) cell.frozen = true;
+  if (a.sealed && b.sealed) cell.sealed = true;
+  if (a.nonExtensible && b.nonExtensible) cell.nonExtensible = true;
   return Object.freeze(cell);
 }
 

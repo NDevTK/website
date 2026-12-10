@@ -86,6 +86,7 @@ const testFiles = [
   'm34-realworld-hardening.test.js',
   'external-scripts.test.js',
   'strict-csp-and-library-tracing.test.js',
+  'ecmascript-semantics.test.js',
   'architecture-boundary.test.js',
 ];
 

@@ -182,6 +182,8 @@ function computeBlockLiveIn(fn, defs) {
     const pDef = new Set();
     const phis = [];
     use.add('__pendingThrown__');
+    use.add('__definiteThrow__');
+    use.add('__mayThrow__');
 
     for (const instr of block.instructions) {
       if (instr.op === OP.PHI) {
@@ -206,7 +208,7 @@ function computeBlockLiveIn(fn, defs) {
           for (const r of hoistedCaptureRegs) ops.push(r);
           break;
         case OP.GET_INDEX:
-          ops.push(instr.object, instr.key);
+          ops.push(instr.object, instr.key, instr.superFallbackThis);
           for (const r of hoistedCaptureRegs) ops.push(r);
           break;
         case OP.SET_PROP:
@@ -275,6 +277,9 @@ function computeBlockLiveIn(fn, defs) {
           break;
         case OP.CAST:
           ops.push(instr.source, instr.catchFallbackReg);
+          break;
+        case OP.OPAQUE:
+          ops.push(instr.catchFallbackReg, instr.savedThrowReg, instr.savedDefReg);
           break;
         default:
           break;
@@ -1301,6 +1306,10 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     if (added) enqueueVariant(blockId, variantIdx);
   }
 
+  // Uncaught definite throws that stopped a block mid-execution
+  // outside any enclosing `try/catch` or `try/finally`.
+  const uncaughtThrowStates = [];
+
   // Entry block is reachable under whatever `path` the caller
   // passed in — null for the top-level (outermost) function, a
   // non-trivial formula for a callee walked from
@@ -1346,15 +1355,31 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     ctx._stateAssumptionIds = state.assumptionIds || [];
 
     let instrThrew = false;
+    let threwRoutedToCheck = false;
     try {
       state = D.unfreezeState(state);
-      for (const instr of block.instructions) {
+      const instrs = block.instructions;
+      const lastInstr = instrs.length > 0 ? instrs[instrs.length - 1] : null;
+      const hasTrailingThrowCheck = !!(lastInstr && lastInstr.op === OP.OPAQUE &&
+        (lastInstr.isTryThrowCheck || lastInstr.isFinallyThrowCheck) &&
+        block.terminator && block.terminator.op === OP.BRANCH);
+      for (let ii = 0; ii < instrs.length; ii++) {
+        const instr = instrs[ii];
         if (instr.op === OP.PHI) continue;
+        if (isTopFn) ctx._liveTopState = state;
         ctx._instrThrew = false;
         state = await applyInstruction(ctx, state, instr);
         if (ctx._instrThrew) {
           ctx._instrThrew = false;
           instrThrew = true;
+          if (hasTrailingThrowCheck && ii < instrs.length - 1) {
+            // Route definite mid-block throw straight through this
+            // block's trailing throw check so `catch` / `finally` runs
+            // with the exact throw-point state and remaining statements
+            // in the block are skipped.
+            state = await applyInstruction(ctx, state, lastInstr);
+            threwRoutedToCheck = true;
+          }
           break;
         }
       }
@@ -1366,7 +1391,10 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       ctx._instrThrew = false;
     }
 
-    if (instrThrew) continue;
+    if (instrThrew && !threwRoutedToCheck) {
+      uncaughtThrowStates.push(state);
+      continue;
+    }
 
     // Stash the per-variant out-state for phi resolution in
     // successors and for exit collection.
@@ -1592,6 +1620,14 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       }
     }
   }
+  for (const s of uncaughtThrowStates) {
+    if (!s) continue;
+    const pt = D.getReg(s, '__pendingThrown__');
+    const tv = (pt && pt.kind !== D.V.BOTTOM) ? pt : D.opaque([], 'Error', null);
+    thrownValue = thrownValue ? D.join(thrownValue, tv) : tv;
+    mergeThrownHeap(s.heap);
+  }
+  let mayThrow = false;
   for (const s of exitVariants) {
     if (!s) continue;
     const pt = D.getReg(s, '__pendingThrown__');
@@ -1599,7 +1635,12 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       thrownValue = thrownValue ? D.join(thrownValue, pt) : pt;
       mergeThrownHeap(s.heap);
     }
+    const mt = D.getReg(s, '__mayThrow__');
+    if (mt && mt.kind === D.V.CONCRETE && mt.value === true) {
+      mayThrow = true;
+    }
   }
+  const alwaysThrows = exitVariants.length === 0 && !!(thrownValue && thrownValue.kind !== D.V.BOTTOM);
 
   // Record named variable value sets for `trace.mayBe` / `query.valueSetOf`.
   if (fn._finalScope && exitState && exitState.regs) {
@@ -1622,6 +1663,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       ctx._fnMayBe[key] = ctx._fnMayBe[key] ? D.join(ctx._fnMayBe[key], val) : val;
     }
   }
+
+  if (isTopFn && exitState) ctx._liveTopState = exitState;
 
   return {
     get blockStates() {
@@ -1651,6 +1694,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     returnValue,
     thrownValue,
     thrownHeap,
+    alwaysThrows,
+    mayThrow,
   };
 }
 

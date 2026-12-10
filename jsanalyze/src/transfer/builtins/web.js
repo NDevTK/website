@@ -272,6 +272,9 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
   }
 
   async function handleInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    if ((tv.typeName === 'Request' || tv.typeName === 'Response') && m === 'clone') {
+      return { state, value: tv };
+    }
     // --- 4a0. Static `data:` URL Response body readers (no network taint) ---
     if (tv.typeName === 'Response' && tv.staticDataUrl) {
       if (m === 'blob' || m === 'text' || m === 'json' || m === 'arrayBuffer' || m === 'formData') {

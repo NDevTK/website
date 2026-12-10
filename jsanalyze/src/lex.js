@@ -533,12 +533,17 @@ function createTokenizer(source, filename) {
     const startPos = iter.pos;
     const startLoc = curLoc();
     let out = '';
+    let rawOut = '';
     let chunkStart = iter.pos;
+    let rawChunkStart = iter.pos;
     while (iter.pos < len) {
       const cc = src.charCodeAt(iter.pos);
       if (cc === 96 || (cc === 36 && iter.pos + 1 < len && src.charCodeAt(iter.pos + 1) === 123)) {
         out += src.slice(chunkStart, iter.pos);
-        return mkToken(T_TEMPLATE, out, startPos, startLoc);
+        rawOut += src.slice(rawChunkStart, iter.pos);
+        const tok = mkToken(T_TEMPLATE, out, startPos, startLoc);
+        tok.raw = rawOut;
+        return tok;
       }
       if (cc === 92) { // '\'
         out += src.slice(chunkStart, iter.pos);
@@ -547,16 +552,20 @@ function createTokenizer(source, filename) {
         chunkStart = iter.pos;
         continue;
       }
-      if (cc === 13) { // normalize CR and CRLF to LF in template cooked value
+      if (cc === 13) { // normalize CR and CRLF to LF in template cooked & raw values
         out += src.slice(chunkStart, iter.pos) + '\n';
+        rawOut += src.slice(rawChunkStart, iter.pos) + '\n';
         advanceNewline();
         chunkStart = iter.pos;
+        rawChunkStart = iter.pos;
         continue;
       }
       if (cc === 10 || cc === 0x2028 || cc === 0x2029) {
         out += src.slice(chunkStart, iter.pos) + src[iter.pos];
+        rawOut += src.slice(rawChunkStart, iter.pos) + src[iter.pos];
         advanceNewline();
         chunkStart = iter.pos;
+        rawChunkStart = iter.pos;
         continue;
       }
       iter.pos++;

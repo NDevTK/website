@@ -93,7 +93,7 @@ function createBuiltins(deps) {
   const applyBuiltinGlobalCall = _core.applyBuiltinGlobalCall;
 
   async function applyBuiltinMethodCall(ctx, state, instr, thisValue, effectiveArgs, loc, callee) {
-    const globalRes = applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+    const globalRes = await applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
     if (globalRes) return globalRes;
     if (!instr.methodName || !thisValue) return null;
     // User-assigned closure property overrides builtin prototype methods.

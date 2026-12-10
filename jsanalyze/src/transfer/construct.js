@@ -21,8 +21,15 @@ function createConstruct(deps) {
     buildConcreteRegExpValue, constructLiveUrl,
     isArrayCell, isSetCell, isGeneratorCell, mapKeyForValue,
     collectSetElements, inspectArrayCell, allocArrayFromValues,
-    siteObjId,
+    siteObjId, markMayThrow, markDefiniteThrow, getProxyTrap,
   } = deps;
+
+  const TYPED_ARRAY_BPE = Object.freeze({
+    Int8Array: 1, Uint8Array: 1, Uint8ClampedArray: 1,
+    Int16Array: 2, Uint16Array: 2,
+    Int32Array: 4, Uint32Array: 4, Float32Array: 4,
+    Float64Array: 8, BigInt64Array: 8, BigUint64Array: 8,
+  });
 
   function buildErrorObject(ctx, state, instr, ctorName, args, loc) {
     const isAgg = ctorName === 'AggregateError';
@@ -88,7 +95,9 @@ function createConstruct(deps) {
     return await applyConstructCore(ctx, state, instr, ctorValue, effectiveArgs, loc);
   }
 
-  async function applyConstructCore(ctx, state, instr, ctorValue, effectiveArgs, loc) {
+  async function applyConstructCore(ctx, state, instr, ctorValue, effectiveArgs, loc, newTargetVal) {
+    const origCtorValue = ctorValue;
+    const effectiveNewTarget = newTargetVal || origCtorValue;
     // Wave 12b: record every `new X(...)` as a call site too.
     // Consumers (fetch-trace, csp-derive) filter trace.calls
     // by callee name — `new WebSocket(...)`, `new Function(...)`,
@@ -112,6 +121,162 @@ function createConstruct(deps) {
     // Classify constructor sinks (`new Function("a", h)`, `new Worker(h)`, etc.).
     maybeEmitSinkFlowForCall(ctx, newInstr, null, effectiveArgs, loc, ctorValue, true);
   
+    // Proxy `construct` trap (`new proxy(...args)`):
+    if (ctorValue && ctorValue.kind === D.V.OBJECT && ctorValue.objId) {
+      const pCell = D.overlayGet(state.heap, ctorValue.objId);
+      if (pCell && pCell.kind === 'Proxy' && pCell.fields) {
+        if (pCell.fields.__revoked__ && pCell.fields.__revoked__.kind === D.V.CONCRETE && pCell.fields.__revoked__.value === true) {
+          state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+          return D.setReg(state, instr.dest, D.bottom());
+        }
+        const pTarget = pCell.fields.__proxyTarget__;
+        const pHandler = pCell.fields.__proxyHandler__;
+        const ctorTrap = getProxyTrap(state, pHandler, 'construct');
+        if (ctorTrap) {
+          const argArr = allocArrayFromValues(ctx, state, instr, 'pc', effectiveArgs, effectiveArgs.length, loc);
+          const r = await invokeCalleeValue(
+            ctx, argArr.state, instr, ctorTrap, pHandler,
+            [pTarget, argArr.ref, effectiveNewTarget], loc
+          );
+          return D.setReg(r.state, instr.dest, r.value);
+        }
+        if (pTarget) {
+          return await applyConstructCore(ctx, state, instr, pTarget, effectiveArgs, loc, effectiveNewTarget);
+        }
+      }
+    }
+
+    // Builtin `new ArrayBuffer(byteLength)` / `new SharedArrayBuffer(byteLength)`.
+    if (ctorBuiltin === 'ArrayBuffer' || ctorBuiltin === 'SharedArrayBuffer') {
+      const lenArg = unwrapPromiseValue(effectiveArgs[0]);
+      const byteLenVal = (lenArg && lenArg.kind === D.V.CONCRETE && typeof lenArg.value === 'number' && lenArg.value >= 0)
+        ? D.withFormula(D.concrete(Math.trunc(lenArg.value), 'number', loc), SMT.mkConst(Math.trunc(lenArg.value)))
+        : D.opaque([], 'Number', loc);
+      const abId = siteObjId(ctx, state, instr, 'ab');
+      const abCell = Object.freeze({
+        kind: 'ArrayBuffer',
+        fields: Object.freeze({ byteLength: byteLenVal }),
+        typeName: ctorBuiltin,
+        origin: loc,
+      });
+      state = writeHeapCell(state, abId, abCell);
+      return D.setReg(state, instr.dest, D.objectRef(abId, ctorBuiltin, loc));
+    }
+
+    // Builtin TypedArrays (`new Uint8Array(...)`, `new Int32Array(...)`, etc.).
+    if (ctorBuiltin && hasOwn(TYPED_ARRAY_BPE, ctorBuiltin)) {
+      const bpe = TYPED_ARRAY_BPE[ctorBuiltin];
+      const arg0 = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+      const taId = siteObjId(ctx, state, instr, 'ta');
+      const fields = Object.create(null);
+      fields.BYTES_PER_ELEMENT = D.concrete(bpe, 'number', loc);
+      let elemLen = null;
+      let bufRef = null;
+      let byteOffset = D.concrete(0, 'number', loc);
+      let taLabels = D.EMPTY_LABELS;
+      let taIds = [];
+      if (!arg0 || (arg0.kind === D.V.CONCRETE && arg0.value === undefined)) {
+        elemLen = 0;
+      } else if (arg0.kind === D.V.CONCRETE && typeof arg0.value === 'number' &&
+                 Number.isInteger(arg0.value) && arg0.value >= 0) {
+        elemLen = arg0.value;
+        fields.__any__ = D.concrete(0, 'number', loc);
+      } else if (arg0.kind === D.V.OBJECT && arg0.objId) {
+        const ac = D.overlayGet(state.heap, arg0.objId);
+        if (ac && (ac.kind === 'ArrayBuffer' || arg0.typeName === 'ArrayBuffer' || arg0.typeName === 'SharedArrayBuffer')) {
+          bufRef = arg0;
+          const offArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+          const lenArg = effectiveArgs.length >= 3 ? unwrapPromiseValue(effectiveArgs[2]) : null;
+          const offNum = (offArg && offArg.kind === D.V.CONCRETE && typeof offArg.value === 'number') ? Math.trunc(offArg.value) : 0;
+          byteOffset = D.concrete(offNum, 'number', loc);
+          if (lenArg && lenArg.kind === D.V.CONCRETE && typeof lenArg.value === 'number') {
+            elemLen = Math.trunc(lenArg.value);
+          } else if (ac.fields && ac.fields.byteLength && ac.fields.byteLength.kind === D.V.CONCRETE && typeof ac.fields.byteLength.value === 'number') {
+            elemLen = Math.max(0, Math.floor((ac.fields.byteLength.value - offNum) / bpe));
+          }
+          if (ac.fields && ac.fields.__any__) fields.__any__ = ac.fields.__any__;
+        } else if (ac && (isArrayCell(arg0, ac) || ac.kind === 'TypedArray')) {
+          const info = inspectArrayCell(ac);
+          if (info.exactLen !== null) {
+            elemLen = info.exactLen;
+            for (let i = 0; i < info.exactLen; i++) {
+              const ev = hasOwn(info.fields, String(i)) ? unwrapPromiseValue(info.fields[String(i)]) : D.concrete(0, 'number', loc);
+              fields[String(i)] = (ev && ev.kind === D.V.CONCRETE && typeof ev.value === 'number')
+                ? ev
+                : (ev && ev.kind === D.V.CONCRETE ? D.concrete(Number(ev.value) || 0, 'number', loc, ev.labels) : (ev || D.concrete(0, 'number', loc)));
+            }
+          } else if (info.joinedElems) {
+            fields.__any__ = info.joinedElems;
+          }
+          if (arg0.labels && arg0.labels.size > 0) taLabels = mergeLabelSets(taLabels, arg0.labels);
+        }
+      } else if (arg0.labels && arg0.labels.size > 0) {
+        taLabels = mergeLabelSets(taLabels, arg0.labels);
+        if (arg0.assumptionIds) taIds = arg0.assumptionIds.slice();
+        fields.__any__ = D.opaque(taIds, 'Number', loc, taLabels);
+      }
+      const lenVal = elemLen !== null
+        ? D.withFormula(D.concrete(elemLen, 'number', loc), SMT.mkConst(elemLen))
+        : D.opaque([], 'Number', loc);
+      const byteLenVal = elemLen !== null
+        ? D.withFormula(D.concrete(elemLen * bpe, 'number', loc), SMT.mkConst(elemLen * bpe))
+        : D.opaque([], 'Number', loc);
+      if (!bufRef) {
+        const abId = siteObjId(ctx, state, instr, 'tab');
+        state = writeHeapCell(state, abId, Object.freeze({
+          kind: 'ArrayBuffer',
+          fields: Object.freeze({ byteLength: byteLenVal }),
+          typeName: 'ArrayBuffer',
+          origin: loc,
+        }));
+        bufRef = D.objectRef(abId, 'ArrayBuffer', loc, taLabels);
+      }
+      fields.length = lenVal;
+      fields.byteLength = byteLenVal;
+      fields.byteOffset = byteOffset;
+      fields.buffer = bufRef;
+      const taCell = Object.freeze({
+        kind: 'TypedArray',
+        fields: Object.freeze(fields),
+        typeName: ctorBuiltin,
+        origin: loc,
+      });
+      state = writeHeapCell(state, taId, taCell);
+      let taRef = D.objectRef(taId, ctorBuiltin, loc, taLabels);
+      if (taIds.length > 0) taRef = D.withAssumptionIds(taRef, taIds);
+      return D.setReg(state, instr.dest, taRef);
+    }
+
+    // Builtin `new DataView(buffer, byteOffset?, byteLength?)`.
+    if (ctorBuiltin === 'DataView') {
+      const bufArg = unwrapPromiseValue(effectiveArgs[0]);
+      const offArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+      const lenArg = effectiveArgs.length >= 3 ? unwrapPromiseValue(effectiveArgs[2]) : null;
+      const offNum = (offArg && offArg.kind === D.V.CONCRETE && typeof offArg.value === 'number') ? Math.trunc(offArg.value) : 0;
+      let byteLenVal = D.opaque([], 'Number', loc);
+      if (lenArg && lenArg.kind === D.V.CONCRETE && typeof lenArg.value === 'number') {
+        byteLenVal = D.concrete(Math.trunc(lenArg.value), 'number', loc);
+      } else if (bufArg && bufArg.kind === D.V.OBJECT && bufArg.objId) {
+        const bc = D.overlayGet(state.heap, bufArg.objId);
+        if (bc && bc.fields && bc.fields.byteLength && bc.fields.byteLength.kind === D.V.CONCRETE) {
+          byteLenVal = D.concrete(Math.max(0, bc.fields.byteLength.value - offNum), 'number', loc);
+        }
+      }
+      const dvId = siteObjId(ctx, state, instr, 'dv');
+      const dvCell = Object.freeze({
+        kind: 'DataView',
+        fields: Object.freeze({
+          buffer: bufArg || D.opaque([], 'ArrayBuffer', loc),
+          byteOffset: D.concrete(offNum, 'number', loc),
+          byteLength: byteLenVal,
+        }),
+        typeName: 'DataView',
+        origin: loc,
+      });
+      state = writeHeapCell(state, dvId, dvCell);
+      return D.setReg(state, instr.dest, D.objectRef(dvId, 'DataView', loc, bufArg && bufArg.labels));
+    }
+
     // Builtin `new Array(...)`.
     if (ctorBuiltin === 'Array') {
       if (effectiveArgs.length === 1 &&
@@ -245,12 +410,25 @@ function createConstruct(deps) {
         { _promiseRejectToken: token }
       ));
       if (execFn && execFn.kind !== D.V.BOTTOM) {
+        const prevThrown = D.getReg(state, '__pendingThrown__');
+        const prevDef = D.getReg(state, '__definiteThrow__');
+        const prevMay = D.getReg(state, '__mayThrow__');
+        const prevFlag = ctx._instrThrew;
+        let callSt = D.setReg(state, '__pendingThrown__', D.bottom());
+        callSt = D.setReg(callSt, '__definiteThrow__', D.bottom());
+        callSt = D.setReg(callSt, '__mayThrow__', D.bottom());
+        ctx._instrThrew = false;
         const r = await invokeCalleeValue(
-          ctx, state, instr, execFn,
+          ctx, callSt, instr, execFn,
           D.concrete(undefined, undefined, loc),
           [resolveFn, rejectFn], loc
         );
-        state = r.state;
+        const thrown = D.getReg(r.state, '__pendingThrown__');
+        ctx._instrThrew = prevFlag;
+        state = D.setReg(D.setReg(D.setReg(r.state, '__pendingThrown__', prevThrown), '__definiteThrow__', prevDef), '__mayThrow__', prevMay);
+        if (thrown && thrown.kind !== D.V.BOTTOM && !box.value) {
+          box.rejected = box.rejected ? D.join(box.rejected, thrown) : thrown;
+        }
       }
       if (box.value || box.rejected) {
         return D.setReg(state, instr.dest, wrapPromiseValue(box.value, loc, box.rejected));
@@ -791,6 +969,7 @@ function createConstruct(deps) {
     // own).
     let classTypeName = null;
     let classChainCells = null;  // class cells ordered root-first
+    let classChainIds = null;    // class objIds ordered root-first (for `instanceof`)
     let ctorChain = null;        // ctors to invoke ordered root-first
     if (ctorValue && ctorValue.kind === D.V.OBJECT) {
       const cell = D.overlayGet(state.heap, ctorValue.objId);
@@ -799,6 +978,7 @@ function createConstruct(deps) {
           classTypeName = ctorValue.typeName.slice('class:'.length);
         }
         classChainCells = [];
+        classChainIds = [];
         let cur = ctorValue;
         const seen = new Set();
         while (cur && cur.kind === D.V.OBJECT && !seen.has(cur.objId)) {
@@ -806,6 +986,7 @@ function createConstruct(deps) {
           const c = D.overlayGet(state.heap, cur.objId);
           if (!c || !c.fields || !c.fields.__ctor__) break;
           classChainCells.unshift(c);
+          classChainIds.unshift(cur.objId);
           cur = c.fields.__parent__ || null;
         }
         // Build ctorChain walking leaf-to-root, stopping as soon as a
@@ -898,19 +1079,25 @@ function createConstruct(deps) {
       const instCell = D.overlayGet(newState.heap, objId);
       if (instCell) {
         let protoFields = null;
+        let protoNonEnum = null;
         for (const clsCell of classChainCells) {
           if (!clsCell || !clsCell.fields) continue;
           for (const k in clsCell.fields) {
             if (k.startsWith('__proto_')) {
+              const mName = k.slice('__proto_'.length);
               if (!protoFields) protoFields = Object.assign(Object.create(null), instCell.fields);
-              protoFields[k.slice('__proto_'.length)] = clsCell.fields[k];
+              protoFields[mName] = clsCell.fields[k];
+              if (!protoNonEnum) protoNonEnum = new Set(instCell.nonEnum || []);
+              protoNonEnum.add(mName);
             }
           }
         }
-        if (protoFields) {
-          const updatedCell = Object.freeze(Object.assign({}, instCell, {
-            fields: Object.freeze(protoFields),
-          }));
+        if (protoFields || (classChainIds && classChainIds.length > 0)) {
+          const extra = {};
+          if (protoFields) extra.fields = Object.freeze(protoFields);
+          if (protoNonEnum && protoNonEnum.size > 0) extra.nonEnum = Object.freeze(protoNonEnum);
+          if (classChainIds && classChainIds.length > 0) extra.classChain = Object.freeze(classChainIds);
+          const updatedCell = Object.freeze(Object.assign({}, instCell, extra));
           newState = writeHeapCell(newState, objId, updatedCell);
         }
       }
@@ -938,6 +1125,9 @@ function createConstruct(deps) {
       if (fn.thisReg != null) {
         calleeInit = D.setReg(calleeInit, fn.thisReg, thisRef);
       }
+      if (fn.newTargetReg != null) {
+        calleeInit = D.setReg(calleeInit, fn.newTargetReg, effectiveNewTarget || D.concrete(undefined, undefined, loc));
+      }
       const restIdx = fn.restParamIndex != null ? fn.restParamIndex : -1;
       const normalParamCount = restIdx >= 0 ? restIdx : fn.params.length;
       for (let i = 0; i < normalParamCount && i < fn.params.length; i++) {
@@ -963,9 +1153,11 @@ function createConstruct(deps) {
       const savedPath = ctx.currentPath;
       const savedBlockId = ctx.currentBlockId;
       const savedThis = ctx._currentThisValue;
+      const savedNewTarget = ctx._currentNewTarget;
       const savedLiveSlots = ctx._liveSlots;
       const savedEffArgs = ctx._currentEffectiveArgs;
       ctx._currentThisValue = thisRef;
+      ctx._currentNewTarget = effectiveNewTarget || D.concrete(undefined, undefined, loc);
       ctx._liveSlots = mergedLiveSlots;
       ctx._currentEffectiveArgs = effectiveArgs;
       let calleeResult;
@@ -976,6 +1168,7 @@ function createConstruct(deps) {
         ctx.currentPath = savedPath;
         ctx.currentBlockId = savedBlockId;
         ctx._currentThisValue = savedThis;
+        ctx._currentNewTarget = savedNewTarget;
         ctx._liveSlots = savedLiveSlots;
         ctx._currentEffectiveArgs = savedEffArgs;
       }
@@ -983,6 +1176,22 @@ function createConstruct(deps) {
         newState = D.withHeap(newState, calleeResult.exitState.heap);
         lastExitState = calleeResult.exitState;
         lastFn = fn;
+      }
+      if (calleeResult && calleeResult.thrownValue && calleeResult.thrownValue.kind !== D.V.BOTTOM) {
+        if (calleeResult.thrownHeap) {
+          newState = D.withHeap(newState, calleeResult.thrownHeap);
+        }
+        if (calleeResult.alwaysThrows) {
+          newState = markDefiniteThrow(ctx, newState, calleeResult.thrownValue, loc);
+          return D.setReg(newState, instr.dest, D.bottom());
+        }
+        const prevT = D.getReg(newState, '__pendingThrown__');
+        const nextT = (prevT && prevT.kind !== D.V.BOTTOM)
+          ? D.join(prevT, calleeResult.thrownValue)
+          : calleeResult.thrownValue;
+        newState = D.setReg(newState, '__pendingThrown__', nextT);
+      } else if (calleeResult && calleeResult.mayThrow) {
+        newState = markMayThrow(newState);
       }
     }
   

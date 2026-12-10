@@ -4,6 +4,7 @@
 'use strict';
 
 const { REASONS } = require('../../assumptions.js');
+const { resolveRelativeModulePath } = require('../../ir.js');
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
@@ -21,6 +22,7 @@ function createCoreBuiltins(deps) {
     mergeOpaqueSourceIntoFields, collectWebPairEntries,
     invokeCalleeValue, resolveCallReturnViaDB, applyCallWrites,
     expandSpreadArgs, applyConstructCore, siteObjId,
+    coerceObjectToPrimitive, emitTaintFlow,
     hexNibble, decodeBase64Strict, encodeBase64Latin1, decodeUriSafe,
   } = deps;
   const {
@@ -158,7 +160,269 @@ function deepCloneValue(ctx, state, instr, val, loc, cloneMap) {
     return out.join('');
   }
 
-function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {
+  // Strictly iterative, catch-free RFC 8259 / ECMA-262 JSON parser.
+  // Returns `{ ok: true, value }` or `{ ok: false }`.
+  function parseJsonSafe(str) {
+    if (typeof str !== 'string') return { ok: false };
+    const len = str.length;
+    let pos = 0;
+    const skipWs = () => {
+      while (pos < len) {
+        const c = str.charCodeAt(pos);
+        if (c === 32 || c === 9 || c === 10 || c === 13) pos++;
+        else break;
+      }
+    };
+    const readString = () => {
+      if (str.charCodeAt(pos) !== 34) return null; // '"'
+      pos++;
+      let res = '';
+      while (pos < len) {
+        const c = str.charCodeAt(pos++);
+        if (c === 34) return { ok: true, value: res };
+        if (c < 0x20) return null; // unescaped control char
+        if (c === 92) { // '\\'
+          if (pos >= len) return null;
+          const esc = str.charCodeAt(pos++);
+          if (esc === 34) res += '"';
+          else if (esc === 92) res += '\\';
+          else if (esc === 47) res += '/';
+          else if (esc === 98) res += '\b';
+          else if (esc === 102) res += '\f';
+          else if (esc === 110) res += '\n';
+          else if (esc === 114) res += '\r';
+          else if (esc === 116) res += '\t';
+          else if (esc === 117) { // \uXXXX
+            if (pos + 4 > len) return null;
+            const hex = str.slice(pos, pos + 4);
+            if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
+            pos += 4;
+            res += String.fromCharCode(parseInt(hex, 16));
+          } else {
+            return null;
+          }
+        } else {
+          res += String.fromCharCode(c);
+        }
+      }
+      return null;
+    };
+    const readNumber = () => {
+      const start = pos;
+      if (str.charCodeAt(pos) === 45) pos++; // '-'
+      if (pos >= len) return null;
+      if (str.charCodeAt(pos) === 48) {
+        pos++;
+      } else if (str.charCodeAt(pos) >= 49 && str.charCodeAt(pos) <= 57) {
+        pos++;
+        while (pos < len && str.charCodeAt(pos) >= 48 && str.charCodeAt(pos) <= 57) pos++;
+      } else {
+        return null;
+      }
+      if (pos < len && str.charCodeAt(pos) === 46) { // '.'
+        pos++;
+        if (pos >= len || str.charCodeAt(pos) < 48 || str.charCodeAt(pos) > 57) return null;
+        while (pos < len && str.charCodeAt(pos) >= 48 && str.charCodeAt(pos) <= 57) pos++;
+      }
+      if (pos < len && (str.charCodeAt(pos) === 101 || str.charCodeAt(pos) === 69)) {
+        pos++;
+        if (pos < len && (str.charCodeAt(pos) === 43 || str.charCodeAt(pos) === 45)) pos++;
+        if (pos >= len || str.charCodeAt(pos) < 48 || str.charCodeAt(pos) > 57) return null;
+        while (pos < len && str.charCodeAt(pos) >= 48 && str.charCodeAt(pos) <= 57) pos++;
+      }
+      return { ok: true, value: Number(str.slice(start, pos)) };
+    };
+
+    const stack = [];
+    let rootDone = false;
+    let rootValue = undefined;
+    const deliver = (val) => {
+      if (stack.length === 0) {
+        rootValue = val;
+        rootDone = true;
+        return;
+      }
+      const top = stack[stack.length - 1];
+      if (top.kind === 'array') {
+        top.arr.push(val);
+        top.expect = 'comma_or_end';
+      } else {
+        top.obj[top.curKey] = val;
+        top.curKey = null;
+        top.expect = 'comma_or_end';
+      }
+    };
+
+    while (true) {
+      skipWs();
+      if (stack.length > 0) {
+        const top = stack[stack.length - 1];
+        if (top.expect === 'comma_or_end') {
+          if (pos >= len) return { ok: false };
+          const ch = str.charCodeAt(pos);
+          if (top.kind === 'array' && ch === 93) { // ']'
+            pos++;
+            stack.pop();
+            deliver(top.arr);
+            continue;
+          }
+          if (top.kind === 'object' && ch === 125) { // '}'
+            pos++;
+            stack.pop();
+            deliver(top.obj);
+            continue;
+          }
+          if (ch === 44) { // ','
+            pos++;
+            top.expect = top.kind === 'array' ? 'value' : 'key';
+            continue;
+          }
+          return { ok: false };
+        }
+        if (top.kind === 'object' && top.expect === 'key_or_end') {
+          if (pos < len && str.charCodeAt(pos) === 125) {
+            pos++;
+            stack.pop();
+            deliver(top.obj);
+            continue;
+          }
+          top.expect = 'key';
+        }
+        if (top.kind === 'object' && top.expect === 'key') {
+          const ks = readString();
+          if (!ks) return { ok: false };
+          skipWs();
+          if (pos >= len || str.charCodeAt(pos) !== 58) return { ok: false }; // ':'
+          pos++;
+          top.curKey = ks.value;
+          top.expect = 'value';
+          continue;
+        }
+        if (top.kind === 'array' && top.expect === 'value_or_end') {
+          if (pos < len && str.charCodeAt(pos) === 93) {
+            pos++;
+            stack.pop();
+            deliver(top.arr);
+            continue;
+          }
+          top.expect = 'value';
+        }
+      } else if (rootDone) {
+        break;
+      }
+
+      if (pos >= len) return { ok: false };
+      const ch = str.charCodeAt(pos);
+      if (ch === 123) { // '{'
+        pos++;
+        stack.push({ kind: 'object', obj: Object.create(null), curKey: null, expect: 'key_or_end' });
+        continue;
+      }
+      if (ch === 91) { // '['
+        pos++;
+        stack.push({ kind: 'array', arr: [], expect: 'value_or_end' });
+        continue;
+      }
+      if (ch === 34) { // '"'
+        const s = readString();
+        if (!s) return { ok: false };
+        deliver(s.value);
+        continue;
+      }
+      if (ch === 116 && str.slice(pos, pos + 4) === 'true') {
+        pos += 4;
+        deliver(true);
+        continue;
+      }
+      if (ch === 102 && str.slice(pos, pos + 5) === 'false') {
+        pos += 5;
+        deliver(false);
+        continue;
+      }
+      if (ch === 110 && str.slice(pos, pos + 4) === 'null') {
+        pos += 4;
+        deliver(null);
+        continue;
+      }
+      if (ch === 45 || (ch >= 48 && ch <= 57)) {
+        const n = readNumber();
+        if (!n) return { ok: false };
+        deliver(n.value);
+        continue;
+      }
+      return { ok: false };
+    }
+    skipWs();
+    if (pos !== len || !rootDone) return { ok: false };
+    return { ok: true, value: rootValue };
+  }
+
+  // Strictly iterative materialization of a parsed concrete JSON value into
+  // abstract Values and heap cells, preserving taint labels & assumptionIds.
+  function materializeJsonValue(ctx, state, instr, root, labels, assumptionIds, loc) {
+    let seq = 0;
+    const attachMeta = (v) => {
+      let out = v;
+      if (labels && labels.size > 0) out = D.withLabels(out, labels);
+      if (assumptionIds && assumptionIds.length > 0) out = D.withAssumptionIds(out, assumptionIds);
+      return out;
+    };
+    const toLeaf = (val) => {
+      if (val === null) return attachMeta(D.concrete(null, 'null', loc));
+      if (typeof val === 'string') return attachMeta(D.withFormula(D.concrete(val, 'string', loc), SMT.mkConst(val)));
+      if (typeof val === 'number') return attachMeta(D.withFormula(D.concrete(val, 'number', loc), SMT.mkConst(val)));
+      if (typeof val === 'boolean') return attachMeta(D.withFormula(D.concrete(val, 'boolean', loc), SMT.mkConst(val)));
+      return attachMeta(D.concrete(undefined, undefined, loc));
+    };
+    if (root === null || typeof root !== 'object') {
+      return { state, value: toLeaf(root) };
+    }
+    const allocShell = (jsVal) => {
+      const id = siteObjId(ctx, state, instr, 'jp_' + (seq++));
+      const isArr = Array.isArray(jsVal);
+      const ref = attachMeta(D.objectRef(id, isArr ? 'Array' : 'Object', loc));
+      return { id, isArr, ref };
+    };
+    const rootShell = allocShell(root);
+    const work = [{ jsVal: root, id: rootShell.id, isArr: rootShell.isArr }];
+    while (work.length > 0) {
+      const item = work.pop();
+      const fields = Object.create(null);
+      if (item.isArr) {
+        fields.length = D.concrete(item.jsVal.length, 'number', loc);
+        for (let i = 0; i < item.jsVal.length; i++) {
+          const el = item.jsVal[i];
+          if (el !== null && typeof el === 'object') {
+            const sh = allocShell(el);
+            fields[String(i)] = sh.ref;
+            work.push({ jsVal: el, id: sh.id, isArr: sh.isArr });
+          } else {
+            fields[String(i)] = toLeaf(el);
+          }
+        }
+        state = writeHeapCell(state, item.id, Object.freeze({
+          kind: 'Array', fields: Object.freeze(fields), typeName: 'Array', origin: loc,
+        }));
+      } else {
+        for (const k in item.jsVal) {
+          const el = item.jsVal[k];
+          if (el !== null && typeof el === 'object') {
+            const sh = allocShell(el);
+            fields[k] = sh.ref;
+            work.push({ jsVal: el, id: sh.id, isArr: sh.isArr });
+          } else {
+            fields[k] = toLeaf(el);
+          }
+        }
+        state = writeHeapCell(state, item.id, Object.freeze({
+          kind: 'Object', fields: Object.freeze(fields), typeName: 'Object', origin: loc,
+        }));
+      }
+    }
+    return { state, value: rootShell.ref };
+  }
+
+async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {
     if (callee && callee.kind === D.V.CLOSURE) return null;
     const isWinThis = !thisValue ||
       (thisValue.kind === D.V.CONCRETE && thisValue.value === undefined) ||
@@ -169,6 +433,39 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
     const gName = TDB.builtinNameOf(ctx.typeDB, callee) || (!thisValue ? instr.calleeName : null);
     const mName = thisValue && isWinThis ? instr.methodName : null;
     const effectiveName = gName || mName;
+
+    if (effectiveName === 'import' && isWinThis) {
+      const specArg = unwrapPromiseValue(effectiveArgs[0]);
+      if (specArg && specArg.kind === D.V.CONCRETE && typeof specArg.value === 'string' &&
+          ctx.module && ctx.module._moduleExports && ctx.module._projectFileSet) {
+        const curFile = (loc && loc.file) || ctx.module.name || '';
+        const targetFile = resolveRelativeModulePath(curFile, specArg.value, ctx.module._projectFileSet);
+        const depExports = targetFile ? ctx.module._moduleExports.get(targetFile) : null;
+        if (depExports) {
+          const nsId = siteObjId(ctx, state, instr, 'dimp');
+          const nsFields = Object.create(null);
+          const topState = ctx._liveTopState || null;
+          for (const expName in depExports) {
+            const reg = depExports[expName];
+            let ev = D.getReg(state, reg);
+            if ((!ev || ev.kind === D.V.BOTTOM) && topState) {
+              ev = D.getReg(topState, reg);
+            }
+            if (ev && ev.kind === D.V.OBJECT && ev.typeName === 'ClosureCell' && ev.objId) {
+              const cc = D.overlayGet(state.heap, ev.objId) || (topState && D.overlayGet(topState.heap, ev.objId));
+              if (cc && cc.fields && cc.fields.v !== undefined) ev = cc.fields.v;
+            }
+            nsFields[expName] = (ev && ev.kind !== D.V.BOTTOM) ? ev : D.opaque([], null, loc);
+          }
+          state = writeHeapCell(state, nsId, Object.freeze({
+            kind: 'Object', fields: Object.freeze(nsFields), typeName: 'Module', origin: loc,
+          }));
+          return { state, value: wrapPromiseValue(D.objectRef(nsId, 'Module', loc), loc) };
+        }
+      }
+      const reached = collectReachableHeapTaint(state, specArg ? [specArg] : []);
+      return { state, value: D.opaque(reached.chainIds, 'Promise', loc, reached.labels), mayThrow: true };
+    }
 
     if (effectiveName === 'Boolean' && isWinThis) {
       if (effectiveArgs.length === 0) {
@@ -191,12 +488,17 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
       if (effectiveArgs.length === 0) {
         return { state, value: D.concrete('', 'string', loc) };
       }
-      const arg = unwrapPromiseValue(effectiveArgs[0]);
+      let arg = unwrapPromiseValue(effectiveArgs[0]);
       if (!arg || arg.kind === D.V.BOTTOM) {
         return { state, value: D.opaque([], 'String', loc) };
       }
+      if (arg.kind === D.V.OBJECT || arg.kind === D.V.DISJUNCT) {
+        const cr = await coerceObjectToPrimitive(ctx, state, instr, arg, 'string', loc);
+        state = cr.state;
+        if (cr.value) arg = cr.value;
+      }
       if (arg.kind === D.V.CONCRETE) {
-        let out = D.concrete(String(arg.value), 'string', loc, arg.labels);
+        let out = D.withFormula(D.concrete(String(arg.value), 'string', loc, arg.labels), SMT.mkConst(String(arg.value)));
         if (arg.assumptionIds && arg.assumptionIds.length > 0) out = D.withAssumptionIds(out, arg.assumptionIds);
         if (arg.sanitizedFor && arg.labels && arg.labels.size > 0) out = D.withSanitizedFor(out, arg.sanitizedFor);
         return { state, value: out };
@@ -211,6 +513,76 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
         out = D.withSanitizedFor(out, arg.sanitizedFor);
       }
       return { state, value: out };
+    }
+
+    if (effectiveName === 'Number' && isWinThis) {
+      if (effectiveArgs.length === 0) {
+        return { state, value: D.withFormula(D.concrete(0, 'number', loc), SMT.mkConst(0)) };
+      }
+      let arg = unwrapPromiseValue(effectiveArgs[0]);
+      if (!arg || arg.kind === D.V.BOTTOM) {
+        return { state, value: D.opaque([], 'Number', loc) };
+      }
+      if (arg.kind === D.V.OBJECT || arg.kind === D.V.DISJUNCT) {
+        const cr = await coerceObjectToPrimitive(ctx, state, instr, arg, 'number', loc);
+        state = cr.state;
+        if (cr.value) arg = cr.value;
+      }
+      if (arg.kind === D.V.CONCRETE && typeof arg.value !== 'symbol') {
+        const n = Number(arg.value);
+        return { state, value: D.withFormula(D.concrete(n, 'number', loc), SMT.mkConst(n)) };
+      }
+      if (arg.kind === D.V.INTERVAL) {
+        return { state, value: arg };
+      }
+      return { state, value: D.opaque([], 'Number', loc) };
+    }
+
+    if ((effectiveName === 'parseInt' || effectiveName === 'parseFloat' ||
+         effectiveName === 'isNaN' || effectiveName === 'isFinite') && isWinThis) {
+      let arg0 = unwrapPromiseValue(effectiveArgs[0]);
+      if (arg0 && (arg0.kind === D.V.OBJECT || arg0.kind === D.V.DISJUNCT)) {
+        const hint = (effectiveName === 'parseInt' || effectiveName === 'parseFloat') ? 'string' : 'number';
+        const cr = await coerceObjectToPrimitive(ctx, state, instr, arg0, hint, loc);
+        state = cr.state;
+        if (cr.value) arg0 = cr.value;
+      }
+      if (effectiveName === 'parseInt') {
+        const radArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+        if (arg0 && arg0.kind === D.V.CONCRETE && typeof arg0.value !== 'symbol' &&
+            (!radArg || (radArg.kind === D.V.CONCRETE && typeof radArg.value !== 'symbol'))) {
+          const n = radArg ? parseInt(String(arg0.value), Number(radArg.value)) : parseInt(String(arg0.value));
+          return { state, value: D.withFormula(D.concrete(n, 'number', loc), SMT.mkConst(n)) };
+        }
+        return { state, value: D.opaque([], 'Number', loc) };
+      }
+      if (effectiveName === 'parseFloat') {
+        if (arg0 && arg0.kind === D.V.CONCRETE && typeof arg0.value !== 'symbol') {
+          const n = parseFloat(String(arg0.value));
+          return { state, value: D.withFormula(D.concrete(n, 'number', loc), SMT.mkConst(n)) };
+        }
+        return { state, value: D.opaque([], 'Number', loc) };
+      }
+      if (effectiveName === 'isNaN') {
+        if (arg0 && arg0.kind === D.V.CONCRETE && typeof arg0.value !== 'symbol') {
+          const b = isNaN(arg0.value);
+          return { state, value: D.withFormula(D.concrete(b, 'boolean', loc), SMT.mkConst(b)) };
+        }
+        if (arg0 && arg0.kind === D.V.INTERVAL) {
+          return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+        }
+        return { state, value: D.opaque([], 'Boolean', loc) };
+      }
+      if (effectiveName === 'isFinite') {
+        if (arg0 && arg0.kind === D.V.CONCRETE && typeof arg0.value !== 'symbol') {
+          const b = isFinite(arg0.value);
+          return { state, value: D.withFormula(D.concrete(b, 'boolean', loc), SMT.mkConst(b)) };
+        }
+        if (arg0 && arg0.kind === D.V.INTERVAL && Number.isFinite(arg0.lo) && Number.isFinite(arg0.hi)) {
+          return { state, value: D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true)) };
+        }
+        return { state, value: D.opaque([], 'Boolean', loc) };
+      }
     }
   
     if (effectiveName === 'structuredClone' && isWinThis) {
@@ -232,6 +604,7 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
           }
           return { state, value: out };
         }
+        return { state, threw: true, thrownValue: D.opaque([], 'DOMException', loc) };
       }
       const reached = collectReachableHeapTaint(state, [arg]);
       let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
@@ -239,7 +612,7 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
       if (argF && argF.stringResult) {
         out = D.withFormula(out, SMT.mkApp('js.atob', [argF], { stringResult: true }));
       }
-      return { state, value: out };
+      return { state, value: out, mayThrow: true };
     }
   
     if ((callee && callee.typeName === 'GlobalDecodeURIComponent') ||
@@ -250,7 +623,7 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
       const opName = isComponent ? 'decodeURIComponent' : 'decodeURI';
       const arg = unwrapPromiseValue(effectiveArgs[0]);
       if (!arg || arg.kind === D.V.BOTTOM) {
-        return { state, value: D.opaque([], 'String', loc) };
+        return { state, value: D.opaque([], 'String', loc), mayThrow: true };
       }
       if (arg.kind === D.V.CONCRETE && typeof arg.value === 'string') {
         const decoded = decodeUriSafe(arg.value, isComponent);
@@ -261,6 +634,7 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
           }
           return { state, value: out };
         }
+        return { state, threw: true, thrownValue: D.opaque([], 'URIError', loc) };
       }
       const reached = collectReachableHeapTaint(state, [arg]);
       let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
@@ -268,7 +642,7 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
       if (argF && argF.stringResult) {
         out = D.withFormula(out, SMT.mkApp('js.' + opName, [argF], { stringResult: true }));
       }
-      return { state, value: out };
+      return { state, value: out, mayThrow: true };
     }
   
     if ((callee && callee.typeName === 'GlobalEncodeURIComponent') ||
@@ -416,6 +790,36 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
       }
       const rejectedParam = curRej || D.opaque([], null, loc);
       if (m === 'finally') {
+        const onFinally = effectiveArgs[0];
+        if (onFinally && !(onFinally.kind === D.V.CONCRETE && onFinally.value == null)) {
+          const hasFinCb = D.disjunctVariants(onFinally).some(v =>
+            v && (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall));
+          if (hasFinCb) {
+            const prevT = D.getReg(state, '__pendingThrown__');
+            const prevD = D.getReg(state, '__definiteThrow__');
+            const prevM = D.getReg(state, '__mayThrow__');
+            const prevFlag = ctx._instrThrew;
+            let callSt = D.setReg(state, '__pendingThrown__', D.bottom());
+            callSt = D.setReg(callSt, '__definiteThrow__', D.bottom());
+            callSt = D.setReg(callSt, '__mayThrow__', D.bottom());
+            ctx._instrThrew = false;
+            const res = await invokeCalleeValue(
+              ctx, callSt, instr, onFinally, D.concrete(undefined, undefined, loc), [], loc
+            );
+            const thrown = D.getReg(res.state, '__pendingThrown__');
+            const defThrew = ctx._instrThrew || (D.getReg(res.state, '__definiteThrow__') &&
+              D.getReg(res.state, '__definiteThrow__').kind === D.V.CONCRETE &&
+              D.getReg(res.state, '__definiteThrow__').value === true);
+            ctx._instrThrew = prevFlag;
+            let nextSt = D.setReg(res.state, '__pendingThrown__', prevT);
+            nextSt = D.setReg(nextSt, '__definiteThrow__', prevD);
+            nextSt = D.setReg(nextSt, '__mayThrow__', prevM);
+            if (thrown && thrown.kind !== D.V.BOTTOM) {
+              return { state: nextSt, value: defThrew ? wrapPromiseValue(null, loc, thrown) : wrapPromiseValue(curRes, loc, curRej ? D.join(curRej, thrown) : thrown) };
+            }
+            return { state: nextSt, value: tv };
+          }
+        }
         return { state, value: tv };
       }
       if (m === 'then') {
@@ -439,11 +843,30 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
           const hasUserCb = D.disjunctVariants(onFulfilled).some(v =>
             v && (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall));
           if (hasUserCb) {
+            const prevT = D.getReg(state, '__pendingThrown__');
+            const prevD = D.getReg(state, '__definiteThrow__');
+            const prevM = D.getReg(state, '__mayThrow__');
+            const prevFlag = ctx._instrThrew;
+            let callSt = D.setReg(state, '__pendingThrown__', D.bottom());
+            callSt = D.setReg(callSt, '__definiteThrow__', D.bottom());
+            callSt = D.setReg(callSt, '__mayThrow__', D.bottom());
+            ctx._instrThrew = false;
             const res = await invokeCalleeValue(
-              ctx, state, instr, onFulfilled, D.concrete(undefined, undefined, loc),
+              ctx, callSt, instr, onFulfilled, D.concrete(undefined, undefined, loc),
               [resolvedParam], loc
             );
-            outVal = wrapPromiseValue(res.value, loc, !hasRejectArg ? curRej : null);
+            const thrown = D.getReg(res.state, '__pendingThrown__');
+            const defThrew = ctx._instrThrew || (D.getReg(res.state, '__definiteThrow__') &&
+              D.getReg(res.state, '__definiteThrow__').kind === D.V.CONCRETE &&
+              D.getReg(res.state, '__definiteThrow__').value === true);
+            ctx._instrThrew = prevFlag;
+            const hasThrown = !!(thrown && thrown.kind !== D.V.BOTTOM);
+            const passthroughRej = !hasRejectArg ? curRej : null;
+            const combinedRej = (hasThrown && passthroughRej)
+              ? D.join(passthroughRej, thrown)
+              : (hasThrown ? thrown : passthroughRej);
+            outVal = wrapPromiseValue(defThrew ? null : res.value, loc, combinedRej);
+            state = D.setReg(D.setReg(D.setReg(res.state, '__pendingThrown__', prevT), '__definiteThrow__', prevD), '__mayThrow__', prevM);
           } else {
             const reached = collectReachableHeapTaint(state, [resolvedParam, onFulfilled]);
             outVal = D.opaque(reached.chainIds, 'Promise', loc, reached.labels);
@@ -454,16 +877,32 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
         } else if (!hasFulfillArg && curRes) {
           outVal = wrapPromiseValue(curRes, loc);
         }
-        if (hasRejectArg) {
+        const canReject = !!(curRej || !curRes || box);
+        if (hasRejectArg && canReject) {
           const hasRejCb = D.disjunctVariants(onRejected).some(v =>
             v && (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall));
           if (hasRejCb) {
+            const prevT = D.getReg(state, '__pendingThrown__');
+            const prevD = D.getReg(state, '__definiteThrow__');
+            const prevM = D.getReg(state, '__mayThrow__');
+            const prevFlag = ctx._instrThrew;
+            let callSt = D.setReg(state, '__pendingThrown__', D.bottom());
+            callSt = D.setReg(callSt, '__definiteThrow__', D.bottom());
+            callSt = D.setReg(callSt, '__mayThrow__', D.bottom());
+            ctx._instrThrew = false;
             const rjRes = await invokeCalleeValue(
-              ctx, state, instr, onRejected, D.concrete(undefined, undefined, loc),
+              ctx, callSt, instr, onRejected, D.concrete(undefined, undefined, loc),
               [rejectedParam], loc
             );
-            const wrappedRj = wrapPromiseValue(rjRes.value, loc);
+            const thrown = D.getReg(rjRes.state, '__pendingThrown__');
+            const defThrew = ctx._instrThrew || (D.getReg(rjRes.state, '__definiteThrow__') &&
+              D.getReg(rjRes.state, '__definiteThrow__').kind === D.V.CONCRETE &&
+              D.getReg(rjRes.state, '__definiteThrow__').value === true);
+            ctx._instrThrew = prevFlag;
+            const hasThrown = !!(thrown && thrown.kind !== D.V.BOTTOM);
+            const wrappedRj = wrapPromiseValue(defThrew ? null : rjRes.value, loc, hasThrown ? thrown : null);
             outVal = outVal ? D.join(outVal, wrappedRj) : wrappedRj;
+            state = D.setReg(D.setReg(D.setReg(rjRes.state, '__pendingThrown__', prevT), '__definiteThrow__', prevD), '__mayThrow__', prevM);
           } else if (curRej) {
             const reached = collectReachableHeapTaint(state, [rejectedParam, onRejected]);
             const w = D.opaque(reached.chainIds, 'Promise', loc, reached.labels);
@@ -478,18 +917,34 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
             !box.onRejected.some(w => w.cb === onRejected)) {
           box.onRejected.push({ cb: onRejected, loc, instr });
         }
-        const hasUserCb = onRejected && D.disjunctVariants(onRejected).some(v =>
+        const canReject = !!(curRej || !curRes || box);
+        const hasUserCb = canReject && onRejected && D.disjunctVariants(onRejected).some(v =>
           v && (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall));
         if (hasUserCb) {
+          const prevT = D.getReg(state, '__pendingThrown__');
+          const prevD = D.getReg(state, '__definiteThrow__');
+          const prevM = D.getReg(state, '__mayThrow__');
+          const prevFlag = ctx._instrThrew;
+          let callSt = D.setReg(state, '__pendingThrown__', D.bottom());
+          callSt = D.setReg(callSt, '__definiteThrow__', D.bottom());
+          callSt = D.setReg(callSt, '__mayThrow__', D.bottom());
+          ctx._instrThrew = false;
           const res = await invokeCalleeValue(
-            ctx, state, instr, onRejected, D.concrete(undefined, undefined, loc),
+            ctx, callSt, instr, onRejected, D.concrete(undefined, undefined, loc),
             [rejectedParam], loc
           );
-          const caughtVal = wrapPromiseValue(res.value, loc);
+          const thrown = D.getReg(res.state, '__pendingThrown__');
+          const defThrew = ctx._instrThrew || (D.getReg(res.state, '__definiteThrow__') &&
+            D.getReg(res.state, '__definiteThrow__').kind === D.V.CONCRETE &&
+            D.getReg(res.state, '__definiteThrow__').value === true);
+          ctx._instrThrew = prevFlag;
+          const hasThrown = !!(thrown && thrown.kind !== D.V.BOTTOM);
+          const caughtVal = wrapPromiseValue(defThrew ? null : res.value, loc, hasThrown ? thrown : null);
+          const nextSt = D.setReg(D.setReg(D.setReg(res.state, '__pendingThrown__', prevT), '__definiteThrow__', prevD), '__mayThrow__', prevM);
           if (curRes) {
-            return { state, value: D.join(wrapPromiseValue(curRes, loc), caughtVal) };
+            return { state: nextSt, value: D.join(wrapPromiseValue(curRes, loc), caughtVal) };
           }
-          return { state, value: caughtVal };
+          return { state: nextSt, value: caughtVal };
         }
         return { state, value: tv };
       }
@@ -549,6 +1004,14 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
       if (m === 'parse') {
         const arg = unwrapPromiseValue(effectiveArgs[0]);
         const reached = collectReachableHeapTaint(state, arg ? [arg] : []);
+        if (arg && arg.kind === D.V.CONCRETE && typeof arg.value === 'string') {
+          const parsed = parseJsonSafe(arg.value);
+          if (!parsed.ok) {
+            return { state, threw: true, thrownValue: D.opaque([], 'SyntaxError', loc) };
+          }
+          const built = materializeJsonValue(ctx, state, instr, parsed.value, arg.labels, arg.assumptionIds, loc, 0);
+          return { state: built.state, value: built.value };
+        }
         // JSON.parse unpacks strings, so do NOT carry sanitizedFor.
         // When parsing a bare symbolic attacker string (e.g. `JSON.parse(ev.data)`),
         // attach its parent formula + `jsonDecoded: true` so downstream field
@@ -587,11 +1050,28 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
             out = Object.freeze(Object.assign({}, D.withFormula(out, rootSym), { jsonDecoded: true }));
           }
         }
-        return { state, value: out };
+        return { state, value: out, mayThrow: true };
       }
     }
 
-    // --- 5b. Math.* and Number.* static numeric methods (concrete folding; TypeDB handles sanitization) ---
+    // --- 5b. Math.*, Number.*, and RegExp.escape static methods ---
+    if ((tvBuiltin === 'RegExp' || tv.typeName === 'GlobalRegExp') && m === 'escape') {
+      const arg = unwrapPromiseValue(effectiveArgs[0]);
+      if (arg && arg.kind === D.V.CONCRETE && typeof arg.value === 'string') {
+        const esc = typeof RegExp.escape === 'function'
+          ? RegExp.escape(arg.value)
+          : arg.value.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&');
+        let out = D.withFormula(D.concrete(esc, 'string', loc, arg.labels), SMT.mkConst(esc));
+        if (arg.assumptionIds && arg.assumptionIds.length > 0) out = D.withAssumptionIds(out, arg.assumptionIds);
+        return { state, value: out };
+      }
+      if (arg && arg.kind === D.V.CONCRETE && typeof arg.value !== 'string') {
+        return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+      }
+      const reached = collectReachableHeapTaint(state, arg ? [arg] : []);
+      return { state, value: D.opaque(reached.chainIds, 'String', loc, reached.labels) };
+    }
+
     if ((tvBuiltin === 'Math' || tv.typeName === 'GlobalMath') && typeof Math[m] === 'function' && m !== 'random') {
       const allNum = effectiveArgs.every(a => {
         const u = unwrapPromiseValue(a);
@@ -601,6 +1081,53 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
         const numArgs = effectiveArgs.map(a => Number(unwrapPromiseValue(a).value));
         const res = Math[m].apply(Math, numArgs);
         return { state, value: D.withFormula(D.concrete(res, 'number', loc), SMT.mkConst(res)) };
+      }
+      // Interval folding for monotone/bounding Math.* functions (`floor`, `ceil`, `round`, `trunc`, `abs`, `min`, `max`).
+      const a0 = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+      if (a0 && a0.kind === D.V.INTERVAL) {
+        if (m === 'floor' || m === 'ceil' || m === 'round' || m === 'trunc') {
+          const lo = Number.isFinite(a0.lo) ? Math[m](a0.lo) : a0.lo;
+          const hi = Number.isFinite(a0.hi) ? Math[m](a0.hi) : a0.hi;
+          if (lo === hi && Number.isFinite(lo)) {
+            return { state, value: D.withFormula(D.concrete(lo, 'number', loc), SMT.mkConst(lo)) };
+          }
+          return { state, value: D.interval(lo, hi, loc, true) };
+        }
+        if (m === 'abs') {
+          const lo = (a0.lo <= 0 && a0.hi >= 0) ? 0 : Math.min(Math.abs(a0.lo), Math.abs(a0.hi));
+          const hi = Math.max(Math.abs(a0.lo), Math.abs(a0.hi));
+          return { state, value: D.interval(lo, hi, loc, a0.isInt !== false) };
+        }
+      }
+      if ((m === 'min' || m === 'max') && effectiveArgs.length >= 2) {
+        const bounds = [];
+        let allBound = true;
+        let allInt = true;
+        for (let i = 0; i < effectiveArgs.length; i++) {
+          const u = unwrapPromiseValue(effectiveArgs[i]);
+          if (u && u.kind === D.V.CONCRETE && typeof u.value === 'number' && !Number.isNaN(u.value)) {
+            bounds.push({ lo: u.value, hi: u.value });
+            if (!Number.isInteger(u.value)) allInt = false;
+          } else if (u && u.kind === D.V.INTERVAL) {
+            bounds.push({ lo: u.lo, hi: u.hi });
+            if (u.isInt === false) allInt = false;
+          } else {
+            allBound = false;
+            break;
+          }
+        }
+        if (allBound && bounds.length >= 2) {
+          const lo = m === 'min'
+            ? Math.min(...bounds.map(b => b.lo))
+            : Math.max(...bounds.map(b => b.lo));
+          const hi = m === 'min'
+            ? Math.min(...bounds.map(b => b.hi))
+            : Math.max(...bounds.map(b => b.hi));
+          if (lo === hi && Number.isFinite(lo)) {
+            return { state, value: D.withFormula(D.concrete(lo, 'number', loc), SMT.mkConst(lo)) };
+          }
+          return { state, value: D.interval(lo, hi, loc, allInt) };
+        }
       }
     }
 
@@ -635,15 +1162,27 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
           return { state, value: wrapPromiseValue(D.concrete(undefined, undefined, loc), loc) };
         }
         const prevThrown = D.getReg(state, '__pendingThrown__');
+        const prevDef = D.getReg(state, '__definiteThrow__');
+        const prevMay = D.getReg(state, '__mayThrow__');
+        const prevFlag = ctx._instrThrew;
         let callState = D.setReg(state, '__pendingThrown__', D.bottom());
+        callState = D.setReg(callState, '__definiteThrow__', D.bottom());
+        callState = D.setReg(callState, '__mayThrow__', D.bottom());
+        ctx._instrThrew = false;
         const res = await invokeCalleeValue(
           ctx, callState, instr, fnArg, D.concrete(undefined, undefined, loc), fnArgs, loc
         );
         const thrown = D.getReg(res.state, '__pendingThrown__');
-        const nextState = D.setReg(res.state, '__pendingThrown__', prevThrown);
+        const defThrew = ctx._instrThrew || (D.getReg(res.state, '__definiteThrow__') &&
+          D.getReg(res.state, '__definiteThrow__').kind === D.V.CONCRETE &&
+          D.getReg(res.state, '__definiteThrow__').value === true);
+        ctx._instrThrew = prevFlag;
+        let nextState = D.setReg(res.state, '__pendingThrown__', prevThrown);
+        nextState = D.setReg(nextState, '__definiteThrow__', prevDef);
+        nextState = D.setReg(nextState, '__mayThrow__', prevMay);
         const hasThrown = !!(thrown && thrown.kind !== D.V.BOTTOM);
         const retVal = res.value;
-        const hasRet = !!(retVal && retVal.kind !== D.V.BOTTOM);
+        const hasRet = !defThrew && !!(retVal && retVal.kind !== D.V.BOTTOM);
         if (hasThrown && !hasRet) {
           return { state: nextState, value: wrapPromiseValue(null, loc, thrown) };
         }

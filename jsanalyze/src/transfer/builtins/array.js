@@ -21,6 +21,7 @@ function createArrayBuiltins(deps) {
     mergeOpaqueSourceIntoFields, collectWebPairEntries,
     invokeCalleeValue, resolveCallReturnViaDB, applyCallWrites,
     expandSpreadArgs, applyConstructCore, siteObjId, markEscapedObjIds, stateRegsMentionObjId,
+    materializeCustomIterable,
     hexNibble, decodeBase64Strict, encodeBase64Latin1, decodeUriSafe,
   } = deps;
   const {
@@ -165,6 +166,99 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
           return { state, value: ref };
         }
       }
+      if (cell && cell.kind === 'ArrayBuffer' && m === 'slice') {
+        const curLen = (cell.fields && cell.fields.byteLength && cell.fields.byteLength.kind === D.V.CONCRETE && typeof cell.fields.byteLength.value === 'number')
+          ? cell.fields.byteLength.value : null;
+        let outLen = D.opaque([], 'Number', loc);
+        if (curLen !== null) {
+          const b0 = effectiveArgs[0] ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(0, 'number', loc);
+          const b1 = effectiveArgs[1] ? unwrapPromiseValue(effectiveArgs[1]) : D.concrete(curLen, 'number', loc);
+          if (b0 && b0.kind === D.V.CONCRETE && typeof b0.value === 'number' &&
+              b1 && b1.kind === D.V.CONCRETE && typeof b1.value === 'number') {
+            const s = b0.value < 0 ? Math.max(curLen + Math.trunc(b0.value), 0) : Math.min(Math.trunc(b0.value), curLen);
+            const e = b1.value < 0 ? Math.max(curLen + Math.trunc(b1.value), 0) : Math.min(Math.trunc(b1.value), curLen);
+            outLen = D.concrete(Math.max(e - s, 0), 'number', loc);
+          }
+        }
+        const abId = siteObjId(ctx, state, instr, 'abs');
+        state = writeHeapCell(state, abId, Object.freeze({
+          kind: 'ArrayBuffer', fields: Object.freeze({ byteLength: outLen }), typeName: 'ArrayBuffer', origin: loc,
+        }));
+        return { state, value: D.objectRef(abId, 'ArrayBuffer', loc, tv.labels) };
+      }
+
+      if (cell && cell.kind === 'TypedArray') {
+        const bpe = (cell.fields && cell.fields.BYTES_PER_ELEMENT && cell.fields.BYTES_PER_ELEMENT.kind === D.V.CONCRETE)
+          ? cell.fields.BYTES_PER_ELEMENT.value : 1;
+        if (m === 'set') {
+          const src = unwrapPromiseValue(effectiveArgs[0]);
+          const offVal = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : D.concrete(0, 'number', loc);
+          const off = (offVal && offVal.kind === D.V.CONCRETE && typeof offVal.value === 'number') ? Math.trunc(offVal.value) : null;
+          const nf = Object.assign(Object.create(null), cell.fields);
+          if (src && src.kind === D.V.OBJECT && src.objId && off !== null && off >= 0) {
+            const sc = D.overlayGet(state.heap, src.objId);
+            if (sc && sc.fields) {
+              const sInfo = inspectArrayCell(sc);
+              if (sInfo.exactLen !== null) {
+                for (let i = 0; i < sInfo.exactLen; i++) {
+                  const ev = hasOwn(sInfo.fields, String(i)) ? sInfo.fields[String(i)] : D.concrete(0, 'number', loc);
+                  nf[String(off + i)] = weak && nf[String(off + i)] ? D.join(nf[String(off + i)], ev) : ev;
+                }
+              } else if (sInfo.joinedElems) {
+                nf.__any__ = nf.__any__ ? D.join(nf.__any__, sInfo.joinedElems) : sInfo.joinedElems;
+              }
+            }
+          } else if (src) {
+            const reached = collectReachableHeapTaint(state, [src]);
+            const ov = D.opaque(reached.chainIds, 'Number', loc, reached.labels);
+            nf.__any__ = nf.__any__ ? D.join(nf.__any__, ov) : ov;
+          }
+          state = replaceHeapCell(state, tv.objId, Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) })), weak);
+          return { state, value: D.concrete(undefined, undefined, loc) };
+        }
+        if (m === 'subarray' || m === 'slice') {
+          const curLen = (cell.fields && cell.fields.length && cell.fields.length.kind === D.V.CONCRETE && typeof cell.fields.length.value === 'number')
+            ? cell.fields.length.value : null;
+          const nf = Object.create(null);
+          nf.BYTES_PER_ELEMENT = D.concrete(bpe, 'number', loc);
+          let outLen = null;
+          if (curLen !== null) {
+            const b0 = effectiveArgs[0] ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(0, 'number', loc);
+            const b1 = effectiveArgs[1] ? unwrapPromiseValue(effectiveArgs[1]) : D.concrete(curLen, 'number', loc);
+            if (b0 && b0.kind === D.V.CONCRETE && typeof b0.value === 'number' &&
+                b1 && b1.kind === D.V.CONCRETE && typeof b1.value === 'number') {
+              const s = b0.value < 0 ? Math.max(curLen + Math.trunc(b0.value), 0) : Math.min(Math.trunc(b0.value), curLen);
+              const e = b1.value < 0 ? Math.max(curLen + Math.trunc(b1.value), 0) : Math.min(Math.trunc(b1.value), curLen);
+              outLen = Math.max(e - s, 0);
+              for (let i = 0; i < outLen; i++) {
+                const k = String(s + i);
+                nf[String(i)] = hasOwn(cell.fields, k) ? cell.fields[k] : (cell.fields.__any__ || D.concrete(0, 'number', loc));
+              }
+            }
+          }
+          if (outLen === null && cell.fields.__any__) nf.__any__ = cell.fields.__any__;
+          nf.length = outLen !== null ? D.concrete(outLen, 'number', loc) : D.opaque([], 'Number', loc);
+          nf.byteLength = outLen !== null ? D.concrete(outLen * bpe, 'number', loc) : D.opaque([], 'Number', loc);
+          nf.byteOffset = D.concrete(0, 'number', loc);
+          if (cell.fields.buffer) nf.buffer = cell.fields.buffer;
+          const subId = siteObjId(ctx, state, instr, 'tas');
+          state = writeHeapCell(state, subId, Object.freeze({
+            kind: 'TypedArray', fields: Object.freeze(nf), typeName: tv.typeName || 'Uint8Array', origin: loc,
+          }));
+          return { state, value: D.objectRef(subId, tv.typeName || 'Uint8Array', loc, tv.labels) };
+        }
+        if (m === 'fill') {
+          const fillVal = unwrapPromiseValue(effectiveArgs[0]) || D.concrete(0, 'number', loc);
+          const nf = Object.assign(Object.create(null), cell.fields);
+          for (const k in nf) {
+            if (/^\d+$/.test(k)) nf[k] = weak ? D.join(nf[k], fillVal) : fillVal;
+          }
+          nf.__any__ = fillVal;
+          state = replaceHeapCell(state, tv.objId, Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) })), weak);
+          return { state, value: tv };
+        }
+      }
+
       if (cell && cell.kind === 'WeakRef' && m === 'deref') {
         return {
           state,
@@ -1219,8 +1313,29 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
   }
 
   async function handleStatics(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    const tvBuiltin = TDB.builtinNameOf(ctx.typeDB, tv);
+    if (tvBuiltin === 'ArrayBuffer' && m === 'isView') {
+      const arg = unwrapPromiseValue(effectiveArgs[0]);
+      if (!arg || arg.kind === D.V.BOTTOM) return { state, value: D.concrete(false, 'boolean', loc) };
+      const vars = D.disjunctVariants(arg);
+      let acc = null;
+      for (const v of vars) {
+        let res = null;
+        if (v.kind === D.V.OBJECT && v.objId) {
+          const c = D.overlayGet(state.heap, v.objId);
+          res = !!(c && (c.kind === 'TypedArray' || c.kind === 'DataView'));
+        } else if (v.kind === D.V.CONCRETE || v.kind === D.V.CLOSURE || v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN) {
+          res = false;
+        } else if (v.kind === D.V.OPAQUE && (v.typeName === 'Uint8Array' || v.typeName === 'DataView')) {
+          res = true;
+        }
+        const bv = res !== null ? D.withFormula(D.concrete(res, 'boolean', loc), SMT.mkConst(res)) : D.opaque([], 'Boolean', loc);
+        acc = acc ? D.join(acc, bv) : bv;
+      }
+      return { state, value: acc || D.opaque([], 'Boolean', loc) };
+    }
     // --- 6. Array static methods ---
-    if (TDB.builtinNameOf(ctx.typeDB, tv) === 'Array') {
+    if (tvBuiltin === 'Array') {
       if (m === 'of') {
         const res = allocArrayFromValues(ctx, state, instr, 'ao', effectiveArgs, effectiveArgs.length, loc);
         return { state: res.state, value: res.ref };
@@ -1306,9 +1421,16 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
               elems.push(pair.ref);
             }
           } else {
-            exact = false;
-            const reached = collectReachableHeapTaint(state, [iter]);
-            elems.push(D.opaque(reached.chainIds, null, loc, reached.labels));
+            const customIt = await materializeCustomIterable(ctx, state, instr, iter, false, loc);
+            if (customIt) {
+              state = customIt.state;
+              exact = customIt.exact;
+              elems = customIt.items.slice();
+            } else {
+              exact = false;
+              const reached = collectReachableHeapTaint(state, [iter]);
+              elems.push(D.opaque(reached.chainIds, null, loc, reached.labels));
+            }
           }
         } else if (iter && iter.kind === D.V.CONCRETE && typeof iter.value === 'string') {
           for (let i = 0; i < iter.value.length; i++) {
