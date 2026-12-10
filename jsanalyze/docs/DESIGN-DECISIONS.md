@@ -499,7 +499,8 @@ to a literal source transformation and doesn't consult
 `checkPathSat`.
 
 Mechanically: `consumers/dom-convert.js` enumerates sites
-via `src/html-templates.js:findAllAssignments`, which
+via `consumers/html-templates.js:findAllAssignments` (built over the
+public `parse` + `html` APIs from `src/index.js`), which
 walks the AST and returns every `innerHTML` / `outerHTML` /
 `insertAdjacentHTML` / `document.write` / `document.writeln`
 occurrence — including ones inside dead branches, never-

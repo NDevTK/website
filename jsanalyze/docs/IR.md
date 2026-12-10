@@ -1,6 +1,7 @@
 # IR: Intermediate Representation
 
-jsanalyze lowers the acorn AST into a typed SSA intermediate
+jsanalyze lowers the ESTree AST produced by its self-contained iterative
+parser (`src/lex.js` + `src/parse.js`) into a typed SSA intermediate
 representation before analysis. The IR is the only shape the
 analysis engine sees — transfer functions dispatch on IR
 instruction kinds, the worklist operates on IR basic blocks, and
@@ -185,7 +186,7 @@ Unreachable()
 
 ## AST → IR lowering
 
-The lowering pass (`ir.js`) walks the acorn AST top-down and emits
+The lowering pass (`ir.js`) walks the ESTree AST iteratively and emits
 instructions + blocks. It is purely syntactic — no abstract values
 or type reasoning happens here. The lowering preserves every
 location via `sourceMap` so downstream analysis can report

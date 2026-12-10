@@ -52,10 +52,21 @@ const tests = [
         'default-typedb.js must use consumer-agnostic semantic `effect:` descriptors');
 
       const transferDir = path.join(__dirname, '..', 'src', 'transfer');
-      for (const sub of ['operators.js', 'selectors.js', 'builtins.js', 'construct.js']) {
+      for (const sub of ['operators.js', 'selectors.js', 'sinks.js', 'builtins.js', 'construct.js']) {
         assert(fs.existsSync(path.join(transferDir, sub)),
           'expected modular src/transfer/' + sub);
       }
+      const builtinsDir = path.join(transferDir, 'builtins');
+      for (const sub of ['core.js', 'array.js', 'object.js', 'collections.js', 'web.js', 'string-regexp.js']) {
+        assert(fs.existsSync(path.join(builtinsDir, sub)),
+          'expected modular src/transfer/builtins/' + sub);
+      }
+
+      // AST-first SMT formulas carry structural `.ast` nodes directly.
+      const f = api.smt.mkConcat(api.smt.mkSym('x', 'String'), api.smt.mkConst('!'));
+      assert(f.ast && f.ast.op === 'str.++' && f.ast.args.length === 2, 'SMT formulas must be AST-first');
+      assertEqual(api.smt.astOf(f), f.ast, 'astOf(formula) must return formula.ast in O(1)');
+      assertEqual(f.expr, '(str.++ |x| "!")', 'lazy .expr must serialize canonical SMT-LIB');
 
       const trace = await analyze('fetch("https://api.example/x"); eval(location.hash); document.body.innerHTML = "<b>hi</b>";');
       assertEqual(typeof trace.solveWitness, 'function', 'Trace must expose trace.solveWitness()');

@@ -307,7 +307,8 @@ type InnerHtmlAssignment = {
   // `{ kind: 'opaque', reason }` record (or null) and the
   // consumer leaves the site alone.
   //
-  // Template shapes (see src/html-templates.js for details):
+  // Template shapes (extracted on demand by consumers/html-templates.js
+  // over the public `parse` + `html` APIs; not computed by core `analyze()`):
   //
   //   kind: 'concrete' — fully static literal string; the
   //     template carries the parsed HTML tree.
