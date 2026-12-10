@@ -189,8 +189,13 @@ function pruneUnreachableHeapCells(heap, rootRegs, callbacks) {
     if (v.kind === D.V.OBJECT && v.objId && !reachable.has(v.objId)) {
       reachable.add(v.objId);
       const cell = D.overlayGet(heap, v.objId);
-      if (cell && cell.fields) {
-        for (const f in cell.fields) pushVal(cell.fields[f]);
+      if (cell) {
+        if (cell.fields) {
+          for (const f in cell.fields) pushVal(cell.fields[f]);
+        }
+        if (typeof cell.proto === 'string' && !reachable.has(cell.proto)) {
+          pushVal(D.objectRef(cell.proto, 'Object'));
+        }
       }
     }
     if (v.domCell && !reachable.has(v.domCell)) {
@@ -206,6 +211,11 @@ function pruneUnreachableHeapCells(heap, rootRegs, callbacks) {
       if (cell && cell.fields) {
         for (const f in cell.fields) pushVal(cell.fields[f]);
       }
+      const protoKey = v.fnCell + ':proto';
+      if (!reachable.has(protoKey)) {
+        const pcell = D.overlayGet(heap, protoKey);
+        if (pcell) pushVal(D.objectRef(protoKey, 'Object'));
+      }
     }
     if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
       for (let i = 0; i < v.variants.length; i++) pushVal(v.variants[i]);
@@ -213,6 +223,13 @@ function pruneUnreachableHeapCells(heap, rootRegs, callbacks) {
       for (let i = 0; i < v.captures.length; i++) {
         const c = v.captures[i];
         if (c && c.value) pushVal(c.value);
+        if (c && c.envCellId && !reachable.has(c.envCellId)) {
+          reachable.add(c.envCellId);
+          const ecell = D.overlayGet(heap, c.envCellId);
+          if (ecell && ecell.fields) {
+            for (const f in ecell.fields) pushVal(ecell.fields[f]);
+          }
+        }
       }
     }
     if (v.resolutionValue) pushVal(v.resolutionValue);
@@ -1065,6 +1082,11 @@ async function analyze(input, options) {
           let iterChanged = false;
           const applyWiden = iter > 1;
           for (const cb of callbacks) {
+            if (cb.opaqueFallback &&
+                (!cb.fn.params || cb.fn.params.length === 0) &&
+                ctx._syncInvokedZeroArgFns && ctx._syncInvokedZeroArgFns.has(cb.fn.id)) {
+              continue;
+            }
             let cbResult = null;
             try {
               cbResult = await walkRegisteredCallback(ctx, cb, persistedState);
@@ -1135,6 +1157,7 @@ async function analyze(input, options) {
       if (options.includeUncalledFunctions && module.functions && result && result.exitState) {
         const savedFlows = ctx.taintFlows;
         const savedCalls = ctx.calls;
+        const savedCallsByKey = ctx._callsByKey;
         const savedDomMut = ctx.domMutations;
         const savedAssumptions = ctx.assumptions;
         const savedCbs = ctx._registeredCallbacks;
@@ -1171,6 +1194,7 @@ async function analyze(input, options) {
               }
             }
             ctx.calls = [];
+            ctx._callsByKey = new Map();
             try {
               await analyseFunction(module, ufn, uInit, ctx);
             } finally {
@@ -1183,6 +1207,7 @@ async function analyze(input, options) {
         } finally {
           ctx.taintFlows = savedFlows;
           ctx.calls = savedCalls;
+          ctx._callsByKey = savedCallsByKey;
           ctx.domMutations = savedDomMut;
           ctx.assumptions = savedAssumptions;
           ctx._registeredCallbacks = savedCbs;
@@ -1401,6 +1426,7 @@ async function analyze(input, options) {
               targetType: pr.targetType || c.resolved.targetType || null,
               prop: pr.prop || c.resolved.prop || null,
               effect: pr.effect || c.resolved.effect || null,
+              returnType: pr.returnType || c.resolved.returnType || null,
             });
           }
         }

@@ -361,11 +361,17 @@ function mkApp(op, argFormulas, opts) {
 function mkNot(o) {
   if (!o) return null;
   if (o.value) return mkConst(!concreteTruthiness(o.value));
+  const b = toBoolAst(o);
+  const incompat = !!(o.incompatible || (o.sorts && o.sorts.__conflict));
+  // Double-negation elimination: `(not (not X))` ≡ `X` for boolean ASTs.
+  if (b && b.op === 'not' && b.args && b.args.length === 1) {
+    return _mkFormula(b.args[0], o.sorts, true, { incompatible: incompat });
+  }
   return _mkFormula(
-    { op: 'not', args: [toBoolAst(o)] },
+    { op: 'not', args: [b] },
     o.sorts,
     true,
-    { incompatible: !!(o.incompatible || (o.sorts && o.sorts.__conflict)) }
+    { incompatible: incompat }
   );
 }
 
@@ -384,8 +390,62 @@ function mkAnd(a, b) {
   const ta = toBoolAst(a);
   const tb = toBoolAst(b);
   const incompat = !!(a.incompatible || b.incompatible || sorts.__conflict);
-  if (!incompat && astEquals(ta, tb)) {
-    return _mkFormula(ta, sorts, true);
+  if (!incompat) {
+    if (astEquals(ta, tb)) return _mkFormula(ta, sorts, true);
+    if ((ta.op === 'not' && ta.args && ta.args.length === 1 && astEquals(ta.args[0], tb)) ||
+        (tb.op === 'not' && tb.args && tb.args.length === 1 && astEquals(tb.args[0], ta))) {
+      return mkConst(false);
+    }
+    // Check top-level conjuncts of `ta` against `tb` (and vice versa) so
+    // `(and A B) ∧ A ≡ (and A B)` and `(and A B) ∧ (not A) ≡ false` fold
+    // immediately on Layer 2 without spawning redundant or dead path variants.
+    const collectConj = (node, out) => {
+      const stk = [node];
+      while (stk.length > 0) {
+        const n = stk.pop();
+        if (n && n.op === 'and' && Array.isArray(n.args)) {
+          for (let i = n.args.length - 1; i >= 0; i--) stk.push(n.args[i]);
+        } else if (n) {
+          out.push(n);
+        }
+      }
+    };
+    const isNegOf = (x, y) =>
+      (x.op === 'not' && x.args && x.args.length === 1 && astEquals(x.args[0], y)) ||
+      (y.op === 'not' && y.args && y.args.length === 1 && astEquals(y.args[0], x));
+    // Strip tautological `(or X (not X))` conjuncts so `(and (or P (not P)) Q)` ≡ `Q`.
+    const isTautOr = (n) => !!(n && n.op === 'or' && Array.isArray(n.args) && n.args.length === 2 &&
+      isNegOf(n.args[0], n.args[1]));
+    if (isTautOr(ta) && !isTautOr(tb)) return _mkFormula(tb, sorts, true);
+    if (isTautOr(tb) && !isTautOr(ta)) return _mkFormula(ta, sorts, true);
+    if (ta.op === 'and' || tb.op === 'and') {
+      const ca = [];
+      const cb = [];
+      collectConj(ta, ca);
+      collectConj(tb, cb);
+      for (let i = 0; i < ca.length; i++) {
+        for (let j = 0; j < cb.length; j++) {
+          if (isNegOf(ca[i], cb[j])) return mkConst(false);
+        }
+      }
+      // Drop conjuncts in `cb` already implied by `ca`.
+      const extraB = [];
+      for (let j = 0; j < cb.length; j++) {
+        let dup = false;
+        for (let i = 0; i < ca.length; i++) {
+          if (astEquals(ca[i], cb[j])) { dup = true; break; }
+        }
+        if (!dup) extraB.push(cb[j]);
+      }
+      if (extraB.length === 0) return _mkFormula(ta, sorts, true);
+      if (extraB.length < cb.length) {
+        let cur = ta;
+        for (let j = 0; j < extraB.length; j++) {
+          cur = { op: 'and', args: [cur, extraB[j]] };
+        }
+        return _mkFormula(cur, sorts, true);
+      }
+    }
   }
   return _mkFormula({ op: 'and', args: [ta, tb] }, sorts, true, { incompatible: incompat });
 }

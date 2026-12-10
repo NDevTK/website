@@ -27,7 +27,32 @@ function createStringRegexpBuiltins(deps) {
     inspectArrayCell, allocArrayFromValues, isCallableValue,
   } = deps.shared;
 
+  const PURE_CONCRETE_STR_METHODS = new Set([
+    'trim', 'trimStart', 'trimEnd', 'trimLeft', 'trimRight',
+    'toLowerCase', 'toUpperCase', 'slice', 'substring', 'substr',
+    'startsWith', 'endsWith', 'includes', 'indexOf', 'lastIndexOf',
+    'charAt', 'charCodeAt', 'at', 'repeat', 'padStart', 'padEnd',
+  ]);
+
   async function handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    // --- 7b. Finite OneOf<string> pointwise dispatch for pure String.prototype methods ---
+    if (tv.kind === D.V.ONE_OF && Array.isArray(tv.values) && tv.values.length > 0 &&
+        PURE_CONCRETE_STR_METHODS.has(m) &&
+        tv.values.every(x => typeof x === 'string')) {
+      let joined = null;
+      let curState = state;
+      let allResolved = true;
+      for (let i = 0; i < tv.values.length; i++) {
+        let cv = D.concrete(tv.values[i], 'string', loc, tv.labels);
+        if (tv.assumptionIds && tv.assumptionIds.length > 0) cv = D.withAssumptionIds(cv, tv.assumptionIds);
+        if (tv.sanitizedFor && tv.labels && tv.labels.size > 0) cv = D.withSanitizedFor(cv, tv.sanitizedFor);
+        const r = await handle(ctx, curState, instr, cv, effectiveArgs, loc, true, m);
+        if (!r || !r.value) { allResolved = false; break; }
+        curState = r.state;
+        joined = joined ? D.join(joined, r.value) : r.value;
+      }
+      if (allResolved && joined) return { state: curState, value: joined };
+    }
     // --- 8. Concrete String.prototype methods ---
     if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string') {
       const wrapConcStr = (strVal, extraLabels, extraIds, dropSan) => {

@@ -201,6 +201,41 @@ function computeBinOp(op, a, b, loc) {
       if (op === '!=') return attach(D.concrete(true, 'boolean', loc));
     }
   }
+  // Singleton built-in prototype identity (`Object.getPrototypeOf({}) === Object.prototype`,
+  // `Object.getPrototypeOf(new Foo()) !== Object.prototype`): `builtin:*` cells are
+  // unique runtime singletons, so equality against them is exact.
+  if ((op === '===' || op === '!==' || op === '==' || op === '!=') &&
+      a && a.kind === D.V.OBJECT && b && b.kind === D.V.OBJECT &&
+      a.objId && b.objId &&
+      (a.objId.startsWith('builtin:') || b.objId.startsWith('builtin:'))) {
+    const eq = a.objId === b.objId;
+    return attach(D.concrete((op === '===' || op === '==') ? eq : !eq, 'boolean', loc));
+  }
+
+  // Disjoint type identity: a plain heap Object literal (`{}`) can never be
+  // strictly equal (`===`) to a primitive, Closure, BoundMethod, or Opaque
+  // carrying a distinct built-in / host interface type (e.g. `Promise === {}`
+  // or `Disjunct([Promise1, Promise2]) === {}` in async generator state machines).
+  if (op === '===' || op === '!==') {
+    const isPlainHeapObj = (v) => !!(v && v.kind === D.V.OBJECT &&
+      (!v.typeName || v.typeName === 'Object'));
+    const isDisjointAtom = (x) => !!(x && (
+      (x.kind === D.V.OPAQUE && x.typeName && x.typeName !== 'Object') ||
+      x.kind === D.V.CONCRETE || x.kind === D.V.ONE_OF ||
+      x.kind === D.V.INTERVAL || x.kind === D.V.STR_PATTERN ||
+      x.kind === D.V.CLOSURE || x.kind === D.V.BOUND_METHOD || x.kind === D.V.KEY_LIST
+    ));
+    const isDisjointFromPlainObj = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return false;
+      const vars = D.disjunctVariants(v);
+      return vars.length > 0 && vars.every(isDisjointAtom);
+    };
+    if ((isPlainHeapObj(a) && isDisjointFromPlainObj(b)) ||
+        (isPlainHeapObj(b) && isDisjointFromPlainObj(a))) {
+      return attach(D.concrete(op === '!==', 'boolean', loc));
+    }
+  }
+
   // Strict comparison against `undefined` for typed non-undefined values
   // (e.g. `void 0 !== strPattern`, `x !== undefined` where `x` is String/Number/Boolean/Function).
   if (op === '===' || op === '!==') {
@@ -314,18 +349,36 @@ function computeBinOp(op, a, b, loc) {
       }
     }
   }
+  // Distribute string `+` pointwise when one side is a Concrete string and the
+  // other side is a Disjunct (`"https://api.example.com/search?" + ("q=<*>" | "q")`),
+  // preserving per-variant Concrete strings and `strPattern`s in O(|variants|).
+  if (plusIsString && a && b &&
+      ((a.kind === D.V.CONCRETE && b.kind === D.V.DISJUNCT) ||
+       (b.kind === D.V.CONCRETE && a.kind === D.V.DISJUNCT))) {
+    const disj = a.kind === D.V.DISJUNCT ? a : b;
+    const isLeftDisj = a.kind === D.V.DISJUNCT;
+    let acc = null;
+    for (let vi = 0; vi < disj.variants.length; vi++) {
+      const vv = disj.variants[vi];
+      const part = isLeftDisj ? computeBinOp('+', vv, b, loc) : computeBinOp('+', a, vv, loc);
+      acc = acc ? D.join(acc, part) : part;
+    }
+    if (acc) return acc;
+  }
   // Helper: preserve static string prefix/suffix when concatenating a
   // concrete string (or existing strPattern) with an Opaque value so
   // URL-origin extraction (csp-derive) and URL patterns (fetch-trace)
   // stay precise even when the interpolated operand has no SMT formula.
   const attachStrPattern = (val) => {
     if (!plusIsString || !val || val.kind !== D.V.OPAQUE) return val;
-    const pre = (a && a.kind === D.V.CONCRETE && typeof a.value === 'string')
-      ? a.value
-      : (a && a.strPattern && a.strPattern.prefix ? a.strPattern.prefix : '');
-    const suf = (b && b.kind === D.V.CONCRETE && typeof b.value === 'string')
-      ? b.value
-      : (b && b.strPattern && b.strPattern.suffix ? b.strPattern.suffix : '');
+    const aConc = (a && a.kind === D.V.CONCRETE && typeof a.value === 'string') ? a.value : null;
+    const bConc = (b && b.kind === D.V.CONCRETE && typeof b.value === 'string') ? b.value : null;
+    const aPre = (a && a.strPattern && a.strPattern.prefix) ? a.strPattern.prefix : '';
+    const aSuf = (a && a.strPattern && a.strPattern.suffix) ? a.strPattern.suffix : '';
+    const bPre = (b && b.strPattern && b.strPattern.prefix) ? b.strPattern.prefix : '';
+    const bSuf = (b && b.strPattern && b.strPattern.suffix) ? b.strPattern.suffix : '';
+    const pre = aConc !== null ? (aConc + bPre) : aPre;
+    const suf = bConc !== null ? (aSuf + bConc) : bSuf;
     if (!pre && !suf) return val;
     return Object.freeze(Object.assign({}, val, {
       strPattern: Object.freeze({ prefix: pre, suffix: suf }),

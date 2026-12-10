@@ -663,6 +663,262 @@ const tests = [
         'uncalled helper with plain non-DOM setAttribute left untouched: ' + appOut);
     },
   },
+
+  {
+    name: 'general engine: hoisted constructor fnCell and persisted lexical envCellId for escaped closures',
+    async fn() {
+      // 1. Pre-declaration reference to hoisted constructor + post-declaration .prototype +
+      //    escaped UMD export closure reading a later-assigned binding (`api.Req = Req`).
+      const lib = [
+        '(function (g) {',
+        '  var api = {};',
+        '  api = function (m, u) { return new api.Req(m, u); };',
+        '  api.Req = Req;',
+        '  function Req(m, u) { this.m = m; this.u = u; }',
+        '  Req.prototype.send = function () {',
+        '    var x = new g.XMLHttpRequest();',
+        '    x.open(this.m, this.u);',
+        '    x.send(null);',
+        '  };',
+        '  g.myClient = api;',
+        '})(window);',
+      ].join('\n');
+      const files = {
+        'index.html': '<!doctype html><html><body><script src="https://cdn.example.com/client.js"></script><script>myClient("POST", "https://api.example.com/v1?q=" + encodeURIComponent(location.hash.slice(1))).send();</script></body></html>',
+      };
+      const fastAccept = new Set(DEFAULT_ACCEPT);
+      fastAccept.add('smt-skipped');
+      const mockFetch = makeMockFetch({ 'https://cdn.example.com/client.js': lib });
+      const tr = await analyze(files, { accept: fastAccept, fetchExternal: { fetch: mockFetch } });
+      const fetches = await fetchTrace.trace(files, { trace: tr, accept: fastAccept });
+      assertEqual(fetches.length, 1, 'hoisted constructor + escaped envCell traces XHR');
+      assertEqual(fetches[0].method, 'POST');
+      assert(fetches[0].urlPattern && fetches[0].urlPattern.includes('https://api.example.com/v1?q=<*>'),
+        'URL pattern preserved: ' + fetches[0].urlPattern);
+      assert(fetches[0].queryKeys.includes('q'), 'query key q extracted');
+
+      // 2. Escaped event callback reading an outer local assigned AFTER callback registration.
+      const tr2 = await analyze([
+        'function wire() {',
+        '  var btn = document.getElementById("go");',
+        '  var out = document.getElementById("out");',
+        '  var payload;',
+        '  btn.addEventListener("click", function () { out.innerHTML = payload; });',
+        '  payload = location.hash;',
+        '}',
+        'wire();',
+      ].join('\n'));
+      assert(tr2.taintFlows.length >= 1,
+        'escaped callback observes post-registration outer binding via persisted envCellId');
+    },
+  },
+
+  {
+    name: 'general engine: URLSearchParams stringification, Array.join strPattern, and Concrete+Disjunct distribution',
+    async fn() {
+      const files = {
+        'app.js': [
+          'var q = location.hash.slice(1);',
+          'var sp = new URLSearchParams({ q: q });',
+          'fetch("https://api.example.com/search?" + sp);',
+          'var parts = [];',
+          'parts.push(encodeURI("k") + "=" + encodeURIComponent(q));',
+          'fetch("https://cdn.example.org/items?" + parts.join("&"));',
+        ].join('\n'),
+      };
+      const tr = await analyze(files);
+      const fetches = await fetchTrace.trace(files, { trace: tr });
+      assertEqual(fetches.length, 2, 'two fetch sites traced');
+      assert(fetches[0].urlPattern && fetches[0].urlPattern.includes('https://api.example.com/search?q=<*>'),
+        'URLSearchParams `+` preserves static query prefix: ' + fetches[0].urlPattern);
+      assert(fetches[0].queryKeys.includes('q'), 'URLSearchParams query key q preserved');
+      assert(fetches[0].urlLabels.includes('url'), 'URLSearchParams preserves taint label');
+      assert(fetches[1].urlPattern && fetches[1].urlPattern.includes('https://cdn.example.org/items?k=<*>'),
+        'Array.join preserves strPattern prefix: ' + fetches[1].urlPattern);
+      assert(fetches[1].queryKeys.includes('k'), 'Array.join query key k preserved');
+      const csp = await cspDerive.derive(files, { trace: tr });
+      assert(csp['connect-src'].includes('https://api.example.com') &&
+             csp['connect-src'].includes('https://cdn.example.org') &&
+             !csp['connect-src'].includes('*'),
+        'tight connect-src derived from URLSearchParams and Array.join: ' + JSON.stringify(csp['connect-src']));
+    },
+  },
+
+  {
+    name: 'general engine: Object.getOwnPropertyNames/Descriptors, builtin prototype identity, getPrototypeOf(null) throw, and Symbol key isolation',
+    async fn() {
+      const tr = await analyze([
+        'function Foo() {}',
+        'Foo.prototype.m = function () { return 42; };',
+        'var plainIsObjProto = Object.getPrototypeOf({}) === Object.prototype;',
+        'var fooIsObjProto = Object.getPrototypeOf(new Foo()) === Object.prototype;',
+        'var src = { a: 1, b: 2 };',
+        'var names = Object.getOwnPropertyNames(src);',
+        'var descs = Object.getOwnPropertyDescriptors(src);',
+        'var descVal = descs.a.value;',
+        'var obj = { a: "safe" };',
+        'obj[Symbol.toStringTag] = location.hash;',
+        'var ks = Object.keys(obj);',
+        'var hasSymKeyInKeys = ks.length;',
+        'var caught = false;',
+        'var afterNullProto = "untouched";',
+        'try {',
+        '  Object.getPrototypeOf(null);',
+        '  afterNullProto = "reached";',
+        '} catch (e) {',
+        '  caught = true;',
+        '}',
+      ].join('\n'));
+      assertEqual(tr.mayBe.plainIsObjProto.value, true, 'Object.getPrototypeOf({}) === Object.prototype');
+      assertEqual(tr.mayBe.fooIsObjProto.value, false, 'Object.getPrototypeOf(new Foo()) !== Object.prototype');
+      assertEqual(tr.mayBe.descVal.value, 1, 'Object.getOwnPropertyDescriptors(src).a.value === 1');
+      assertEqual(tr.mayBe.hasSymKeyInKeys.value, 1, 'Symbol keys are excluded from Object.keys');
+      assertEqual(tr.mayBe.afterNullProto.value, 'untouched', 'Object.getPrototypeOf(null) throws and halts block');
+    },
+  },
+
+  {
+    name: 'general engine: discriminated-union narrowing, x != null narrowing, and Disjunct truthiness filtering',
+    async fn() {
+      // 1. Discriminated union: `c.type === "normal"` narrows away the tainted `{ type: "throw" }` arm.
+      const trSafe = await analyze([
+        'var c = Math.random() > 0.5 ? { type: "normal", arg: "ok" } : { type: "throw", arg: location.hash };',
+        'if (c.type === "normal") {',
+        '  document.body.innerHTML = c.arg;',
+        '}',
+      ].join('\n'));
+      assertEqual(trSafe.taintFlows.length, 0,
+        'discriminated union narrowing proves c.arg is untainted when c.type === "normal"');
+
+      const trUnsafe = await analyze([
+        'var c = Math.random() > 0.5 ? { type: "normal", arg: "ok" } : { type: "throw", arg: location.hash };',
+        'if (c.type === "throw") {',
+        '  document.body.innerHTML = c.arg;',
+        '}',
+      ].join('\n'));
+      assertEqual(trUnsafe.taintFlows.length, 1,
+        'discriminated union preserves tainted arm when c.type === "throw"');
+
+      // 2. `x != null` excludes both null and undefined; `if (s)` strips empty string.
+      const trNarrow = await analyze([
+        'var v = Math.random() > 0.5 ? "hello" : null;',
+        'var nonNull = "";',
+        'if (v != null) { nonNull = v; }',
+        'var q = Math.random() > 0.5 ? "q=" + encodeURIComponent(location.hash.slice(1)) : "";',
+        'if (q) { fetch("https://api.example.com/x?" + q); }',
+      ].join('\n'));
+      assertEqual(trNarrow.mayBe.nonNull.kind === D.V.ONE_OF || trNarrow.mayBe.nonNull.kind === D.V.CONCRETE, true);
+      const fetches = await fetchTrace.trace(null, { trace: trNarrow });
+      assertEqual(fetches.length, 1);
+      assert(fetches[0].urlPattern && fetches[0].urlPattern.includes('https://api.example.com/x?q=<*>'),
+        'Disjunct truthiness strips "" before fetch: ' + fetches[0].urlPattern);
+      assert(fetches[0].queryKeys.includes('q'), 'query key q survives Disjunct truthiness filtering');
+    },
+  },
+
+  {
+    name: 'general engine: multi-call Promise+interceptor+prototype-descriptor HTTP wrapper stays disjoint across top-level calls',
+    async fn() {
+      // Exercises the exact general JS mechanisms used by axios/redaxios/wretch/superagent:
+      // UMD export, Object.getOwnPropertyDescriptors prototype copy, Promise.resolve().then
+      // interceptor chain, array count-down loop, and two independent top-level calls
+      // (`http.get(...)` vs `http.post(...)`) flowing through a shared deep `_request` helper.
+      const lib = [
+        '(function (g) {',
+        '  function Http(defaults) { this.defaults = defaults; this.interceptors = []; }',
+        '  Http.prototype.request = function (cfg) {',
+        '    var chain = [dispatch, undefined];',
+        '    var p = Promise.resolve(cfg);',
+        '    for (var i = 0; i < chain.length; i += 2) {',
+        '      p = p.then(chain[i], chain[i + 1]);',
+        '    }',
+        '    return p;',
+        '  };',
+        '  function dispatch(cfg) {',
+        '    var x = new g.XMLHttpRequest();',
+        '    x.open((cfg.method || "get").toUpperCase(), cfg.url, true);',
+        '    x.send(cfg.data || null);',
+        '  }',
+        '  ["get", "post", "put", "delete"].forEach(function (m) {',
+        '    Http.prototype[m] = function (url, data) {',
+        '      return this.request({ method: m, url: url, data: data });',
+        '    };',
+        '  });',
+        '  function create(def) {',
+        '    var inst = new Http(def);',
+        '    var fn = Http.prototype.request.bind(inst);',
+        '    var descs = Object.getOwnPropertyDescriptors(Http.prototype);',
+        '    var names = Object.getOwnPropertyNames(descs);',
+        '    for (var i = names.length - 1; i >= 0; i--) {',
+        '      var k = names[i];',
+        '      if (k !== "constructor" && typeof descs[k].value === "function") {',
+        '        fn[k] = descs[k].value.bind(inst);',
+        '      }',
+        '    }',
+        '    return fn;',
+        '  }',
+        '  g.http = create({});',
+        '})(window);',
+      ].join('\n');
+      const files = {
+        'index.html': [
+          '<!doctype html><html><body>',
+          '<script src="https://cdn.example.com/http.js"></script>',
+          '<script>',
+          '  http.get("https://api.example.com/search?q=" + encodeURIComponent(location.hash.slice(1)));',
+          '  http.post("https://cdn.example.org/items.json", { ok: true });',
+          '</script>',
+          '</body></html>',
+        ].join('\n'),
+      };
+      const fastAccept = new Set(DEFAULT_ACCEPT);
+      fastAccept.add('smt-skipped');
+      const mockFetch = makeMockFetch({ 'https://cdn.example.com/http.js': lib });
+      const tr = await analyze(files, { accept: fastAccept, fetchExternal: { fetch: mockFetch } });
+      const fetches = await fetchTrace.trace(files, { trace: tr, accept: fastAccept });
+      const xhrs = fetches.filter(f => f.api === 'XMLHttpRequest');
+      assert(xhrs.length >= 1, 'XHR discovered through Promise interceptor + prototype descriptor library');
+      assertEqual(xhrs[0].method, 'GET | POST', 'independent top-level get/post keep exact methods: ' + xhrs[0].method);
+      assert(xhrs[0].urlPattern && xhrs[0].urlPattern.includes('https://api.example.com/search?q=<*>'),
+        'dynamic GET urlPattern preserved: ' + xhrs[0].urlPattern);
+      assert(xhrs[0].urlPattern && xhrs[0].urlPattern.includes('https://cdn.example.org/items.json'),
+        'concrete POST urlPattern preserved: ' + xhrs[0].urlPattern);
+      assert(xhrs[0].queryKeys.includes('q'), 'query key q extracted');
+      assert(xhrs[0].urlLabels.includes('url'), 'url taint propagated through Promise chain');
+      const csp = await cspDerive.derive(files, { trace: tr, accept: fastAccept });
+      assert(csp['connect-src'].includes('https://api.example.com') &&
+             csp['connect-src'].includes('https://cdn.example.org') &&
+             !csp['connect-src'].includes('*'),
+        'tight connect-src derived: ' + JSON.stringify(csp['connect-src']));
+    },
+  },
+
+  {
+    name: 'general engine: widen collapses growing strPatterns to common prefix/suffix and folds same-base Opaques',
+    async fn() {
+      const sp1 = Object.freeze(Object.assign({}, D.opaque([], 'String'), {
+        strPattern: Object.freeze({ prefix: 'https://api.example.com/a', suffix: '.json' }),
+      }));
+      const sp2 = Object.freeze(Object.assign({}, D.opaque([], 'String'), {
+        strPattern: Object.freeze({ prefix: 'https://api.example.com/b', suffix: '.json' }),
+      }));
+      // D.join preserves both distinct strPatterns as a Disjunct.
+      const j = D.join(sp1, sp2);
+      assertEqual(j.kind, D.V.DISJUNCT, 'D.join preserves distinct strPatterns');
+      // D.widen collapses them to longest common prefix/suffix for finite lattice height.
+      const w = D.widen(sp1, sp2);
+      assertEqual(w.kind, D.V.OPAQUE, 'D.widen collapses distinct strPatterns to single Opaque');
+      assertEqual(w.strPattern.prefix, 'https://api.example.com/', 'longest common prefix preserved');
+      assertEqual(w.strPattern.suffix, '.json', 'longest common suffix preserved');
+
+      // Same-base Opaque variants with growing labels fold cleanly on widen.
+      const d1 = D.disjunct([D.opaque([1], null, null, Object.freeze(new Set(['network']))), D.opaque([2], 'String')]);
+      const d2 = D.opaque([3], null, null, Object.freeze(new Set(['network', 'url'])));
+      const wOpq = D.widen(d1, d2);
+      assertEqual(wOpq.kind, D.V.OPAQUE, 'untyped Opaque absorbs typed Opaque on widen');
+      assert(wOpq.labels.has('network') && wOpq.labels.has('url'), 'union of taint labels preserved on widen');
+    },
+  },
 ];
 
 module.exports = { tests };

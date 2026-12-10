@@ -20,7 +20,7 @@ function createWebBuiltins(deps) {
     writePropCore, writeHeapField, replaceHeapCell, writeHeapCell,
     mergeOpaqueSourceIntoFields, collectWebPairEntries,
     invokeCalleeValue, resolveCallReturnViaDB, applyCallWrites,
-    expandSpreadArgs, applyConstructCore, siteObjId,
+    expandSpreadArgs, applyConstructCore, siteObjId, serializeUrlSearchParamsValue,
     hexNibble, decodeBase64Strict, encodeBase64Latin1, decodeUriSafe,
   } = deps;
   const {
@@ -499,6 +499,10 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
             return { state: arr.state, value: arr.ref };
           }
           return { state, value: res || D.concrete(null, 'null', loc) };
+        }
+        if (m === 'toString' && mCell.kind === 'URLSearchParams' && serializeUrlSearchParamsValue) {
+          const ser = serializeUrlSearchParamsValue(state, tv, loc);
+          if (ser) return { state, value: ser };
         }
         if (m === 'keys' || m === 'values' || m === 'entries') {
           const items = [];

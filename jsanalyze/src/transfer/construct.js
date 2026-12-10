@@ -853,7 +853,13 @@ function createConstruct(deps) {
       }
     }
   
-    const typeName = classTypeName || ctorTypeName(ctx, ctorValue, instr);
+    let typeName = classTypeName || ctorTypeName(ctx, ctorValue, instr);
+    // Avoid colliding a user constructor's inferred name (e.g. `new lib.Request()`)
+    // with a built-in Web API TypeDB interface (`Request`, `Response`, `Event`).
+    if (chainEntries.length > 0 && !classTypeName && typeName &&
+        ctx.typeDB && ctx.typeDB.types && hasOwn(ctx.typeDB.types, typeName)) {
+      typeName = 'Object';
+    }
     const objId = siteObjId(ctx, state, instr, 'n');
     const thisRef = D.objectRef(objId, typeName, loc);
     let newState = initHeapCell(state, objId, typeName);

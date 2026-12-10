@@ -20,7 +20,7 @@ function createArrayBuiltins(deps) {
     writePropCore, writeHeapField, replaceHeapCell, writeHeapCell,
     mergeOpaqueSourceIntoFields, collectWebPairEntries,
     invokeCalleeValue, resolveCallReturnViaDB, applyCallWrites,
-    expandSpreadArgs, applyConstructCore, siteObjId,
+    expandSpreadArgs, applyConstructCore, siteObjId, markEscapedObjIds, stateRegsMentionObjId,
     hexNibble, decodeBase64Strict, encodeBase64Latin1, decodeUriSafe,
   } = deps;
   const {
@@ -61,7 +61,10 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
     const objId = siteObjId(ctx, state, instr, tag);
     const fields = Object.create(null);
     for (let i = 0; i < values.length; i++) {
-      if (values[i] !== undefined) fields[String(i)] = values[i];
+      if (values[i] !== undefined) {
+        if (markEscapedObjIds) markEscapedObjIds(ctx, values[i]);
+        fields[String(i)] = values[i];
+      }
     }
     fields.length = exactLen != null
       ? D.concrete(exactLen, 'number', loc)
@@ -72,7 +75,13 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
       typeName: 'Array',
       origin: loc,
     });
-    const nextState = writeHeapCell(state, objId, cell);
+    const existing = D.overlayGet(state.heap, objId);
+    const canStrong = !existing ||
+      (!(ctx._escapedObjIds && ctx._escapedObjIds.has(objId)) &&
+       !(stateRegsMentionObjId && stateRegsMentionObjId(state, objId)));
+    const nextState = canStrong
+      ? replaceHeapCell(state, objId, cell, false)
+      : writeHeapCell(state, objId, cell);
     return { state: nextState, ref: D.objectRef(objId, 'Array', loc) };
   }
 
@@ -370,6 +379,33 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
             const finalSan = (sanCarrier && sanCarrier.sanitizedFor && labels.size > 0)
               ? sanCarrier.sanitizedFor
               : null;
+            // Single-element `[x].join(sep)` never inserts `sep`; map
+            // `x == null ? "" : String(x)` pointwise over `Disjunct` variants
+            // so `strPattern`, concrete strings, formulas, and taint labels on
+            // each variant survive (e.g. `["q=" + dyn | "q"].join("&")`).
+            if (info.exactLen === 1 && info.numKeys.length === 1 &&
+                hasOwn(info.fields, '0')) {
+              const ev0 = info.fields['0'];
+              const vars0 = D.disjunctVariants(ev0);
+              if (vars0.length > 0 && vars0.every(v =>
+                  v && (v.kind === D.V.CONCRETE ||
+                    (v.kind === D.V.OPAQUE && v.typeName === 'String')))) {
+                let acc0 = null;
+                for (let vi = 0; vi < vars0.length; vi++) {
+                  const v = vars0[vi];
+                  let sv;
+                  if (v.kind === D.V.CONCRETE) {
+                    sv = D.concrete(v.value == null ? '' : String(v.value), 'string', loc, v.labels);
+                    if (v.assumptionIds && v.assumptionIds.length > 0) sv = D.withAssumptionIds(sv, v.assumptionIds);
+                    if (v.sanitizedFor && v.labels && v.labels.size > 0) sv = D.withSanitizedFor(sv, v.sanitizedFor);
+                  } else {
+                    sv = v;
+                  }
+                  acc0 = acc0 ? D.join(acc0, sv) : sv;
+                }
+                if (acc0) return { state, value: acc0 };
+              }
+            }
             // Exact concrete fold when length and every element + separator are concrete.
             if (info.exactLen !== null && sepVal.kind === D.V.CONCRETE &&
                 info.numKeys.length === info.exactLen) {
@@ -413,6 +449,46 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
             }
             let out = D.opaque(chainIds, 'String', loc, labels);
             if (formula) out = D.withFormula(out, formula);
+            // Preserve static prefix/suffix across exact-length `arr.join(sep)`
+            // so `["q=" + dyn].join("&")` and `["https://host", dyn].join("/")`
+            // retain exact query keys and origins.
+            if (info.exactLen !== null && sepVal.kind === D.V.CONCRETE &&
+                info.numKeys.length === info.exactLen) {
+              const sepStr = String(sepVal.value);
+              let pre = '';
+              for (let i = 0; i < info.exactLen; i++) {
+                const ev = info.fields[String(i)];
+                if (ev && ev.kind === D.V.CONCRETE) {
+                  pre += (i > 0 ? sepStr : '') + (ev.value == null ? '' : String(ev.value));
+                } else {
+                  if (ev && ev.strPattern && ev.strPattern.prefix) {
+                    pre += (i > 0 ? sepStr : '') + ev.strPattern.prefix;
+                  } else if (i > 0) {
+                    pre += sepStr;
+                  }
+                  break;
+                }
+              }
+              let suf = '';
+              for (let i = info.exactLen - 1; i >= 0; i--) {
+                const ev = info.fields[String(i)];
+                if (ev && ev.kind === D.V.CONCRETE) {
+                  suf = (ev.value == null ? '' : String(ev.value)) + (i < info.exactLen - 1 ? sepStr : '') + suf;
+                } else {
+                  if (ev && ev.strPattern && ev.strPattern.suffix) {
+                    suf = ev.strPattern.suffix + (i < info.exactLen - 1 ? sepStr : '') + suf;
+                  } else if (i < info.exactLen - 1) {
+                    suf = sepStr + suf;
+                  }
+                  break;
+                }
+              }
+              if (pre || suf) {
+                out = Object.freeze(Object.assign({}, out, {
+                  strPattern: Object.freeze({ prefix: pre, suffix: suf }),
+                }));
+              }
+            }
             if (finalSan) out = D.withSanitizedFor(out, finalSan);
             return { state, value: out };
           }
@@ -480,11 +556,15 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
                   ? info.fields[String(i)]
                   : D.concrete(undefined, undefined, loc));
               }
-              const res = allocArrayFromValues(ctx, state, instr, 'as', outElems, outElems.length, loc);
+              const srcBaseM = tv.objId ? /^O:[^:]+:(i\d+|u\d+)/.exec(tv.objId) : null;
+              const sliceTag = srcBaseM ? ('as_' + srcBaseM[1]) : 'as';
+              const res = allocArrayFromValues(ctx, state, instr, sliceTag, outElems, outElems.length, loc);
               return { state: res.state, value: res.ref };
             }
+            const srcBaseM2 = tv.objId ? /^O:[^:]+:(i\d+|u\d+)/.exec(tv.objId) : null;
+            const sliceTag2 = srcBaseM2 ? ('as_' + srcBaseM2[1]) : 'as';
             const res = allocArrayFromValues(
-              ctx, state, instr, 'as', info.joinedElems ? [info.joinedElems] : [], null, loc
+              ctx, state, instr, sliceTag2, info.joinedElems ? [info.joinedElems] : [], null, loc
             );
             return { state: res.state, value: res.ref };
           }
@@ -1130,24 +1210,34 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
       if (m === 'isArray') {
         const arg = unwrapPromiseValue(effectiveArgs[0]);
         if (!arg || arg.kind === D.V.BOTTOM) return { state, value: D.concrete(false, 'boolean', loc) };
-        if (arg.kind === D.V.KEY_LIST) return { state, value: D.concrete(true, 'boolean', loc) };
-        if (arg.kind === D.V.OBJECT && arg.objId) {
-          const c = D.overlayGet(state.heap, arg.objId);
-          return { state, value: D.concrete(isArrayCell(arg, c), 'boolean', loc) };
-        }
-        if (arg.kind === D.V.CONCRETE || arg.kind === D.V.ONE_OF ||
-            arg.kind === D.V.INTERVAL || arg.kind === D.V.STR_PATTERN ||
-            arg.kind === D.V.CLOSURE || arg.kind === D.V.BOUND_METHOD || arg.boundCall) {
-          return { state, value: D.concrete(false, 'boolean', loc) };
-        }
-        if (arg.kind === D.V.OPAQUE && arg.typeName && arg.typeName !== 'Array' && arg.typeName !== 'Object') {
-          if (arg.typeName === 'String' || arg.typeName === 'Boolean' ||
-              arg.typeName === 'Number' || arg.typeName === 'Function' ||
-              (ctx.typeDB && dbType(ctx.typeDB, arg.typeName))) {
-            return { state, value: D.concrete(false, 'boolean', loc) };
+        const isArrayVariant = (v) => {
+          if (!v || v.kind === D.V.BOTTOM) return D.concrete(false, 'boolean', loc);
+          if (v.kind === D.V.KEY_LIST) return D.concrete(true, 'boolean', loc);
+          if (v.kind === D.V.OBJECT && v.objId) {
+            const c = D.overlayGet(state.heap, v.objId);
+            return D.concrete(isArrayCell(v, c), 'boolean', loc);
           }
+          if (v.kind === D.V.CONCRETE || v.kind === D.V.ONE_OF ||
+              v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN ||
+              v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall) {
+            return D.concrete(false, 'boolean', loc);
+          }
+          if (v.kind === D.V.OPAQUE && v.typeName && v.typeName !== 'Array' && v.typeName !== 'Object') {
+            if (v.typeName === 'String' || v.typeName === 'Boolean' ||
+                v.typeName === 'Number' || v.typeName === 'Function' ||
+                (ctx.typeDB && dbType(ctx.typeDB, v.typeName))) {
+              return D.concrete(false, 'boolean', loc);
+            }
+          }
+          return D.opaque([], 'Boolean', loc);
+        };
+        const vars = D.disjunctVariants(arg);
+        let acc = null;
+        for (let i = 0; i < vars.length; i++) {
+          const r = isArrayVariant(vars[i]);
+          acc = acc ? D.join(acc, r) : r;
         }
-        return { state, value: D.opaque([], 'Boolean', loc) };
+        return { state, value: acc || D.opaque([], 'Boolean', loc) };
       }
       if (m === 'from') {
         const iter = unwrapPromiseValue(effectiveArgs[0]);

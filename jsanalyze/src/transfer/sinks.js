@@ -857,15 +857,17 @@ function createSinks(deps) {
   // is set when the receiver has a TypeDB type, so consumers
   // can filter by receiver type without re-classifying.
   // snapshotCallArg — resolve heap fields on ObjectRef call arguments (with
-  // cycle protection via `seenObjIds`) so trace consumers like fetch-trace can
-  // inspect `init.method`, `init.headers`, and `init.body` off `trace.calls`.
-  function snapshotCallArg(state, val, seenObjIds) {
+  // linear DAG memoization + cycle protection via `inProgress`/`memo`) so
+  // trace consumers like fetch-trace can inspect `init.method`, `init.headers`,
+  // and `init.body` off `trace.calls` without exponential tree unrolling.
+  function snapshotCallArg(state, val, inProgress, memo) {
     if (!state || !state.heap || !val) return val;
     if (val.kind === D.V.OBJECT && val.objId != null) {
-      if (seenObjIds.has(val.objId)) return val;
+      if (memo.has(val.objId)) return memo.get(val.objId);
+      if (inProgress.has(val.objId)) return val;
       const cell = D.overlayGet(state.heap, val.objId);
       if (!cell || !cell.fields) return val;
-      seenObjIds.add(val.objId);
+      inProgress.add(val.objId);
       const props = Object.create(null);
       let entries = null;
       const pairPrefix = cell.kind === 'Headers' ? 'h:'
@@ -879,7 +881,7 @@ function createSinks(deps) {
             k === '__urlParamsBacked__' || k === '__opaqueSource__' || k === '__restOmit__' ||
             k === '__splitSource__' || k === '__splitSep__' || k === '__blobContent__' ||
             k === '__blobMimeKnown__') continue;
-        const snappedVal = snapshotCallArg(state, cell.fields[k], seenObjIds);
+        const snappedVal = snapshotCallArg(state, cell.fields[k], inProgress, memo);
         if (pairPrefix && k.startsWith(pairPrefix)) {
           const cleanKey = k.slice(pairPrefix.length);
           entries.push(Object.freeze({ key: cleanKey, value: snappedVal }));
@@ -887,15 +889,17 @@ function createSinks(deps) {
           props[k] = snappedVal;
         }
       }
-      seenObjIds.delete(val.objId);
+      inProgress.delete(val.objId);
       const extra = { props: Object.freeze(props) };
       if (entries) extra.entries = Object.freeze(entries);
-      return Object.freeze(Object.assign({}, val, extra));
+      const out = Object.freeze(Object.assign({}, val, extra));
+      memo.set(val.objId, out);
+      return out;
     }
     if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
       let changed = false;
       const next = val.variants.map(v => {
-        const s = snapshotCallArg(state, v, seenObjIds);
+        const s = snapshotCallArg(state, v, inProgress, memo);
         if (s !== v) changed = true;
         return s;
       });
@@ -903,6 +907,56 @@ function createSinks(deps) {
       return Object.freeze(Object.assign({}, val, { variants: Object.freeze(next) }));
     }
     return val;
+  }
+
+  function joinCallArgWithProps(a, b) {
+    if (a === b) return a;
+    if (!a) return b;
+    if (!b) return a;
+    if (a.kind === D.V.OBJECT && b.kind === D.V.OBJECT && a.objId === b.objId) {
+      const joined = D.join(a, b);
+      if (a.props || b.props) {
+        const mergedProps = Object.create(null);
+        if (a.props) for (const k in a.props) mergedProps[k] = a.props[k];
+        if (b.props) {
+          for (const k in b.props) {
+            mergedProps[k] = mergedProps[k] !== undefined
+              ? joinCallArgWithProps(mergedProps[k], b.props[k])
+              : b.props[k];
+          }
+        }
+        const extra = { props: Object.freeze(mergedProps) };
+        if (a.entries || b.entries) {
+          extra.entries = a.entries || b.entries;
+        }
+        return Object.freeze(Object.assign({}, joined, extra));
+      }
+      return joined;
+    }
+    if (a.kind === D.V.DISJUNCT || b.kind === D.V.DISJUNCT) {
+      const aVars = D.disjunctVariants(a);
+      const bVars = D.disjunctVariants(b);
+      const byObj = new Map();
+      const nonObj = [];
+      for (const v of aVars.concat(bVars)) {
+        if (v && v.kind === D.V.OBJECT && v.objId != null && (v.props || v.entries)) {
+          const prev = byObj.get(v.objId);
+          byObj.set(v.objId, prev ? joinCallArgWithProps(prev, v) : v);
+        } else if (v) {
+          nonObj.push(v);
+        }
+      }
+      if (byObj.size > 0) {
+        let nonObjJoined = null;
+        for (const v of nonObj) nonObjJoined = nonObjJoined ? D.join(nonObjJoined, v) : v;
+        const outVars = Array.from(byObj.values());
+        if (nonObjJoined) {
+          for (const v of D.disjunctVariants(nonObjJoined)) outVars.push(v);
+        }
+        return outVars.length === 1 ? outVars[0] : D.disjunct(outVars);
+      }
+    }
+    return D.join(a, b);
   }
 
   function recordCallSite(ctx, instr, callee, thisValue, argValues, loc, state, isConstruct) {
@@ -913,10 +967,7 @@ function createSinks(deps) {
     const text = effMethod
       ? (effType ? effType + '.' + effMethod : effMethod)
       : (instr.calleeName || '<anonymous>');
-    const snappedArgs = state && state.heap
-      ? argValues.map(a => snapshotCallArg(state, a, new Set()))
-      : argValues.slice();
-  
+
     // TypeDB-driven API classification (single source of truth for all consumers —
     // eliminates bare string name-matching FPs on shadowed globals or plain objects).
     const calleeVariants = callee ? D.disjunctVariants(callee) : [null];
@@ -992,8 +1043,50 @@ function createSinks(deps) {
         returnType: null,
       });
     }
-  
-    ctx.calls.push({
+
+    // Only snapshot deep heap fields on arguments for TypeDB effect calls
+    // (`fetch`, `XMLHttpRequest`, `Request`, `sendBeacon`, etc.) where consumers
+    // inspect `init.method`/`headers`/`body`; internal user-closure calls never
+    // need deep heap snapshots on `trace.calls`.
+    const needsHeapSnapshot = !!(resolvedMeta.effect != null && state && state.heap);
+    const snappedArgs = needsHeapSnapshot
+      ? argValues.map(a => snapshotCallArg(state, a, new Set(), new Map()))
+      : argValues.slice();
+
+    // Incremental deduplication by `(file:pos | typeName | methodOrCalleeName)`
+    // matching `index.js` projection so hot library call sites don't accumulate
+    // tens of thousands of redundant call records in memory.
+    if (!ctx._callsByKey) ctx._callsByKey = new Map();
+    const ck = (loc ? (loc.file + ':' + loc.pos) : '?') +
+      '|' + (effType || '') +
+      '|' + (effMethod || instr.calleeName || '') +
+      '|' + (isConstruct ? '1' : '0');
+    const prev = ctx._callsByKey.get(ck);
+    if (prev) {
+      const maxLen = Math.max(prev.args.length, snappedArgs.length);
+      for (let ai = 0; ai < maxLen; ai++) {
+        const pa = ai < prev.args.length ? prev.args[ai] : null;
+        const ca = ai < snappedArgs.length ? snappedArgs[ai] : null;
+        prev.args[ai] = (pa && ca) ? joinCallArgWithProps(pa, ca) : (pa || ca);
+      }
+      if (thisValue) {
+        prev.thisArg = prev.thisArg ? D.join(prev.thisArg, thisValue) : thisValue;
+      }
+      if (resolvedMeta && prev.resolved) {
+        const pr = prev.resolved;
+        prev.resolved = Object.freeze({
+          isUserClosure: !!(pr.isUserClosure && resolvedMeta.isUserClosure),
+          targetType: pr.targetType || resolvedMeta.targetType || null,
+          prop: pr.prop || resolvedMeta.prop || null,
+          effect: pr.effect || resolvedMeta.effect || null,
+          returnType: pr.returnType || resolvedMeta.returnType || null,
+        });
+      }
+      prev.pathFormula = D.joinPaths(prev.pathFormula, ctx.currentPath || null);
+      return;
+    }
+
+    const rec = {
       callee: {
         text,
         typeName: effType,
@@ -1010,7 +1103,9 @@ function createSinks(deps) {
       site: loc,
       reachability: 'reachable',    // if we're in transfer, the instr is reachable
       pathFormula: ctx.currentPath || null,
-    });
+    };
+    ctx._callsByKey.set(ck, rec);
+    ctx.calls.push(rec);
   }
 
   // recordDomMutation — push one DomMutation record for every

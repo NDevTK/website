@@ -20,7 +20,7 @@ function createObjectBuiltins(deps) {
     writePropCore, writeHeapField, replaceHeapCell, writeHeapCell,
     mergeOpaqueSourceIntoFields, collectWebPairEntries,
     invokeCalleeValue, resolveCallReturnViaDB, applyCallWrites,
-    expandSpreadArgs, applyConstructCore, siteObjId,
+    expandSpreadArgs, applyConstructCore, siteObjId, isInternalFieldKey,
     hexNibble, decodeBase64Strict, encodeBase64Latin1, decodeUriSafe,
   } = deps;
   const {
@@ -52,7 +52,7 @@ function createObjectBuiltins(deps) {
                 if (sc && sc.fields) {
                   for (const k in sc.fields) {
                     if (k === 'length' && sc.kind === 'Array') continue;
-                    if (k === '__opaqueSource__' || k === '__any__' || k === '__restOmit__') continue;
+                    if (isInternalFieldKey(k)) continue;
                     const fv = sc.fields[k];
                     for (const tgt of targetVariants) {
                       state = await writePropCore(ctx, state, tgt, k, fv, loc, srcWeak);
@@ -88,41 +88,100 @@ function createObjectBuiltins(deps) {
           return { state, value: target };
         }
         case 'keys':
+        case 'getOwnPropertyNames':
         case 'values':
         case 'entries': {
+          const isKeyListOp = (m === 'keys' || m === 'getOwnPropertyNames');
           const arg = unwrapPromiseValue(effectiveArgs[0]);
           if (!arg || arg.kind === D.V.BOTTOM) {
             const res = allocArrayFromValues(ctx, state, instr, 'ov', [], 0, loc);
             return { state: res.state, value: res.ref };
           }
           const variants = D.disjunctVariants(arg);
-          if (variants.length === 1 && variants[0].kind === D.V.OBJECT && variants[0].objId) {
-            const c = D.overlayGet(state.heap, variants[0].objId);
-            if (c && c.fields) {
-              const items = [];
-              let pairIdx = 0;
+          // Collect all concrete heap cells when every variant is a concrete
+          // ObjectRef / Closure cell on the heap (handles both single objects
+          // and multi-variant Disjuncts of concrete objects without smearing
+          // per-key values into Opaque).
+          const resolvedCells = [];
+          let allHeapCells = variants.length > 0;
+          for (let vi = 0; vi < variants.length; vi++) {
+            const vv = variants[vi];
+            const cid = (vv && vv.kind === D.V.OBJECT && vv.objId)
+              ? vv.objId
+              : ((vv && vv.kind === D.V.CLOSURE && vv.fnCell) ? vv.fnCell : null);
+            const cell = cid ? D.overlayGet(state.heap, cid) : null;
+            if (cell && cell.fields) {
+              resolvedCells.push(cell);
+            } else {
+              allHeapCells = false;
+              break;
+            }
+          }
+          if (allHeapCells) {
+            const keyOrder = [];
+            const valByKey = new Map();
+            let dynSrc = null;
+            for (let ci = 0; ci < resolvedCells.length; ci++) {
+              const c = resolvedCells[ci];
               for (const k in c.fields) {
-                if (k === 'length' && c.kind === 'Array') continue;
-                if (m === 'keys') {
-                  items.push(D.concrete(k, 'string', loc));
-                } else if (m === 'values') {
-                  items.push(c.fields[k]);
+                if (k === 'length' && c.kind === 'Array' && m !== 'getOwnPropertyNames') continue;
+                if (isInternalFieldKey(k)) continue;
+                if (!valByKey.has(k)) {
+                  keyOrder.push(k);
+                  valByKey.set(k, c.fields[k]);
                 } else {
-                  const pair = allocArrayFromValues(
-                    ctx, state, instr, 'oe' + (pairIdx++),
-                    [D.concrete(k, 'string', loc), c.fields[k]], 2, loc
-                  );
-                  state = pair.state;
-                  items.push(pair.ref);
+                  valByKey.set(k, D.join(valByKey.get(k), c.fields[k]));
                 }
               }
-              const res = allocArrayFromValues(ctx, state, instr, 'ov', items, items.length, loc);
-              return { state: res.state, value: res.ref };
+              const ds = c.fields.__opaqueSource__ || c.fields.__any__ || null;
+              if (ds && ds.labels && ds.labels.size > 0) {
+                dynSrc = dynSrc ? D.join(dynSrc, ds) : ds;
+              }
             }
+            const items = [];
+            let pairIdx = 0;
+            for (let ki = 0; ki < keyOrder.length; ki++) {
+              const k = keyOrder[ki];
+              const fv = valByKey.get(k);
+              if (isKeyListOp) {
+                items.push(D.concrete(k, 'string', loc));
+              } else if (m === 'values') {
+                items.push(fv);
+              } else {
+                const pair = allocArrayFromValues(
+                  ctx, state, instr, 'oe' + (pairIdx++),
+                  [D.concrete(k, 'string', loc), fv], 2, loc
+                );
+                state = pair.state;
+                items.push(pair.ref);
+              }
+            }
+            if (dynSrc) {
+              const dynKey = D.opaque(dynSrc.assumptionIds || [], 'String', loc, dynSrc.labels);
+              if (isKeyListOp) {
+                items.push(dynKey);
+              } else if (m === 'values') {
+                items.push(dynSrc);
+              } else {
+                const pair = allocArrayFromValues(
+                  ctx, state, instr, 'oe' + (pairIdx++),
+                  [dynKey, dynSrc], 2, loc
+                );
+                state = pair.state;
+                items.push(pair.ref);
+              }
+            }
+            const firstCid = (variants[0] && variants[0].kind === D.V.OBJECT && variants[0].objId)
+              ? variants[0].objId
+              : ((variants[0] && variants[0].kind === D.V.CLOSURE && variants[0].fnCell) ? variants[0].fnCell : null);
+            const srcBaseM = firstCid ? /^O:[^:]+:(i\d+|u\d+)/.exec(firstCid) : null;
+            const ovTag = srcBaseM ? ('ov_' + srcBaseM[1]) : 'ov';
+            const res = allocArrayFromValues(ctx, state, instr, ovTag, items, items.length, loc);
+            return { state: res.state, value: res.ref };
           }
           const reached = collectReachableHeapTaint(state, [arg]);
           let elemVal;
-          if (m === 'keys') {
+          if (isKeyListOp) {
             elemVal = D.opaque(reached.chainIds, 'String', loc, reached.labels);
           } else if (m === 'values') {
             elemVal = D.opaque(reached.chainIds, null, loc, reached.labels);
@@ -222,40 +281,82 @@ function createObjectBuiltins(deps) {
         }
         case 'getPrototypeOf': {
           const arg = unwrapPromiseValue(effectiveArgs[0]);
-          if (arg && arg.kind === D.V.OBJECT && arg.objId) {
-            const c = D.overlayGet(state.heap, arg.objId);
-            if (c && (c.proto === null || c.nullProto)) {
-              return { state, value: D.concrete(null, 'null', loc) };
+          const getProtoSingle = (v) => {
+            if (v && v.kind === D.V.CONCRETE) {
+              if (v.value === null || v.value === undefined) return D.bottom();
+              if (typeof v.value === 'string') return D.objectRef('builtin:String.prototype', 'String', loc);
+              if (typeof v.value === 'number') return D.objectRef('builtin:Number.prototype', 'Number', loc);
+              if (typeof v.value === 'boolean') return D.objectRef('builtin:Boolean.prototype', 'Boolean', loc);
             }
-            if (c && typeof c.proto === 'string') {
-              return { state, value: D.objectRef(c.proto, 'Object', loc) };
+            if (v && v.kind === D.V.CLOSURE) {
+              return D.objectRef('builtin:Function.prototype', 'Function', loc);
             }
-            if (c && (c.kind === 'Array' || arg.typeName === 'Array')) {
-              const protoId = 'builtin:Array.prototype';
-              if (!D.overlayGet(state.heap, protoId)) {
-                const pf = Object.create(null);
-                pf.constructor = D.opaque([], 'GlobalArrayCtor', loc);
-                state = writeHeapCell(state, protoId, Object.freeze({
-                  kind: 'Object', fields: Object.freeze(pf), typeName: 'Object', origin: null,
-                  proto: 'builtin:Object.prototype',
-                }));
+            if (v && v.kind === D.V.ONE_OF) {
+              if (v.typeName === 'string') return D.objectRef('builtin:String.prototype', 'String', loc);
+              if (v.typeName === 'number') return D.objectRef('builtin:Number.prototype', 'Number', loc);
+              if (v.typeName === 'boolean') return D.objectRef('builtin:Boolean.prototype', 'Boolean', loc);
+            }
+            if (v && v.kind === D.V.INTERVAL) return D.objectRef('builtin:Number.prototype', 'Number', loc);
+            if (v && v.kind === D.V.STR_PATTERN) return D.objectRef('builtin:String.prototype', 'String', loc);
+            if (v && v.kind === D.V.OPAQUE) {
+              if (v.typeName === 'String') return D.objectRef('builtin:String.prototype', 'String', loc);
+              if (v.typeName === 'Number') return D.objectRef('builtin:Number.prototype', 'Number', loc);
+              if (v.typeName === 'Boolean') return D.objectRef('builtin:Boolean.prototype', 'Boolean', loc);
+              if (v.typeName === 'Function') return D.objectRef('builtin:Function.prototype', 'Function', loc);
+            }
+            if (v && v.kind === D.V.OBJECT && v.objId) {
+              if (v.objId === 'builtin:Object.prototype') {
+                return D.concrete(null, 'null', loc);
               }
-              return { state, value: D.objectRef(protoId, 'Object', loc) };
-            }
-            if (c && (c.kind === 'Object' || c.kind === 'object')) {
-              const protoId = 'builtin:Object.prototype';
-              if (!D.overlayGet(state.heap, protoId)) {
-                const pf = Object.create(null);
-                pf.constructor = D.opaque([], 'GlobalObjectCtor', loc);
-                state = writeHeapCell(state, protoId, Object.freeze({
-                  kind: 'Object', fields: Object.freeze(pf), typeName: 'Object', origin: null,
-                  proto: null, nullProto: true,
-                }));
+              if (v.objId === 'builtin:Array.prototype' || v.objId === 'builtin:Function.prototype' ||
+                  v.objId === 'builtin:String.prototype' || v.objId === 'builtin:Number.prototype' ||
+                  v.objId === 'builtin:Boolean.prototype') {
+                return D.objectRef('builtin:Object.prototype', 'Object', loc);
               }
-              return { state, value: D.objectRef(protoId, 'Object', loc) };
+              const c = D.overlayGet(state.heap, v.objId);
+              if (c && (c.proto === null || c.nullProto)) {
+                return D.concrete(null, 'null', loc);
+              }
+              if (c && typeof c.proto === 'string') {
+                return D.objectRef(c.proto, 'Object', loc);
+              }
+              if (c && (c.kind === 'Array' || v.typeName === 'Array')) {
+                const protoId = 'builtin:Array.prototype';
+                if (!D.overlayGet(state.heap, protoId)) {
+                  const pf = Object.create(null);
+                  pf.constructor = D.opaque([], 'GlobalArrayCtor', loc);
+                  state = writeHeapCell(state, protoId, Object.freeze({
+                    kind: 'Object', fields: Object.freeze(pf), typeName: 'Array', origin: null,
+                    proto: 'builtin:Object.prototype',
+                  }));
+                }
+                return D.objectRef(protoId, 'Array', loc);
+              }
+              if (c && (c.kind === 'Object' || c.kind === 'object')) {
+                const protoId = 'builtin:Object.prototype';
+                if (!D.overlayGet(state.heap, protoId)) {
+                  const pf = Object.create(null);
+                  pf.constructor = D.opaque([], 'GlobalObjectCtor', loc);
+                  state = writeHeapCell(state, protoId, Object.freeze({
+                    kind: 'Object', fields: Object.freeze(pf), typeName: 'Object', origin: null,
+                    proto: null, nullProto: true,
+                  }));
+                }
+                return D.objectRef(protoId, 'Object', loc);
+              }
             }
+            return D.opaque([], 'Object', loc);
+          };
+          const vars = D.disjunctVariants(arg);
+          let acc = null;
+          for (let i = 0; i < vars.length; i++) {
+            const p = getProtoSingle(vars[i]);
+            acc = acc ? D.join(acc, p) : p;
           }
-          return { state, value: D.opaque([], 'Object', loc) };
+          if (acc && acc.kind === D.V.BOTTOM) {
+            return { state, value: D.bottom(), threw: true };
+          }
+          return { state, value: acc || D.opaque([], 'Object', loc) };
         }
         case 'setPrototypeOf': {
           const target = unwrapPromiseValue(effectiveArgs[0]);
@@ -296,6 +397,48 @@ function createObjectBuiltins(deps) {
           state = writeHeapCell(state, objId, Object.freeze(cellObj));
           return { state, value: D.objectRef(objId, 'Object', loc) };
         }
+        case 'getOwnPropertyDescriptors': {
+          const arg = unwrapPromiseValue(effectiveArgs[0]);
+          const variants = arg ? D.disjunctVariants(arg) : [];
+          const cid = (variants.length === 1 && variants[0].kind === D.V.OBJECT && variants[0].objId)
+            ? variants[0].objId
+            : ((variants.length === 1 && variants[0].kind === D.V.CLOSURE && variants[0].fnCell)
+              ? variants[0].fnCell : null);
+          if (cid) {
+            const c = D.overlayGet(state.heap, cid);
+            if (c && c.fields) {
+              const outFields = Object.create(null);
+              let dIdx = 0;
+              for (const k in c.fields) {
+                if (isInternalFieldKey(k)) continue;
+                const dId = siteObjId(ctx, state, instr, 'gpd' + (dIdx++));
+                const dCell = Object.freeze({
+                  kind: 'Object',
+                  fields: Object.freeze({
+                    value: c.fields[k],
+                    writable: D.concrete(true, 'boolean', loc),
+                    enumerable: D.concrete(true, 'boolean', loc),
+                    configurable: D.concrete(true, 'boolean', loc),
+                  }),
+                  typeName: 'Object',
+                  origin: loc,
+                });
+                state = replaceHeapCell(state, dId, dCell, false);
+                outFields[k] = D.objectRef(dId, 'Object', loc);
+              }
+              const resId = siteObjId(ctx, state, instr, 'gpds');
+              const resCell = Object.freeze({
+                kind: 'Object',
+                fields: Object.freeze(outFields),
+                typeName: 'Object',
+                origin: loc,
+              });
+              state = replaceHeapCell(state, resId, resCell, false);
+              return { state, value: D.objectRef(resId, 'Object', loc) };
+            }
+          }
+          return { state, value: D.opaque([], 'Object', loc) };
+        }
         case 'defineProperty': {
           const target = unwrapPromiseValue(effectiveArgs[0]);
           const keyVal = unwrapPromiseValue(effectiveArgs[1]);
@@ -303,7 +446,9 @@ function createObjectBuiltins(deps) {
           if (!target || target.kind === D.V.BOTTOM) {
             return { state, value: D.concrete(undefined, undefined, loc) };
           }
-          const keyCands = extractStringCandidates(keyVal);
+          const keyCands = (keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol')
+            ? ['__sym:' + (keyVal.symbolName || 'any')]
+            : extractStringCandidates(keyVal);
           let propVal = null;
           let getterFn = null;
           let setterFn = null;

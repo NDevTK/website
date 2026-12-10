@@ -345,11 +345,14 @@ function readInitField(initValue, fieldName) {
 function readInitFieldRaw(initValue, fieldName) {
   if (!initValue) return null;
   if (initValue.kind === 'disjunct' && Array.isArray(initValue.variants)) {
+    const found = [];
     for (const v of initValue.variants) {
-      const found = readInitFieldRaw(v, fieldName);
-      if (found) return found;
+      const f = readInitFieldRaw(v, fieldName);
+      if (f) found.push(f);
     }
-    return null;
+    if (found.length === 0) return null;
+    if (found.length === 1) return found[0];
+    return { kind: 'disjunct', variants: found };
   }
   if (initValue.kind !== 'object') return null;
   const props = initValue.props || initValue.fields || null;
@@ -358,7 +361,21 @@ function readInitFieldRaw(initValue, fieldName) {
 }
 
 function canonicalizeHeaders(headersValue) {
-  if (!headersValue || headersValue.kind !== 'object') return null;
+  if (!headersValue) return null;
+  if (headersValue.kind === 'disjunct' && Array.isArray(headersValue.variants)) {
+    const merged = {};
+    for (const v of headersValue.variants) {
+      const sub = canonicalizeHeaders(v);
+      if (sub) {
+        for (const k in sub) {
+          if (!Object.prototype.hasOwnProperty.call(merged, k)) merged[k] = sub[k];
+          else if (merged[k] !== sub[k] && merged[k].indexOf(sub[k]) < 0) merged[k] += ' | ' + sub[k];
+        }
+      }
+    }
+    return Object.keys(merged).length > 0 ? merged : null;
+  }
+  if (headersValue.kind !== 'object') return null;
   const out = {};
   if (headersValue.typeName === 'Headers' && Array.isArray(headersValue.entries)) {
     for (const ent of headersValue.entries) {

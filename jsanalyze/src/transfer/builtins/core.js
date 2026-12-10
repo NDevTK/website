@@ -339,10 +339,12 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
       const boundThis = effectiveArgs.length > 0 ? effectiveArgs[0] : D.concrete(undefined, undefined, loc);
       if (m === 'bind') {
         const boundArgs = effectiveArgs.slice(1);
+        const fnCell = siteObjId(ctx, state, instr, 'bfn');
         const boundVal = Object.freeze(Object.assign(
           {},
-          D.opaque(tv.assumptionIds || [], tv.typeName || null, loc, tv.labels),
+          D.opaque(tv.assumptionIds || [], 'Function', loc, tv.labels),
           {
+            fnCell,
             boundCall: Object.freeze({
               target: tv,
               thisArg: boundThis,

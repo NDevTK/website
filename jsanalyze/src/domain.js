@@ -1123,6 +1123,7 @@ function widenClosurePair(a, b) {
         slotKey: prev.slotKey || c.slotKey || null,
         finalOuterReg: prev.finalOuterReg || c.finalOuterReg || null,
         isTopSlot: !!(prev.isTopSlot || c.isTopSlot),
+        envCellId: prev.envCellId || c.envCellId || null,
         value: widenedVal,
       }));
     }
@@ -1156,6 +1157,10 @@ function joinClosureCaptures(capsA, capsB) {
       byReg.set(c.innerReg, {
         innerReg: prev.innerReg,
         outerReg: prev.outerReg != null ? prev.outerReg : c.outerReg,
+        slotKey: prev.slotKey || c.slotKey || null,
+        finalOuterReg: prev.finalOuterReg || c.finalOuterReg || null,
+        isTopSlot: !!(prev.isTopSlot || c.isTopSlot),
+        envCellId: prev.envCellId || c.envCellId || null,
         value: joinedVal,
       });
     }
@@ -1364,21 +1369,19 @@ function variantKey(v) {
       const base = 'X:' + (v.typeName || '') +
         (v.innerType ? '<' + v.innerType + '>' : '') +
         (v.domCell ? ':D[' + v.domCell + ']' : '') +
-        (v.globalName ? ':GN[' + v.globalName + ']' : '');
+        (v.globalName ? ':GN[' + v.globalName + ']' : '') +
+        (v.strPattern ? ':SP[' + (v.strPattern.prefix || '') + '\0' + (v.strPattern.suffix || '') + ']' : '');
       // Keep tainted or symbolically-constrained opaques distinct by their
-      // labels, symbolic formula, and canonically sorted assumption chain;
-      // untainted, formula-free opaques of the same type/domCell collapse
-      // via `mergeDuplicateVariant` (unioning their assumptionIds) so
-      // Disjuncts never accumulate redundant subset/permutation copies.
+      // labels and symbolic formula; variants matching on `(base, labels,
+      // formula)` collapse via `mergeDuplicateVariant` (which unions their
+      // `assumptionIds` and intersects `sanitizedFor`), so Disjuncts never
+      // accumulate `2^N` copies differing only in assumption-id chains.
       if ((v.labels && v.labels.size > 0) || formulaHasSym(v.formula)) {
-        const ids = (v.assumptionIds && v.assumptionIds.length > 0)
-          ? v.assumptionIds.slice().sort(cmpIds).join(',')
-          : '';
         const lbls = (v.labels && v.labels.size > 0)
           ? Array.from(v.labels).sort().join(',')
           : '';
         const form = formulaHasSym(v.formula) ? v.formula.expr : '';
-        return base + ':L[' + lbls + ']:[' + ids + ']:F[' + form + ']';
+        return base + ':L[' + lbls + ']:F[' + form + ']';
       }
       return base;
     }
@@ -1420,7 +1423,7 @@ function canonKey(v) {
 
 // valueFingerprint — produce a stable, hashable string summary
 // of a Value for the C3 summary cache and D7 recursion guard.
-function valueFingerprint(v) {
+function valueFingerprint(v, ignoreAssumptions) {
   if (!v) return 'none';
   const k = v.kind;
   const labelPart = (v.labels && v.labels.size > 0)
@@ -1451,22 +1454,25 @@ function valueFingerprint(v) {
       const innerPart = v.innerType ? ':I[' + v.innerType + ']' : '';
       const cellPart = v.domCell ? ':D[' + v.domCell + ']' : '';
       const gnPart = v.globalName ? ':GN[' + v.globalName + ']' : '';
-      const idsPart = (v.assumptionIds && v.assumptionIds.length > 0)
+      const spPart = v.strPattern
+        ? ':SP[' + (v.strPattern.prefix || '') + '\0' + (v.strPattern.suffix || '') + ']'
+        : '';
+      const idsPart = (!ignoreAssumptions && v.assumptionIds && v.assumptionIds.length > 0)
         ? ':A[' + v.assumptionIds.slice().sort(cmpIds).join(',') + ']'
         : '';
-      const resPart = v.resolutionValue ? ':PR[' + valueFingerprint(v.resolutionValue) + ']' : '';
-      const rejPart = v.rejectionValue ? ':PJ[' + valueFingerprint(v.rejectionValue) + ']' : '';
-      return 'O:' + (v.typeName || '?') + innerPart + cellPart + gnPart + idsPart + resPart + rejPart + metaPart + formPart;
+      const resPart = v.resolutionValue ? ':PR[' + valueFingerprint(v.resolutionValue, ignoreAssumptions) + ']' : '';
+      const rejPart = v.rejectionValue ? ':PJ[' + valueFingerprint(v.rejectionValue, ignoreAssumptions) + ']' : '';
+      return 'O:' + (v.typeName || '?') + innerPart + cellPart + gnPart + spPart + idsPart + resPart + rejPart + metaPart + formPart;
     }
     case V.OBJECT:   return 'R:' + v.objId + ':' + (v.typeName || '?') + metaPart;
     case V.CLOSURE: {
       const capPart = (v.captures && v.captures.length > 0)
-        ? ':C[' + v.captures.map(c => (c ? (c.innerReg + '=' + valueFingerprint(c.value)) : '_')).join(',') + ']'
+        ? ':C[' + v.captures.map(c => (c ? (c.innerReg + '=' + valueFingerprint(c.value, ignoreAssumptions)) : '_')).join(',') + ']'
         : '';
       return 'f:' + v.functionId + capPart + metaPart;
     }
     case V.DISJUNCT: {
-      const parts = v.variants.map(valueFingerprint).sort();
+      const parts = v.variants.map(x => valueFingerprint(x, ignoreAssumptions)).sort();
       return 'D[' + parts.join('|') + ']' + metaPart + formPart;
     }
     default: return String(k) + metaPart;
@@ -1496,6 +1502,39 @@ function labelsLeq(a, b) {
     if (!lb.has(l)) return false;
   }
   return true;
+}
+
+// Collapse two Opaque values carrying distinct `strPattern`s into a single
+// Opaque carrying their longest common prefix/suffix (or plain Opaque if empty).
+// Used by `widen` on loop back-edges so growing `strPattern` sets converge in
+// finite lattice height.
+function collapseStrPatternPair(a, b) {
+  const pa = (a.strPattern && a.strPattern.prefix) || '';
+  const pb = (b.strPattern && b.strPattern.prefix) || '';
+  let preLen = 0;
+  const maxPre = Math.min(pa.length, pb.length);
+  while (preLen < maxPre && pa.charCodeAt(preLen) === pb.charCodeAt(preLen)) preLen++;
+  const sa = (a.strPattern && a.strPattern.suffix) || '';
+  const sb = (b.strPattern && b.strPattern.suffix) || '';
+  let sufLen = 0;
+  const maxSuf = Math.min(sa.length, sb.length);
+  while (sufLen < maxSuf &&
+         sa.charCodeAt(sa.length - 1 - sufLen) === sb.charCodeAt(sb.length - 1 - sufLen)) {
+    sufLen++;
+  }
+  const prefix = pa.slice(0, preLen);
+  const suffix = sufLen > 0 ? sa.slice(sa.length - sufLen) : '';
+  const mergedLabels = unionLabels(a, b);
+  const mergedIds = unionAssumptionIds(a, b) || [];
+  const mergedSan = mergeSanitizedFor(a, b);
+  const tn = (a.typeName && b.typeName && a.typeName === b.typeName) ? a.typeName : 'String';
+  let out = opaque(mergedIds, tn, mergeProvenance(a, b), mergedLabels);
+  if (prefix || suffix) {
+    out = Object.freeze(Object.assign({}, out, {
+      strPattern: Object.freeze({ prefix, suffix }),
+    }));
+  }
+  return attachMeta(out, null, mergedSan);
 }
 
 // --- Lattice operations -------------------------------------------------
@@ -1617,7 +1656,7 @@ function widen(a, b, db) {
             const vj = otherClos[j];
             if (vi.typeName !== vj.typeName &&
                 typeChainIncludes(db, vi.typeName, vj.typeName) &&
-                labelsSubset(vi.labels, vj.labels)) {
+                labelsLeq(vi, vj)) {
               const mergedAids = unionAssumptionIds(vi, vj) || [];
               otherClos[j] = opaque(mergedAids, vj.typeName, mergeProvenance(vi, vj), unionLabels(vi, vj));
               dropped.add(i);
@@ -1663,12 +1702,142 @@ function widen(a, b, db) {
         }
       }
     }
+    // Collapse growing `strPattern` Opaque variants on loop back-edges so
+    // prefix/suffix accumulation always converges in finite lattice height.
+    const spIdx = [];
+    for (let i = 0; i < otherFinal.length; i++) {
+      const v = otherFinal[i];
+      if (v && v.kind === V.OPAQUE && v.strPattern) spIdx.push(i);
+    }
+    if (spIdx.length >= 2) {
+      const aSpKeys = new Set();
+      for (const av of aVars) {
+        if (av && av.kind === V.OPAQUE && av.strPattern) {
+          aSpKeys.add((av.strPattern.prefix || '') + '\0' + (av.strPattern.suffix || ''));
+        }
+      }
+      let sawNewSp = false;
+      for (const idx of spIdx) {
+        const sp = otherFinal[idx].strPattern;
+        if (!aSpKeys.has((sp.prefix || '') + '\0' + (sp.suffix || ''))) {
+          sawNewSp = true;
+          break;
+        }
+      }
+      if (sawNewSp) {
+        let accSp = otherFinal[spIdx[0]];
+        for (let k = 1; k < spIdx.length; k++) {
+          accSp = collapseStrPatternPair(accSp, otherFinal[spIdx[k]]);
+        }
+        const spDrop = new Set(spIdx.slice(1));
+        const nextList = [];
+        for (let i = 0; i < otherFinal.length; i++) {
+          if (i === spIdx[0]) nextList.push(accSp);
+          else if (!spDrop.has(i)) nextList.push(otherFinal[i]);
+        }
+        otherFinal = nextList;
+      }
+    }
+    // Collapse multiple Opaque variants sharing the same structural base
+    // `(typeName, innerType, domCell, globalName, strPattern)` (differing
+    // only in labels, formulas, or assumption chains) on widen so callback
+    // fixpoints and loop back-edges converge in a single widening step
+    // instead of bouncing `O:? | O:?:L[a] | O:?:L[a,b] | O:?:L[a]:F[...]`
+    // across iterations.
+    const opqByBase = new Map();
+    let hasDupOpqBase = false;
+    for (let i = 0; i < otherFinal.length; i++) {
+      const v = otherFinal[i];
+      if (v && v.kind === V.OPAQUE && !v.resolutionValue && !v.rejectionValue && !v.boundCall) {
+        const bk = (v.typeName || '') + '\0' + (v.innerType || '') + '\0' +
+          (v.domCell || '') + '\0' + (v.globalName || '') + '\0' +
+          (v.strPattern ? (v.strPattern.prefix || '') + '\x01' + (v.strPattern.suffix || '') : '');
+        let arr = opqByBase.get(bk);
+        if (!arr) { arr = [i]; opqByBase.set(bk, arr); }
+        else { arr.push(i); hasDupOpqBase = true; }
+      }
+    }
+    if (hasDupOpqBase) {
+      const dropOpq = new Set();
+      const replOpq = new Map();
+      for (const [, idxs] of opqByBase) {
+        if (idxs.length < 2) continue;
+        let acc = otherFinal[idxs[0]];
+        for (let k = 1; k < idxs.length; k++) {
+          const vk = otherFinal[idxs[k]];
+          const mergedL = unionLabels(acc, vk);
+          const mergedA = unionAssumptionIds(acc, vk) || [];
+          const mergedS = mergeSanitizedFor(acc, vk);
+          let next = opaque(mergedA, acc.typeName || null, mergeProvenance(acc, vk), mergedL);
+          if (acc.innerType) next = Object.freeze(Object.assign({}, next, { innerType: acc.innerType }));
+          if (acc.domCell) next = withDomCell(next, acc.domCell);
+          if (acc.globalName) next = Object.freeze(Object.assign({}, next, { globalName: acc.globalName }));
+          if (acc.strPattern) next = Object.freeze(Object.assign({}, next, { strPattern: acc.strPattern }));
+          if (acc.formula && vk.formula && acc.formula.expr === vk.formula.expr) {
+            next = withFormula(next, acc.formula);
+          }
+          acc = attachMeta(next, null, mergedS);
+          dropOpq.add(idxs[k]);
+        }
+        replOpq.set(idxs[0], acc);
+      }
+      const nextList = [];
+      for (let i = 0; i < otherFinal.length; i++) {
+        if (dropOpq.has(i)) continue;
+        nextList.push(replOpq.has(i) ? replOpq.get(i) : otherFinal[i]);
+      }
+      otherFinal = nextList;
+    }
+    // If an untyped plain Opaque (`typeName == null`, no domCell/strPattern/
+    // innerType/globalName/promise) is present in `otherFinal`, any other plain
+    // Opaque variant (e.g. `O:String:F[...]`) is subsumed by it — fold them
+    // into the untyped Opaque (unioning labels & assumptionIds) on widen.
+    let untypedOpqIdx = -1;
+    for (let i = 0; i < otherFinal.length; i++) {
+      const v = otherFinal[i];
+      if (v && v.kind === V.OPAQUE && !v.typeName && !v.innerType && !v.domCell &&
+          !v.globalName && !v.strPattern && !v.resolutionValue && !v.rejectionValue && !v.boundCall) {
+        untypedOpqIdx = i;
+        break;
+      }
+    }
+    if (untypedOpqIdx >= 0) {
+      let accU = otherFinal[untypedOpqIdx];
+      const dropU = new Set();
+      for (let i = 0; i < otherFinal.length; i++) {
+        if (i === untypedOpqIdx) continue;
+        const v = otherFinal[i];
+        if (v && v.kind === V.OPAQUE && !v.domCell && !v.globalName &&
+            !v.resolutionValue && !v.rejectionValue && !v.boundCall && !v.strPattern) {
+          const mergedL = unionLabels(accU, v);
+          const mergedA = unionAssumptionIds(accU, v) || [];
+          const mergedS = mergeSanitizedFor(accU, v);
+          accU = attachMeta(opaque(mergedA, null, mergeProvenance(accU, v), mergedL), null, mergedS);
+          dropU.add(i);
+        }
+      }
+      if (dropU.size > 0) {
+        const nextList = [];
+        for (let i = 0; i < otherFinal.length; i++) {
+          if (dropU.has(i)) continue;
+          nextList.push(i === untypedOpqIdx ? accU : otherFinal[i]);
+        }
+        otherFinal = nextList;
+      }
+    }
     return attachMeta(disjunct(otherFinal, mergeProvenance(a, b)), mergedIds, null);
   }
 
   // Same-functionId Closure widening (breaks recursive capture cycles).
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE && a.functionId === b.functionId) {
     return widenClosurePair(a, b);
+  }
+
+  // Distinct `strPattern` Opaque widening on a loop back-edge collapses to
+  // common prefix/suffix (or plain Opaque('String')) for finite lattice height.
+  if (a.kind === V.OPAQUE && b.kind === V.OPAQUE && a.strPattern && b.strPattern &&
+      (a.strPattern.prefix !== b.strPattern.prefix || a.strPattern.suffix !== b.strPattern.suffix)) {
+    return collapseStrPatternPair(a, b);
   }
 
   // Direct subtype/supertype Opaque widening via TypeDB `extends` chain.
@@ -1841,6 +2010,10 @@ function join(a, b) {
     }
     if (a.typeName && a.typeName === b.typeName &&
         a.innerType && b.innerType && a.innerType !== b.innerType) {
+      return disjunct([a, b], mergeProvenance(a, b));
+    }
+    if (a.strPattern && b.strPattern &&
+        (a.strPattern.prefix !== b.strPattern.prefix || a.strPattern.suffix !== b.strPattern.suffix)) {
       return disjunct([a, b], mergeProvenance(a, b));
     }
     const seen = new Set(aIds);
@@ -2150,6 +2323,13 @@ function leq(a, b, db) {
     if (b.innerType && a.innerType !== b.innerType) return false;
     if (b.domCell && a.domCell !== b.domCell) return false;
     if (b.globalName && a.globalName !== b.globalName) return false;
+    if (b.strPattern && (b.strPattern.prefix || b.strPattern.suffix)) {
+      if (!a.strPattern) return false;
+      const ap = a.strPattern.prefix || '', bp = b.strPattern.prefix || '';
+      const as = a.strPattern.suffix || '', bs = b.strPattern.suffix || '';
+      if (bp && !ap.startsWith(bp)) return false;
+      if (bs && !as.endsWith(bs)) return false;
+    }
     if (!idsSubsetSorted(a.assumptionIds, b.assumptionIds)) return false;
     if (a.resolutionValue && (!b.resolutionValue || !leq(a.resolutionValue, b.resolutionValue, db))) return false;
     if (a.rejectionValue && (!b.rejectionValue || !leq(a.rejectionValue, b.rejectionValue, db))) return false;
@@ -2232,6 +2412,7 @@ function truthiness(v) {
     case V.BOTTOM: return null;  // unreachable — caller handles
     case V.TOP:    return null;
     case V.OPAQUE: return (v.boundCall || v.typeName === 'Function' ||
+      v.typeName === 'Symbol' || v.typeName === 'Promise' ||
       (v.typeName && v.typeName.startsWith('Global')) ||
       (v.strPattern && (v.strPattern.prefix || v.strPattern.suffix))) ? true : null;
     case V.CONCRETE: {
@@ -2893,8 +3074,59 @@ function pushCallStack(state, frame) {
 // returns opaque; different args for the same body proceed.
 function callStackContains(state, frame) {
   if (!state.callStack || state.callStack.length === 0) return false;
+  const fRec = frame.recFp || frame.argsFp;
+  let seenSameFn = false;
+  let ancestorObjIds = null;
+  let ancestorScalars = null;
   for (const f of state.callStack) {
-    if (f.funcId === frame.funcId && f.argsFp === frame.argsFp) return true;
+    if (f.funcId !== frame.funcId) continue;
+    seenSameFn = true;
+    if ((f.recFp || f.argsFp) === fRec) return true;
+    // Once a recursive frame has already been widened against an active
+    // recursive ancestor (`widenedRec`), matching on widened parameter/this
+    // fingerprint (`recParamsFp`) stops multi-site recursion cleanly without
+    // churning on per-call-site local capture allocations.
+    if (frame.widenedRec && f.widenedRec &&
+        frame.recParamsFp != null && f.recParamsFp === frame.recParamsFp) {
+      return true;
+    }
+    // Direct recursive call-site cycle on an unbounded Opaque/Top tree:
+    // if the exact same `(funcId, callSiteId)` is already active on the
+    // stack with an Opaque/Top argument and the same concrete scalar args,
+    // descending further into Opaque properties would never reach a base case.
+    if (frame.callSiteId != null && f.callSiteId === frame.callSiteId &&
+        frame.hasOpaqueArg && f.hasOpaqueArg &&
+        frame.concreteArgsKey === f.concreteArgsKey) {
+      return true;
+    }
+    if (f.argObjIds) {
+      if (!ancestorObjIds) ancestorObjIds = new Set();
+      for (const id of f.argObjIds) ancestorObjIds.add(id);
+    }
+    if (f.argScalars) {
+      if (!ancestorScalars) ancestorScalars = new Set();
+      for (const s of f.argScalars) ancestorScalars.add(s);
+    }
+  }
+  // Heap-graph cycle detection: if `frame.funcId` is already active on the
+  // call stack, passes at least one heap ObjectRef, and introduces ZERO fresh
+  // ObjectRef `objId`s and ZERO fresh non-nullish concrete scalars relative to
+  // its active ancestor frames, we have closed a cycle in the heap object graph
+  // (e.g. recursive deep-merge / clone on a cyclic or summary heap cell).
+  if (seenSameFn && frame.argObjIds && frame.argObjIds.size > 0 && ancestorObjIds) {
+    let hasFreshObj = false;
+    for (const id of frame.argObjIds) {
+      if (!ancestorObjIds.has(id)) { hasFreshObj = true; break; }
+    }
+    if (!hasFreshObj) {
+      let hasFreshScalar = false;
+      if (frame.argScalars && frame.argScalars.size > 0) {
+        for (const s of frame.argScalars) {
+          if (!ancestorScalars || !ancestorScalars.has(s)) { hasFreshScalar = true; break; }
+        }
+      }
+      if (!hasFreshScalar) return true;
+    }
   }
   return false;
 }
@@ -3536,14 +3768,52 @@ function hasClosureRec(v) {
 //      Because Cartesian product `{a, b} × {w}` has zero spurious cross-terms,
 //      this collapses `2^N` independent `x = a || fallback` chains to `O(N)`
 //      while keeping every B4 cross-variable correlation 100% intact.
-function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMergeRegs) {
+function labelsEqual(a, b) {
+  const la = a && a.labels;
+  const lb = b && b.labels;
+  const sa = la ? la.size : 0;
+  const sb = lb ? lb.size : 0;
+  if (sa !== sb) return false;
+  if (sa === 0) return true;
+  for (const x of la) if (!lb.has(x)) return false;
+  return true;
+}
+
+function normPathKeyForMerge(p) {
+  if (!p || !p.expr) return '';
+  const ast = p.ast;
+  if (ast && ast.op === 'or' && Array.isArray(ast.args) && ast.args.length === 2) {
+    const a = ast.args[0], b = ast.args[1];
+    if (!_smtModule) _smtModule = require('./smt.js');
+    const eq = _smtModule.astEquals;
+    if (eq && ((a && a.op === 'not' && a.args && a.args.length === 1 && eq(a.args[0], b)) ||
+               (b && b.op === 'not' && b.args && b.args.length === 1 && eq(b.args[0], a)))) {
+      return '';
+    }
+  }
+  return p.expr;
+}
+
+function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps) {
   let diffReg = null;   // { key, va, vb }
   let diffField = null; // { cellKey, field, va, vb, ca }
+  let extraDiffRegs = null;
+  let extraDiffFields = null;
   let totalDiffs = 0;
   let freshIncomingHeapKeys = null;
+  const pcA = normPathKeyForMerge(existing.path);
+  const pcB = normPathKeyForMerge(incoming.path);
+  const canMultiMerge = !!(ctrlRegs && pcA === pcB);
+  const canJoinNonRelational = (va, vb) =>
+    !hasFormulaRec(va) && !hasFormulaRec(vb) &&
+    !(hasObjectRefRec(va) && hasObjectRefRec(vb)) &&
+    !(hasClosureRec(va) && hasClosureRec(vb)) &&
+    labelsEqual(va, vb);
 
   // Iterate ONLY `liveRegs` (typically 3–15 registers) instead of diffing
-  // hundreds of dead registers in the persistent trie — bails on mismatch #2!
+  // hundreds of dead registers in the persistent trie — bails immediately
+  // whenever a 2nd diff involves a control-relevant, formula-carrying,
+  // distinct-object/closure, or taint-differing register.
   if (existing.regs !== incoming.regs && liveRegs && liveRegs.size > 0) {
     const ta = overlayToTrie(existing.regs);
     const tb = overlayToTrie(incoming.regs);
@@ -3554,8 +3824,25 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
         if (va === vb) continue;
         if (!valueEquivalentForMerge(va, vb)) {
           totalDiffs++;
-          if (totalDiffs > 1) return null;
-          diffReg = { key: k, va, vb };
+          if (totalDiffs === 1) {
+            diffReg = { key: k, va, vb };
+          } else {
+            if (!canMultiMerge) return null;
+            if (totalDiffs === 2 && diffReg) {
+              if ((noMergeRegs && noMergeRegs.has(diffReg.key)) ||
+                  ctrlRegs.has(diffReg.key) ||
+                  !canJoinNonRelational(diffReg.va, diffReg.vb)) {
+                return null;
+              }
+            }
+            if ((noMergeRegs && noMergeRegs.has(k)) ||
+                ctrlRegs.has(k) ||
+                !canJoinNonRelational(va, vb)) {
+              return null;
+            }
+            if (!extraDiffRegs) extraDiffRegs = [];
+            extraDiffRegs.push({ key: k, va, vb });
+          }
         }
       }
     }
@@ -3565,13 +3852,43 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
   // we already found 1 reg diff!
   if (totalDiffs === 1) {
     if (noMergeRegs && diffReg && noMergeRegs.has(diffReg.key)) return null;
-    const pcA = existing.path ? existing.path.expr : '';
-    const pcB = incoming.path ? incoming.path.expr : '';
     if (pcA !== pcB) return null;
     if (hasFormulaRec(diffReg.va) || hasFormulaRec(diffReg.vb)) return null;
     if (hasObjectRefRec(diffReg.va) && hasObjectRefRec(diffReg.vb)) return null;
     if (hasClosureRec(diffReg.va) && hasClosureRec(diffReg.vb)) return null;
   }
+
+  const recordFieldDiff = (entry) => {
+    totalDiffs++;
+    if (totalDiffs === 1) {
+      diffField = entry;
+      return true;
+    }
+    if (!canMultiMerge) return false;
+    if (totalDiffs === 2) {
+      if (diffReg) {
+        if ((noMergeRegs && noMergeRegs.has(diffReg.key)) ||
+            ctrlRegs.has(diffReg.key) ||
+            !canJoinNonRelational(diffReg.va, diffReg.vb)) {
+          return false;
+        }
+      } else if (diffField && !diffField.isWholeArray) {
+        if ((ctrlProps && ctrlProps.has(diffField.field)) ||
+            !canJoinNonRelational(diffField.va, diffField.vb)) {
+          return false;
+        }
+      }
+    }
+    if (!entry.isWholeArray) {
+      if ((ctrlProps && ctrlProps.has(entry.field)) ||
+          !canJoinNonRelational(entry.va, entry.vb)) {
+        return false;
+      }
+    }
+    if (!extraDiffFields) extraDiffFields = [];
+    extraDiffFields.push(entry);
+    return true;
+  };
 
   if (existing.heap !== incoming.heap) {
     const ha = overlayToTrie(existing.heap);
@@ -3587,7 +3904,7 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
           }
           return true;
         }
-        if (!ca || !cb || ca.kind !== cb.kind || ca.typeName !== cb.typeName) {
+        if (isDom || !ca || !cb || ca.kind !== cb.kind || ca.typeName !== cb.typeName || ca.proto !== cb.proto) {
           return false;
         }
         const fa = ca.fields || Object.create(null);
@@ -3600,6 +3917,7 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
         // difference as 1 logical diff (merged via joinObject).
         if (ca.kind === 'Array') {
           let anyDiff = false;
+          let labelsOk = true;
           const seenA = new Set();
           for (const f in fa) {
             seenA.add(f);
@@ -3610,6 +3928,7 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
               if (hasFormulaRec(va) || hasFormulaRec(vb)) return false;
               if (hasObjectRefRec(va) && hasObjectRefRec(vb)) return false;
               if (hasClosureRec(va) && hasClosureRec(vb)) return false;
+              if (!labelsEqual(va, vb)) labelsOk = false;
               anyDiff = true;
             }
           }
@@ -3618,13 +3937,13 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
             const vb = fb[f] || bottom();
             if (!valueEquivalentForMerge(bottom(), vb)) {
               if (hasFormulaRec(vb)) return false;
+              if (!labelsEqual(bottom(), vb)) labelsOk = false;
               anyDiff = true;
             }
           }
           if (anyDiff) {
-            totalDiffs++;
-            if (totalDiffs > 1) return false;
-            diffField = { cellKey: k, isWholeArray: true, ca, cb };
+            if (totalDiffs >= 1 && !labelsOk) return false;
+            return recordFieldDiff({ cellKey: k, isWholeArray: true, ca, cb });
           }
           return true;
         }
@@ -3635,9 +3954,7 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
           const vb = fb[f] || bottom();
           if (va === vb) continue;
           if (!valueEquivalentForMerge(va, vb)) {
-            totalDiffs++;
-            if (totalDiffs > 1) return false;
-            diffField = { cellKey: k, field: f, va, vb, ca };
+            if (!recordFieldDiff({ cellKey: k, field: f, va, vb, ca })) return false;
           }
         }
         for (const f in fb) {
@@ -3645,9 +3962,7 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
           const va = bottom();
           const vb = fb[f] || bottom();
           if (!valueEquivalentForMerge(va, vb)) {
-            totalDiffs++;
-            if (totalDiffs > 1) return false;
-            diffField = { cellKey: k, field: f, va, vb, ca };
+            if (!recordFieldDiff({ cellKey: k, field: f, va, vb, ca })) return false;
           }
         }
         return true;
@@ -3657,8 +3972,6 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
   }
 
   if (totalDiffs === 1 && diffField) {
-    const pcA = existing.path ? existing.path.expr : '';
-    const pcB = incoming.path ? incoming.path.expr : '';
     if (pcA !== pcB) return null;
     if (!diffField.isWholeArray) {
       if (hasFormulaRec(diffField.va) || hasFormulaRec(diffField.vb)) return null;
@@ -3667,15 +3980,20 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
     }
   }
 
-  // Build merged regs (1 differing live reg if any + optional dead reg joins)
+  // Build merged regs (differing live regs + optional dead reg joins)
   let regsOwn = null;
   let liveChanged = false;
-  if (diffReg) {
-    const joined = join(diffReg.va, diffReg.vb);
-    if (!leq(joined, diffReg.va)) {
-      regsOwn = new Map([[diffReg.key, joined]]);
+  const applyRegMerge = (entry) => {
+    const joined = join(entry.va, entry.vb);
+    if (!leq(joined, entry.va)) {
+      if (!regsOwn) regsOwn = new Map();
+      regsOwn.set(entry.key, joined);
       liveChanged = true;
     }
+  };
+  if (diffReg) applyRegMerge(diffReg);
+  if (extraDiffRegs) {
+    for (let i = 0; i < extraDiffRegs.length; i++) applyRegMerge(extraDiffRegs[i]);
   }
   const deadMerge = keepDeadRegs
     ? mergeDeadRegs(existing, incoming, liveRegs, keepDeadRegs)
@@ -3685,30 +4003,34 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
     mergedRegs = overlayMergeMap(mergedRegs, regsOwn);
   }
 
-  // Build merged heap (1 differing field/array if any + one-sided fresh cells)
+  // Build merged heap (differing fields/arrays + one-sided fresh cells)
   let heapOwn = null;
-  if (diffField) {
-    if (diffField.isWholeArray) {
-      const nextCell = joinObject(diffField.ca, diffField.cb, existing.path, incoming.path, null, join);
-      if (!objectCellLeq(nextCell, diffField.ca)) {
-        heapOwn = new Map([[diffField.cellKey, nextCell]]);
+  const applyFieldMerge = (entry) => {
+    if (entry.isWholeArray) {
+      const nextCell = joinObject(entry.ca, entry.cb, existing.path, incoming.path, null, join);
+      if (!objectCellLeq(nextCell, entry.ca)) {
+        if (!heapOwn) heapOwn = new Map();
+        heapOwn.set(entry.cellKey, nextCell);
         liveChanged = true;
       }
-    } else {
-      const joined = join(diffField.va, diffField.vb);
-      if (!leq(joined, diffField.va)) {
-        const nf = Object.assign(Object.create(null), diffField.ca.fields || {});
-        nf[diffField.field] = joined;
-        const nextCell = Object.freeze({
-          kind: diffField.ca.kind,
-          fields: Object.freeze(nf),
-          typeName: diffField.ca.typeName,
-          origin: diffField.ca.origin,
-        });
-        heapOwn = new Map([[diffField.cellKey, nextCell]]);
-        liveChanged = true;
-      }
+      return;
     }
+    const joined = join(entry.va, entry.vb);
+    if (!leq(joined, entry.va)) {
+      if (!heapOwn) heapOwn = new Map();
+      const baseCell = heapOwn.get(entry.cellKey) || entry.ca;
+      const nf = Object.assign(Object.create(null), baseCell.fields || {});
+      nf[entry.field] = joined;
+      const nextCell = Object.freeze(Object.assign({}, baseCell, {
+        fields: Object.freeze(nf),
+      }));
+      heapOwn.set(entry.cellKey, nextCell);
+      liveChanged = true;
+    }
+  };
+  if (diffField) applyFieldMerge(diffField);
+  if (extraDiffFields) {
+    for (let i = 0; i < extraDiffFields.length; i++) applyFieldMerge(extraDiffFields[i]);
   }
   if (freshIncomingHeapKeys) {
     if (!heapOwn) heapOwn = new Map();
@@ -3716,7 +4038,7 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
       const fk = freshIncomingHeapKeys[i];
       heapOwn.set(fk, overlayGet(incoming.heap, fk));
     }
-    if (totalDiffs === 1) liveChanged = true;
+    if (totalDiffs >= 1) liveChanged = true;
   }
   const mergedHeap = heapOwn ? overlayMergeMap(existing.heap, heapOwn) : existing.heap;
 
@@ -3872,6 +4194,6 @@ module.exports = {
   setReg, getReg, joinStates, widenStates, gatherStates, gatherWidenStates,
   joinObject, joinPaths, widenPaths, stateLeq, stateEquals, tryMergeVariantStates, mergeDeadRegs, liveStateSubsumes,
   unfreezeState, freezeState,
-  overlayGet, overlayHas, overlaySet, overlayMergeMap, overlayEntries, overlaySize, overlayFlatten,
+  overlayGet, overlayHas, overlaySet, overlayMergeMap, overlayEntries, overlaySize, overlayFlatten, overlaysDelta,
   inferTypeName, canonKey, valueFingerprint,
 };
