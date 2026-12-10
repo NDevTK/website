@@ -350,21 +350,43 @@ class AssumptionTracker {
     const affectsKey = o.affects || '';
     const posKey = (location.pos != null ? location.pos : -1);
     const fileKey = location.file || '';
-    const chainKey = Array.isArray(o.chain) && o.chain.length > 0 ? o.chain.join(',') : '';
-    const cacheKey = reason + '|' + severity + '|' + fileKey + '|' + posKey + '|' + affectsKey + '|' + chainKey;
+    // Key strictly on structural site `(reason, severity, file, pos, affects)`,
+    // NOT `o.chain`: otherwise a loop or callback fixpoint that feeds an
+    // assumption's output back into the same site mints an infinite ascending
+    // sequence of fresh ids (`id_1 -> id_2 -> id_3 -> ...`), breaking lattice
+    // termination. Any new non-self chain parents are merged into the cached
+    // record's chain in place (frozen on snapshot()).
+    const cacheKey = reason + '|' + severity + '|' + fileKey + '|' + posKey + '|' + affectsKey;
     const cached = this._raisedCache.get(cacheKey);
-    if (cached) return cached;
+    if (cached) {
+      if (Array.isArray(o.chain) && o.chain.length > 0 && !Object.isFrozen(cached.chain)) {
+        for (let i = 0; i < o.chain.length; i++) {
+          const cid = o.chain[i];
+          if (cid !== cached.id && cached.chain.indexOf(cid) < 0) {
+            cached.chain.push(cid);
+          }
+        }
+      }
+      return cached;
+    }
 
+    const id = this._nextId++;
+    const chain = [];
+    if (Array.isArray(o.chain)) {
+      for (let i = 0; i < o.chain.length; i++) {
+        const cid = o.chain[i];
+        if (cid !== id && chain.indexOf(cid) < 0) chain.push(cid);
+      }
+    }
     const record = {
-      id: this._nextId++,
+      id,
       reason,
       details,
       location: Object.freeze({ ...location }),
       affects: o.affects || null,
       severity,
-      chain: Array.isArray(o.chain) ? o.chain.slice() : [],
+      chain,
     };
-    Object.freeze(record.chain);
     Object.freeze(record);
     this._assumptions.push(record);
     this._raisedCache.set(cacheKey, record);
@@ -374,6 +396,9 @@ class AssumptionTracker {
   // Snapshot: returns a frozen array of all assumptions raised
   // so far, in the order they were raised.
   snapshot() {
+    for (let i = 0; i < this._assumptions.length; i++) {
+      Object.freeze(this._assumptions[i].chain);
+    }
     return Object.freeze(this._assumptions.slice());
   }
 

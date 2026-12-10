@@ -116,17 +116,35 @@ function unionLabels(a, b) {
 // Opaque / widened Top / imprecise-index over-approximations).
 // join() threads the union through so a Top produced by
 // widening keeps every id that contributed to it.
+function cmpIds(a, b) {
+  if (a === b) return 0;
+  if (typeof a === 'number' && typeof b === 'number') return a - b;
+  return String(a) < String(b) ? -1 : 1;
+}
+
 function unionAssumptionIds(a, b) {
   const ia = (a && a.assumptionIds) || null;
   const ib = (b && b.assumptionIds) || null;
   if (!ia || ia.length === 0) return ib || null;
   if (!ib || ib.length === 0) return ia || null;
   if (ia === ib) return ia;
+  if (ia.length === 1 && ib.length === 1) {
+    if (ia[0] === ib[0]) return ia;
+    return cmpIds(ia[0], ib[0]) <= 0 ? [ia[0], ib[0]] : [ib[0], ia[0]];
+  }
+  if (ib.length <= 2) {
+    let allIn = true;
+    for (let i = 0; i < ib.length; i++) {
+      if (ia.indexOf(ib[i]) < 0) { allIn = false; break; }
+    }
+    if (allIn) return ia;
+  }
   const seen = new Set(ia);
   const out = ia.slice();
   for (const id of ib) {
     if (!seen.has(id)) { seen.add(id); out.push(id); }
   }
+  out.sort(cmpIds);
   return out;
 }
 
@@ -1195,10 +1213,27 @@ function variantKey(v) {
     case V.STR_PATTERN: return 'P:' + JSON.stringify(v.pattern);
     case V.OBJECT:      return 'R:' + v.objId + ':' + (v.typeName || '');
     case V.CLOSURE:     return 'F:' + v.functionId;
-    case V.OPAQUE:
-      // Include the assumption chain because two opaque results
-      // from different sources should remain distinct.
-      return 'X:' + (v.typeName || '') + (v.innerType ? '<' + v.innerType + '>' : '') + ':[' + (v.assumptionIds || []).join(',') + ']';
+    case V.OPAQUE: {
+      const base = 'X:' + (v.typeName || '') +
+        (v.innerType ? '<' + v.innerType + '>' : '') +
+        (v.domCell ? ':D[' + v.domCell + ']' : '');
+      // Keep tainted or symbolically-constrained opaques distinct by their
+      // labels, symbolic formula, and canonically sorted assumption chain;
+      // untainted, formula-free opaques of the same type/domCell collapse
+      // via `mergeDuplicateVariant` (unioning their assumptionIds) so
+      // Disjuncts never accumulate redundant subset/permutation copies.
+      if ((v.labels && v.labels.size > 0) || formulaHasSym(v.formula)) {
+        const ids = (v.assumptionIds && v.assumptionIds.length > 0)
+          ? v.assumptionIds.slice().sort(cmpIds).join(',')
+          : '';
+        const lbls = (v.labels && v.labels.size > 0)
+          ? Array.from(v.labels).sort().join(',')
+          : '';
+        const form = formulaHasSym(v.formula) ? v.formula.expr : '';
+        return base + ':L[' + lbls + ']:[' + ids + ']:F[' + form + ']';
+      }
+      return base;
+    }
     case V.DISJUNCT: {
       const ks = [];
       for (const x of v.variants) ks.push(variantKey(x));
@@ -1264,7 +1299,7 @@ function valueFingerprint(v) {
       const innerPart = v.innerType ? ':I[' + v.innerType + ']' : '';
       const cellPart = v.domCell ? ':D[' + v.domCell + ']' : '';
       const idsPart = (v.assumptionIds && v.assumptionIds.length > 0)
-        ? ':A[' + v.assumptionIds.join(',') + ']'
+        ? ':A[' + v.assumptionIds.slice().sort(cmpIds).join(',') + ']'
         : '';
       const resPart = v.resolutionValue ? ':PR[' + valueFingerprint(v.resolutionValue) + ']' : '';
       const rejPart = v.rejectionValue ? ':PJ[' + valueFingerprint(v.rejectionValue) + ']' : '';
@@ -1285,9 +1320,14 @@ function valueFingerprint(v) {
   }
 }
 
+const EMPTY_PROVENANCE = Object.freeze([]);
 function freezeProvenance(p) {
-  if (!p) return Object.freeze([]);
-  if (Array.isArray(p)) return Object.freeze(p.slice());
+  if (!p) return EMPTY_PROVENANCE;
+  if (Array.isArray(p)) {
+    if (p.length === 0) return EMPTY_PROVENANCE;
+    if (Object.isFrozen(p)) return p;
+    return Object.freeze(p.slice());
+  }
   return Object.freeze([p]);
 }
 
@@ -1684,7 +1724,31 @@ function closureCapturesLeq(capsA, capsB) {
   return true;
 }
 
+function idsSubsetSorted(aIds, bIds) {
+  if (!aIds || aIds.length === 0) return true;
+  if (aIds === bIds) return true;
+  if (!bIds || aIds.length > bIds.length) return false;
+  if (aIds.length === 1) return bIds.indexOf(aIds[0]) >= 0;
+  // Fast two-pointer scan when both arrays are sorted; fallback to indexOf
+  // if an unsorted caller-constructed array is ever encountered.
+  let i = 0, j = 0;
+  const al = aIds.length, bl = bIds.length;
+  while (i < al && j < bl) {
+    const c = cmpIds(aIds[i], bIds[j]);
+    if (c === 0) { i++; j++; }
+    else if (c > 0) { j++; }
+    else break;
+  }
+  if (i === al) return true;
+  // Fallback for potentially unsorted legacy arrays:
+  for (; i < al; i++) {
+    if (bIds.indexOf(aIds[i]) < 0) return false;
+  }
+  return true;
+}
+
 function leq(a, b) {
+  if (a === b) return true;
   if (!a || a.kind === V.BOTTOM) return true;
   if (!b || b.kind === V.BOTTOM) return a.kind === V.BOTTOM;
   if (!labelsLeq(a, b)) return false;
@@ -1694,10 +1758,18 @@ function leq(a, b) {
 
   // --- Disjunct handling ---
   if (a.kind === V.DISJUNCT) {
-    return a.variants.every(va => leq(va, b));
+    const avs = a.variants;
+    for (let i = 0; i < avs.length; i++) {
+      if (!leq(avs[i], b)) return false;
+    }
+    return true;
   }
   if (b.kind === V.DISJUNCT) {
-    return b.variants.some(vb => leq(a, vb));
+    const bvs = b.variants;
+    for (let i = 0; i < bvs.length; i++) {
+      if (leq(a, bvs[i])) return true;
+    }
+    return false;
   }
 
   if (a.kind === V.CONCRETE && b.kind === V.CONCRETE) {
@@ -1705,11 +1777,21 @@ function leq(a, b) {
   }
   if (a.kind === V.CONCRETE && b.kind === V.ONE_OF) {
     const key = canonKey(a.value);
-    return b.values.some(v => canonKey(v) === key);
+    const bvs = b.values;
+    for (let i = 0; i < bvs.length; i++) {
+      if (canonKey(bvs[i]) === key) return true;
+    }
+    return false;
   }
   if (a.kind === V.ONE_OF && b.kind === V.ONE_OF) {
-    const bkeys = new Set(b.values.map(canonKey));
-    return a.values.every(v => bkeys.has(canonKey(v)));
+    if (a.values === b.values) return true;
+    if (a.values.length > b.values.length) return false;
+    const bkeys = new Set();
+    for (let i = 0; i < b.values.length; i++) bkeys.add(canonKey(b.values[i]));
+    for (let i = 0; i < a.values.length; i++) {
+      if (!bkeys.has(canonKey(a.values[i]))) return false;
+    }
+    return true;
   }
   if (a.kind === V.INTERVAL && b.kind === V.INTERVAL) {
     if (b.isInt !== false && a.isInt === false) return false;
@@ -1736,11 +1818,10 @@ function leq(a, b) {
     return a.functionId === b.functionId && closureCapturesLeq(a.captures, b.captures);
   }
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
-    const bids = new Set(b.assumptionIds);
-    if (!a.assumptionIds.every(i => bids.has(i))) return false;
     if (b.typeName && a.typeName !== b.typeName) return false;
     if (b.innerType && a.innerType !== b.innerType) return false;
     if (b.domCell && a.domCell !== b.domCell) return false;
+    if (!idsSubsetSorted(a.assumptionIds, b.assumptionIds)) return false;
     if (a.resolutionValue && (!b.resolutionValue || !leq(a.resolutionValue, b.resolutionValue))) return false;
     if (a.rejectionValue && (!b.rejectionValue || !leq(a.rejectionValue, b.rejectionValue))) return false;
     return true;
@@ -1784,11 +1865,16 @@ function equals(a, b) {
 }
 
 function mergeProvenance(a, b) {
-  const pa = (a && a.provenance) || [];
-  const pb = (b && b.provenance) || [];
+  const pa = (a && a.provenance) || EMPTY_PROVENANCE;
+  const pb = (b && b.provenance) || EMPTY_PROVENANCE;
   if (pa.length === 0) return pb;
   if (pb.length === 0) return pa;
   if (pa === pb) return pa;  // reference equal — common at joins
+  if (pa.length === 1 && pb.length === 1) {
+    const p0 = pa[0], p1 = pb[0];
+    if (p0 === p1 || (p0 && p1 && p0.pos === p1.pos && p0.file === p1.file)) return pa;
+    return Object.freeze([p0, p1]);
+  }
   // Deduplicate by location pos so repeated joins with the same
   // source don't produce quadratic growth.
   const seen = new Set();
@@ -1797,11 +1883,13 @@ function mergeProvenance(a, b) {
     const k = p.pos + ':' + p.file;
     if (!seen.has(k)) { seen.add(k); out.push(p); }
   }
+  let added = false;
   for (const p of pb) {
     const k = p.pos + ':' + p.file;
-    if (!seen.has(k)) { seen.add(k); out.push(p); }
+    if (!seen.has(k)) { seen.add(k); out.push(p); added = true; }
   }
-  return out;
+  if (!added && out.length === pa.length && Object.isFrozen(pa)) return pa;
+  return Object.freeze(out);
 }
 
 // --- Truthiness evaluation ----------------------------------------------
@@ -1893,13 +1981,406 @@ function truthiness(v) {
 // `freezeState` at block exit just marks the overlay frozen so
 // subsequent writes allocate a new layer.
 
+// --- Persistent 16-way Hash Array Mapped Trie (HAMT) for State Overlays --
+//
+// Frozen states store `regs` and `heap` in a strictly iterative, path-
+// copying 16-way persistent hash trie (32-bit FNV-1a key hash, 4 bits per
+// level, depth <= 8 unconditionally — zero magic depth caps or heuristics).
+// Intra-block unfrozen states accumulate writes in a tiny mutable `own` Map
+// and flush them into the persistent trie on `freezeState`. Structural
+// subtree sharing (`nodeA === nodeB`) makes `overlaysDelta` O(changed keys).
+
+const EMPTY_OVERLAY_MAP = new Map();
+const EMPTY_KEY_SET = new Set();
+
+function hashOverlayKey(k) {
+  const s = typeof k === 'string' ? k : String(k);
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  }
+  return h >>> 0;
+}
+
+function trieGet(root, key) {
+  let node = root;
+  if (!node) return undefined;
+  const h = hashOverlayKey(key);
+  let shift = 0;
+  while (node) {
+    if (node.tag === 0) {
+      return node.key === key ? node.val : undefined;
+    }
+    if (node.tag === 1) {
+      const entries = node.entries;
+      for (let i = 0; i < entries.length; i++) {
+        if (entries[i][0] === key) return entries[i][1];
+      }
+      return undefined;
+    }
+    node = node.children[(h >>> shift) & 15];
+    shift += 4;
+  }
+  return undefined;
+}
+
+function trieHas(root, key) {
+  let node = root;
+  if (!node) return false;
+  const h = hashOverlayKey(key);
+  let shift = 0;
+  while (node) {
+    if (node.tag === 0) return node.key === key;
+    if (node.tag === 1) {
+      const entries = node.entries;
+      for (let i = 0; i < entries.length; i++) {
+        if (entries[i][0] === key) return true;
+      }
+      return false;
+    }
+    node = node.children[(h >>> shift) & 15];
+    shift += 4;
+  }
+  return false;
+}
+
+function trieSet(root, key, val) {
+  const h = hashOverlayKey(key);
+  if (!root) return { tag: 0, hash: h, key, val };
+  const pathNodes = [];
+  const pathIdx = [];
+  let node = root;
+  let shift = 0;
+  let replacement = null;
+
+  while (true) {
+    if (!node) {
+      replacement = { tag: 0, hash: h, key, val };
+      break;
+    }
+    if (node.tag === 0) {
+      if (node.key === key) {
+        if (node.val === val) return root;
+        replacement = { tag: 0, hash: h, key, val };
+        break;
+      }
+      if (node.hash === h) {
+        replacement = { tag: 1, hash: h, entries: [[node.key, node.val], [key, val]] };
+        break;
+      }
+      const existingLeaf = node;
+      const newLeaf = { tag: 0, hash: h, key, val };
+      let curShift = shift;
+      let idxA = (existingLeaf.hash >>> curShift) & 15;
+      let idxB = (h >>> curShift) & 15;
+      const splitChain = [];
+      while (idxA === idxB && curShift < 32) {
+        splitChain.push(idxA);
+        curShift += 4;
+        idxA = (existingLeaf.hash >>> curShift) & 15;
+        idxB = (h >>> curShift) & 15;
+      }
+      let sub;
+      if (curShift >= 32) {
+        sub = { tag: 1, hash: h, entries: [[existingLeaf.key, existingLeaf.val], [key, val]] };
+      } else {
+        const ch = new Array(16).fill(null);
+        ch[idxA] = existingLeaf;
+        ch[idxB] = newLeaf;
+        sub = { tag: 2, children: ch };
+      }
+      for (let si = splitChain.length - 1; si >= 0; si--) {
+        const ch = new Array(16).fill(null);
+        ch[splitChain[si]] = sub;
+        sub = { tag: 2, children: ch };
+      }
+      replacement = sub;
+      break;
+    }
+    if (node.tag === 1) {
+      if (node.hash === h) {
+        const entries = node.entries;
+        let found = -1;
+        for (let i = 0; i < entries.length; i++) {
+          if (entries[i][0] === key) { found = i; break; }
+        }
+        if (found >= 0 && entries[found][1] === val) return root;
+        const next = entries.slice();
+        if (found >= 0) next[found] = [key, val];
+        else next.push([key, val]);
+        replacement = { tag: 1, hash: h, entries: next };
+        break;
+      }
+      const existingCol = node;
+      const newLeaf = { tag: 0, hash: h, key, val };
+      let curShift = shift;
+      let idxA = (existingCol.hash >>> curShift) & 15;
+      let idxB = (h >>> curShift) & 15;
+      const splitChain = [];
+      while (idxA === idxB && curShift < 32) {
+        splitChain.push(idxA);
+        curShift += 4;
+        idxA = (existingCol.hash >>> curShift) & 15;
+        idxB = (h >>> curShift) & 15;
+      }
+      const ch = new Array(16).fill(null);
+      ch[idxA] = existingCol;
+      ch[idxB] = newLeaf;
+      let sub = { tag: 2, children: ch };
+      for (let si = splitChain.length - 1; si >= 0; si--) {
+        const pCh = new Array(16).fill(null);
+        pCh[splitChain[si]] = sub;
+        sub = { tag: 2, children: pCh };
+      }
+      replacement = sub;
+      break;
+    }
+    const idx = (h >>> shift) & 15;
+    pathNodes.push(node);
+    pathIdx.push(idx);
+    node = node.children[idx];
+    shift += 4;
+  }
+
+  let cur = replacement;
+  for (let i = pathNodes.length - 1; i >= 0; i--) {
+    const nextCh = pathNodes[i].children.slice();
+    nextCh[pathIdx[i]] = cur;
+    cur = { tag: 2, children: nextCh };
+  }
+  return cur;
+}
+
+function trieSetMany(root, map) {
+  let cur = root;
+  for (const [k, v] of map) {
+    cur = trieSet(cur, k, v);
+  }
+  return cur;
+}
+
+function collectSubtreeKeys(node, out) {
+  if (!node) return;
+  const stack = [node];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.tag === 0) {
+      out.add(n.key);
+    } else if (n.tag === 1) {
+      const entries = n.entries;
+      for (let i = 0; i < entries.length; i++) out.add(entries[i][0]);
+    } else {
+      const ch = n.children;
+      for (let i = 0; i < 16; i++) if (ch[i]) stack.push(ch[i]);
+    }
+  }
+}
+
+function trieDeltaKeys(rootA, rootB, out) {
+  if (rootA === rootB) return;
+  const stack = [[rootA, rootB]];
+  while (stack.length > 0) {
+    const pair = stack.pop();
+    const a = pair[0], b = pair[1];
+    if (a === b) continue;
+    if (!a) { collectSubtreeKeys(b, out); continue; }
+    if (!b) { collectSubtreeKeys(a, out); continue; }
+    if (a.tag === 2 && b.tag === 2) {
+      const ca = a.children, cb = b.children;
+      for (let i = 0; i < 16; i++) {
+        if (ca[i] !== cb[i]) stack.push([ca[i], cb[i]]);
+      }
+      continue;
+    }
+    if (a.tag === 0 && b.tag === 0) {
+      if (a.key === b.key) {
+        if (a.val !== b.val) out.add(a.key);
+      } else {
+        out.add(a.key);
+        out.add(b.key);
+      }
+      continue;
+    }
+    collectSubtreeKeys(a, out);
+    collectSubtreeKeys(b, out);
+  }
+}
+
+// trieForEachDiff(rootA, rootB, visitor) — visit every key where `rootA`
+// and `rootB` differ (skipping shared subtrees in O(1)). Stops early as
+// soon as `visitor(key, valA, valB)` returns `false`. Zero Set allocation!
+function trieForEachDiff(rootA, rootB, visitor) {
+  if (rootA === rootB) return true;
+  const stack = [[rootA, rootB]];
+  while (stack.length > 0) {
+    const pair = stack.pop();
+    const a = pair[0], b = pair[1];
+    if (a === b) continue;
+    if (!a) {
+      const sub = [b];
+      while (sub.length > 0) {
+        const n = sub.pop();
+        if (!n) continue;
+        if (n.tag === 0) {
+          if (visitor(n.key, undefined, n.val) === false) return false;
+        } else if (n.tag === 1) {
+          for (let i = 0; i < n.entries.length; i++) {
+            if (visitor(n.entries[i][0], undefined, n.entries[i][1]) === false) return false;
+          }
+        } else {
+          for (let i = 0; i < 16; i++) if (n.children[i]) sub.push(n.children[i]);
+        }
+      }
+      continue;
+    }
+    if (!b) {
+      const sub = [a];
+      while (sub.length > 0) {
+        const n = sub.pop();
+        if (!n) continue;
+        if (n.tag === 0) {
+          if (visitor(n.key, n.val, undefined) === false) return false;
+        } else if (n.tag === 1) {
+          for (let i = 0; i < n.entries.length; i++) {
+            if (visitor(n.entries[i][0], n.entries[i][1], undefined) === false) return false;
+          }
+        } else {
+          for (let i = 0; i < 16; i++) if (n.children[i]) sub.push(n.children[i]);
+        }
+      }
+      continue;
+    }
+    if (a.tag === 2 && b.tag === 2) {
+      const ca = a.children, cb = b.children;
+      for (let i = 0; i < 16; i++) {
+        if (ca[i] !== cb[i]) stack.push([ca[i], cb[i]]);
+      }
+      continue;
+    }
+    if (a.tag === 0 && b.tag === 0) {
+      if (a.key === b.key) {
+        if (a.val !== b.val && visitor(a.key, a.val, b.val) === false) return false;
+      } else {
+        if (visitor(a.key, a.val, undefined) === false) return false;
+        if (visitor(b.key, undefined, b.val) === false) return false;
+      }
+      continue;
+    }
+    // Mixed branch vs leaf / collision: collect keys of both tiny subtrees
+    // and look up exact values in both roots.
+    const keys = new Set();
+    collectSubtreeKeys(a, keys);
+    collectSubtreeKeys(b, keys);
+    for (const k of keys) {
+      const va = trieGet(rootA, k);
+      const vb = trieGet(rootB, k);
+      if (va !== vb && visitor(k, va, vb) === false) return false;
+    }
+  }
+  return true;
+}
+
+function* trieEntries(root) {
+  if (!root) return;
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.tag === 0) {
+      yield [n.key, n.val];
+    } else if (n.tag === 1) {
+      const entries = n.entries;
+      for (let i = 0; i < entries.length; i++) yield entries[i];
+    } else {
+      const ch = n.children;
+      for (let i = 15; i >= 0; i--) if (ch[i]) stack.push(ch[i]);
+    }
+  }
+}
+
+function makeFrozenOverlay(trie) {
+  return { own: EMPTY_OVERLAY_MAP, parent: null, _trie: trie || null, _ver: 0, _mutable: false };
+}
+
+function overlayToTrie(overlay) {
+  if (!overlay) return null;
+  if (overlay._trie !== undefined) {
+    if (!overlay.own || overlay.own.size === 0) return overlay._trie;
+    return trieSetMany(overlay._trie, overlay.own);
+  }
+  // Legacy { own, parent } chain fallback (e.g. externally constructed object).
+  const chain = [];
+  let o = overlay;
+  while (o) {
+    if (o._trie !== undefined) {
+      let t = o._trie;
+      if (o.own && o.own.size > 0) t = trieSetMany(t, o.own);
+      for (let i = chain.length - 1; i >= 0; i--) {
+        t = trieSetMany(t, chain[i].own);
+      }
+      return t;
+    }
+    chain.push(o);
+    o = o.parent;
+  }
+  let t = null;
+  for (let i = chain.length - 1; i >= 0; i--) {
+    t = trieSetMany(t, chain[i].own);
+  }
+  return t;
+}
+
+function freezeOverlay(overlay) {
+  if (!overlay) return makeFrozenOverlay(null);
+  if (overlay._trie !== undefined && !overlay._mutable && (!overlay.own || overlay.own.size === 0)) {
+    return overlay;
+  }
+  if (overlay._mutable && overlay.own.size === 0 && overlay.parent) {
+    return overlay.parent;
+  }
+  return makeFrozenOverlay(overlayToTrie(overlay));
+}
+
 function createEmptyOverlay() {
-  return { own: new Map(), parent: null };
+  return makeFrozenOverlay(null);
+}
+
+function overlaySet(overlay, key, value) {
+  const baseTrie = overlayToTrie(overlay);
+  const nextTrie = trieSet(baseTrie, key, value);
+  if (overlay && overlay._trie !== undefined && !overlay._mutable &&
+      (!overlay.own || overlay.own.size === 0) && nextTrie === baseTrie) {
+    return overlay;
+  }
+  return makeFrozenOverlay(nextTrie);
+}
+
+function overlayMergeMap(overlay, map) {
+  if (!map || map.size === 0) return freezeOverlay(overlay);
+  const baseTrie = overlayToTrie(overlay);
+  const nextTrie = trieSetMany(baseTrie, map);
+  if (overlay && overlay._trie !== undefined && !overlay._mutable &&
+      (!overlay.own || overlay.own.size === 0) && nextTrie === baseTrie) {
+    return overlay;
+  }
+  return makeFrozenOverlay(nextTrie);
 }
 
 function overlayGet(overlay, key) {
+  if (!overlay) return undefined;
+  if (overlay._trie !== undefined) {
+    if (overlay.own && overlay.own.size > 0 && overlay.own.has(key)) {
+      return overlay.own.get(key);
+    }
+    return trieGet(overlay._trie, key);
+  }
   let o = overlay;
   while (o) {
+    if (o._trie !== undefined) {
+      if (o.own && o.own.size > 0 && o.own.has(key)) return o.own.get(key);
+      return trieGet(o._trie, key);
+    }
     if (o.own.has(key)) return o.own.get(key);
     o = o.parent;
   }
@@ -1907,20 +2388,58 @@ function overlayGet(overlay, key) {
 }
 
 function overlayHas(overlay, key) {
+  if (!overlay) return false;
+  if (overlay._trie !== undefined) {
+    if (overlay.own && overlay.own.size > 0 && overlay.own.has(key)) return true;
+    return trieHas(overlay._trie, key);
+  }
   let o = overlay;
   while (o) {
+    if (o._trie !== undefined) {
+      if (o.own && o.own.size > 0 && o.own.has(key)) return true;
+      return trieHas(o._trie, key);
+    }
     if (o.own.has(key)) return true;
     o = o.parent;
   }
   return false;
 }
 
-// Iterate every key→value pair in an overlay chain, yielding the
+// Iterate every key→value pair in an overlay, yielding the
 // topmost write for each key (skipping shadowed entries).
 function* overlayEntries(overlay) {
+  if (!overlay) return;
+  if (overlay._trie !== undefined) {
+    if (!overlay.own || overlay.own.size === 0) {
+      yield* trieEntries(overlay._trie);
+      return;
+    }
+    const seen = new Set();
+    for (const [k, v] of overlay.own) {
+      seen.add(k);
+      yield [k, v];
+    }
+    for (const entry of trieEntries(overlay._trie)) {
+      if (!seen.has(entry[0])) yield entry;
+    }
+    return;
+  }
   const seen = new Set();
   let o = overlay;
   while (o) {
+    if (o._trie !== undefined) {
+      if (o.own && o.own.size > 0) {
+        for (const [k, v] of o.own) {
+          if (seen.has(k)) continue;
+          seen.add(k);
+          yield [k, v];
+        }
+      }
+      for (const entry of trieEntries(o._trie)) {
+        if (!seen.has(entry[0])) { seen.add(entry[0]); yield entry; }
+      }
+      return;
+    }
     for (const [k, v] of o.own) {
       if (seen.has(k)) continue;
       seen.add(k);
@@ -1937,8 +2456,7 @@ function overlaySize(overlay) {
   return n;
 }
 
-// Collapse an overlay chain into a single flat Map. Used at join
-// points so future overlays have a single-layer parent.
+// Collapse an overlay into a single flat Map.
 function overlayFlatten(overlay) {
   const out = new Map();
   for (const [k, v] of overlayEntries(overlay)) out.set(k, v);
@@ -1989,8 +2507,8 @@ function createState() {
 // heap writes after a constructor walk completes.
 function withHeap(state, newHeap) {
   return Object.freeze({
-    regs: state.regs,
-    heap: newHeap,
+    regs: freezeOverlay(state.regs),
+    heap: freezeOverlay(newHeap),
     path: state.path || null,
     effects: state.effects || EMPTY_EFFECTS,
     assumptionIds: state.assumptionIds,
@@ -2007,8 +2525,8 @@ function withHeap(state, newHeap) {
 // the disjunction).
 function withPath(state, newPath) {
   return Object.freeze({
-    regs: state.regs,
-    heap: state.heap,
+    regs: freezeOverlay(state.regs),
+    heap: freezeOverlay(state.heap),
     path: newPath || null,
     effects: state.effects || EMPTY_EFFECTS,
     assumptionIds: state.assumptionIds,
@@ -2025,8 +2543,8 @@ function withPath(state, newPath) {
 function pushCallStack(state, frame) {
   const next = state.callStack.concat([Object.freeze(frame)]);
   return Object.freeze({
-    regs: state.regs,
-    heap: state.heap,
+    regs: freezeOverlay(state.regs),
+    heap: freezeOverlay(state.heap),
     path: state.path || null,
     effects: state.effects || EMPTY_EFFECTS,
     assumptionIds: state.assumptionIds,
@@ -2056,11 +2574,24 @@ function callStackContains(state, frame) {
 // the caller passed in (seeded with the caller's current
 // path to preserve interprocedural path-sensitivity).
 function createStateSharingHeap(callerState) {
+  let sharedHeap;
+  if (callerState && callerState.heap) {
+    const ch = callerState.heap;
+    if (ch._mutable && ch.own.size > 0) {
+      // Flush intra-block heap writes into the persistent trie in place
+      // (this mutable overlay is exclusively owned by the current block)
+      // so caller and callee share the exact same immutable trie root.
+      ch._trie = trieSetMany(ch._trie, ch.own);
+      ch.own.clear();
+      ch.parent = makeFrozenOverlay(ch._trie);
+    }
+    sharedHeap = ch._mutable ? (ch.parent || makeFrozenOverlay(ch._trie)) : freezeOverlay(ch);
+  } else {
+    sharedHeap = createEmptyOverlay();
+  }
   return Object.freeze({
     regs: createEmptyOverlay(),
-    heap: callerState && callerState.heap
-      ? { own: new Map(), parent: callerState.heap }
-      : createEmptyOverlay(),
+    heap: sharedHeap,
     path: null,
     effects: Object.freeze([]),
     assumptionIds: Object.freeze([]),
@@ -2074,12 +2605,12 @@ const EMPTY_EFFECTS = Object.freeze([]);
 function setReg(state, register, value) {
   if (!register) return state;
   if (!state._frozen) {
-    // Mutable fast path: write to the topmost overlay in place.
+    // Mutable fast path: write to the topmost intra-block overlay in place.
     state.regs.own.set(register, value);
     return state;
   }
-  // Frozen path: create a new overlay on top of the old one.
-  const newRegs = { own: new Map([[register, value]]), parent: state.regs };
+  // Frozen path: persistent HAMT update (O(log_16 N), <= 8 levels).
+  const newRegs = overlaySet(state.regs, register, value);
   return Object.freeze({
     regs: newRegs,
     heap: state.heap,
@@ -2096,13 +2627,15 @@ function getReg(state, register) {
   return overlayGet(state.regs, register) || bottom();
 }
 
-// Create a mutable working copy of `state`. We allocate an empty
-// overlay on top of the frozen state's regs/heap so intra-block
-// writes don't disturb the parent. O(1) regardless of state size.
+// Create a mutable working copy of `state`. Intra-block writes land in
+// tiny mutable `own` Maps on top of the frozen HAMT roots and are flushed
+// into the persistent tries by `freezeState`. O(1) regardless of state size.
 function unfreezeState(state) {
+  const fRegs = freezeOverlay(state.regs);
+  const fHeap = freezeOverlay(state.heap);
   return {
-    regs: { own: new Map(), parent: state.regs },
-    heap: { own: new Map(), parent: state.heap },
+    regs: { own: new Map(), parent: fRegs, _trie: fRegs._trie, _ver: 0, _mutable: true },
+    heap: { own: new Map(), parent: fHeap, _trie: fHeap._trie, _ver: 0, _mutable: true },
     path: state.path || null,
     effects: state.effects || EMPTY_EFFECTS,
     assumptionIds: state.assumptionIds,
@@ -2113,17 +2646,9 @@ function unfreezeState(state) {
 
 function freezeState(state) {
   if (state._frozen) return state;
-  // NB: no overlay-depth flattening. A previous version capped the
-  // chain at a constant depth "for performance", but the cap was
-  // an arbitrary assumption. Chains grow as the worklist adds
-  // layers; lookups and joins are O(depth) in the worst case. The
-  // cost is documented as a complexity characteristic rather than
-  // hidden behind a magic number. Callers that need tighter
-  // performance should restructure the analysis, not tune a
-  // constant.
   return Object.freeze({
-    regs: state.regs,
-    heap: state.heap,
+    regs: freezeOverlay(state.regs),
+    heap: freezeOverlay(state.heap),
     path: state.path || null,
     effects: state.effects || EMPTY_EFFECTS,
     assumptionIds: state.assumptionIds,
@@ -2132,34 +2657,18 @@ function freezeState(state) {
   });
 }
 
-// Find the nearest common ancestor in two overlay chains. Returns
-// the shared parent (which may be null) along with the set of
-// keys that appear in either chain above that parent.
+// Compute the set of keys that may differ between overlays `a` and `b`.
+// Structural sharing in the persistent 16-way HAMT skips every unchanged
+// subtree in O(1), so comparing two large states that differ on K keys
+// takes O(K * log_16 N) time.
 function overlaysDelta(a, b) {
-  // Collect parents of a into a set.
-  const aParents = new Set();
-  let oa = a;
-  while (oa) { aParents.add(oa); oa = oa.parent; }
-  // Walk b's parents; the first that's in aParents is the shared base.
-  let shared = null;
-  let ob = b;
-  while (ob) {
-    if (aParents.has(ob)) { shared = ob; break; }
-    ob = ob.parent;
-  }
-  // Walk a down to `shared` and collect the union of own keys.
+  if (a === b) return { shared: a, keys: EMPTY_KEY_SET };
+  const ta = overlayToTrie(a);
+  const tb = overlayToTrie(b);
+  if (ta === tb) return { shared: a, keys: EMPTY_KEY_SET };
   const keys = new Set();
-  let pa = a;
-  while (pa && pa !== shared) {
-    for (const k of pa.own.keys()) keys.add(k);
-    pa = pa.parent;
-  }
-  let pb = b;
-  while (pb && pb !== shared) {
-    for (const k of pb.own.keys()) keys.add(k);
-    pb = pb.parent;
-  }
-  return { shared, keys };
+  trieDeltaKeys(ta, tb, keys);
+  return { shared: null, keys };
 }
 
 // widenStates(a, b) — per-register state widening used by
@@ -2171,8 +2680,8 @@ function overlaysDelta(a, b) {
 // still use join because they have finite lattice height
 // structurally — a heap has a bounded set of cells and each
 // field's value-widening is handled at the per-field level.
-function widenStates(a, b) {
-  return joinStatesCore(a, b, widen);
+function widenStates(a, b, opts) {
+  return joinStatesCore(a, b, widen, opts);
 }
 
 function joinStates(a, b) {
@@ -2224,42 +2733,62 @@ const GATHER_OPTS = Object.freeze({ preferSymbolic: true });
 function joinStatesCore(a, b, combine, opts) {
   const isWidening = combine === widen;
 
-  // Fast path: find the nearest common ancestor overlay for regs
-  // and heap. Only keys that were written above the shared base
-  // need re-joining; everything below is the same in both states.
-  const regsDelta = overlaysDelta(a.regs, b.regs);
-  const newRegsOwn = new Map();
-  for (const name of regsDelta.keys) {
-    const va = overlayGet(a.regs, name) || bottom();
-    const vb = overlayGet(b.regs, name) || bottom();
-    const joined = combine(va, vb);
-    // If the joined value equals the shared-base value, we don't
-    // need to write it (it's inherited). Saves allocations.
-    const inherited = regsDelta.shared
-      ? (overlayGet(regsDelta.shared, name) || bottom())
-      : bottom();
-    if (!equals(joined, inherited)) {
-      newRegsOwn.set(name, joined);
+  // Fast path: persistent-trie structural diff skips every unchanged
+  // subtree in O(1), so only keys that differ between `a` and `b`
+  // are re-joined. When `opts && opts.liveRegs` is supplied (e.g.
+  // back-edge widening), dead registers are skipped entirely.
+  const liveRegs = opts && opts.liveRegs ? opts.liveRegs : null;
+  let newRegs = freezeOverlay(a.regs);
+  if (a.regs !== b.regs) {
+    let newRegsOwn = null;
+    if (liveRegs) {
+      const ta = overlayToTrie(a.regs);
+      const tb = overlayToTrie(b.regs);
+      if (ta !== tb) {
+        for (const name of liveRegs) {
+          const va = trieGet(ta, name) || bottom();
+          const vb = trieGet(tb, name) || bottom();
+          if (va === vb) continue;
+          const joined = combine(va, vb);
+          if (joined !== va) {
+            if (!newRegsOwn) newRegsOwn = new Map();
+            newRegsOwn.set(name, joined);
+          }
+        }
+      }
+    } else {
+      const regsDelta = overlaysDelta(a.regs, b.regs);
+      for (const name of regsDelta.keys) {
+        const va = overlayGet(a.regs, name) || bottom();
+        const vb = overlayGet(b.regs, name) || bottom();
+        const joined = combine(va, vb);
+        if (joined !== va) {
+          if (!newRegsOwn) newRegsOwn = new Map();
+          newRegsOwn.set(name, joined);
+        }
+      }
     }
+    if (newRegsOwn) newRegs = overlayMergeMap(newRegs, newRegsOwn);
   }
-  const newRegs = newRegsOwn.size > 0
-    ? { own: newRegsOwn, parent: regsDelta.shared }
-    : (regsDelta.shared || { own: new Map(), parent: null });
 
-  const heapDelta = overlaysDelta(a.heap, b.heap);
-  const newHeapOwn = new Map();
-  for (const id of heapDelta.keys) {
-    const oa = overlayGet(a.heap, id);
-    const ob = overlayGet(b.heap, id);
-    let joined;
-    if (!oa) joined = ob;
-    else if (!ob) joined = oa;
-    else joined = joinObject(oa, ob, a.path, b.path, opts, combine);
-    newHeapOwn.set(id, joined);
+  let newHeap = freezeOverlay(a.heap);
+  if (a.heap !== b.heap) {
+    const heapDelta = overlaysDelta(a.heap, b.heap);
+    let newHeapOwn = null;
+    for (const id of heapDelta.keys) {
+      const oa = overlayGet(a.heap, id);
+      const ob = overlayGet(b.heap, id);
+      let joined;
+      if (!oa) joined = ob;
+      else if (!ob) joined = oa;
+      else joined = joinObject(oa, ob, a.path, b.path, opts, combine);
+      if (joined !== oa) {
+        if (!newHeapOwn) newHeapOwn = new Map();
+        newHeapOwn.set(id, joined);
+      }
+    }
+    if (newHeapOwn) newHeap = overlayMergeMap(newHeap, newHeapOwn);
   }
-  const newHeap = newHeapOwn.size > 0
-    ? { own: newHeapOwn, parent: heapDelta.shared }
-    : (heapDelta.shared || { own: new Map(), parent: null });
 
   const seen = new Set(a.assumptionIds);
   const ids = a.assumptionIds.slice();
@@ -2576,6 +3105,411 @@ function stateEquals(a, b) {
   return stateLeq(a, b) && stateLeq(b, a);
 }
 
+// Strict equivalence of two abstract values for variant merging:
+// requires both lattice equality AND identical symbolic formula so
+// merging two variants never drops a distinct SMT expression.
+function valueEquivalentForMerge(a, b) {
+  if (a === b) return true;
+  if (!equals(a, b)) return false;
+  const fa = a && a.formula ? a.formula.expr : '';
+  const fb = b && b.formula ? b.formula.expr : '';
+  return fa === fb;
+}
+
+function objectCellEquivalentForMerge(ca, cb) {
+  if (ca === cb) return true;
+  if (!ca || !cb) return false;
+  if (ca.kind !== cb.kind || ca.typeName !== cb.typeName) return false;
+  const fa = ca.fields;
+  const fb = cb.fields;
+  if (fa === fb) return true;
+  if (!fa || !fb) return false;
+  const ka = Object.keys(fa);
+  const kb = Object.keys(fb);
+  if (ka.length !== kb.length) return false;
+  for (let i = 0; i < ka.length; i++) {
+    const k = ka[i];
+    if (!(k in fb)) return false;
+    if (!valueEquivalentForMerge(fa[k], fb[k])) return false;
+  }
+  return true;
+}
+
+function formulaHasSym(f) {
+  if (!f || !f.sorts) return false;
+  for (const _ in f.sorts) return true;
+  return false;
+}
+
+function hasFormulaRec(v) {
+  if (!v) return false;
+  if (formulaHasSym(v.formula)) return true;
+  if (v.kind === V.DISJUNCT && Array.isArray(v.variants)) {
+    for (let i = 0; i < v.variants.length; i++) {
+      if (v.variants[i] && formulaHasSym(v.variants[i].formula)) return true;
+    }
+  }
+  return false;
+}
+
+function hasObjectRefRec(v) {
+  if (!v) return false;
+  if (v.kind === V.OBJECT) return true;
+  if (v.kind === V.DISJUNCT && Array.isArray(v.variants)) {
+    for (let i = 0; i < v.variants.length; i++) {
+      if (v.variants[i] && v.variants[i].kind === V.OBJECT) return true;
+    }
+  }
+  return false;
+}
+
+function hasClosureRec(v) {
+  if (!v) return false;
+  if (v.kind === V.CLOSURE) return true;
+  if (v.kind === V.DISJUNCT && Array.isArray(v.variants)) {
+    for (let i = 0; i < v.variants.length; i++) {
+      if (v.variants[i] && v.variants[i].kind === V.CLOSURE) return true;
+    }
+  }
+  return false;
+}
+
+// tryMergeVariantStates(existing, incoming, liveRegs) — determine whether
+// `incoming` can be folded into `existing` at a join block with ZERO
+// correlation loss, and if so return `{ regs, heap, changed }`; else null.
+//
+// Two exact, cap-free cases:
+//   1. 0 live differences (same values + formulas on all liveRegs and all
+//      shared/DOM heap cells; only dead registers or unreachable one-sided
+//      fresh heap allocations differ): ALWAYS merge (paths disjoin cleanly).
+//   2. Exactly 1 live difference (1 live register OR 1 mutated field of 1
+//      heap cell, e.g. `a = x.p || {}`, `if (el) flag = true`): merge iff
+//      both variants have the exact same path condition, neither side carries
+//      a symbolic formula, and the two sides are not distinct ObjectRefs or
+//      distinct Closures (preserving discriminated-union and callee correlation).
+//      Because Cartesian product `{a, b} × {w}` has zero spurious cross-terms,
+//      this collapses `2^N` independent `x = a || fallback` chains to `O(N)`
+//      while keeping every B4 cross-variable correlation 100% intact.
+function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs) {
+  let diffReg = null;   // { key, va, vb }
+  let diffField = null; // { cellKey, field, va, vb, ca }
+  let totalDiffs = 0;
+  let freshIncomingHeapKeys = null;
+
+  // Iterate ONLY `liveRegs` (typically 3–15 registers) instead of diffing
+  // hundreds of dead registers in the persistent trie — bails on mismatch #2!
+  if (existing.regs !== incoming.regs && liveRegs && liveRegs.size > 0) {
+    const ta = overlayToTrie(existing.regs);
+    const tb = overlayToTrie(incoming.regs);
+    if (ta !== tb) {
+      for (const k of liveRegs) {
+        const va = trieGet(ta, k) || bottom();
+        const vb = trieGet(tb, k) || bottom();
+        if (va === vb) continue;
+        if (!valueEquivalentForMerge(va, vb)) {
+          totalDiffs++;
+          if (totalDiffs > 1) return null;
+          diffReg = { key: k, va, vb };
+        }
+      }
+    }
+  }
+
+  // Early-exit check on path/formula/obj/closure BEFORE touching heap if
+  // we already found 1 reg diff!
+  if (totalDiffs === 1) {
+    const pcA = existing.path ? existing.path.expr : '';
+    const pcB = incoming.path ? incoming.path.expr : '';
+    if (pcA !== pcB) return null;
+    if (hasFormulaRec(diffReg.va) || hasFormulaRec(diffReg.vb)) return null;
+    if (hasObjectRefRec(diffReg.va) && hasObjectRefRec(diffReg.vb)) return null;
+    if (hasClosureRec(diffReg.va) && hasClosureRec(diffReg.vb)) return null;
+  }
+
+  if (existing.heap !== incoming.heap) {
+    const ha = overlayToTrie(existing.heap);
+    const hb = overlayToTrie(incoming.heap);
+    if (ha !== hb) {
+      const ok = trieForEachDiff(ha, hb, (k, ca, cb) => {
+        if (ca === cb) return true;
+        const isDom = typeof k === 'string' && k.startsWith('dom:');
+        if (!isDom && (!ca || !cb)) {
+          if (!ca && cb) {
+            if (!freshIncomingHeapKeys) freshIncomingHeapKeys = [];
+            freshIncomingHeapKeys.push(k);
+          }
+          return true;
+        }
+        if (!ca || !cb || ca.kind !== cb.kind || ca.typeName !== cb.typeName) {
+          return false;
+        }
+        const fa = ca.fields || Object.create(null);
+        const fb = cb.fields || Object.create(null);
+        if (fa === fb) return true;
+        // An Array cell mutated by `push(...)` inside an `if` branch changes
+        // multiple element indices + `length` simultaneously. Because it is
+        // a single logical collection variable (no tagged-union correlation
+        // across named object properties), treat a formula-free Array cell
+        // difference as 1 logical diff (merged via joinObject).
+        if (ca.kind === 'Array') {
+          let anyDiff = false;
+          const seenA = new Set();
+          for (const f in fa) {
+            seenA.add(f);
+            const va = fa[f] || bottom();
+            const vb = fb[f] || bottom();
+            if (va === vb) continue;
+            if (!valueEquivalentForMerge(va, vb)) {
+              if (hasFormulaRec(va) || hasFormulaRec(vb)) return false;
+              if (hasObjectRefRec(va) && hasObjectRefRec(vb)) return false;
+              if (hasClosureRec(va) && hasClosureRec(vb)) return false;
+              anyDiff = true;
+            }
+          }
+          for (const f in fb) {
+            if (seenA.has(f)) continue;
+            const vb = fb[f] || bottom();
+            if (!valueEquivalentForMerge(bottom(), vb)) {
+              if (hasFormulaRec(vb)) return false;
+              anyDiff = true;
+            }
+          }
+          if (anyDiff) {
+            totalDiffs++;
+            if (totalDiffs > 1) return false;
+            diffField = { cellKey: k, isWholeArray: true, ca, cb };
+          }
+          return true;
+        }
+        const seenF = new Set();
+        for (const f in fa) {
+          seenF.add(f);
+          const va = fa[f] || bottom();
+          const vb = fb[f] || bottom();
+          if (va === vb) continue;
+          if (!valueEquivalentForMerge(va, vb)) {
+            totalDiffs++;
+            if (totalDiffs > 1) return false;
+            diffField = { cellKey: k, field: f, va, vb, ca };
+          }
+        }
+        for (const f in fb) {
+          if (seenF.has(f)) continue;
+          const va = bottom();
+          const vb = fb[f] || bottom();
+          if (!valueEquivalentForMerge(va, vb)) {
+            totalDiffs++;
+            if (totalDiffs > 1) return false;
+            diffField = { cellKey: k, field: f, va, vb, ca };
+          }
+        }
+        return true;
+      });
+      if (!ok) return null;
+    }
+  }
+
+  if (totalDiffs === 1 && diffField) {
+    const pcA = existing.path ? existing.path.expr : '';
+    const pcB = incoming.path ? incoming.path.expr : '';
+    if (pcA !== pcB) return null;
+    if (!diffField.isWholeArray) {
+      if (hasFormulaRec(diffField.va) || hasFormulaRec(diffField.vb)) return null;
+      if (hasObjectRefRec(diffField.va) && hasObjectRefRec(diffField.vb)) return null;
+      if (hasClosureRec(diffField.va) && hasClosureRec(diffField.vb)) return null;
+    }
+  }
+
+  // Build merged regs (1 differing live reg if any + optional dead reg joins)
+  let regsOwn = null;
+  let liveChanged = false;
+  if (diffReg) {
+    const joined = join(diffReg.va, diffReg.vb);
+    if (!leq(joined, diffReg.va)) {
+      regsOwn = new Map([[diffReg.key, joined]]);
+      liveChanged = true;
+    }
+  }
+  const deadMerge = keepDeadRegs
+    ? mergeDeadRegs(existing, incoming, liveRegs, keepDeadRegs)
+    : { regs: existing.regs, changed: false };
+  let mergedRegs = deadMerge.changed ? deadMerge.regs : existing.regs;
+  if (regsOwn) {
+    mergedRegs = overlayMergeMap(mergedRegs, regsOwn);
+  }
+
+  // Build merged heap (1 differing field/array if any + one-sided fresh cells)
+  let heapOwn = null;
+  if (diffField) {
+    if (diffField.isWholeArray) {
+      const nextCell = joinObject(diffField.ca, diffField.cb, existing.path, incoming.path, null, join);
+      if (!objectCellLeq(nextCell, diffField.ca)) {
+        heapOwn = new Map([[diffField.cellKey, nextCell]]);
+        liveChanged = true;
+      }
+    } else {
+      const joined = join(diffField.va, diffField.vb);
+      if (!leq(joined, diffField.va)) {
+        const nf = Object.assign(Object.create(null), diffField.ca.fields || {});
+        nf[diffField.field] = joined;
+        const nextCell = Object.freeze({
+          kind: diffField.ca.kind,
+          fields: Object.freeze(nf),
+          typeName: diffField.ca.typeName,
+          origin: diffField.ca.origin,
+        });
+        heapOwn = new Map([[diffField.cellKey, nextCell]]);
+        liveChanged = true;
+      }
+    }
+  }
+  if (freshIncomingHeapKeys) {
+    if (!heapOwn) heapOwn = new Map();
+    for (let i = 0; i < freshIncomingHeapKeys.length; i++) {
+      const fk = freshIncomingHeapKeys[i];
+      heapOwn.set(fk, overlayGet(incoming.heap, fk));
+    }
+    if (totalDiffs === 1) liveChanged = true;
+  }
+  const mergedHeap = heapOwn ? overlayMergeMap(existing.heap, heapOwn) : existing.heap;
+
+  return { regs: mergedRegs, heap: mergedHeap, changed: liveChanged, deadChanged: deadMerge.changed };
+}
+
+// mergeDeadRegs(existing, incoming, liveRegs) — pointwise-join any
+// dead registers (not in `liveRegs`) that differ between `existing`
+// and `incoming` so exit-state / `trace.mayBe` / `trace.bindings`
+// projections retain values from all merged branches without spawning
+// redundant variants.
+function mergeDeadRegs(existing, incoming, liveRegs, deadFilter) {
+  if (existing.regs === incoming.regs) {
+    return { regs: existing.regs, changed: false };
+  }
+  let own = null;
+  let changed = false;
+  // When `deadFilter` is a Set (e.g. a named function's `_finalScope`
+  // registers), iterate ONLY those named registers directly instead of
+  // diffing hundreds of dead temporary SSA registers in the trie.
+  if (deadFilter instanceof Set) {
+    const ta = overlayToTrie(existing.regs);
+    const tb = overlayToTrie(incoming.regs);
+    if (ta === tb) return { regs: existing.regs, changed: false };
+    for (const k of deadFilter) {
+      if (liveRegs && liveRegs.has(k)) continue;
+      const va = trieGet(ta, k);
+      const vb = trieGet(tb, k);
+      if (va === vb || !vb || vb.kind === V.BOTTOM) continue;
+      if (!va || va.kind === V.BOTTOM) {
+        if (!own) own = new Map();
+        own.set(k, vb);
+        changed = true;
+      } else {
+        const joined = join(va, vb);
+        if (!leq(joined, va)) {
+          if (!own) own = new Map();
+          own.set(k, joined);
+          changed = true;
+        }
+      }
+    }
+    if (!own) return { regs: existing.regs, changed: false };
+    return { regs: overlayMergeMap(existing.regs, own), changed };
+  }
+  const delta = overlaysDelta(existing.regs, incoming.regs);
+  for (const k of delta.keys) {
+    if (liveRegs && liveRegs.has(k)) continue;
+    const va = overlayGet(existing.regs, k);
+    const vb = overlayGet(incoming.regs, k);
+    if (!vb || vb.kind === V.BOTTOM) continue;
+    if (!va || va.kind === V.BOTTOM) {
+      if (!own) own = new Map();
+      own.set(k, vb);
+      changed = true;
+    } else {
+      const joined = join(va, vb);
+      if (!leq(joined, va)) {
+        if (!own) own = new Map();
+        own.set(k, joined);
+        changed = true;
+      }
+    }
+  }
+  if (!own) return { regs: existing.regs, changed: false };
+  return { regs: overlayMergeMap(existing.regs, own), changed };
+}
+
+// valuePreservesSymFormula(a, b) — true iff every symbolic formula
+// carried by `a` is preserved in `b` (so subsuming `a` by `b` never
+// discards a precise SMT formula).
+function valuePreservesSymFormula(a, b) {
+  if (!hasFormulaRec(a)) return true;
+  if (a.kind === V.DISJUNCT && Array.isArray(a.variants)) {
+    for (let i = 0; i < a.variants.length; i++) {
+      if (!valuePreservesSymFormula(a.variants[i], b)) return false;
+    }
+    return true;
+  }
+  if (!formulaHasSym(a.formula)) return true;
+  if (!b) return false;
+  if (b.kind === V.DISJUNCT && Array.isArray(b.variants)) {
+    for (let i = 0; i < b.variants.length; i++) {
+      const vb = b.variants[i];
+      if (vb && vb.formula && vb.formula.expr === a.formula.expr) return true;
+    }
+    return false;
+  }
+  return !!(b.formula && b.formula.expr === a.formula.expr);
+}
+
+// liveStateSubsumes(bigger, smaller, liveRegs) — true iff `smaller ⊑ bigger`
+// on every register in `liveRegs` and every heap cell, with identical path
+// condition and full symbolic-formula preservation. When true, every concrete
+// execution represented by `smaller` is already covered by `bigger` with zero
+// loss of precision or correlation (e.g. a widened loop-exit state subsuming
+// stale pre-widening 0-iter / 1-iter exit variants).
+function liveStateSubsumes(bigger, smaller, liveRegs) {
+  const pcA = smaller.path ? smaller.path.expr : '';
+  const pcB = bigger.path ? bigger.path.expr : '';
+  if (pcA !== pcB) return false;
+  if (smaller.regs !== bigger.regs && liveRegs && liveRegs.size > 0) {
+    const ta = overlayToTrie(smaller.regs);
+    const tb = overlayToTrie(bigger.regs);
+    if (ta !== tb) {
+      for (const k of liveRegs) {
+        const va = trieGet(ta, k) || bottom();
+        const vb = trieGet(tb, k) || bottom();
+        if (va === vb) continue;
+        if (!leq(va, vb)) return false;
+        if (!valuePreservesSymFormula(va, vb)) return false;
+      }
+    }
+  }
+  if (smaller.heap !== bigger.heap) {
+    const ha = overlayToTrie(smaller.heap);
+    const hb = overlayToTrie(bigger.heap);
+    if (ha !== hb) {
+      return trieForEachDiff(ha, hb, (k, ca, cb) => {
+        if (!ca || ca === cb) return true;
+        if (!cb) return false;
+        if (ca.kind && cb.kind && ca.kind !== cb.kind) return false;
+        if (cb.typeName && ca.typeName !== cb.typeName) return false;
+        const fa = ca.fields;
+        const fb = cb.fields;
+        if (fa === fb) return true;
+        for (const f in fa) {
+          const va = fa[f] || bottom();
+          const vb = (fb && fb[f]) || bottom();
+          if (va === vb) continue;
+          if (!leq(va, vb)) return false;
+          if (!valuePreservesSymFormula(va, vb)) return false;
+        }
+        return true;
+      });
+    }
+  }
+  return true;
+}
+
 module.exports = {
   V,
   bottom, top, concrete, oneOf, interval, strPattern, objectRef, closure, opaque,
@@ -2588,8 +3522,8 @@ module.exports = {
   refineInstanceof, refineNotInstanceof, typeChainIncludes,
   createState, createStateSharingHeap, withHeap, withPath, pushCallStack, callStackContains,
   setReg, getReg, joinStates, widenStates, gatherStates, gatherWidenStates,
-  joinObject, joinPaths, widenPaths, stateLeq, stateEquals,
+  joinObject, joinPaths, widenPaths, stateLeq, stateEquals, tryMergeVariantStates, mergeDeadRegs, liveStateSubsumes,
   unfreezeState, freezeState,
-  overlayGet, overlayHas, overlayEntries, overlaySize, overlayFlatten,
+  overlayGet, overlayHas, overlaySet, overlayMergeMap, overlayEntries, overlaySize, overlayFlatten,
   inferTypeName, canonKey, valueFingerprint,
 };

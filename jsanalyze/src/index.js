@@ -133,6 +133,94 @@ const { walkRegisteredCallback } = require('./transfer.js');
 //
 //   * watchers      — streaming observation hooks: onCall,
 //                     onFinding, onAssumption.
+// pruneUnreachableHeapCells(heap, rootRegs, callbacks) — exact mark-and-
+// sweep GC of callback-local dead heap allocations. Any heap cell
+// reachable from `rootRegs` (module.top registers), any registered
+// callback's captures/args, or any global `dom:` cell is kept verbatim;
+// cells unreachable from every root cannot be observed by any future
+// callback or top-level exit and are omitted so `persistedState.heap`
+// stays O(live shared state) instead of accumulating dead temporary
+// objects from every handler walk. Strictly iterative.
+function pruneUnreachableHeapCells(heap, rootRegs, callbacks) {
+  if (!heap) return heap;
+  const reachable = new Set();
+  const valStack = [];
+  const pushVal = (v) => {
+    if (!v || typeof v !== 'object') return;
+    valStack.push(v);
+  };
+  if (rootRegs) {
+    for (const [, v] of overlayEntries(rootRegs)) pushVal(v);
+  }
+  if (callbacks) {
+    for (let i = 0; i < callbacks.length; i++) {
+      const cb = callbacks[i];
+      if (!cb) continue;
+      if (cb.resolvedCaptures) {
+        for (let j = 0; j < cb.resolvedCaptures.length; j++) {
+          pushVal(cb.resolvedCaptures[j] && cb.resolvedCaptures[j].value);
+        }
+      }
+      if (cb.firstParamValue) pushVal(cb.firstParamValue);
+      if (cb.extraArgs) {
+        for (let j = 0; j < cb.extraArgs.length; j++) pushVal(cb.extraArgs[j]);
+      }
+    }
+  }
+  let totalCount = 0;
+  for (const [k, cell] of overlayEntries(heap)) {
+    totalCount++;
+    if (typeof k === 'string' && k.startsWith('dom:')) {
+      if (!reachable.has(k)) {
+        reachable.add(k);
+        if (cell && cell.fields) {
+          for (const f in cell.fields) pushVal(cell.fields[f]);
+        }
+      }
+    }
+  }
+  const seenVals = new Set();
+  while (valStack.length > 0) {
+    const v = valStack.pop();
+    if (!v || typeof v !== 'object' || seenVals.has(v)) continue;
+    seenVals.add(v);
+    if (v.kind === D.V.OBJECT && v.objId && !reachable.has(v.objId)) {
+      reachable.add(v.objId);
+      const cell = D.overlayGet(heap, v.objId);
+      if (cell && cell.fields) {
+        for (const f in cell.fields) pushVal(cell.fields[f]);
+      }
+    }
+    if (v.domCell && !reachable.has(v.domCell)) {
+      reachable.add(v.domCell);
+      const cell = D.overlayGet(heap, v.domCell);
+      if (cell && cell.fields) {
+        for (const f in cell.fields) pushVal(cell.fields[f]);
+      }
+    }
+    if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+      for (let i = 0; i < v.variants.length; i++) pushVal(v.variants[i]);
+    } else if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
+      for (let i = 0; i < v.captures.length; i++) {
+        const c = v.captures[i];
+        if (c && c.value) pushVal(c.value);
+      }
+    }
+    if (v.resolutionValue) pushVal(v.resolutionValue);
+    if (v.rejectionValue) pushVal(v.rejectionValue);
+    if (v.refinedProps) {
+      for (const p in v.refinedProps) pushVal(v.refinedProps[p]);
+    }
+  }
+  if (reachable.size >= totalCount) return heap;
+  const liveMap = new Map();
+  for (const k of reachable) {
+    const cell = D.overlayGet(heap, k);
+    if (cell) liveMap.set(k, cell);
+  }
+  return D.overlayMergeMap(D.createState().heap, liveMap);
+}
+
 async function analyze(input, options) {
   options = options || {};
   const smtTimeoutMs = options.smtTimeoutMs != null ? options.smtTimeoutMs : 5000;
@@ -817,14 +905,30 @@ async function analyze(input, options) {
               continue;
             }
             if (!cbResult || !cbResult.exitState) continue;
+            // Only gather live shared heap effects into persistedState —
+            // a callback's local SSA registers and unreachable temporary
+            // heap allocations are private to its own frame and must not
+            // pollute `persistedState`.
+            const prunedHeap = pruneUnreachableHeapCells(
+              cbResult.exitState.heap, persistedState.regs, callbacks
+            );
+            const cbHeapState = Object.freeze({
+              regs: persistedState.regs,
+              heap: prunedHeap,
+              path: cbResult.exitState.path,
+              effects: cbResult.exitState.effects,
+              assumptionIds: cbResult.exitState.assumptionIds,
+              callStack: persistedState.callStack,
+              _frozen: true,
+            });
             // Gather, not plain join: heap cells the callback
             // constrained symbolically keep their formula so a
             // later handler's guard on that cell carries the
             // prerequisite into its path condition. See
             // domain.gatherStates for why that is sound here.
             const merged = applyWiden
-              ? D.gatherWidenStates(persistedState, cbResult.exitState)
-              : D.gatherStates(persistedState, cbResult.exitState);
+              ? D.gatherWidenStates(persistedState, cbHeapState)
+              : D.gatherStates(persistedState, cbHeapState);
             if (!D.stateLeq(merged, persistedState)) {
               persistedState = merged;
               iterChanged = true;
@@ -898,7 +1002,7 @@ async function analyze(input, options) {
     for (const fn of module.functions) {
       if (!fn || !fn.cfg) continue;
       for (const [blockId, block] of fn.cfg.blocks) {
-        const reached = (fn === module.top && result.blockStates.has(blockId)) ||
+        const reached = (fn === module.top && result.blockVariants.has(blockId) && result.blockVariants.get(blockId).length > 0) ||
           !!(ctx._reachedBlocks && ctx._reachedBlocks.has(fn.id + ':' + blockId));
         for (const instr of block.instructions) {
           const rawLoc = module.sourceMap.get(instr._id);

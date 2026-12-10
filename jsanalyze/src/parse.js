@@ -167,17 +167,18 @@ function mkUnary(operator, argument, prefix, tok) {
 }
 
 function mkUpdate(operator, argument, prefix, tok) {
+  const startLoc = prefix ? (tok && tok.loc ? tok.loc.start : null) : nodeOuterStartLoc(argument);
+  const endLoc = prefix ? nodeOuterEndLoc(argument) : (tok && tok.loc ? tok.loc.end : null);
   return {
     type: 'UpdateExpression',
     operator,
     prefix: !!prefix,
     argument,
-    loc: tok && tok.loc && argument && argument.loc
-      ? { start: prefix ? tok.loc.start : argument.loc.start,
-          end:   prefix ? argument.loc.end : tok.loc.end }
+    loc: startLoc && endLoc
+      ? { start: startLoc, end: endLoc }
       : null,
-    start: (prefix ? tok : argument) ? (prefix ? tok.start : argument.start) : 0,
-    end:   (prefix ? argument : tok) ? (prefix ? argument.end : tok.end) : 0,
+    start: prefix ? (tok ? tok.start : 0) : nodeOuterStart(argument),
+    end:   prefix ? nodeOuterEnd(argument) : (tok ? tok.end : 0),
   };
 }
 
@@ -262,27 +263,30 @@ function mkVariableDeclaration(kind, declarations, startTok, semiTok) {
 }
 
 function mkVariableDeclarator(id, init) {
+  const endLoc = init ? nodeOuterEndLoc(init) : (id.loc && id.loc.end);
   return {
     type: 'VariableDeclarator',
     id,
     init,
-    loc: id.loc && (init ? init.loc : id.loc)
-      ? { start: id.loc.start, end: (init || id).loc.end }
+    loc: id.loc && endLoc
+      ? { start: id.loc.start, end: endLoc }
       : null,
     start: id.start || 0,
-    end:   (init || id).end || 0,
+    end:   init ? nodeOuterEnd(init) : (id.end || 0),
   };
 }
 
 function mkExpressionStatement(expression, semiTok) {
+  const startLoc = nodeOuterStartLoc(expression);
+  const endLoc = (semiTok && semiTok.loc ? semiTok.loc.end : nodeOuterEndLoc(expression));
   return {
     type: 'ExpressionStatement',
     expression,
-    loc: expression.loc
-      ? { start: expression.loc.start, end: (semiTok && semiTok.loc ? semiTok.loc.end : expression.loc.end) }
+    loc: startLoc && endLoc
+      ? { start: startLoc, end: endLoc }
       : null,
-    start: expression.start || 0,
-    end:   semiTok ? semiTok.end : (expression.end || 0),
+    start: nodeOuterStart(expression),
+    end:   semiTok ? semiTok.end : nodeOuterEnd(expression),
   };
 }
 
@@ -379,14 +383,15 @@ function mkCatchClause(param, body, startTok) {
 }
 
 function mkThrowStatement(argument, startTok) {
+  const endLoc = argument ? nodeOuterEndLoc(argument) : (startTok && startTok.loc ? startTok.loc.end : null);
   return {
     type: 'ThrowStatement',
     argument,
     loc: startTok && startTok.loc
-      ? { start: startTok.loc.start, end: argument && argument.loc ? argument.loc.end : startTok.loc.end }
+      ? { start: startTok.loc.start, end: endLoc || startTok.loc.end }
       : null,
     start: startTok ? startTok.start : 0,
-    end:   argument ? argument.end : (startTok ? startTok.end : 0),
+    end:   argument ? nodeOuterEnd(argument) : (startTok ? startTok.end : 0),
   };
 }
 
@@ -442,14 +447,17 @@ function mkIfStatement(test, consequent, alternate, startTok) {
 }
 
 function mkReturnStatement(argument, startTok, endTok) {
+  const endLoc = (endTok && endTok.loc ? endTok.loc.end : null) ||
+    (argument ? nodeOuterEndLoc(argument) : null) ||
+    (startTok && startTok.loc ? startTok.loc.end : null);
   return {
     type: 'ReturnStatement',
     argument,
     loc: startTok && startTok.loc
-      ? { start: startTok.loc.start, end: (argument || endTok || startTok).loc ? (argument || endTok || startTok).loc.end : startTok.loc.end }
+      ? { start: startTok.loc.start, end: endLoc || startTok.loc.end }
       : null,
     start: startTok ? startTok.start : 0,
-    end:   (argument ? argument.end : (endTok ? endTok.end : (startTok ? startTok.end : 0))),
+    end:   endTok ? endTok.end : (argument ? nodeOuterEnd(argument) : (startTok ? startTok.end : 0)),
   };
 }
 
@@ -562,16 +570,18 @@ function mkLabeledStatement(label, body, startTok) {
 }
 
 function mkBinary(type, operator, left, right) {
+  const startLoc = nodeOuterStartLoc(left);
+  const endLoc = nodeOuterEndLoc(right);
   return {
     type,
     operator,
     left,
     right,
-    loc: left.loc && right.loc
-      ? { start: left.loc.start, end: right.loc.end }
+    loc: startLoc && endLoc
+      ? { start: startLoc, end: endLoc }
       : null,
-    start: left.start || 0,
-    end:   right.end   || 0,
+    start: nodeOuterStart(left),
+    end:   nodeOuterEnd(right),
   };
 }
 
@@ -2064,14 +2074,15 @@ function exprToArrowParams(expr) {
 }
 
 function mkSpreadElement(argument, tok) {
+  const endLoc = nodeOuterEndLoc(argument);
   return {
     type: 'SpreadElement',
     argument,
-    loc: tok && tok.loc && argument && argument.loc
-      ? { start: tok.loc.start, end: argument.loc.end }
+    loc: tok && tok.loc && endLoc
+      ? { start: tok.loc.start, end: endLoc }
       : null,
     start: tok ? tok.start : 0,
-    end:   argument ? argument.end : 0,
+    end:   argument ? nodeOuterEnd(argument) : 0,
   };
 }
 
@@ -2100,6 +2111,7 @@ function mkObjectExpression(properties, startTok, endTok) {
 }
 
 function mkProperty(key, value, kind, shorthand, computed, method, tok) {
+  const endLoc = nodeOuterEndLoc(value);
   return {
     type: 'Property',
     key,
@@ -2108,11 +2120,11 @@ function mkProperty(key, value, kind, shorthand, computed, method, tok) {
     shorthand: !!shorthand,
     computed: !!computed,
     method: !!method,
-    loc: tok && tok.loc && value && value.loc
-      ? { start: tok.loc.start, end: value.loc.end }
+    loc: tok && tok.loc && endLoc
+      ? { start: tok.loc.start, end: endLoc }
       : null,
     start: tok ? tok.start : 0,
-    end:   value ? value.end : 0,
+    end:   value ? nodeOuterEnd(value) : 0,
   };
 }
 
@@ -2172,15 +2184,16 @@ function mkRestElement(argument, tok) {
 }
 
 function mkAssignmentPattern(left, right) {
+  const endLoc = nodeOuterEndLoc(right);
   return {
     type: 'AssignmentPattern',
     left,
     right,
-    loc: left && left.loc && right && right.loc
-      ? { start: left.loc.start, end: right.loc.end }
+    loc: left && left.loc && endLoc
+      ? { start: left.loc.start, end: endLoc }
       : null,
     start: left ? left.start : 0,
-    end:   right ? right.end : 0,
+    end:   right ? nodeOuterEnd(right) : 0,
   };
 }
 
@@ -2188,15 +2201,16 @@ function mkAssignmentPattern(left, right) {
 // operand (so the operand's reads and sinks are analysed) but
 // whose own value is supplied by the generator's consumer.
 function mkYieldExpression(argument, tok, delegate) {
+  const endLoc = argument ? nodeOuterEndLoc(argument) : (tok && tok.loc ? tok.loc.end : null);
   return {
     type: 'YieldExpression',
     argument: argument || null,
     delegate: !!delegate,
     loc: tok && tok.loc
-      ? { start: tok.loc.start, end: (argument && argument.loc ? argument.loc.end : tok.loc.end) }
+      ? { start: tok.loc.start, end: endLoc || tok.loc.end }
       : null,
     start: tok ? tok.start : 0,
-    end:   argument ? argument.end : (tok ? tok.end : 0),
+    end:   argument ? nodeOuterEnd(argument) : (tok ? tok.end : 0),
   };
 }
 
@@ -2319,18 +2333,21 @@ function isAwaitOperandStart(lexer) {
 function mkSequenceExpression(expressions) {
   const first = expressions[0];
   const last = expressions[expressions.length - 1];
+  const startLoc = nodeOuterStartLoc(first);
+  const endLoc = nodeOuterEndLoc(last);
   return {
     type: 'SequenceExpression',
     expressions,
-    loc: first && first.loc && last && last.loc
-      ? { start: first.loc.start, end: last.loc.end }
+    loc: startLoc && endLoc
+      ? { start: startLoc, end: endLoc }
       : null,
-    start: first ? first.start : 0,
-    end:   last ? last.end : 0,
+    start: first ? nodeOuterStart(first) : 0,
+    end:   last ? nodeOuterEnd(last) : 0,
   };
 }
 
 function mkArrowFunctionExpression(params, body, expression, startTok) {
+  const endLoc = nodeOuterEndLoc(body);
   return {
     type: 'ArrowFunctionExpression',
     params,
@@ -2339,11 +2356,11 @@ function mkArrowFunctionExpression(params, body, expression, startTok) {
     async: false,
     generator: false,
     id: null,                      // arrows are anonymous
-    loc: startTok && startTok.loc && body && body.loc
-      ? { start: startTok.loc.start, end: body.loc.end }
+    loc: startTok && startTok.loc && endLoc
+      ? { start: startTok.loc.start, end: endLoc }
       : null,
     start: startTok ? startTok.start : 0,
-    end:   body ? body.end : 0,
+    end:   body ? nodeOuterEnd(body) : 0,
   };
 }
 

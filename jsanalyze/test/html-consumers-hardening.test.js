@@ -104,10 +104,18 @@ const tests = [
       assert(out1.indexOf('" (admin)"') >= 0, 'trailing text preserved: ' + out1);
       assert(out1.indexOf('createTextNode(name)') >= 0, 'dynamic name preserved: ' + out1);
 
-      // Trailing sibling markup after closing tag must NOT be silently dropped.
+      // Trailing sibling markup after closing tag must NOT be silently dropped:
+      // multi-root templates convert ALL sibling nodes, while unbalanced
+      // trailing markup falls back to `opaque`.
       const src2 = 'document.body.innerHTML = "<span>" + x + "</span><b>keep</b>";';
-      const tmpl2 = HtmlTemplates.extractTemplate(src2, 0, 'b.js');
-      assertEqual(tmpl2.kind, 'opaque', 'trailing sibling must not be silently dropped');
+      const out2 = (await dc.convertProject({ 'b.js': src2 }))['b.js'];
+      assert(out2.indexOf('createElement("span")') >= 0, 'first sibling span preserved: ' + out2);
+      assert(out2.indexOf('createTextNode(x)') >= 0, 'dynamic x preserved: ' + out2);
+      assert(out2.indexOf('createElement("b")') >= 0, 'trailing sibling <b> preserved: ' + out2);
+      assert(out2.indexOf('"keep"') >= 0, 'trailing sibling text preserved: ' + out2);
+      const src2Bad = 'document.body.innerHTML = "<span>" + x + "</span><b>unclosed";';
+      const tmpl2Bad = HtmlTemplates.extractTemplate(src2Bad, 0, 'b2.js');
+      assertEqual(tmpl2Bad.kind, 'opaque', 'unbalanced trailing sibling must fall back to opaque');
 
       // Single-quoted, unquoted, and boolean attributes are preserved.
       const src3 = 'document.body.innerHTML = "<button class=\'btn\' id=go disabled>" + label + "</button>";';

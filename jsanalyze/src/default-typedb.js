@@ -391,6 +391,7 @@ const DEFAULT_TYPE_DB = {
         name:           { source: 'window.name', readType: 'String', delivery: 'window-name' },
         document:       { readType: 'Document' },
         navigator:      { readType: 'Navigator' },
+        console:        { readType: 'Console' },
         history:        { readType: 'History' },
         navigation:     { readType: 'Navigation' },
         trustedTypes:   { readType: 'TrustedTypePolicyFactory' },
@@ -1219,6 +1220,13 @@ const DEFAULT_TYPE_DB = {
     },
     GlobalTextEncoderCtor: { construct: { returnType: 'TextEncoder' } },
     GlobalTextDecoderCtor: { construct: { returnType: 'TextDecoder' } },
+    Console: {
+      methods: {
+        log: {}, warn: {}, error: {}, info: {}, debug: {}, trace: {},
+        dir: {}, table: {}, group: {}, groupCollapsed: {}, groupEnd: {},
+        time: {}, timeEnd: {}, assert: {}, clear: {}, count: {},
+      },
+    },
     Uint8Array: {},
     TrustedTypePolicyFactory: {
       props: {
@@ -1324,6 +1332,7 @@ const DEFAULT_TYPE_DB = {
     Number:             'GlobalNumber',
     Boolean:            'GlobalBoolean',
     Math:               'GlobalMath',
+    console:            'Console',
     DOMPurify:          'DOMPurify',
   },
 

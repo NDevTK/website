@@ -730,6 +730,9 @@ function findOpenStmtEnd(source, openStart, loopStart) {
 //     with `__safeNav(...)` and blocks dangerous static URLs.
 //   * Emits all `textParts` (prefix/suffix text + expressions) without loss.
 function emitChildBlock(child, parentRef, jsSource, parentNs) {
+  if (child && Array.isArray(child.treeNodes) && child.treeNodes.length > 0) {
+    return emitTemplateTree(child.treeNodes, parentRef, jsSource, parentNs);
+  }
   if (child && child.tree) {
     return emitTemplateTree(child.tree, parentRef, jsSource, parentNs);
   }
@@ -791,10 +794,17 @@ function emitChildBlock(child, parentRef, jsSource, parentNs) {
 // (produced by `parseFragmentTree`). Neutralizes `<script>`, strips `on*` and
 // `srcdoc`, guards dynamic URL attributes with `__safeNav(...)`, preserves
 // SVG/MathML namespaces, and emits safe `createTextNode` for every text slot.
-function emitTemplateTree(rootNode, parentRef, jsSource, parentNs) {
+function emitTemplateTree(rootOrList, parentRef, jsSource, parentNs) {
   const lines = [];
   let varCounter = 0;
-  const stack = [{ node: rootNode, parent: parentRef, ns: parentNs || null }];
+  const stack = [];
+  if (Array.isArray(rootOrList)) {
+    for (let i = rootOrList.length - 1; i >= 0; i--) {
+      stack.push({ node: rootOrList[i], parent: parentRef, ns: parentNs || null });
+    }
+  } else {
+    stack.push({ node: rootOrList, parent: parentRef, ns: parentNs || null });
+  }
   while (stack.length > 0) {
     const { node, parent, ns } = stack.pop();
     if (!node) continue;
@@ -1974,9 +1984,9 @@ function convertJsFile(jsSource, trace, filename) {
     result = result.slice(0, r.start) + r.replacement + result.slice(end);
   }
 
-  // --- Prepend __safeNav helper if referenced -----------------------
-  if (result.indexOf('__safeNav') >= 0 &&
-      result.indexOf('function __safeNav') < 0) {
+  // --- Prepend __safeNav helper ONLY if dom-convert emitted one -------
+  const emittedSafeNav = pruned.some(r => r.replacement.indexOf('__safeNav(') >= 0);
+  if (emittedSafeNav && result.indexOf('function __safeNav') < 0) {
     result = NAV_SAFE_FILTER + '\n' + result;
   }
 

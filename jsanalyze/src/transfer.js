@@ -2174,6 +2174,7 @@ async function walkCallback(ctx, state, closureValue, loc, firstParamType, handl
   }
 
   if (!ctx._registeredCallbacks) ctx._registeredCallbacks = [];
+  if (!ctx._registeredCallbackBySite) ctx._registeredCallbackBySite = new Map();
   const capFp = resolvedCaptures.length > 0
     ? resolvedCaptures.map(rc => rc.innerReg + '=' + D.valueFingerprint(rc.value)).join(',')
     : '';
@@ -2183,15 +2184,80 @@ async function walkCallback(ctx, state, closureValue, loc, firstParamType, handl
   const paramFp = (firstParamType || '') + '|' +
     (firstParamValue ? D.valueFingerprint(firstParamValue) : '') + extraFp;
   const evKey = (handlerContext && handlerContext.event) || '';
+  const pathKey = ctx.currentPath ? ctx.currentPath.expr : '';
   const key = (calleeFn.id || 0) + '@' +
     (loc && loc.file ? loc.file : '') + ':' +
     (loc && loc.pos != null ? loc.pos : 0) +
-    '|e=' + evKey + '|c=' + capFp + '|p=' + paramFp;
+    '|e=' + evKey + '|p=' + pathKey + '|c=' + capFp + '|a=' + paramFp;
   if (!ctx._registeredCallbackKeys) ctx._registeredCallbackKeys = new Set();
   if (ctx._registeredCallbackKeys.has(key)) return;
   ctx._registeredCallbackKeys.add(key);
 
-  ctx._registeredCallbacks.push({
+  // Merge re-registrations of the exact same `(fn, site, event, firstParamType,
+  // path, taintSig)` in place (joining captures/args) rather than appending
+  // redundant copies that differ only in untainted assumption chains or
+  // iteration-specific sibling values. Because `taintSig` includes every
+  // taint label and symbolic formula expression across captures/args, clean
+  // vs tainted registrations and distinct symbolic witnesses always stay
+  // completely separate.
+  const collectTaintSig = (v, lbls, forms) => {
+    if (!v) return;
+    if (v.labels && v.labels.size > 0) {
+      for (const l of v.labels) lbls.add(l);
+    }
+    if (v.formula && v.formula.sorts) {
+      for (const _ in v.formula.sorts) { forms.add(v.formula.expr); break; }
+    }
+    if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+      for (let i = 0; i < v.variants.length; i++) collectTaintSig(v.variants[i], lbls, forms);
+    }
+  };
+  const sigLbls = new Set();
+  const sigForms = new Set();
+  collectTaintSig(firstParamValue, sigLbls, sigForms);
+  if (extraArgs) {
+    for (let i = 0; i < extraArgs.length; i++) collectTaintSig(extraArgs[i], sigLbls, sigForms);
+  }
+  for (let i = 0; i < resolvedCaptures.length; i++) {
+    collectTaintSig(resolvedCaptures[i].value, sigLbls, sigForms);
+  }
+  const taintSig = (sigLbls.size > 0 ? 'L[' + Array.from(sigLbls).sort().join(',') + ']' : '') +
+    (sigForms.size > 0 ? 'F[' + Array.from(sigForms).sort().join('|') + ']' : '');
+  const siteKey = (calleeFn.id || 0) + '@' +
+    (loc && loc.file ? loc.file : '') + ':' +
+    (loc && loc.pos != null ? loc.pos : 0) +
+    '|e=' + evKey + '|t=' + (firstParamType || '') + '|ts=' + taintSig;
+  const prev = ctx._registeredCallbackBySite.get(siteKey);
+  if (prev) {
+    prev.registrationPath = D.joinPaths(prev.registrationPath, ctx.currentPath || null);
+    const byReg = new Map();
+    for (let i = 0; i < prev.resolvedCaptures.length; i++) {
+      byReg.set(prev.resolvedCaptures[i].innerReg, prev.resolvedCaptures[i]);
+    }
+    for (let i = 0; i < resolvedCaptures.length; i++) {
+      const rc = resolvedCaptures[i];
+      const ex = byReg.get(rc.innerReg);
+      if (ex) ex.value = D.join(ex.value, rc.value);
+      else { prev.resolvedCaptures.push(rc); byReg.set(rc.innerReg, rc); }
+    }
+    if (firstParamValue) {
+      prev.firstParamValue = prev.firstParamValue
+        ? D.join(prev.firstParamValue, firstParamValue)
+        : firstParamValue;
+    }
+    if (extraArgs && extraArgs.length > 0) {
+      if (!prev.extraArgs) prev.extraArgs = extraArgs.slice();
+      else {
+        for (let i = 0; i < extraArgs.length; i++) {
+          prev.extraArgs[i] = prev.extraArgs[i]
+            ? D.join(prev.extraArgs[i], extraArgs[i])
+            : extraArgs[i];
+        }
+      }
+    }
+    return;
+  }
+  const entry = {
     fn: calleeFn,
     resolvedCaptures,
     rawCaptures: closureCaptures,
@@ -2201,7 +2267,9 @@ async function walkCallback(ctx, state, closureValue, loc, firstParamType, handl
     handlerContext,
     registrationLoc: loc,
     registrationPath: ctx.currentPath || null,
-  });
+  };
+  ctx._registeredCallbackBySite.set(siteKey, entry);
+  ctx._registeredCallbacks.push(entry);
 }
 
 function buildCallbackInitState(ctx, cb, persistedState) {
@@ -2386,7 +2454,7 @@ function writeHeapField(state, objId, field, value) {
     state.heap._ver = (state.heap._ver || 0) + 1;
     return state;
   }
-  const newHeap = { own: new Map([[objId, newCell]]), parent: state.heap };
+  const newHeap = D.overlaySet(state.heap, objId, newCell);
   return Object.freeze({
     regs: state.regs,
     heap: newHeap,
@@ -2840,7 +2908,7 @@ function applyAlloc(ctx, state, instr) {
     state.heap._ver = (state.heap._ver || 0) + 1;
     return D.setReg(state, instr.dest, ref);
   }
-  const newHeap = { own: new Map([[objId, finalCell]]), parent: state.heap };
+  const newHeap = D.overlaySet(state.heap, objId, finalCell);
   const newState = Object.freeze({
     regs: state.regs,
     heap: newHeap,
@@ -2873,7 +2941,7 @@ function applyFunc(ctx, state, instr) {
     D.closure(instr.functionId, captureEntries, loc));
 }
 
-function buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, thisValue) {
+function buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, thisValue, includeHeap) {
   const parts = [];
   if (calleeFn.params) {
     parts.push('p=');
@@ -2896,8 +2964,10 @@ function buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, thisValue) 
     parts.push('|t=');
     parts.push(D.valueFingerprint(thisValue));
   }
-  parts.push('|h=');
-  parts.push(heapIdentityTag(calleeInit.heap));
+  if (includeHeap) {
+    parts.push('|h=');
+    parts.push(heapIdentityTag(calleeInit.heap));
+  }
   return parts.join('');
 }
 
@@ -2909,6 +2979,17 @@ const _heapIdMap = new WeakMap();
 let _nextHeapId = 1;
 function heapIdentityTag(heap) {
   if (!heap) return '0';
+  if (heap._trie !== undefined) {
+    if (heap._mutable && heap.own && heap.own.size > 0) {
+      let id = _heapIdMap.get(heap);
+      if (id == null) { id = _nextHeapId++; _heapIdMap.set(heap, id); }
+      return 'm' + id + ':' + (heap._ver || 0);
+    }
+    const keyObj = heap._trie || heap;
+    let id = _heapIdMap.get(keyObj);
+    if (id == null) { id = _nextHeapId++; _heapIdMap.set(keyObj, id); }
+    return id + ':0';
+  }
   let o = heap;
   while (o && o.own && o.own.size === 0 && o.parent) o = o.parent;
   if (!o) return '0';
@@ -2920,11 +3001,16 @@ function heapIdentityTag(heap) {
   return id + ':' + (o._ver || 0);
 }
 
-// True iff `candidate` is an empty overlay chain over `base` —
-// i.e. every overlay above `base` has an empty `own` map. This
-// means `candidate` adds no new writes to `base` and can be
-// replaced by `base` directly without loss of information.
+// True iff `candidate` adds no writes over `base` —
+// i.e. same persistent trie root (and empty mutable overlays).
 function isEmptyOverlayOver(candidate, base) {
+  if (candidate === base) return true;
+  if (!candidate || !base) return false;
+  if (candidate._trie !== undefined && base._trie !== undefined) {
+    return candidate._trie === base._trie &&
+      (!candidate.own || candidate.own.size === 0) &&
+      (!base.own || base.own.size === 0);
+  }
   let o = candidate;
   while (o && o !== base) {
     if (o.own && o.own.size > 0) return false;
@@ -3015,7 +3101,7 @@ function replaceHeapCell(state, objId, cell, weak) {
     state.heap._ver = (state.heap._ver || 0) + 1;
     return state;
   }
-  const newHeap = { own: new Map([[objId, cell]]), parent: state.heap };
+  const newHeap = D.overlaySet(state.heap, objId, cell);
   return Object.freeze({
     regs: state.regs,
     heap: newHeap,
@@ -3110,7 +3196,7 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
     }
   }
 
-  const argsFingerprint = buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, thisValue);
+  const argsFingerprint = buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, thisValue, false);
   const recursionFrame = { funcId: calleeFn.id, argsFp: argsFingerprint, callSiteId: instr._id };
   if (D.callStackContains(state, recursionFrame)) {
     const a = ctx.assumptions.raise(
@@ -3128,11 +3214,92 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
   const cacheAllowed = !calleeFn.isGenerator &&
     (ctx.accept == null || ctx.accept.has(REASONS.SUMMARY_REUSED));
   if (!calleeFn._summaryCache) calleeFn._summaryCache = new Map();
+  // Detect whether this call can possibly read from the caller's heap:
+  // if no param, capture, `this`, or liveSlot holds an ObjectRef/domCell,
+  // and the function body never accesses global DOM/storage roots, its
+  // result is heap-independent and can cache across arbitrary heap tags.
+  if (calleeFn._readsGlobalHeap === undefined) {
+    let readsGlobal = false;
+    const GLOBAL_HEAP_ROOTS = new Set([
+      'document', 'window', 'self', 'globalThis', 'localStorage', 'sessionStorage',
+    ]);
+    for (const [, blk] of calleeFn.cfg.blocks) {
+      for (const ins of blk.instructions) {
+        if (ins.op === OP.SET_GLOBAL ||
+            (ins.op === OP.GET_GLOBAL && GLOBAL_HEAP_ROOTS.has(ins.name))) {
+          readsGlobal = true;
+          break;
+        }
+      }
+      if (readsGlobal) break;
+    }
+    calleeFn._readsGlobalHeap = readsGlobal;
+  }
+  const valueHasHeapHandle = (v) => {
+    if (!v) return false;
+    if (v.kind === D.V.OBJECT || v.domCell) return true;
+    if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+      for (let i = 0; i < v.variants.length; i++) {
+        const vv = v.variants[i];
+        if (vv && (vv.kind === D.V.OBJECT || vv.domCell)) return true;
+      }
+    }
+    return false;
+  };
+  let heapIndependentInputs = !calleeFn._readsGlobalHeap && !valueHasHeapHandle(thisValue);
+  if (heapIndependentInputs && calleeFn.params) {
+    for (let i = 0; i < calleeFn.params.length; i++) {
+      if (valueHasHeapHandle(D.getReg(calleeInit, calleeFn.params[i]))) {
+        heapIndependentInputs = false;
+        break;
+      }
+    }
+  }
+  if (heapIndependentInputs && closureCaptures) {
+    for (let i = 0; i < closureCaptures.length; i++) {
+      const c = closureCaptures[i];
+      if (c && c.innerReg != null && valueHasHeapHandle(D.getReg(calleeInit, c.innerReg))) {
+        heapIndependentInputs = false;
+        break;
+      }
+    }
+  }
   const pathKey = ctx.currentPath ? ctx.currentPath.expr : '';
-  const handlerKey = ctx._currentHandlerContext ? (ctx._currentHandlerContext.event || '') : '';
-  const cacheKey = 'b=' + calleeFn.id + '|a=' + argsFingerprint + '|p=' + pathKey + '|e=' + handlerKey + '|s=' + liveSlotsKey;
+  const heapTag = heapIdentityTag(calleeInit.heap);
+  const needsLiveSlots = !!(closureCaptures && closureCaptures.length > 0) || calleeFn._hasNestedClosureCall;
+  if (calleeFn._hasNestedClosureCall === undefined) {
+    let hasNested = false;
+    for (const [, blk] of calleeFn.cfg.blocks) {
+      for (const ins of blk.instructions) {
+        if (ins.op === OP.FUNC || (ins.op === OP.CALL && !ins.thisArg) || ins.op === OP.NEW) {
+          // Could invoke a closure that reads enclosing `_liveSlots`.
+          if (ins.op === OP.FUNC) { hasNested = true; break; }
+          if (ins.op === OP.CALL && ins.calleeName &&
+              ins.calleeName !== 'String' && ins.calleeName !== 'Number' &&
+              ins.calleeName !== 'Boolean' && ins.calleeName !== 'Array' &&
+              ins.calleeName !== 'Object' && ins.calleeName !== 'RegExp' &&
+              ins.calleeName !== 'parseInt' && ins.calleeName !== 'parseFloat' &&
+              ins.calleeName !== 'isNaN' && ins.calleeName !== 'isFinite' &&
+              ins.calleeName !== 'encodeURIComponent' && ins.calleeName !== 'decodeURIComponent') {
+            hasNested = true; break;
+          }
+        }
+      }
+      if (hasNested) break;
+    }
+    calleeFn._hasNestedClosureCall = hasNested;
+  }
+  const effLiveSlotsKey = (closureCaptures && closureCaptures.length > 0) || calleeFn._hasNestedClosureCall
+    ? liveSlotsKey : '';
+  const pureCacheKey = heapIndependentInputs
+    ? ('b=' + calleeFn.id + '|a=' + argsFingerprint + '|p=' + pathKey + '|s=' + effLiveSlotsKey)
+    : null;
+  const baseCacheKey = 'b=' + calleeFn.id + '|a=' + argsFingerprint + '|h=' + heapTag + '|p=' + pathKey + '|s=' + effLiveSlotsKey;
+  const siteCacheKey = baseCacheKey + '|cs=' + instr._id;
   let calleeResult = cacheAllowed
-    ? (calleeFn._summaryCache.get(cacheKey) || null)
+    ? ((pureCacheKey && calleeFn._summaryCache.get(pureCacheKey)) ||
+       calleeFn._summaryCache.get(baseCacheKey) ||
+       calleeFn._summaryCache.get(siteCacheKey) || null)
     : null;
   let cacheHit = !!calleeResult;
   if (cacheHit) {
@@ -3158,7 +3325,6 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
     ctx._currentEffectiveArgs = effectiveArgs;
     if (calleeFn.isGenerator) ctx._currentGeneratorYields = genYieldBag;
     const flowsBefore = ctx.taintFlows ? ctx.taintFlows.length : 0;
-    const cbsBefore = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
     try {
       const analyse = getAnalyseFunction();
       calleeResult = await analyse(ctx.module, calleeFn, calleeInit, ctx);
@@ -3171,15 +3337,24 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
       ctx._currentGeneratorYields = savedGenYields;
     }
     const flowsAfter = ctx.taintFlows ? ctx.taintFlows.length : 0;
-    const cbsAfter = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
-    if (cacheAllowed && calleeResult && calleeResult.exitState &&
-        isEmptyOverlayOver(calleeResult.exitState.heap, state.heap) &&
-        (!calleeResult.thrownHeap || isEmptyOverlayOver(calleeResult.thrownHeap, state.heap)) &&
-        flowsAfter === flowsBefore && cbsAfter === cbsBefore) {
-      calleeFn._summaryCache.set(cacheKey, {
+    if (cacheAllowed && calleeResult && calleeResult.exitState && flowsAfter === flowsBefore) {
+      const heapClean = isEmptyOverlayOver(calleeResult.exitState.heap, state.heap) &&
+        (!calleeResult.thrownHeap || isEmptyOverlayOver(calleeResult.thrownHeap, state.heap));
+      // Cross-call-site caching is alias-safe whenever the callee does not
+      // return an ObjectRef to a freshly allocated heap cell (factory
+      // functions like `makeObj()` still cache per-call-site via siteCacheKey).
+      const rv = calleeResult.returnValue;
+      const returnsObjRef = !!(rv && (rv.kind === D.V.OBJECT ||
+        (rv.kind === D.V.DISJUNCT && rv.variants && rv.variants.some(v => v && v.kind === D.V.OBJECT))));
+      const storeKey = (pureCacheKey && heapClean && !returnsObjRef)
+        ? pureCacheKey
+        : ((heapClean || !returnsObjRef) ? baseCacheKey : siteCacheKey);
+      calleeFn._summaryCache.set(storeKey, {
         exitState: calleeResult.exitState,
+        returnValue: calleeResult.returnValue,
         thrownValue: calleeResult.thrownValue || null,
-        thrownHeap: null,
+        thrownHeap: calleeResult.thrownHeap || null,
+        heapClean,
       });
     }
   }
@@ -3187,11 +3362,10 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
   // effects on `this` are visible to the caller. We only
   // replace the heap if the callee actually wrote something
   // — if the callee's exit heap is an empty overlay whose
-  // parent is the caller's original heap, there are no new
-  // writes and we keep the caller's heap reference unchanged
-  // (critical for the C3 cache: the next call with the same
-  // inputs needs the same heap identity to hit the cache).
-  if (calleeResult && calleeResult.exitState) {
+  // parent is the caller's original heap (or a heapClean
+  // pure cache hit), there are no new writes and we keep
+  // the caller's heap reference unchanged.
+  if (calleeResult && calleeResult.exitState && !calleeResult.heapClean) {
     const calleeExitHeap = calleeResult.exitState.heap;
     if (!isEmptyOverlayOver(calleeExitHeap, state.heap)) {
       state = D.withHeap(state, calleeExitHeap);
@@ -3608,22 +3782,23 @@ async function applyCall(ctx, state, instr) {
   }
   // Fallback: truly unresolved callee. We don't know what the
   // function does, so the conservative SOUND behavior is to
-  // assume any argument's (and reachable heap field's) labels
-  // could flow to the return value AND any argument's assumption
-  // chain could carry forward. A user function that wraps a
-  // tainted input and returns it would otherwise silently
-  // launder the taint — which is the opposite of sound.
-  //
-  // This is over-approximation: pure functions (which most
-  // wrappers AREN'T) get reported with spurious labels. The
-  // fix is interprocedural analysis (Phase C): once we walk
-  // the callee's body and compute its actual return-label
-  // semantics, the over-approximation is replaced with the
-  // true answer.
-  //
-  // The receiver's labels (this) are also carried over since
-  // method calls on a tainted receiver can produce a tainted
-  // result through any path the method takes.
+  // assume:
+  //   1. Any Closure passed as an argument to an unknown external/library
+  //      function (e.g. AMD `require(['mod'], fn)`, `define([...], fn)`,
+  //      `$(fn)`, `onReady(fn)`) may be invoked — walk it with unlabelled
+  //      opaque parameters so sinks, handlers, and calls inside are seen.
+  //   2. Any argument's (and reachable heap field's) labels could flow to
+  //      the return value AND any argument's assumption chain could carry
+  //      forward.
+  for (let ai = 0; ai < effectiveArgs.length; ai++) {
+    const av = effectiveArgs[ai];
+    if (!av) continue;
+    for (const v of D.disjunctVariants(av)) {
+      if (v && v.kind === D.V.CLOSURE && v.functionId) {
+        await walkCallback(ctx, state, v, loc, null, null, null, null);
+      }
+    }
+  }
   const reached = collectReachableHeapTaint(
     state, thisValue ? [thisValue, ...effectiveArgs] : effectiveArgs
   );
@@ -4167,26 +4342,27 @@ function applyOpaqueInstr(ctx, state, instr) {
   return D.setReg(state, instr.dest, D.opaque([a.id], null, loc));
 }
 
-// --- Site-keyed object id allocator -------------------------------------
+// --- Site-keyed object id allocator (1-CFA) -----------------------------
 //
 // Per ABSTRACT-DOMAIN.md, ObjIds are stable per allocation site +
-// finite call-site chain rather than monotonically incremented per
-// execution. Repeated iterations of a loop or whole-program callback
-// fixpoint reuse the same ObjId so the heap domain has finite height
-// while distinct call sites to a factory function still get distinct
-// ObjIds.
+// immediate call site (1-CFA) rather than monotonically incremented per
+// execution or unboundedly suffixed with the full call stack. Repeated
+// iterations of a loop or whole-program callback fixpoint reuse the same
+// ObjId (finite heap height), distinct direct call sites to a factory
+// function (`makeObj()` at line 10 vs line 20) still get distinct ObjIds,
+// and calling a shared UI/helper function (`renderTaint()`) from 40
+// different event handlers does not mint 40 redundant copies of every
+// internal allocation and registered callback.
 function siteObjId(ctx, state, instr, tag) {
   const site = (instr && instr._id != null)
     ? ('i' + instr._id)
     : ('u' + (++ctx.nextObjId));
   let cs = '';
   if (state && state.callStack && state.callStack.length > 0) {
-    const parts = [];
-    for (let i = 0; i < state.callStack.length; i++) {
-      const fr = state.callStack[i];
-      parts.push(fr.callSiteId != null ? ('c' + fr.callSiteId) : fr.funcId);
+    const top = state.callStack[state.callStack.length - 1];
+    if (top && top.callSiteId != null && !String(top.callSiteId).startsWith('cb:')) {
+      cs = '@c' + top.callSiteId;
     }
-    cs = '@' + parts.join('/');
   }
   return 'O:' + (tag || 'a') + ':' + site + cs;
 }

@@ -425,6 +425,7 @@ function createSelectors(deps) {
     // but `<script src="blob:...">` DOES execute them (blob URLs have no `nosniff` header).
     if (base === 'text/plain' || base === 'text/tab-separated-values' ||
         base === 'text/markdown' || base === 'application/json' ||
+        (base.startsWith('application/') && base.endsWith('+json')) ||
         base === 'application/octet-stream' || base === 'application/zip') {
       return 'inert-non-script';
     }

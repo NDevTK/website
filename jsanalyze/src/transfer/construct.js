@@ -268,7 +268,7 @@ function createConstruct(deps) {
       const partsArg = unwrapPromiseValue(effectiveArgs[0]);
       const nameArg = isFile ? unwrapPromiseValue(effectiveArgs[1]) : null;
       const optsArg = unwrapPromiseValue(effectiveArgs[isFile ? 2 : 1]);
-      let mimeStr = '';
+      let mimeVal = D.concrete('', 'string', loc);
       let mimeKnown = true;
       if (optsArg && !(optsArg.kind === D.V.CONCRETE && optsArg.value == null)) {
         if (optsArg.kind === D.V.OBJECT && optsArg.objId) {
@@ -276,9 +276,12 @@ function createConstruct(deps) {
           if (oc && oc.fields && oc.fields.type !== undefined) {
             const tvType = unwrapPromiseValue(oc.fields.type);
             if (tvType && tvType.kind === D.V.CONCRETE && tvType.value != null) {
-              mimeStr = String(tvType.value);
+              mimeVal = D.concrete(String(tvType.value).toLowerCase(), 'string', loc);
             } else if (tvType && tvType.kind === D.V.CONCRETE && tvType.value === undefined) {
-              mimeStr = '';
+              mimeVal = D.concrete('', 'string', loc);
+            } else if (tvType && tvType.kind === D.V.ONE_OF && Array.isArray(tvType.values) && tvType.values.length > 0) {
+              const norms = tvType.values.map(v => v == null ? '' : String(v).toLowerCase());
+              mimeVal = D.oneOf(norms, 'string', loc);
             } else {
               mimeKnown = false;
             }
@@ -349,7 +352,7 @@ function createConstruct(deps) {
       }
       const blobId = siteObjId(ctx, state, instr, isFile ? 'nfile' : 'nblob');
       const bFields = Object.create(null);
-      bFields.type = mimeKnown ? D.concrete(mimeStr.toLowerCase(), 'string', loc) : D.opaque([], 'String', loc);
+      bFields.type = mimeKnown ? mimeVal : D.opaque([], 'String', loc);
       bFields.__blobContent__ = contentVal;
       bFields.__blobMimeKnown__ = D.concrete(mimeKnown, 'boolean', loc);
       if (isFile && nameArg) bFields.name = nameArg;
@@ -1074,7 +1077,7 @@ function createConstruct(deps) {
       state.heap._ver = (state.heap._ver || 0) + 1;
       return state;
     }
-    const newHeap = { own: new Map([[objId, finalCell]]), parent: state.heap };
+    const newHeap = D.overlaySet(state.heap, objId, finalCell);
     return Object.freeze({
       regs: state.regs,
       heap: newHeap,
@@ -1100,7 +1103,7 @@ function createConstruct(deps) {
       state.heap._ver = (state.heap._ver || 0) + 1;
       return state;
     }
-    const newHeap = { own: new Map([[objId, emptyCell]]), parent: state.heap };
+    const newHeap = D.overlaySet(state.heap, objId, emptyCell);
     return Object.freeze({
       regs: state.regs,
       heap: newHeap,

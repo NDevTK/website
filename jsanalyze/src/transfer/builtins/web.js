@@ -666,10 +666,35 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
             if (!contentVal || !contentVal.labels || contentVal.labels.size === 0) {
               return { state, value: D.withFormula(D.opaque([], 'String', loc), blobUrlFormula) };
             }
-            const mimeCls = (mimeKnown && mimeKnown.kind === D.V.CONCRETE && mimeKnown.value === true &&
-                mimeVal && mimeVal.kind === D.V.CONCRETE && typeof mimeVal.value === 'string')
-              ? classifyBlobMime(mimeVal.value)
-              : 'unknown';
+            let mimeCls = 'unknown';
+            if (mimeKnown && mimeKnown.kind === D.V.CONCRETE && mimeKnown.value === true && mimeVal) {
+              if (mimeVal.kind === D.V.CONCRETE && typeof mimeVal.value === 'string') {
+                mimeCls = classifyBlobMime(mimeVal.value);
+              } else if (mimeVal.kind === D.V.ONE_OF && Array.isArray(mimeVal.values) && mimeVal.values.length > 0) {
+                let acc = null;
+                for (let mi = 0; mi < mimeVal.values.length; mi++) {
+                  const v = mimeVal.values[mi];
+                  if (typeof v !== 'string') { acc = 'unknown'; break; }
+                  const c = classifyBlobMime(v);
+                  if (!acc || acc === c) { acc = c; continue; }
+                  if ((acc === 'inert-all' && c === 'inert-non-script') ||
+                      (acc === 'inert-non-script' && c === 'inert-all')) {
+                    acc = 'inert-non-script';
+                  } else if ((acc === 'inert-all' || acc === 'inert-non-script') && c === 'script') {
+                    acc = 'script';
+                  } else if (acc === 'script' && (c === 'inert-all' || c === 'inert-non-script')) {
+                    acc = 'script';
+                  } else if (c === 'html' || acc === 'html') {
+                    acc = 'html';
+                  } else if (c === 'svg-xml' || acc === 'svg-xml') {
+                    acc = 'svg-xml';
+                  } else {
+                    acc = 'unknown';
+                  }
+                }
+                mimeCls = acc || 'unknown';
+              }
+            }
             const contentFormula = contentVal.formula || null;
             let out = D.withFormula(
               D.opaque(contentVal.assumptionIds || [], 'String', loc, contentVal.labels),

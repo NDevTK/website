@@ -537,7 +537,7 @@ function extractAppend(jsSource, stmts, assignStmt, assignIdx,
   }
   const frags = flattenConcat(rhs);
   if (frags) {
-    const parsed = parseLoopBodyFragments(frags);
+    const parsed = parseLoopBodyFragments(frags) || parseFragmentTree(frags, true);
     if (parsed) {
       return {
         kind: 'append',
@@ -553,6 +553,7 @@ function extractAppend(jsSource, stmts, assignStmt, assignIdx,
             : null,
           textParts: parsed.textParts || null,
           tree: parsed.tree || null,
+          treeNodes: parsed.treeNodes || null,
         },
         rangeStart: assignStmt.start,
         rangeEnd: assignStmt.end,
@@ -2286,10 +2287,11 @@ function parseLoopBodyFragments(rawFrags) {
   return parseFragmentTree(rawFrags);
 }
 
-// parseFragmentTree — parse an arbitrary-depth single-root dynamic HTML
-// template (e.g. `<div class="card"><h3>${t}</h3><a href="${u}">${b}</a></div>`)
-// using the real HTML5 parser with unique ASCII-letter slot sentinels.
-function parseFragmentTree(rawFrags) {
+// parseFragmentTree — parse an arbitrary-depth dynamic HTML template
+// (single-root like `<div class="card"><h3>${t}</h3></div>`, or multi-root
+// siblings like `<br>Time: ${t}s` when `allowMultiRoot` is true) using the
+// real HTML5 parser with unique ASCII-letter slot sentinels.
+function parseFragmentTree(rawFrags, allowMultiRoot) {
   const frags = [];
   for (const f of rawFrags) {
     if (f.kind === 'lit' && frags.length > 0 && frags[frags.length - 1].kind === 'lit') {
@@ -2318,16 +2320,40 @@ function parseFragmentTree(rawFrags) {
   }
 
   const trimmed = joined.trim();
-  const openM = trimmed.match(/^<([a-z][a-z0-9-]*)([\s>/]|$)/i);
-  if (!openM) return null;
-  const parsed = html.parse(trimmed);
-  if (!parsed || !Array.isArray(parsed.children) || parsed.children.length !== 1) return null;
-  const rootElem = parsed.children[0];
-  if (!rootElem || rootElem.type !== 'element') return null;
-  if (rootElem.tag !== openM[1].toLowerCase()) return null;
-  if (!html.VOID_ELEMENTS.has(rootElem.tag)) {
-    const closeRe = new RegExp('</' + rootElem.tag.replace(/-/g, '\\-') + '\\s*>$', 'i');
-    if (!closeRe.test(trimmed)) return null;
+  const parsed = html.parse(allowMultiRoot ? joined : trimmed);
+  if (!parsed || !Array.isArray(parsed.children) || parsed.children.length === 0) return null;
+
+  let rootList = null;
+  if (!allowMultiRoot) {
+    const openM = trimmed.match(/^<([a-z][a-z0-9-]*)([\s>/]|$)/i);
+    if (!openM) return null;
+    if (parsed.children.length !== 1) return null;
+    const rootElem = parsed.children[0];
+    if (!rootElem || rootElem.type !== 'element') return null;
+    if (rootElem.tag !== openM[1].toLowerCase()) return null;
+    if (!html.VOID_ELEMENTS.has(rootElem.tag)) {
+      const closeRe = new RegExp('</' + rootElem.tag.replace(/-/g, '\\-') + '\\s*>$', 'i');
+      if (!closeRe.test(trimmed)) return null;
+    }
+    rootList = [rootElem];
+  } else {
+    // Multi-root fragment must contain at least one element tag (avoid rewriting
+    // plain text concatenations that aren't HTML templates, or broken partial tags).
+    if (!parsed.children.some(c => c && c.type === 'element')) return null;
+    // Verify balanced open/close tags: every non-void start token in `joined`
+    // must have a matching close token (reject partial fragments like `<div>` + x).
+    const toks = html.tokenize(joined);
+    const openStack = [];
+    for (const tk of toks) {
+      if (tk.type === 'start' && !html.VOID_ELEMENTS.has(tk.tagName)) {
+        openStack.push(tk.tagName);
+      } else if (tk.type === 'end') {
+        if (openStack.length === 0 || openStack[openStack.length - 1] !== tk.tagName) return null;
+        openStack.pop();
+      }
+    }
+    if (openStack.length !== 0) return null;
+    rootList = parsed.children;
   }
 
   const slotRe = new RegExp(slotPrefix + '(\\d+)end', 'g');
@@ -2355,9 +2381,12 @@ function parseFragmentTree(rawFrags) {
     return parts;
   };
 
-  // Iterative O(1)-stack conversion of HTML AST into template tree.
-  const rootHolder = { out: null };
-  const stack = [{ src: rootElem, target: rootHolder, key: 'out', inRawText: false }];
+  // Iterative O(1)-stack conversion of HTML AST into template tree(s).
+  const rootOut = [];
+  const stack = [];
+  for (let ri = rootList.length - 1; ri >= 0; ri--) {
+    stack.push({ src: rootList[ri], target: rootOut, key: null, inRawText: false });
+  }
   while (stack.length > 0) {
     const frame = stack.pop();
     const n = frame.src;
@@ -2426,14 +2455,23 @@ function parseFragmentTree(rawFrags) {
   for (let i = 0; i < seenCounts.length; i++) {
     if (seenCounts[i] !== 1) return null;
   }
-  if (!rootHolder.out) return null;
-
+  if (rootOut.length === 0) return null;
+  if (rootOut.length === 1 && rootOut[0].type === 'element') {
+    return {
+      childTag: rootOut[0].tag,
+      childAttrs: rootOut[0].attrs,
+      textExpr: null,
+      textParts: null,
+      tree: rootOut[0],
+    };
+  }
   return {
-    childTag: rootHolder.out.tag,
-    childAttrs: rootHolder.out.attrs,
+    childTag: null,
+    childAttrs: [],
     textExpr: null,
     textParts: null,
-    tree: rootHolder.out,
+    tree: null,
+    treeNodes: rootOut,
   };
 }
 
