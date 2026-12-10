@@ -5,7 +5,7 @@ type uint64_t = bigint;
 type int64_t = bigint;
 type double = number;
 type float = number;
-export declare function init(initModule: any): Promise<{
+export declare function init(initModule: any, moduleOverrides?: Record<string, unknown>): Promise<{
     em: any;
     Z3: {
         mk_context: (c: Z3_config) => Z3_context;
@@ -46,8 +46,18 @@ export declare function init(initModule: any): Promise<{
         mk_bool_sort: (c: Z3_context) => Z3_sort;
         mk_int_sort: (c: Z3_context) => Z3_sort;
         mk_real_sort: (c: Z3_context) => Z3_sort;
+        mk_complex_sort: (c: Z3_context) => Z3_sort;
+        mk_complex: (c: Z3_context, re: Z3_ast, im: Z3_ast) => Z3_ast;
+        mk_real_part: (c: Z3_context, z: Z3_ast) => Z3_ast;
+        mk_imag_part: (c: Z3_context, z: Z3_ast) => Z3_ast;
         mk_bv_sort: (c: Z3_context, sz: unsigned) => Z3_sort;
         mk_finite_domain_sort: (c: Z3_context, name: Z3_symbol, size: uint64_t) => Z3_sort;
+        mk_finite_field_sort: (c: Z3_context, prime: string) => Z3_sort;
+        get_finite_field_sort_size: (c: Z3_context, s: Z3_sort) => string;
+        mk_ff_add: (c: Z3_context, args: Z3_ast[]) => Z3_ast;
+        mk_ff_mul: (c: Z3_context, args: Z3_ast[]) => Z3_ast;
+        mk_ff_neg: (c: Z3_context, a: Z3_ast) => Z3_ast;
+        mk_ff_bitsum: (c: Z3_context, args: Z3_ast[]) => Z3_ast;
         mk_array_sort: (c: Z3_context, domain: Z3_sort, range: Z3_sort) => Z3_sort;
         mk_array_sort_n: (c: Z3_context, domain: Z3_sort[], range: Z3_sort) => Z3_sort;
         mk_tuple_sort: (c: Z3_context, mk_tuple_name: Z3_symbol, field_names: Z3_symbol[], field_sorts: Z3_sort[]) => {
@@ -187,6 +197,20 @@ export declare function init(initModule: any): Promise<{
         mk_set_member: (c: Z3_context, elem: Z3_ast, set: Z3_ast) => Z3_ast;
         mk_set_subset: (c: Z3_context, arg1: Z3_ast, arg2: Z3_ast) => Z3_ast;
         mk_array_ext: (c: Z3_context, arg1: Z3_ast, arg2: Z3_ast) => Z3_ast;
+        mk_finite_set_sort: (c: Z3_context, elem_sort: Z3_sort) => Z3_sort;
+        is_finite_set_sort: (c: Z3_context, s: Z3_sort) => boolean;
+        get_finite_set_sort_basis: (c: Z3_context, s: Z3_sort) => Z3_sort;
+        mk_finite_set_empty: (c: Z3_context, set_sort: Z3_sort) => Z3_ast;
+        mk_finite_set_singleton: (c: Z3_context, elem: Z3_ast) => Z3_ast;
+        mk_finite_set_union: (c: Z3_context, s1: Z3_ast, s2: Z3_ast) => Z3_ast;
+        mk_finite_set_intersect: (c: Z3_context, s1: Z3_ast, s2: Z3_ast) => Z3_ast;
+        mk_finite_set_difference: (c: Z3_context, s1: Z3_ast, s2: Z3_ast) => Z3_ast;
+        mk_finite_set_member: (c: Z3_context, elem: Z3_ast, set: Z3_ast) => Z3_ast;
+        mk_finite_set_size: (c: Z3_context, set: Z3_ast) => Z3_ast;
+        mk_finite_set_subset: (c: Z3_context, s1: Z3_ast, s2: Z3_ast) => Z3_ast;
+        mk_finite_set_map: (c: Z3_context, f: Z3_ast, set: Z3_ast) => Z3_ast;
+        mk_finite_set_filter: (c: Z3_context, f: Z3_ast, set: Z3_ast) => Z3_ast;
+        mk_finite_set_range: (c: Z3_context, low: Z3_ast, high: Z3_ast) => Z3_ast;
         mk_numeral: (c: Z3_context, numeral: string, ty: Z3_sort) => Z3_ast;
         mk_real: (c: Z3_context, num: int, den: int) => Z3_ast;
         mk_real_int64: (c: Z3_context, num: int64_t, den: int64_t) => Z3_ast;
@@ -227,6 +251,7 @@ export declare function init(initModule: any): Promise<{
         mk_seq_replace_re_all: (c: Z3_context, s: Z3_ast, re: Z3_ast, dst: Z3_ast) => Z3_ast;
         mk_seq_at: (c: Z3_context, s: Z3_ast, index: Z3_ast) => Z3_ast;
         mk_seq_nth: (c: Z3_context, s: Z3_ast, index: Z3_ast) => Z3_ast;
+        mk_seq_power: (c: Z3_context, s: Z3_ast, n: Z3_ast) => Z3_ast;
         mk_seq_length: (c: Z3_context, s: Z3_ast) => Z3_ast;
         mk_seq_index: (c: Z3_context, s: Z3_ast, substr: Z3_ast, offset: Z3_ast) => Z3_ast;
         mk_seq_last_index: (c: Z3_context, s: Z3_ast, substr: Z3_ast) => Z3_ast;

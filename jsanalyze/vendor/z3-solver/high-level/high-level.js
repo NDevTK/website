@@ -11,15 +11,12 @@ exports.createApi = createApi;
 // TODO(ritave): If a test times out, jest kills it, and the global state of Z3 is left in an unexpected state.
 //               This occurs specifically during longer check(). Afterwards, all next tests will fail to run
 //               thinking the previous call was not finished. Find a way to stop execution and clean up the global state
-// Vendoring patch: upstream resolves this through node_modules.
 // The vendored tree carries its own copy under vendor/async-mutex/
-// so jsanalyze needs no npm install to run Z3 in Node.
 const async_mutex_1 = require("../../async-mutex");
 const low_level_1 = require("../low-level");
 const types_1 = require("./types");
 const utils_1 = require("./utils");
 const FALLBACK_PRECISION = 17;
-const asyncMutex = new async_mutex_1.Mutex();
 function isCoercibleRational(obj) {
     // prettier-ignore
     const r = ((obj !== null &&
@@ -33,10 +30,50 @@ function isCoercibleRational(obj) {
             (typeof obj.denominator !== 'number' || Number.isSafeInteger(obj.denominator)), 'Fraction numerator and denominator must be integers');
     return r;
 }
-function createApi(Z3) {
+function createApi(Z3, em) {
     // TODO(ritave): Create a custom linting rule that checks if the provided callbacks to cleanup
     //               Don't capture `this`
-    const cleanup = new FinalizationRegistry(callback => callback());
+    //
+    function runFinalizer(callback) {
+        try {
+            callback();
+        }
+        catch (e) {
+            // Finalizers must not throw; ignore errors from freeing already-released objects.
+        }
+    }
+    let asyncCallsInFlight = 0;
+    let pendingFinalizers = [];
+    function flushPendingFinalizers() {
+        while (asyncCallsInFlight === 0 && pendingFinalizers.length > 0) {
+            const callbacks = pendingFinalizers;
+            pendingFinalizers = [];
+            callbacks.forEach(runFinalizer);
+        }
+    }
+    const cleanup = new FinalizationRegistry(runFinalizer);
+    const cleanupAfterAsync = new FinalizationRegistry(callback => {
+        if (asyncCallsInFlight > 0) {
+            pendingFinalizers.push(callback);
+        }
+        else {
+            runFinalizer(callback);
+        }
+    });
+    // One mutex per module: a call abandoned on one module must not block calls on other modules.
+    const asyncMutex = new async_mutex_1.Mutex();
+    function runAsync(fn) {
+        return asyncMutex.runExclusive(async () => {
+            asyncCallsInFlight++;
+            try {
+                return await fn();
+            }
+            finally {
+                asyncCallsInFlight--;
+                flushPendingFinalizers();
+            }
+        });
+    }
     function enableTrace(tag) {
         Z3.enable_trace(tag);
     }
@@ -80,6 +117,7 @@ function createApi(Z3) {
             Object.entries(options).forEach(([key, value]) => check(Z3.set_param_value(cfg, key, value.toString())));
         }
         const contextPtr = Z3.mk_context_rc(cfg);
+        Z3.enable_concurrent_dec_ref(contextPtr);
         Z3.set_ast_print_mode(contextPtr, low_level_1.Z3_ast_print_mode.Z3_PRINT_SMTLIB2_COMPLIANT);
         Z3.del_config(cfg);
         function _assertContext(...ctxs) {
@@ -160,6 +198,8 @@ function createApi(Z3) {
                 case low_level_1.Z3_sort_kind.Z3_INT_SORT:
                 case low_level_1.Z3_sort_kind.Z3_REAL_SORT:
                     return new ArithSortImpl(ast);
+                case low_level_1.Z3_sort_kind.Z3_COMPLEX_SORT:
+                    return new ComplexSortImpl(ast);
                 case low_level_1.Z3_sort_kind.Z3_BV_SORT:
                     return new BitVecSortImpl(ast);
                 case low_level_1.Z3_sort_kind.Z3_FLOATING_POINT_SORT:
@@ -173,6 +213,9 @@ function createApi(Z3) {
                 case low_level_1.Z3_sort_kind.Z3_ARRAY_SORT:
                     return new ArraySortImpl(ast);
                 default:
+                    if (Z3.is_finite_set_sort(contextPtr, ast)) {
+                        return new FiniteSetSortImpl(ast);
+                    }
                     return new SortImpl(ast);
             }
         }
@@ -198,6 +241,8 @@ function createApi(Z3) {
                         return new RatNumImpl(ast);
                     }
                     return new ArithImpl(ast);
+                case low_level_1.Z3_sort_kind.Z3_COMPLEX_SORT:
+                    return new ComplexImpl(ast);
                 case low_level_1.Z3_sort_kind.Z3_BV_SORT:
                     if (kind === low_level_1.Z3_ast_kind.Z3_NUMERAL_AST) {
                         return new BitVecNumImpl(ast);
@@ -217,6 +262,9 @@ function createApi(Z3) {
                 case low_level_1.Z3_sort_kind.Z3_ARRAY_SORT:
                     return new ArrayImpl(ast);
                 default:
+                    if (Z3.is_finite_set_sort(contextPtr, Z3.get_sort(contextPtr, ast))) {
+                        return new FiniteSetImpl(ast);
+                    }
                     return new ExprImpl(ast);
             }
         }
@@ -359,6 +407,18 @@ function createApi(Z3) {
         function isReal(obj) {
             return isArith(obj) && isRealSort(obj.sort);
         }
+        function isComplex(obj) {
+            const result = obj instanceof ComplexImpl;
+            if (result)
+                _assertContext(obj);
+            return result;
+        }
+        function isComplexSort(obj) {
+            const result = obj instanceof ComplexSortImpl;
+            if (result)
+                _assertContext(obj);
+            return result;
+        }
         function isRealVal(obj) {
             const r = obj instanceof RatNumImpl;
             r && _assertContext(obj);
@@ -451,6 +511,16 @@ function createApi(Z3) {
         function isString(obj) {
             return isSeq(obj) && obj.isString();
         }
+        function isFiniteSetSort(obj) {
+            const r = obj instanceof FiniteSetSortImpl;
+            r && _assertContext(obj);
+            return r;
+        }
+        function isFiniteSet(obj) {
+            const r = obj instanceof FiniteSetImpl;
+            r && _assertContext(obj);
+            return r;
+        }
         function isProbe(obj) {
             const r = obj instanceof ProbeImpl;
             r && _assertContext(obj);
@@ -515,7 +585,7 @@ function createApi(Z3) {
         // expression simplification //
         ///////////////////////////////
         async function simplify(e) {
-            const result = await Z3.simplify(contextPtr, e.ast);
+            const result = await runAsync(() => Z3.simplify(contextPtr, e.ast));
             return _toExpr(check(result));
         }
         /////////////
@@ -635,6 +705,28 @@ function createApi(Z3) {
                 return new RatNumImpl(Z3.mk_numeral(contextPtr, value.toString(), Real.sort().ptr));
             },
         };
+        const Complex = {
+            sort: () => new ComplexSortImpl(check(Z3.mk_complex_sort(contextPtr))),
+            const: (name) => new ComplexImpl(check(Z3.mk_const(contextPtr, _toSymbol(name), Complex.sort().ptr))),
+            consts: (names) => (typeof names === 'string' ? names.split(' ') : names).map(name => Complex.const(name)),
+            vector: (prefix, count) => {
+                const result = [];
+                for (let i = 0; i < count; i++)
+                    result.push(Complex.const(`${prefix}__${i}`));
+                return result;
+            },
+            fresh: (prefix = 'z') => new ComplexImpl(check(Z3.mk_fresh_const(contextPtr, prefix, Complex.sort().ptr))),
+            val: (real, imag = 0) => {
+                for (const component of [real, imag]) {
+                    if (typeof component === 'object' && !isCoercibleRational(component))
+                        _assertContext(component);
+                }
+                const re = Real.sort().cast(real);
+                const im = Real.sort().cast(imag);
+                _assertContext(re, im);
+                return new ComplexImpl(check(Z3.mk_complex(contextPtr, re.ast, im.ast)));
+            },
+        };
         const RCFNum = Object.assign((value) => new RCFNumImpl(value), {
             pi: () => new RCFNumImpl(check(Z3.rcf_mk_pi(contextPtr))),
             e: () => new RCFNumImpl(check(Z3.rcf_mk_e(contextPtr))),
@@ -750,6 +842,14 @@ function createApi(Z3) {
             val(value) {
                 return new SeqImpl(check(Z3.mk_string(contextPtr, value)));
             },
+            fromCode(code) {
+                const codeExpr = isArith(code) ? code : Int.val(code);
+                return new SeqImpl(check(Z3.mk_string_from_code(contextPtr, codeExpr.ast)));
+            },
+            fromInt(n) {
+                const nExpr = isArith(n) ? n : Int.val(n);
+                return new SeqImpl(check(Z3.mk_int_to_str(contextPtr, nExpr.ast)));
+            },
         };
         const Seq = {
             sort(elemSort) {
@@ -794,6 +894,9 @@ function createApi(Z3) {
             K(domain, value) {
                 return new ArrayImpl(check(Z3.mk_const_array(contextPtr, domain.ptr, value.ptr)));
             },
+            fromFunc(f) {
+                return new ArrayImpl(check(Z3.mk_as_array(contextPtr, f.ptr)));
+            },
         };
         const Set = {
             // reference: https://z3prover.github.io/api/html/namespacez3py.html#a545f894afeb24caa1b88b7f2a324ee7e
@@ -820,13 +923,42 @@ function createApi(Z3) {
                 return result;
             },
         };
+        const FiniteSet = {
+            sort(elemSort) {
+                return new FiniteSetSortImpl(check(Z3.mk_finite_set_sort(contextPtr, elemSort.ptr)));
+            },
+            const(name, elemSort) {
+                return new FiniteSetImpl(check(Z3.mk_const(contextPtr, _toSymbol(name), FiniteSet.sort(elemSort).ptr)));
+            },
+            consts(names, elemSort) {
+                if (typeof names === 'string') {
+                    names = names.split(' ');
+                }
+                return names.map(name => FiniteSet.const(name, elemSort));
+            },
+            empty(sort) {
+                return new FiniteSetImpl(check(Z3.mk_finite_set_empty(contextPtr, FiniteSet.sort(sort).ptr)));
+            },
+            singleton(elem) {
+                return new FiniteSetImpl(check(Z3.mk_finite_set_singleton(contextPtr, elem.ast)));
+            },
+            range(low, high) {
+                return new FiniteSetImpl(check(Z3.mk_finite_set_range(contextPtr, low.ast, high.ast)));
+            },
+        };
         const Datatype = Object.assign((name) => {
             return new DatatypeImpl(ctx, name);
         }, {
             createDatatypes(...datatypes) {
                 return createDatatypes(...datatypes);
             },
+            createPolymorphicDatatype(typeParams, datatype) {
+                return createPolymorphicDatatype(typeParams, datatype);
+            },
         });
+        function TypeVariable(name) {
+            return new SortImpl(check(Z3.mk_type_variable(contextPtr, Z3.mk_string_symbol(contextPtr, name))));
+        }
         function If(condition, onTrue, onFalse) {
             if (isProbe(condition) && isTactic(onTrue) && isTactic(onFalse)) {
                 return Cond(condition, onTrue, onFalse);
@@ -1325,11 +1457,38 @@ function createApi(Z3) {
         function mkPartialOrder(sort, index) {
             return new FuncDeclImpl(check(Z3.mk_partial_order(contextPtr, sort.ptr, index)));
         }
+        function mkLinearOrder(sort, index) {
+            return new FuncDeclImpl(check(Z3.mk_linear_order(contextPtr, sort.ptr, index)));
+        }
+        function mkPiecewiseLinearOrder(sort, index) {
+            return new FuncDeclImpl(check(Z3.mk_piecewise_linear_order(contextPtr, sort.ptr, index)));
+        }
+        function mkTreeOrder(sort, index) {
+            return new FuncDeclImpl(check(Z3.mk_tree_order(contextPtr, sort.ptr, index)));
+        }
         function mkTransitiveClosure(f) {
             return new FuncDeclImpl(check(Z3.mk_transitive_closure(contextPtr, f.ptr)));
         }
+        function mkChar(ch) {
+            return new ExprImpl(check(Z3.mk_char(contextPtr, ch)));
+        }
+        function mkCharLe(ch1, ch2) {
+            return new BoolImpl(check(Z3.mk_char_le(contextPtr, ch1.ast, ch2.ast)));
+        }
+        function mkCharToInt(ch) {
+            return new ArithImpl(check(Z3.mk_char_to_int(contextPtr, ch.ast)));
+        }
+        function mkCharToBV(ch) {
+            return new ExprImpl(check(Z3.mk_char_to_bv(contextPtr, ch.ast)));
+        }
+        function mkCharFromBV(bv) {
+            return new ExprImpl(check(Z3.mk_char_from_bv(contextPtr, bv.ast)));
+        }
+        function mkCharIsDigit(ch) {
+            return new BoolImpl(check(Z3.mk_char_is_digit(contextPtr, ch.ast)));
+        }
         async function polynomialSubresultants(p, q, x) {
-            const result = await Z3.polynomial_subresultants(contextPtr, p.ast, q.ast, x.ast);
+            const result = await runAsync(() => Z3.polynomial_subresultants(contextPtr, p.ast, q.ast, x.ast));
             return new AstVectorImpl(check(result));
         }
         class AstImpl {
@@ -1380,7 +1539,16 @@ function createApi(Z3) {
                 }
                 this._ptr = myPtr;
                 Z3.solver_inc_ref(contextPtr, myPtr);
-                cleanup.register(this, () => Z3.solver_dec_ref(contextPtr, myPtr), this);
+                // Shared mutable holder so registerOnClause and the cleanup closure see the same slot
+                const onClauseCallbackIdx = { value: null };
+                this._onClauseCallbackIdx = onClauseCallbackIdx;
+                cleanup.register(this, () => {
+                    Z3.solver_dec_ref(contextPtr, myPtr);
+                    if (onClauseCallbackIdx.value !== null && em) {
+                        em.removeFunction(onClauseCallbackIdx.value);
+                        onClauseCallbackIdx.value = null;
+                    }
+                }, this);
             }
             set(key, value) {
                 Z3.solver_set_params(contextPtr, this.ptr, _toParams(key, value));
@@ -1422,7 +1590,7 @@ function createApi(Z3) {
                     _assertContext(expr);
                     return expr.ast;
                 });
-                const result = await asyncMutex.runExclusive(() => check(Z3.solver_check_assumptions(contextPtr, this.ptr, assumptions)));
+                const result = await runAsync(() => check(Z3.solver_check_assumptions(contextPtr, this.ptr, assumptions)));
                 switch (result) {
                     case low_level_1.Z3_lbool.Z3_L_FALSE:
                         return 'unsat';
@@ -1469,6 +1637,21 @@ function createApi(Z3) {
                 }
                 return check(Z3.benchmark_to_smtlib_string(contextPtr, '', '', status, '', assumptions, formula));
             }
+            dimacs(includeNames = true) {
+                return check(Z3.solver_to_dimacs_string(contextPtr, this.ptr, includeNames));
+            }
+            translate(target) {
+                const ptr = check(Z3.solver_translate(contextPtr, this.ptr, target.ptr));
+                return new target.Solver(ptr);
+            }
+            proof() {
+                const result = Z3.solver_get_proof(contextPtr, this.ptr);
+                throwIfError();
+                if (!result) {
+                    return null;
+                }
+                return _toExpr(result);
+            }
             fromString(s) {
                 Z3.solver_from_string(contextPtr, this.ptr, s);
                 throwIfError();
@@ -1481,6 +1664,67 @@ function createApi(Z3) {
             }
             trail() {
                 return new AstVectorImpl(check(Z3.solver_get_trail(contextPtr, this.ptr)));
+            }
+            trailLevels() {
+                const trailVec = check(Z3.solver_get_trail(contextPtr, this.ptr));
+                const n = Z3.ast_vector_size(contextPtr, trailVec);
+                return check(Z3.solver_get_levels(contextPtr, this.ptr, trailVec, n));
+            }
+            async cube(vars, cutoff = 0xffffffff) {
+                const tempVars = vars ?? new AstVectorImpl();
+                const result = await runAsync(() => check(Z3.solver_cube(contextPtr, this.ptr, tempVars.ptr, cutoff)));
+                return new AstVectorImpl(result);
+            }
+            async getConsequences(assumptions, variables) {
+                const asmsVec = new AstVectorImpl();
+                const varsVec = new AstVectorImpl();
+                const consVec = new AstVectorImpl();
+                _flattenArgs(assumptions).forEach(expr => {
+                    _assertContext(expr);
+                    Z3.ast_vector_push(contextPtr, asmsVec.ptr, expr.ast);
+                });
+                variables.forEach(v => {
+                    _assertContext(v);
+                    Z3.ast_vector_push(contextPtr, varsVec.ptr, v.ast);
+                });
+                const r = await runAsync(() => check(Z3.solver_get_consequences(contextPtr, this.ptr, asmsVec.ptr, varsVec.ptr, consVec.ptr)));
+                let status;
+                switch (r) {
+                    case low_level_1.Z3_lbool.Z3_L_FALSE:
+                        status = 'unsat';
+                        break;
+                    case low_level_1.Z3_lbool.Z3_L_TRUE:
+                        status = 'sat';
+                        break;
+                    default:
+                        status = 'unknown';
+                }
+                return [status, consVec];
+            }
+            solveFor(variables, terms, guards) {
+                const varsVec = new AstVectorImpl();
+                const termsVec = new AstVectorImpl();
+                const guardsVec = new AstVectorImpl();
+                variables.forEach(v => {
+                    _assertContext(v);
+                    Z3.ast_vector_push(contextPtr, varsVec.ptr, v.ast);
+                });
+                terms.forEach(t => {
+                    _assertContext(t);
+                    Z3.ast_vector_push(contextPtr, termsVec.ptr, t.ast);
+                });
+                guards.forEach(g => {
+                    _assertContext(g);
+                    Z3.ast_vector_push(contextPtr, guardsVec.ptr, g.ast);
+                });
+                Z3.solver_solve_for(contextPtr, this.ptr, varsVec.ptr, termsVec.ptr, guardsVec.ptr);
+                throwIfError();
+            }
+            setInitialValue(variable, value) {
+                _assertContext(variable);
+                _assertContext(value);
+                Z3.solver_set_initial_value(contextPtr, this.ptr, variable.ast, value.ast);
+                throwIfError();
             }
             congruenceRoot(expr) {
                 _assertContext(expr);
@@ -1500,10 +1744,39 @@ function createApi(Z3) {
                 throwIfError();
             }
             release() {
+                // Clean up any registered on_clause callback
+                if (this._onClauseCallbackIdx.value !== null && em) {
+                    em.removeFunction(this._onClauseCallbackIdx.value);
+                    this._onClauseCallbackIdx.value = null;
+                }
                 Z3.solver_dec_ref(contextPtr, this.ptr);
                 // Mark the ptr as null to prevent double free
                 this._ptr = null;
                 cleanup.unregister(this);
+            }
+            registerOnClause(callback) {
+                if (!em) {
+                    throw new Error('registerOnClause requires the Emscripten module; pass it to createApi');
+                }
+                // Remove any previously registered callback before registering a new one
+                if (this._onClauseCallbackIdx.value !== null) {
+                    em.removeFunction(this._onClauseCallbackIdx.value);
+                    this._onClauseCallbackIdx.value = null;
+                }
+                // Signature: void(void* ctx, Z3_ast proof_hint, unsigned n, const unsigned* deps, Z3_ast_vector literals)
+                const cCallback = em.addFunction((_ctxPtr, proofHintPtr, n, depsPtr, literalsPtr) => {
+                    const proofHint = proofHintPtr ? _toExpr(proofHintPtr) : null;
+                    const deps = [];
+                    for (let i = 0; i < n; i++) {
+                        deps.push(em.HEAPU32[(depsPtr >> 2) + i]);
+                    }
+                    const clause = new AstVectorImpl(literalsPtr);
+                    callback(proofHint, deps, clause);
+                }, 'viiiii');
+                this._onClauseCallbackIdx.value = cCallback;
+                // solver_register_on_clause is not auto-wrapped (has void* and fnptr params),
+                // so we call the raw Emscripten export directly.
+                em._Z3_solver_register_on_clause(contextPtr, this.ptr, 0, cCallback);
             }
         }
         class OptimizeImpl {
@@ -1551,17 +1824,46 @@ function createApi(Z3) {
                 return new AstVectorImpl(check(Z3.optimize_get_assertions(contextPtr, this.ptr)));
             }
             maximize(expr) {
-                check(Z3.optimize_maximize(contextPtr, this.ptr, expr.ast));
+                return check(Z3.optimize_maximize(contextPtr, this.ptr, expr.ast));
             }
             minimize(expr) {
-                check(Z3.optimize_minimize(contextPtr, this.ptr, expr.ast));
+                return check(Z3.optimize_minimize(contextPtr, this.ptr, expr.ast));
+            }
+            getLower(index) {
+                return _toExpr(check(Z3.optimize_get_lower(contextPtr, this.ptr, index)));
+            }
+            getUpper(index) {
+                return _toExpr(check(Z3.optimize_get_upper(contextPtr, this.ptr, index)));
+            }
+            getLowerAsVector(index) {
+                return new AstVectorImpl(check(Z3.optimize_get_lower_as_vector(contextPtr, this.ptr, index)));
+            }
+            getUpperAsVector(index) {
+                return new AstVectorImpl(check(Z3.optimize_get_upper_as_vector(contextPtr, this.ptr, index)));
+            }
+            unsatCore() {
+                return new AstVectorImpl(check(Z3.optimize_get_unsat_core(contextPtr, this.ptr)));
+            }
+            objectives() {
+                return new AstVectorImpl(check(Z3.optimize_get_objectives(contextPtr, this.ptr)));
+            }
+            reasonUnknown() {
+                return check(Z3.optimize_get_reason_unknown(contextPtr, this.ptr));
+            }
+            fromFile(filename) {
+                Z3.optimize_from_file(contextPtr, this.ptr, filename);
+                throwIfError();
+            }
+            translate(target) {
+                const ptr = check(Z3.optimize_translate(contextPtr, this.ptr, target.ptr));
+                return new target.Optimize(ptr);
             }
             async check(...exprs) {
                 const assumptions = _flattenArgs(exprs).map(expr => {
                     _assertContext(expr);
                     return expr.ast;
                 });
-                const result = await asyncMutex.runExclusive(() => check(Z3.optimize_check(contextPtr, this.ptr, assumptions)));
+                const result = await runAsync(() => check(Z3.optimize_check(contextPtr, this.ptr, assumptions)));
                 switch (result) {
                     case low_level_1.Z3_lbool.Z3_L_FALSE:
                         return 'unsat';
@@ -1578,6 +1880,12 @@ function createApi(Z3) {
             }
             statistics() {
                 return new StatisticsImpl(check(Z3.optimize_get_statistics(contextPtr, this.ptr)));
+            }
+            setInitialValue(variable, value) {
+                _assertContext(variable);
+                _assertContext(value);
+                Z3.optimize_set_initial_value(contextPtr, this.ptr, variable.ast, value.ast);
+                throwIfError();
             }
             toString() {
                 return check(Z3.optimize_to_string(contextPtr, this.ptr));
@@ -1637,7 +1945,7 @@ function createApi(Z3) {
             }
             async query(query) {
                 _assertContext(query);
-                const result = await asyncMutex.runExclusive(() => check(Z3.fixedpoint_query(contextPtr, this.ptr, query.ast)));
+                const result = await runAsync(() => check(Z3.fixedpoint_query(contextPtr, this.ptr, query.ast)));
                 switch (result) {
                     case low_level_1.Z3_lbool.Z3_L_FALSE:
                         return 'unsat';
@@ -1652,7 +1960,7 @@ function createApi(Z3) {
             async queryRelations(...relations) {
                 relations.forEach(rel => _assertContext(rel));
                 const decls = relations.map(rel => rel.ptr);
-                const result = await asyncMutex.runExclusive(() => check(Z3.fixedpoint_query_relations(contextPtr, this.ptr, decls)));
+                const result = await runAsync(() => check(Z3.fixedpoint_query_relations(contextPtr, this.ptr, decls)));
                 switch (result) {
                     case low_level_1.Z3_lbool.Z3_L_FALSE:
                         return 'unsat';
@@ -1815,7 +2123,7 @@ function createApi(Z3) {
                     for (let i = 0; i < a.numEntries(); i++) {
                         const e = a.entry(i);
                         const n = e.numArgs();
-                        const args = global.Array(n).map((_, i) => e.argValue(i));
+                        const args = globalThis.Array.from({ length: n }, (_, i) => e.argValue(i));
                         funcInterp.addEntry(args, e.value());
                     }
                     return;
@@ -1874,6 +2182,10 @@ function createApi(Z3) {
             }
             sortUniverse(sort) {
                 return this.getUniverse(sort);
+            }
+            translate(target) {
+                const ptr = check(Z3.model_translate(contextPtr, this.ptr, target.ptr));
+                return new target.Model(ptr);
             }
             release() {
                 Z3.model_dec_ref(contextPtr, this.ptr);
@@ -1995,7 +2307,8 @@ function createApi(Z3) {
         }
         class SortImpl extends AstImpl {
             get ast() {
-                return Z3.sort_to_ast(contextPtr, this.ptr);
+                // Z3_sort_to_ast is a pointer cast in C, so skip the round trip into wasm.
+                return this.ptr;
             }
             kind() {
                 return Z3.get_sort_kind(contextPtr, this.ptr);
@@ -2006,7 +2319,7 @@ function createApi(Z3) {
             }
             cast(expr) {
                 _assertContext(expr);
-                (0, utils_1.assert)(expr.sort.eqIdentity(expr.sort), 'Sort mismatch');
+                (0, utils_1.assert)(this.eqIdentity(expr.sort), 'Sort mismatch');
                 return expr;
             }
             name() {
@@ -2022,7 +2335,8 @@ function createApi(Z3) {
         }
         class FuncDeclImpl extends AstImpl {
             get ast() {
-                return Z3.func_decl_to_ast(contextPtr, this.ptr);
+                // Z3_func_decl_to_ast is a pointer cast in C, so skip the round trip into wasm.
+                return this.ptr;
             }
             name() {
                 return _fromSymbol(Z3.get_decl_name(contextPtr, this.ptr));
@@ -2313,7 +2627,7 @@ function createApi(Z3) {
                     goalToUse = goal;
                 }
                 _assertContext(goalToUse);
-                const result = await Z3.tactic_apply(contextPtr, this.ptr, goalToUse.ptr);
+                const result = await runAsync(() => Z3.tactic_apply(contextPtr, this.ptr, goalToUse.ptr));
                 const applyResult = new ApplyResultImpl(check(result));
                 // Wrap with Proxy to enable indexer access
                 return new Proxy(applyResult, applyResultHandler);
@@ -2431,7 +2745,6 @@ function createApi(Z3) {
         }
         class ArithSortImpl extends SortImpl {
             cast(other) {
-                const sortTypeStr = isIntSort(this) ? 'IntSort' : 'RealSort';
                 if (isExpr(other)) {
                     const otherS = other.sort;
                     if (isArith(other)) {
@@ -2451,7 +2764,7 @@ function createApi(Z3) {
                             return ToReal(If(other, 1, 0));
                         }
                     }
-                    (0, utils_1.assert)(false, `Can't cast expression to ${sortTypeStr}`);
+                    (0, utils_1.assert)(false, `Can't cast expression to ${isIntSort(this) ? 'IntSort' : 'RealSort'}`);
                 }
                 else {
                     if (typeof other !== 'boolean') {
@@ -2461,11 +2774,51 @@ function createApi(Z3) {
                         }
                         return Real.val(other);
                     }
-                    (0, utils_1.assert)(false, `Can't cast primitive to ${sortTypeStr}`);
+                    (0, utils_1.assert)(false, `Can't cast primitive to ${isIntSort(this) ? 'IntSort' : 'RealSort'}`);
                 }
             }
         }
+        class ComplexSortImpl extends SortImpl {
+            cast(other) {
+                if (isExpr(other)) {
+                    _assertContext(other);
+                    if (isComplex(other))
+                        return other;
+                    (0, utils_1.assert)(isArith(other), 'Int, Real, or Complex expression expected');
+                }
+                (0, utils_1.assert)(typeof other !== 'boolean', 'Int, Real, or Complex value expected');
+                return Complex.val(other);
+            }
+        }
+        class ComplexImpl extends ExprImpl {
+            add(other) {
+                return new ComplexImpl(check(Z3.mk_add(contextPtr, [this.ast, this.sort.cast(other).ast])));
+            }
+            sub(other) {
+                return new ComplexImpl(check(Z3.mk_sub(contextPtr, [this.ast, this.sort.cast(other).ast])));
+            }
+            mul(other) {
+                return new ComplexImpl(check(Z3.mk_mul(contextPtr, [this.ast, this.sort.cast(other).ast])));
+            }
+            div(other) {
+                return new ComplexImpl(check(Z3.mk_div(contextPtr, this.ast, this.sort.cast(other).ast)));
+            }
+            neg() {
+                return new ComplexImpl(check(Z3.mk_unary_minus(contextPtr, this.ast)));
+            }
+            realPart() {
+                return new ArithImpl(check(Z3.mk_real_part(contextPtr, this.ast)));
+            }
+            imagPart() {
+                return new ArithImpl(check(Z3.mk_imag_part(contextPtr, this.ast)));
+            }
+        }
         function Sum(arg0, ...args) {
+            if (arg0 instanceof ComplexImpl || args.some(arg => isComplex(arg))) {
+                const sort = Complex.sort();
+                const first = sort.cast(arg0);
+                return new ComplexImpl(check(Z3.mk_add(contextPtr, [first.ast, ...args.map(arg => sort.cast(arg).ast)])));
+            }
             if (arg0 instanceof BitVecImpl) {
                 // Assert only 2
                 if (args.length !== 1) {
@@ -2475,10 +2828,16 @@ function createApi(Z3) {
             }
             else {
                 (0, utils_1.assert)(arg0 instanceof ArithImpl);
-                return new ArithImpl(check(Z3.mk_add(contextPtr, [arg0.ast].concat(args.map(arg => arg0.sort.cast(arg).ast)))));
+                const sort = arg0.sort;
+                return new ArithImpl(check(Z3.mk_add(contextPtr, [arg0.ast].concat(args.map(arg => sort.cast(arg).ast)))));
             }
         }
         function Sub(arg0, ...args) {
+            if (arg0 instanceof ComplexImpl || args.some(arg => isComplex(arg))) {
+                const sort = Complex.sort();
+                const first = sort.cast(arg0);
+                return new ComplexImpl(check(Z3.mk_sub(contextPtr, [first.ast, ...args.map(arg => sort.cast(arg).ast)])));
+            }
             if (arg0 instanceof BitVecImpl) {
                 // Assert only 2
                 if (args.length !== 1) {
@@ -2488,10 +2847,16 @@ function createApi(Z3) {
             }
             else {
                 (0, utils_1.assert)(arg0 instanceof ArithImpl);
-                return new ArithImpl(check(Z3.mk_sub(contextPtr, [arg0.ast].concat(args.map(arg => arg0.sort.cast(arg).ast)))));
+                const sort = arg0.sort;
+                return new ArithImpl(check(Z3.mk_sub(contextPtr, [arg0.ast].concat(args.map(arg => sort.cast(arg).ast)))));
             }
         }
         function Product(arg0, ...args) {
+            if (arg0 instanceof ComplexImpl || args.some(arg => isComplex(arg))) {
+                const sort = Complex.sort();
+                const first = sort.cast(arg0);
+                return new ComplexImpl(check(Z3.mk_mul(contextPtr, [first.ast, ...args.map(arg => sort.cast(arg).ast)])));
+            }
             if (arg0 instanceof BitVecImpl) {
                 // Assert only 2
                 if (args.length !== 1) {
@@ -2501,10 +2866,13 @@ function createApi(Z3) {
             }
             else {
                 (0, utils_1.assert)(arg0 instanceof ArithImpl);
-                return new ArithImpl(check(Z3.mk_mul(contextPtr, [arg0.ast].concat(args.map(arg => arg0.sort.cast(arg).ast)))));
+                const sort = arg0.sort;
+                return new ArithImpl(check(Z3.mk_mul(contextPtr, [arg0.ast].concat(args.map(arg => sort.cast(arg).ast)))));
             }
         }
         function Div(arg0, arg1) {
+            if (arg0 instanceof ComplexImpl || isComplex(arg1))
+                return Complex.sort().cast(arg0).div(Complex.sort().cast(arg1));
             if (arg0 instanceof BitVecImpl) {
                 return new BitVecImpl(check(Z3.mk_bvsdiv(contextPtr, arg0.ast, arg0.sort.cast(arg1).ast)));
             }
@@ -2517,6 +2885,8 @@ function createApi(Z3) {
             return new BitVecImpl(check(Z3.mk_bvudiv(contextPtr, arg0.ast, arg0.sort.cast(arg1).ast)));
         }
         function Neg(a) {
+            if (a instanceof ComplexImpl)
+                return a.neg();
             if (a instanceof BitVecImpl) {
                 return new BitVecImpl(check(Z3.mk_bvneg(contextPtr, a.ast)));
             }
@@ -2536,18 +2906,26 @@ function createApi(Z3) {
         }
         class ArithImpl extends ExprImpl {
             add(other) {
+                if (isComplex(other))
+                    return Complex.sort().cast(this).add(other);
                 return Sum(this, other);
             }
             mul(other) {
+                if (isComplex(other))
+                    return Complex.sort().cast(this).mul(other);
                 return Product(this, other);
             }
             sub(other) {
+                if (isComplex(other))
+                    return Complex.sort().cast(this).sub(other);
                 return Sub(this, other);
             }
             pow(exponent) {
                 return new ArithImpl(check(Z3.mk_power(contextPtr, this.ast, this.sort.cast(exponent).ast)));
             }
             div(other) {
+                if (isComplex(other))
+                    return Complex.sort().cast(this).div(other);
                 return Div(this, other);
             }
             mod(other) {
@@ -2616,7 +2994,7 @@ function createApi(Z3) {
                     myPtr = valueOrPtr;
                 }
                 this.ptr = myPtr;
-                cleanup.register(this, () => Z3.rcf_del(contextPtr, myPtr), this);
+                cleanupAfterAsync.register(this, () => Z3.rcf_del(contextPtr, myPtr), this);
             }
             add(other) {
                 _assertContext(other);
@@ -2956,6 +3334,12 @@ function createApi(Z3) {
             isPositive() {
                 return new BoolImpl(check(Z3.mk_fpa_is_positive(contextPtr, this.ast)));
             }
+            toIEEEBV() {
+                return new BitVecImpl(check(Z3.mk_fpa_to_ieee_bv(contextPtr, this.ast)));
+            }
+            toReal() {
+                return new ArithImpl(check(Z3.mk_fpa_to_real(contextPtr, this.ast)));
+            }
         }
         class FPNumImpl extends FPImpl {
             value() {
@@ -2998,6 +3382,10 @@ function createApi(Z3) {
             }
             length() {
                 return new ArithImpl(check(Z3.mk_seq_length(contextPtr, this.ast)));
+            }
+            power(exponent) {
+                const exponentExpr = isArith(exponent) ? exponent : Int.val(exponent);
+                return new SeqImpl(check(Z3.mk_seq_power(contextPtr, this.ast, exponentExpr.ast)));
             }
             at(index) {
                 const indexExpr = isArith(index) ? index : Int.val(index);
@@ -3042,6 +3430,42 @@ function createApi(Z3) {
                 const srcSeq = isSeq(src) ? src : String.val(src);
                 const dstSeq = isSeq(dst) ? dst : String.val(dst);
                 return new SeqImpl(check(Z3.mk_seq_replace_all(contextPtr, this.ast, srcSeq.ast, dstSeq.ast)));
+            }
+            replaceRe(re, dst) {
+                const dstSeq = isSeq(dst) ? dst : String.val(dst);
+                return new SeqImpl(check(Z3.mk_seq_replace_re(contextPtr, this.ast, re.ast, dstSeq.ast)));
+            }
+            replaceReAll(re, dst) {
+                const dstSeq = isSeq(dst) ? dst : String.val(dst);
+                return new SeqImpl(check(Z3.mk_seq_replace_re_all(contextPtr, this.ast, re.ast, dstSeq.ast)));
+            }
+            toInt() {
+                return new ArithImpl(check(Z3.mk_str_to_int(contextPtr, this.ast)));
+            }
+            toCode() {
+                return new ArithImpl(check(Z3.mk_string_to_code(contextPtr, this.ast)));
+            }
+            lt(other) {
+                const otherSeq = isSeq(other) ? other : String.val(other);
+                return new BoolImpl(check(Z3.mk_str_lt(contextPtr, this.ast, otherSeq.ast)));
+            }
+            le(other) {
+                const otherSeq = isSeq(other) ? other : String.val(other);
+                return new BoolImpl(check(Z3.mk_str_le(contextPtr, this.ast, otherSeq.ast)));
+            }
+            map(f) {
+                return new SeqImpl(check(Z3.mk_seq_map(contextPtr, f.ast, this.ast)));
+            }
+            mapi(f, i) {
+                const iExpr = isArith(i) ? i : Int.val(i);
+                return new SeqImpl(check(Z3.mk_seq_mapi(contextPtr, f.ast, iExpr.ast, this.ast)));
+            }
+            foldl(f, a) {
+                return _toExpr(check(Z3.mk_seq_foldl(contextPtr, f.ast, a.ast, this.ast)));
+            }
+            foldli(f, i, a) {
+                const iExpr = isArith(i) ? i : Int.val(i);
+                return _toExpr(check(Z3.mk_seq_foldli(contextPtr, f.ast, iExpr.ast, a.ast, this.ast)));
             }
         }
         class ReSortImpl extends SortImpl {
@@ -3159,6 +3583,44 @@ function createApi(Z3) {
             }
         }
         ////////////////////////////
+        // Finite Sets
+        ////////////////////////////
+        class FiniteSetSortImpl extends SortImpl {
+            elemSort() {
+                return _toSort(check(Z3.get_finite_set_sort_basis(contextPtr, this.ptr)));
+            }
+            cast(other) {
+                _assertContext(other);
+                return other;
+            }
+        }
+        class FiniteSetImpl extends ExprImpl {
+            union(other) {
+                return new FiniteSetImpl(check(Z3.mk_finite_set_union(contextPtr, this.ast, other.ast)));
+            }
+            intersect(other) {
+                return new FiniteSetImpl(check(Z3.mk_finite_set_intersect(contextPtr, this.ast, other.ast)));
+            }
+            diff(other) {
+                return new FiniteSetImpl(check(Z3.mk_finite_set_difference(contextPtr, this.ast, other.ast)));
+            }
+            contains(elem) {
+                return new BoolImpl(check(Z3.mk_finite_set_member(contextPtr, elem.ast, this.ast)));
+            }
+            size() {
+                return new ExprImpl(check(Z3.mk_finite_set_size(contextPtr, this.ast)));
+            }
+            subsetOf(other) {
+                return new BoolImpl(check(Z3.mk_finite_set_subset(contextPtr, this.ast, other.ast)));
+            }
+            map(f) {
+                return new FiniteSetImpl(check(Z3.mk_finite_set_map(contextPtr, f.ast, this.ast)));
+            }
+            filter(f) {
+                return new FiniteSetImpl(check(Z3.mk_finite_set_filter(contextPtr, f.ast, this.ast)));
+            }
+        }
+        ////////////////////////////
         // Datatypes
         ////////////////////////////
         class DatatypeImpl {
@@ -3174,6 +3636,9 @@ function createApi(Z3) {
             create() {
                 const datatypes = createDatatypes(this);
                 return datatypes[0];
+            }
+            createPolymorphic(typeParams) {
+                return createPolymorphicDatatype(typeParams, this);
             }
         }
         class DatatypeSortImpl extends SortImpl {
@@ -3294,6 +3759,65 @@ function createApi(Z3) {
                 }
                 for (const constructorList of constructorLists) {
                     Z3.del_constructor_list(contextPtr, constructorList);
+                }
+            }
+        }
+        function createPolymorphicDatatype(typeParams, datatype) {
+            if (!(datatype instanceof DatatypeImpl)) {
+                throw new Error('Datatype instance expected');
+            }
+            const constructors = [];
+            try {
+                for (const [constructorName, fields] of datatype.constructors) {
+                    const fieldNames = [];
+                    const fieldSorts = [];
+                    const fieldRefs = [];
+                    for (const [fieldName, fieldSort] of fields) {
+                        fieldNames.push(fieldName);
+                        if (fieldSort instanceof DatatypeImpl) {
+                            // Self-recursive reference
+                            if (fieldSort !== datatype) {
+                                throw new Error(`Referenced datatype "${fieldSort.name}" is not the polymorphic datatype being created; mutual recursion is not supported in createPolymorphicDatatype`);
+                            }
+                            fieldSorts.push(null);
+                            fieldRefs.push(0);
+                        }
+                        else {
+                            fieldSorts.push(fieldSort.ptr);
+                            fieldRefs.push(0);
+                        }
+                    }
+                    const constructor = Z3.mk_constructor(contextPtr, Z3.mk_string_symbol(contextPtr, constructorName), Z3.mk_string_symbol(contextPtr, `is_${constructorName}`), fieldNames.map(name => Z3.mk_string_symbol(contextPtr, name)), fieldSorts, fieldRefs);
+                    constructors.push(constructor);
+                }
+                const nameSymbol = Z3.mk_string_symbol(contextPtr, datatype.name);
+                const paramPtrs = typeParams.map(p => p.ptr);
+                const resultSort = Z3.mk_polymorphic_datatype(contextPtr, nameSymbol, paramPtrs, constructors);
+                const sortImpl = new DatatypeSortImpl(resultSort);
+                // Attach constructor, recognizer, and accessor functions dynamically
+                const numConstructors = sortImpl.numConstructors();
+                for (let j = 0; j < numConstructors; j++) {
+                    const constructor = sortImpl.constructorDecl(j);
+                    const recognizer = sortImpl.recognizer(j);
+                    const constructorName = constructor.name().toString();
+                    if (constructor.arity() === 0) {
+                        sortImpl[constructorName] = constructor.call();
+                    }
+                    else {
+                        sortImpl[constructorName] = constructor;
+                    }
+                    sortImpl[`is_${constructorName}`] = recognizer;
+                    for (let k = 0; k < constructor.arity(); k++) {
+                        const accessor = sortImpl.accessor(j, k);
+                        const accessorName = accessor.name().toString();
+                        sortImpl[accessorName] = accessor;
+                    }
+                }
+                return sortImpl;
+            }
+            finally {
+                for (const constructor of constructors) {
+                    Z3.del_constructor(contextPtr, constructor);
                 }
             }
         }
@@ -3607,6 +4131,8 @@ function createApi(Z3) {
             isReal,
             isRealVal,
             isRealSort,
+            isComplex,
+            isComplexSort,
             isRCFNum,
             isBitVecSort,
             isBitVec,
@@ -3620,6 +4146,8 @@ function createApi(Z3) {
             isSeq,
             isStringSort,
             isString,
+            isFiniteSetSort,
+            isFiniteSet,
             isArraySort,
             isArray,
             isConstArray,
@@ -3640,6 +4168,7 @@ function createApi(Z3) {
             Bool,
             Int,
             Real,
+            Complex,
             RCFNum,
             BitVec,
             Float,
@@ -3649,7 +4178,9 @@ function createApi(Z3) {
             Re,
             Array,
             Set,
+            FiniteSet,
             Datatype,
+            TypeVariable,
             ////////////////
             // Operations //
             ////////////////
@@ -3752,10 +4283,19 @@ function createApi(Z3) {
             Empty,
             Full,
             mkPartialOrder,
+            mkLinearOrder,
+            mkPiecewiseLinearOrder,
+            mkTreeOrder,
             mkTransitiveClosure,
+            mkChar,
+            mkCharLe,
+            mkCharToInt,
+            mkCharToBV,
+            mkCharFromBV,
+            mkCharIsDigit,
             polynomialSubresultants,
         };
-        cleanup.register(ctx, () => Z3.del_context(contextPtr));
+        cleanupAfterAsync.register(ctx, () => Z3.del_context(contextPtr));
         return ctx;
     }
     return {

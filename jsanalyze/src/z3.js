@@ -112,11 +112,9 @@ let _sharedSolverUses = 0;
 const _declaredSorts = new Map();   // symName → 'Int' | 'String' | 'Bool'
 let _solverQueue = Promise.resolve();
 
-// Z3 4.16's incremental `seq` theory can leave dangling enodes after `pop()`
-// on `str.replace_all` / `str.in_re` / `str.replace` assertions, eventually
-// triggering `smt::context::propagate_bool_var_enode` WASM OOB memory faults.
-// Run those queries on a fresh one-shot Solver and recycle `_sharedSolver`
-// periodically so long Node/browser sessions stay rock-solid.
+// Isolate heavy string/regex ops (`str.replace_all`, `str.replace`, `str.in_re`)
+// onto a fresh Solver released immediately via `.release()`, and recycle
+// `_sharedSolver` periodically so long Node/browser sessions stay rock-solid.
 const Z3_ISOLATED_OP_RE = /\((?:str\.replace_all|str\.replace|str\.in_re) /;
 const SHARED_SOLVER_RECYCLE_USES = 64;
 const SHARED_SOLVER_RECYCLE_DECLS = 128;
@@ -410,25 +408,42 @@ function _lowerCustomJsOpsForRefutation(expr, origSorts) {
   if (_hasUrlProtocolOp(cur)) {
     const rep = _replaceUrlOpsAst(cur, '__ru');
     cur = rep.expr;
-    for (const e of rep.entries) {
+    const hasPrefixConstraint =
+      cur.indexOf('(str.prefixof ') !== -1 || cur.indexOf('(str.++ ') !== -1;
+    for (let ei = 0; ei < rep.entries.length; ei++) {
+      const e = rep.entries[ei];
       sorts[e.symName] = 'String';
       const symTok = '|' + e.symName + '|';
+      // Only attach URL-scheme prefix implications when `cur` actually constrains
+      // a string prefix/equality — otherwise contrapositive case-splitting across
+      // 5 schemes against `(str.substr ...)` + `(str.contains ...)` causes Z3
+      // timeouts on trivially SAT branches.
+      const innerHasEq = cur.indexOf('(= ' + e.innerExpr + ' ') !== -1 ||
+        cur.indexOf(' ' + e.innerExpr + ')') !== -1;
+      if (!hasPrefixConstraint && !innerHasEq) continue;
+      let innerTok = e.innerExpr;
+      if (innerTok[0] === '(') {
+        const aliasName = '__ruin_' + ei;
+        sorts[aliasName] = 'String';
+        innerTok = '|' + aliasName + '|';
+        axioms.push('(= ' + innerTok + ' ' + e.innerExpr + ')');
+      }
       if (e.kind === 'protocol') {
-        axioms.push('(=> (str.prefixof "javascript:" ' + e.innerExpr + ') (= ' + symTok + ' "javascript:"))');
-        axioms.push('(=> (str.prefixof "data:" ' + e.innerExpr + ') (= ' + symTok + ' "data:"))');
-        axioms.push('(=> (str.prefixof "vbscript:" ' + e.innerExpr + ') (= ' + symTok + ' "vbscript:"))');
-        axioms.push('(=> (str.prefixof "https://" ' + e.innerExpr + ') (= ' + symTok + ' "https:"))');
-        axioms.push('(=> (str.prefixof "http://" ' + e.innerExpr + ') (= ' + symTok + ' "http:"))');
+        axioms.push('(=> (str.prefixof "javascript:" ' + innerTok + ') (= ' + symTok + ' "javascript:"))');
+        axioms.push('(=> (str.prefixof "data:" ' + innerTok + ') (= ' + symTok + ' "data:"))');
+        axioms.push('(=> (str.prefixof "vbscript:" ' + innerTok + ') (= ' + symTok + ' "vbscript:"))');
+        axioms.push('(=> (str.prefixof "https://" ' + innerTok + ') (= ' + symTok + ' "https:"))');
+        axioms.push('(=> (str.prefixof "http://" ' + innerTok + ') (= ' + symTok + ' "http:"))');
       } else if (e.kind === 'origin') {
-        axioms.push('(=> (str.prefixof "javascript:" ' + e.innerExpr + ') (= ' + symTok + ' "null"))');
-        axioms.push('(=> (str.prefixof "data:" ' + e.innerExpr + ') (= ' + symTok + ' "null"))');
-        axioms.push('(=> (str.prefixof "vbscript:" ' + e.innerExpr + ') (= ' + symTok + ' "null"))');
-        axioms.push('(=> (str.prefixof "https://" ' + e.innerExpr + ') (str.prefixof "https://" ' + symTok + '))');
-        axioms.push('(=> (str.prefixof "http://" ' + e.innerExpr + ') (str.prefixof "http://" ' + symTok + '))');
+        axioms.push('(=> (str.prefixof "javascript:" ' + innerTok + ') (= ' + symTok + ' "null"))');
+        axioms.push('(=> (str.prefixof "data:" ' + innerTok + ') (= ' + symTok + ' "null"))');
+        axioms.push('(=> (str.prefixof "vbscript:" ' + innerTok + ') (= ' + symTok + ' "null"))');
+        axioms.push('(=> (str.prefixof "https://" ' + innerTok + ') (str.prefixof "https://" ' + symTok + '))');
+        axioms.push('(=> (str.prefixof "http://" ' + innerTok + ') (str.prefixof "http://" ' + symTok + '))');
       } else {
-        axioms.push('(=> (and (str.prefixof "javascript:" ' + e.innerExpr + ') (not (str.prefixof "javascript://" ' + e.innerExpr + '))) (= ' + symTok + ' ""))');
-        axioms.push('(=> (str.prefixof "data:" ' + e.innerExpr + ') (= ' + symTok + ' ""))');
-        axioms.push('(=> (and (str.prefixof "vbscript:" ' + e.innerExpr + ') (not (str.prefixof "vbscript://" ' + e.innerExpr + '))) (= ' + symTok + ' ""))');
+        axioms.push('(=> (and (str.prefixof "javascript:" ' + innerTok + ') (not (str.prefixof "javascript://" ' + innerTok + '))) (= ' + symTok + ' ""))');
+        axioms.push('(=> (str.prefixof "data:" ' + innerTok + ') (= ' + symTok + ' ""))');
+        axioms.push('(=> (and (str.prefixof "vbscript:" ' + innerTok + ') (not (str.prefixof "vbscript://" ' + innerTok + '))) (= ' + symTok + ' ""))');
       }
     }
   }
@@ -1154,7 +1169,7 @@ async function _getModelRaw(formula, timeoutMs) {
             const rawName = String(typeof decl.name === 'function' ? decl.name() : decl.name);
             const origName = encodedToOrig[rawName] || SMT._internals.unquoteName(rawName);
             if (!formula.sorts || !(origName in formula.sorts) || origName === '__conflict') continue;
-            const ast = model.eval(decl.call());
+            const ast = model.eval(decl.call(), true);
             out[origName] = astToJs(ast, formula.sorts[origName]);
           }
         } finally {
@@ -1200,19 +1215,28 @@ function decodeZ3StringEscapes(s) {
 function astToJs(ast, sort) {
   if (ast == null) return undefined;
   const hasAsString = typeof ast.asString === 'function';
-  const raw = hasAsString ? ast.asString() : String(ast);
-  if (raw == null) return undefined;
   if (sort === 'String') {
+    // On real z3-solver 5.x `SeqImpl` objects (`typeof ast.ast === 'number'`),
+    // `asString()` throws `Not a string value` if the evaluated AST is not a
+    // concrete string literal (e.g. an uninterpreted/symbolic term). Check the
+    // SMT-LIB printer first so we stay 100% catch-free.
+    if (hasAsString && typeof ast.ast === 'number') {
+      const printed = String(ast);
+      if (printed.length >= 2 && printed[0] === '"' && printed[printed.length - 1] === '"') {
+        return decodeZ3StringEscapes(ast.asString());
+      }
+      return '';
+    }
+    const raw = hasAsString ? ast.asString() : String(ast);
+    if (raw == null) return undefined;
     let str = raw;
-    // `asString()` on the vendored build already returns the
-    // unquoted content; stripping outer quotes there would
-    // corrupt real string values like `"quoted"`. Only strip
-    // SMT-LIB outer quotes when falling back to `toString()`.
     if (!hasAsString && str.length >= 2 && str[0] === '"' && str[str.length - 1] === '"') {
       str = str.slice(1, -1).replace(/""/g, '"');
     }
     return decodeZ3StringEscapes(str);
   }
+  const raw = (hasAsString && typeof ast.ast !== 'number') ? ast.asString() : String(ast);
+  if (raw == null) return undefined;
   if (sort === 'Bool') {
     return raw === 'true';
   }

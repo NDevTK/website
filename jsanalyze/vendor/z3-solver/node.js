@@ -14,6 +14,7 @@ var __exportStar = (this && this.__exportStar) || function(m, exports) {
     for (var p in m) if (p !== "default" && !Object.prototype.hasOwnProperty.call(exports, p)) __createBinding(exports, m, p);
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.killThreads = void 0;
 exports.init = init;
 // @ts-ignore no-implicit-any
 const initModule = require("./z3-built");
@@ -21,6 +22,8 @@ const high_level_1 = require("./high-level");
 const low_level_1 = require("./low-level");
 __exportStar(require("./high-level/types"), exports);
 __exportStar(require("./low-level/types.__GENERATED__"), exports);
+var kill_threads_1 = require("./kill-threads");
+Object.defineProperty(exports, "killThreads", { enumerable: true, get: function () { return kill_threads_1.killThreads; } });
 /**
  * The main entry point to the Z3 API
  *
@@ -43,10 +46,17 @@ __exportStar(require("./low-level/types.__GENERATED__"), exports);
  *
  * console.log(`x=${model.get(x)}, y=${model.get(y)}`);
  * // x=0, y=12
+ *
+ * // Deno users can provide an Emscripten locateFile hook to load the wasm
+ * // through npm's asset resolution instead of filesystem reads.
+ * // const api = await init({
+ * //   locateFile: (file, _prefix): string =>
+ * //     import.meta.resolve(`npm:z3-solver/build/${file}`), // _prefix is unused here
+ * // });
  * ```
  * @category Global */
-async function init() {
-    const lowLevel = await (0, low_level_1.init)(initModule);
-    const highLevel = (0, high_level_1.createApi)(lowLevel.Z3);
+async function init(moduleOverrides = {}) {
+    const lowLevel = await (0, low_level_1.init)(initModule, moduleOverrides);
+    const highLevel = (0, high_level_1.createApi)(lowLevel.Z3, lowLevel.em);
     return { ...lowLevel, ...highLevel };
 }

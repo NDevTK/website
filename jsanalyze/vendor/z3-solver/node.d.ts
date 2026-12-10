@@ -1,8 +1,9 @@
 import { Z3HighLevel } from './high-level';
-import { Z3LowLevel } from './low-level';
+import { Z3LowLevel, Z3ModuleOverrides } from './low-level';
 export * from './high-level/types';
 export { Z3Core, Z3LowLevel } from './low-level';
 export * from './low-level/types.__GENERATED__';
+export { killThreads } from './kill-threads';
 /**
  * The main entry point to the Z3 API
  *
@@ -25,6 +26,13 @@ export * from './low-level/types.__GENERATED__';
  *
  * console.log(`x=${model.get(x)}, y=${model.get(y)}`);
  * // x=0, y=12
+ *
+ * // Deno users can provide an Emscripten locateFile hook to load the wasm
+ * // through npm's asset resolution instead of filesystem reads.
+ * // const api = await init({
+ * //   locateFile: (file, _prefix): string =>
+ * //     import.meta.resolve(`npm:z3-solver/build/${file}`), // _prefix is unused here
+ * // });
  * ```
  * @category Global */
-export declare function init(): Promise<Z3HighLevel & Z3LowLevel>;
+export declare function init(moduleOverrides?: Z3ModuleOverrides): Promise<Z3HighLevel & Z3LowLevel>;

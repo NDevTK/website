@@ -19,12 +19,12 @@ const high_level_1 = require("./high-level");
 const low_level_1 = require("./low-level");
 __exportStar(require("./high-level/types"), exports);
 __exportStar(require("./low-level/types.__GENERATED__"), exports);
-async function init() {
+async function init(moduleOverrides = {}) {
     const initZ3 = global.initZ3;
     if (initZ3 === undefined) {
         throw new Error('initZ3 was not imported correctly. Please consult documentation on how to load Z3 in browser');
     }
-    const lowLevel = await (0, low_level_1.init)(initZ3);
-    const highLevel = (0, high_level_1.createApi)(lowLevel.Z3);
+    const lowLevel = await (0, low_level_1.init)(initZ3, moduleOverrides);
+    const highLevel = (0, high_level_1.createApi)(lowLevel.Z3, lowLevel.em);
     return { ...lowLevel, ...highLevel };
 }

@@ -3,8 +3,8 @@
 // DO NOT EDIT IT BY HAND
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.init = init;
-async function init(initModule) {
-    let Mod = await initModule();
+async function init(initModule, moduleOverrides = {}) {
+    let Mod = await initModule(moduleOverrides);
     // this works for both signed and unsigned, because JS will wrap for you when constructing the Uint32Array
     function intArrayToByteArr(ints) {
         return new Uint8Array(new Uint32Array(ints).buffer);
@@ -16,13 +16,13 @@ async function init(initModule) {
         return Array.from(new Uint32Array(Mod.HEAPU32.buffer, address, count));
     }
     let outAddress = Mod._malloc(24);
-    let outUintArray = new Uint32Array(Mod.HEAPU32.buffer, outAddress, 4);
+    let outUintArray = new Uint32Array(Mod.HEAPU32.buffer, outAddress, 6);
     let getOutUint = (i) => outUintArray[i];
-    let outIntArray = new Int32Array(Mod.HEAPU32.buffer, outAddress, 4);
+    let outIntArray = new Int32Array(Mod.HEAPU32.buffer, outAddress, 6);
     let getOutInt = (i) => outIntArray[i];
-    let outUint64Array = new BigUint64Array(Mod.HEAPU32.buffer, outAddress, 2);
+    let outUint64Array = new BigUint64Array(Mod.HEAPU32.buffer, outAddress, 3);
     let getOutUint64 = (i) => outUint64Array[i];
-    let outInt64Array = new BigInt64Array(Mod.HEAPU32.buffer, outAddress, 2);
+    let outInt64Array = new BigInt64Array(Mod.HEAPU32.buffer, outAddress, 3);
     let getOutInt64 = (i) => outInt64Array[i];
     return {
         em: Mod,
@@ -97,8 +97,28 @@ async function init(initModule) {
             mk_bool_sort: Mod._Z3_mk_bool_sort,
             mk_int_sort: Mod._Z3_mk_int_sort,
             mk_real_sort: Mod._Z3_mk_real_sort,
+            mk_complex_sort: Mod._Z3_mk_complex_sort,
+            mk_complex: Mod._Z3_mk_complex,
+            mk_real_part: Mod._Z3_mk_real_part,
+            mk_imag_part: Mod._Z3_mk_imag_part,
             mk_bv_sort: Mod._Z3_mk_bv_sort,
             mk_finite_domain_sort: Mod._Z3_mk_finite_domain_sort,
+            mk_finite_field_sort: function (c, prime) {
+                return Mod.ccall('Z3_mk_finite_field_sort', 'number', ['number', 'string'], [c, prime]);
+            },
+            get_finite_field_sort_size: function (c, s) {
+                return Mod.ccall('Z3_get_finite_field_sort_size', 'string', ['number', 'number'], [c, s]);
+            },
+            mk_ff_add: function (c, args) {
+                return Mod.ccall('Z3_mk_ff_add', 'number', ['number', 'number', 'array'], [c, args.length, intArrayToByteArr(args)]);
+            },
+            mk_ff_mul: function (c, args) {
+                return Mod.ccall('Z3_mk_ff_mul', 'number', ['number', 'number', 'array'], [c, args.length, intArrayToByteArr(args)]);
+            },
+            mk_ff_neg: Mod._Z3_mk_ff_neg,
+            mk_ff_bitsum: function (c, args) {
+                return Mod.ccall('Z3_mk_ff_bitsum', 'number', ['number', 'number', 'array'], [c, args.length, intArrayToByteArr(args)]);
+            },
             mk_array_sort: Mod._Z3_mk_array_sort,
             mk_array_sort_n: function (c, domain, range) {
                 return Mod.ccall('Z3_mk_array_sort_n', 'number', ['number', 'number', 'array', 'number'], [
@@ -465,6 +485,22 @@ async function init(initModule) {
             mk_set_member: Mod._Z3_mk_set_member,
             mk_set_subset: Mod._Z3_mk_set_subset,
             mk_array_ext: Mod._Z3_mk_array_ext,
+            mk_finite_set_sort: Mod._Z3_mk_finite_set_sort,
+            is_finite_set_sort: function (c, s) {
+                return Mod.ccall('Z3_is_finite_set_sort', 'boolean', ['number', 'number'], [c, s]);
+            },
+            get_finite_set_sort_basis: Mod._Z3_get_finite_set_sort_basis,
+            mk_finite_set_empty: Mod._Z3_mk_finite_set_empty,
+            mk_finite_set_singleton: Mod._Z3_mk_finite_set_singleton,
+            mk_finite_set_union: Mod._Z3_mk_finite_set_union,
+            mk_finite_set_intersect: Mod._Z3_mk_finite_set_intersect,
+            mk_finite_set_difference: Mod._Z3_mk_finite_set_difference,
+            mk_finite_set_member: Mod._Z3_mk_finite_set_member,
+            mk_finite_set_size: Mod._Z3_mk_finite_set_size,
+            mk_finite_set_subset: Mod._Z3_mk_finite_set_subset,
+            mk_finite_set_map: Mod._Z3_mk_finite_set_map,
+            mk_finite_set_filter: Mod._Z3_mk_finite_set_filter,
+            mk_finite_set_range: Mod._Z3_mk_finite_set_range,
             mk_numeral: function (c, numeral, ty) {
                 return Mod.ccall('Z3_mk_numeral', 'number', ['number', 'string', 'number'], [c, numeral, ty]);
             },
@@ -542,6 +578,7 @@ async function init(initModule) {
             mk_seq_replace_re_all: Mod._Z3_mk_seq_replace_re_all,
             mk_seq_at: Mod._Z3_mk_seq_at,
             mk_seq_nth: Mod._Z3_mk_seq_nth,
+            mk_seq_power: Mod._Z3_mk_seq_power,
             mk_seq_length: Mod._Z3_mk_seq_length,
             mk_seq_index: Mod._Z3_mk_seq_index,
             mk_seq_last_index: Mod._Z3_mk_seq_last_index,

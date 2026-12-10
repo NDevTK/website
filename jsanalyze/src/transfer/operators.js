@@ -563,17 +563,12 @@ function applySmtCallOp(op, recv, args) {
     case 'jsTrim':
     case 'jsTrimStart':
     case 'jsTrimEnd': {
-      if (!recv || !recv.expr || !recv.stringResult) return null;
+      if (!recv || !recv.stringResult) return null;
       const fnName = op === 'jsToLowerCase' ? 'js.toLowerCase'
         : (op === 'jsToUpperCase' ? 'js.toUpperCase'
           : (op === 'jsTrim' ? 'js.trim'
             : (op === 'jsTrimStart' ? 'js.trimStart' : 'js.trimEnd')));
-      return {
-        expr: '(' + fnName + ' ' + recv.expr + ')',
-        sorts: recv.sorts || Object.create(null),
-        isBool: false,
-        stringResult: true,
-      };
+      return SMT.mkApp(fnName, [recv], { stringResult: true });
     }
     case 'charAt':
       return SMT.mkAt(recv, args[0] || SMT.mkConst(0));

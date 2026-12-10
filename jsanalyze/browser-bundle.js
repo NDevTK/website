@@ -18291,41 +18291,26 @@ module.exports = {
   };
 
   __modules["src/smt.js"] = function (module, exports, require, __id) {
-// smt.js — SMT-LIB v2 formula AST primitives.
+// smt.js — AST-first SMT-LIB v2 formula primitives.
 //
-// Pure functions that build SMT-LIB v2 expressions from
-// JavaScript-level operations. Every helper returns a Formula
-// record:
+// Every constructor builds an immutable structural AST node (`.ast`) and
+// exposes `.expr` via a lazy, memoized enumerable getter serialized by
+// `serializeSmtAst` — avoiding intermediate string concatenation during
+// analysis and eliminating re-parsing in AST rewriters & evaluators.
 //
+// Formula shape:
 //   {
-//     expr:        string  -- SMT-LIB s-expression
+//     ast:         SmtAst  -- { lit } | { int } | { bool } | { sym, piped? } | { op, args }
+//     expr:        string  -- lazy cached SMT-LIB s-expression
 //     sorts:       { [symName]: 'Int' | 'String' | 'Bool' }
-//                  -- declarations the formula needs
-//     isBool:      boolean -- true iff `expr` is already a Bool
-//                              s-expression (no toBool coercion
-//                              needed when used in conjunctions)
-//     value?:      { kind: 'bool'|'int'|'str', val }
-//                  -- present iff fully concrete; used for
-//                     compile-time const folding without Z3
-//     symName?:    string  -- when this formula IS a single sym,
-//                              its name (used by sort upgrade)
-//     stringResult?: bool   -- true iff the expression denotes a
-//                              String-sorted result (needed by
-//                              sort upgrade for cross-comparisons)
-//     incompatible?: bool   -- true iff the formula can't be
-//                              translated to SMT-LIB cleanly
-//                              (sort conflict). Such formulas are
-//                              conservatively treated as
-//                              satisfiable by the solver layer.
+//     isBool:      boolean
+//     value?:      { kind: 'bool'|'int'|'str'|..., val }
+//     symName?:    string
+//     stringResult?: bool
+//     incompatible?: bool
 //   }
 //
-// No module-level state: callers manage their own symbol
-// table. The engine's ctx carries `nextSymId` and a
-// `regToSym` map so each Opaque value with a source label
-// gets exactly one SMT symbol per analysis.
-//
-// All helpers are total: they accept null operands and
-// propagate null where appropriate. They never throw.
+// All helpers are total, iterative, and catch-free.
 
 'use strict';
 
@@ -18480,12 +18465,98 @@ function concreteTruthiness(valRec) {
   }
 }
 
-// Coerce a Formula to an SMT-LIB Bool s-expression. Already-Bool
-// formulas pass through. Concrete primitives fold to literal
-// `true` / `false` using exact JavaScript truthiness (only `""`
-// is falsy for strings; `"0"`, `"false"`, etc. are truthy).
-// Symbolic strings (both bare syms and composites like
-// `(str.substr ...)`) test `(not (= expr ""))`.
+const _AST_TRUE  = Object.freeze({ bool: true });
+const _AST_FALSE = Object.freeze({ bool: false });
+const _AST_ZERO  = Object.freeze({ int: 0 });
+const _AST_EMPTY = Object.freeze({ lit: '' });
+
+// Extract the AST of a Formula (O(1) when constructed AST-first) or parse a
+// raw SMT-LIB string / legacy `{ expr }` object.
+function astOf(f) {
+  if (!f) return null;
+  if (typeof f === 'string') return parseSmtExpr(f);
+  if (f.ast) return f.ast;
+  if (typeof f.expr === 'string') return parseSmtExpr(f.expr);
+  return null;
+}
+
+// Structural AST equality (strictly iterative).
+function astEquals(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const stack = [[a, b]];
+  while (stack.length > 0) {
+    const [x, y] = stack.pop();
+    if (x === y) continue;
+    if (!x || !y) return false;
+    if (x.lit !== undefined || y.lit !== undefined) {
+      if (x.lit !== y.lit) return false;
+      continue;
+    }
+    if (x.int !== undefined || y.int !== undefined) {
+      if (x.int !== y.int) return false;
+      continue;
+    }
+    if (x.bool !== undefined || y.bool !== undefined) {
+      if (x.bool !== y.bool) return false;
+      continue;
+    }
+    if (x.sym !== undefined || y.sym !== undefined) {
+      if (x.sym !== y.sym || !!x.piped !== !!y.piped) return false;
+      continue;
+    }
+    if (x.op !== y.op || !Array.isArray(x.args) || !Array.isArray(y.args) ||
+        x.args.length !== y.args.length) {
+      return false;
+    }
+    for (let i = 0; i < x.args.length; i++) stack.push([x.args[i], y.args[i]]);
+  }
+  return true;
+}
+
+// Construct a Formula record backed by an AST node with a lazy, memoized
+// enumerable `.expr` getter.
+function _mkFormula(ast, sorts, isBool, extra) {
+  const out = {
+    ast,
+    sorts,
+    isBool: !!isBool,
+  };
+  if (extra) {
+    if (extra.value !== undefined) out.value = extra.value;
+    if (extra.symName !== undefined) out.symName = extra.symName;
+    if (extra.stringResult) out.stringResult = true;
+    if (extra.incompatible) out.incompatible = true;
+    if (extra._indexOfZero) out._indexOfZero = extra._indexOfZero;
+  }
+  Object.defineProperty(out, 'expr', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      const s = serializeSmtAst(ast);
+      Object.defineProperty(this, 'expr', {
+        value: s,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+      return s;
+    },
+  });
+  return out;
+}
+
+function toBoolAst(o) {
+  if (!o) return _AST_TRUE;
+  const a = astOf(o);
+  if (o.isBool) return a || _AST_TRUE;
+  if (o.value) return concreteTruthiness(o.value) ? _AST_TRUE : _AST_FALSE;
+  if (isStringSide(o)) {
+    return { op: 'not', args: [{ op: '=', args: [a, _AST_EMPTY] }] };
+  }
+  return { op: 'not', args: [{ op: '=', args: [a, _AST_ZERO] }] };
+}
+
 function toBool(o) {
   if (!o) return 'true';
   if (o.isBool) return o.expr;
@@ -18500,127 +18571,97 @@ function toBool(o) {
 
 // --- Public formula constructors ---------------------------------------
 
-// mkSym(name, sort) — fresh symbolic variable. Sort defaults to
-// 'Int'; pass 'String' explicitly when the caller knows the
-// underlying value is a string (e.g. a property whose TypeDB
-// readType is 'String'). Later operations may still upgrade
-// from Int to String via sort propagation if the caller didn't
-// hint, but starting at the right sort lets binary-op formula
-// construction pick `str.++` over `+` on the very first use,
-// without waiting for an external comparison to drive the
-// upgrade. Passing 'Bool' is also accepted; it sets isBool so
-// the sym can be used directly in conjunctions.
 function mkSym(name, sort) {
   const s = sort || 'Int';
   const sorts = Object.create(null);
   sorts[name] = s;
-  const out = {
-    expr: quoteName(name),
-    sorts,
-    isBool: s === 'Bool',
+  const quoted = quoteName(name);
+  const ast = { sym: quoted.slice(1, -1), piped: true };
+  return _mkFormula(ast, sorts, s === 'Bool', {
     symName: name,
-  };
-  if (s === 'String') out.stringResult = true;
-  return out;
+    stringResult: s === 'String',
+  });
 }
 
-// mkConst(value) — constant primitive. Boolean / integer / string
-// literals are folded to their SMT-LIB literal forms. Values with
-// no exact Int/String/Bool SMT representation (null, undefined,
-// non-integer or non-finite numbers, BigInt, RegExp/objects) are
-// tagged `incompatible: true` so concrete-to-concrete folds still
-// work while symbolic expressions safely bail out instead of
-// sending sort-mismatched or invalid SMT-LIB to Z3.
 function mkConst(value) {
   if (typeof value === 'boolean') {
-    return {
-      expr: value ? 'true' : 'false',
-      sorts: Object.create(null),
-      isBool: true,
+    return _mkFormula(value ? _AST_TRUE : _AST_FALSE, Object.create(null), true, {
       value: { kind: 'bool', val: value },
-    };
+    });
   }
   if (typeof value === 'number') {
     if (!Number.isSafeInteger(value)) {
-      return {
-        expr: '0',
-        sorts: Object.create(null),
-        isBool: false,
+      return _mkFormula(_AST_ZERO, Object.create(null), false, {
         value: { kind: 'num', val: value },
         incompatible: true,
-      };
+      });
     }
-    const abs = value < 0 ? -value : value;
-    const n = value < 0 ? '(- ' + String(abs) + ')' : String(abs);
-    return {
-      expr: n,
-      sorts: Object.create(null),
-      isBool: false,
+    return _mkFormula(value === 0 ? _AST_ZERO : { int: value }, Object.create(null), false, {
       value: { kind: 'int', val: value },
-    };
+    });
   }
   if (typeof value === 'string') {
-    return {
-      expr: quoteString(value),
-      sorts: Object.create(null),
-      isBool: false,
+    return _mkFormula(value === '' ? _AST_EMPTY : { lit: value }, Object.create(null), false, {
       value: { kind: 'str', val: value },
       stringResult: true,
-    };
+    });
   }
   if (value === null) {
-    return {
-      expr: 'false',
-      sorts: Object.create(null),
-      isBool: true,
+    return _mkFormula(_AST_FALSE, Object.create(null), true, {
       value: { kind: 'null', val: null },
       incompatible: true,
-    };
+    });
   }
   if (value === undefined) {
-    return {
-      expr: 'false',
-      sorts: Object.create(null),
-      isBool: true,
+    return _mkFormula(_AST_FALSE, Object.create(null), true, {
       value: { kind: 'undef', val: undefined },
       incompatible: true,
-    };
+    });
   }
   if (typeof value === 'bigint') {
-    return {
-      expr: '0',
-      sorts: Object.create(null),
-      isBool: false,
+    return _mkFormula(_AST_ZERO, Object.create(null), false, {
       value: { kind: 'bigint', val: value },
       incompatible: true,
-    };
+    });
   }
-  return {
-    expr: 'true',
-    sorts: Object.create(null),
-    isBool: true,
+  return _mkFormula(_AST_TRUE, Object.create(null), true, {
     value: { kind: 'other', val: value },
     incompatible: true,
-  };
+  });
 }
 
-// mkNot(o) — boolean negation. Concrete fold short-circuits.
+// General AST-first custom-operator formula builder (e.g. `js.toLowerCase`,
+// `js.trim`, `js.atob`, `js.urlProtocol`, `js.decodeURIComponent`).
+function mkApp(op, argFormulas, opts) {
+  const args = [];
+  let sorts = Object.create(null);
+  let incompat = false;
+  for (let i = 0; i < argFormulas.length; i++) {
+    const f = argFormulas[i];
+    if (!f) return null;
+    if (f.incompatible) incompat = true;
+    sorts = mergeSorts(sorts, f.sorts);
+    args.push(astOf(f));
+  }
+  if (sorts.__conflict) incompat = true;
+  const o = opts || {};
+  return _mkFormula({ op, args }, sorts, !!o.isBool, {
+    stringResult: !!o.stringResult,
+    incompatible: incompat || !!o.incompatible,
+  });
+}
+
 function mkNot(o) {
   if (!o) return null;
   if (o.value) return mkConst(!concreteTruthiness(o.value));
-  const r = {
-    expr: '(not ' + toBool(o) + ')',
-    sorts: o.sorts,
-    isBool: true,
-  };
-  if (o.incompatible || (o.sorts && o.sorts.__conflict)) r.incompatible = true;
-  return r;
+  return _mkFormula(
+    { op: 'not', args: [toBoolAst(o)] },
+    o.sorts,
+    true,
+    { incompatible: !!(o.incompatible || (o.sorts && o.sorts.__conflict)) }
+  );
 }
 
-// mkAnd(a, b) — conjunction. Either operand being null returns
-// the other (so callers can chain `mkAnd(a, mkAnd(b, c))` without
-// null-checks). Concrete operands collapse the conjunction and
-// identical syntactic clauses deduplicate (`P ∧ P = P`).
 function mkAnd(a, b) {
   if (!a) return b;
   if (!b) return a;
@@ -18633,23 +18674,15 @@ function mkAnd(a, b) {
     return b.value.kind === 'bool' ? b : mkConst(false);
   }
   const sorts = mergeSorts(a.sorts, b.sorts);
-  const ta = toBool(a);
-  const tb = toBool(b);
+  const ta = toBoolAst(a);
+  const tb = toBoolAst(b);
   const incompat = !!(a.incompatible || b.incompatible || sorts.__conflict);
-  if (!incompat && ta === tb) {
-    return { expr: ta, sorts, isBool: true };
+  if (!incompat && astEquals(ta, tb)) {
+    return _mkFormula(ta, sorts, true);
   }
-  const r = {
-    expr: '(and ' + ta + ' ' + tb + ')',
-    sorts,
-    isBool: true,
-  };
-  if (incompat) r.incompatible = true;
-  return r;
+  return _mkFormula({ op: 'and', args: [ta, tb] }, sorts, true, { incompatible: incompat });
 }
 
-// mkOr(a, b) — disjunction. Same null/concrete short-circuits and
-// syntactic idempotence (`P ∨ P = P`).
 function mkOr(a, b) {
   if (!a) return b;
   if (!b) return a;
@@ -18662,26 +18695,15 @@ function mkOr(a, b) {
     return a;
   }
   const sorts = mergeSorts(a.sorts, b.sorts);
-  const ta = toBool(a);
-  const tb = toBool(b);
+  const ta = toBoolAst(a);
+  const tb = toBoolAst(b);
   const incompat = !!(a.incompatible || b.incompatible || sorts.__conflict);
-  if (!incompat && ta === tb) {
-    return { expr: ta, sorts, isBool: true };
+  if (!incompat && astEquals(ta, tb)) {
+    return _mkFormula(ta, sorts, true);
   }
-  const r = {
-    expr: '(or ' + ta + ' ' + tb + ')',
-    sorts,
-    isBool: true,
-  };
-  if (incompat) r.incompatible = true;
-  return r;
+  return _mkFormula({ op: 'or', args: [ta, tb] }, sorts, true, { incompatible: incompat });
 }
 
-// mkCmp(op, l, r) — comparison. Folds fully-concrete operands
-// using JavaScript semantics, including the `===`/`!==` strict
-// type check. Cross-kind concrete compares are handled correctly
-// (e.g. `false === "svg"` folds to false without producing a
-// sort-mismatched SMT formula).
 function mkCmp(op, l, r) {
   if (!l || !r) return null;
   if (l.value && r.value && l.value.kind !== 'other' && r.value.kind !== 'other') {
@@ -18702,11 +18724,6 @@ function mkCmp(op, l, r) {
     return mkConst(ok);
   }
 
-  // Exact SMT-LIB 2 algebraic identity for offset-0 `str.indexof`:
-  //   indexOf(s, t, 0) === -1 / < 0 / <= -1  <=>  not(str.contains(s, t))
-  //   indexOf(s, t, 0) !== -1 / >= 0 / > -1  <=>  str.contains(s, t)
-  // Rewriting directly to `str.contains` avoids Z3's existential offset
-  // encoding, which can time out when combined with `str.substr`.
   if (!l.incompatible && !r.incompatible) {
     let io = null;
     let cmpOp = op;
@@ -18740,8 +18757,6 @@ function mkCmp(op, l, r) {
 
   let targetSort;
   if (isOrder) {
-    // SMT-LIB `<`, `>`, `<=`, `>=` require Int operands. Comparing
-    // Strings or Bools with `<` is not Int-sorted -> incompatible.
     targetSort = 'Int';
   } else {
     const ls = sortOf(l);
@@ -18753,7 +18768,6 @@ function mkCmp(op, l, r) {
     } else if (isUpgradableBareSym(r) && !isUpgradableBareSym(l)) {
       targetSort = ls;
     } else {
-      // Two fixed incompatible sorts (e.g. String vs Int, String vs Bool).
       targetSort = ls;
     }
   }
@@ -18763,27 +18777,18 @@ function mkCmp(op, l, r) {
     { formula: r, targetSort },
   ]);
 
+  const la = astOf(l);
+  const ra = astOf(r);
   if (op === '!=' || op === '!==') {
-    const rne = {
-      expr: '(not (= ' + l.expr + ' ' + r.expr + '))',
-      sorts,
-      isBool: true,
-    };
-    if (incompatible) rne.incompatible = true;
-    return rne;
+    return _mkFormula(
+      { op: 'not', args: [{ op: '=', args: [la, ra] }] },
+      sorts, true, { incompatible }
+    );
   }
   const smtOp = (op === '==' || op === '===') ? '=' : op;
-  const re = {
-    expr: '(' + smtOp + ' ' + l.expr + ' ' + r.expr + ')',
-    sorts,
-    isBool: true,
-  };
-  if (incompatible) re.incompatible = true;
-  return re;
+  return _mkFormula({ op: smtOp, args: [la, ra] }, sorts, true, { incompatible });
 }
 
-// Coerce a concrete primitive Formula to its JS string representation
-// for `str.++` when concatenated with a string (e.g. `h + 1` -> `h + "1"`).
 function coerceConcreteToString(f) {
   if (!f || !f.value) return f;
   if (f.value.kind === 'str') return f;
@@ -18791,10 +18796,6 @@ function coerceConcreteToString(f) {
   return mkConst(String(f.value.val));
 }
 
-// mkConcat(l, r) — string concatenation via SMT-LIB `str.++`.
-// Both folded literal strings collapse to a const; concrete
-// primitive non-strings coerce to their JS string literal;
-// symbolic non-strings mark the result `incompatible`.
 function mkConcat(l, r) {
   if (!l || !r) return null;
   const lc = coerceConcreteToString(l);
@@ -18806,31 +18807,21 @@ function mkConcat(l, r) {
     { formula: lc, targetSort: 'String' },
     { formula: rc, targetSort: 'String' },
   ]);
-  const r2 = {
-    expr: '(str.++ ' + lc.expr + ' ' + rc.expr + ')',
-    sorts,
-    isBool: false,
-    stringResult: true,
-  };
-  if (incompatible) r2.incompatible = true;
-  return r2;
+  return _mkFormula(
+    { op: 'str.++', args: [astOf(lc), astOf(rc)] },
+    sorts, false, { stringResult: true, incompatible }
+  );
 }
 
-// mkLength(s) — string length via SMT-LIB `str.len`. Accepts
-// bare String/upgradable syms as well as composite String formulas
-// like `(str.substr ...)` and `(str.++ ...)`.
 function mkLength(s) {
   if (!s) return null;
   if (s.value && s.value.kind === 'str') return mkConst(s.value.val.length);
   const { sorts, incompatible } = resolveOperandSorts([
     { formula: s, targetSort: 'String' },
   ]);
-  const out = { expr: '(str.len ' + s.expr + ')', sorts, isBool: false };
-  if (incompatible) out.incompatible = true;
-  return out;
+  return _mkFormula({ op: 'str.len', args: [astOf(s)] }, sorts, false, { incompatible });
 }
 
-// mkContains(haystack, needle) — `str.contains` predicate.
 function mkContains(haystack, needle) {
   if (!haystack || !needle) return null;
   if (haystack.value && haystack.value.kind === 'str' &&
@@ -18841,16 +18832,12 @@ function mkContains(haystack, needle) {
     { formula: haystack, targetSort: 'String' },
     { formula: needle, targetSort: 'String' },
   ]);
-  const out = {
-    expr: '(str.contains ' + haystack.expr + ' ' + needle.expr + ')',
-    sorts,
-    isBool: true,
-  };
-  if (incompatible) out.incompatible = true;
-  return out;
+  return _mkFormula(
+    { op: 'str.contains', args: [astOf(haystack), astOf(needle)] },
+    sorts, true, { incompatible }
+  );
 }
 
-// mkPrefixOf(prefix, full) — `str.prefixof` predicate.
 function mkPrefixOf(prefix, full) {
   if (!prefix || !full) return null;
   if (prefix.value && prefix.value.kind === 'str' &&
@@ -18861,16 +18848,12 @@ function mkPrefixOf(prefix, full) {
     { formula: prefix, targetSort: 'String' },
     { formula: full, targetSort: 'String' },
   ]);
-  const out = {
-    expr: '(str.prefixof ' + prefix.expr + ' ' + full.expr + ')',
-    sorts,
-    isBool: true,
-  };
-  if (incompatible) out.incompatible = true;
-  return out;
+  return _mkFormula(
+    { op: 'str.prefixof', args: [astOf(prefix), astOf(full)] },
+    sorts, true, { incompatible }
+  );
 }
 
-// mkSuffixOf(suffix, full) — `str.suffixof` predicate.
 function mkSuffixOf(suffix, full) {
   if (!suffix || !full) return null;
   if (suffix.value && suffix.value.kind === 'str' &&
@@ -18883,17 +18866,12 @@ function mkSuffixOf(suffix, full) {
     { formula: suffix, targetSort: 'String' },
     { formula: full, targetSort: 'String' },
   ]);
-  const out = {
-    expr: '(str.suffixof ' + suffix.expr + ' ' + full.expr + ')',
-    sorts,
-    isBool: true,
-  };
-  if (incompatible) out.incompatible = true;
-  return out;
+  return _mkFormula(
+    { op: 'str.suffixof', args: [astOf(suffix), astOf(full)] },
+    sorts, true, { incompatible }
+  );
 }
 
-// mkSubstr(s, start, length) — `str.substr`. Matches SMT-LIB v2.6
-// semantics (returns "" when start < 0 or length <= 0).
 function mkSubstr(s, start, length) {
   if (!s || !start || !length) return null;
   if (s.value && s.value.kind === 'str' &&
@@ -18910,18 +18888,12 @@ function mkSubstr(s, start, length) {
     { formula: start, targetSort: 'Int' },
     { formula: length, targetSort: 'Int' },
   ]);
-  const out = {
-    expr: '(str.substr ' + s.expr + ' ' + start.expr + ' ' + length.expr + ')',
-    sorts,
-    isBool: false,
-    stringResult: true,
-  };
-  if (incompatible) out.incompatible = true;
-  return out;
+  return _mkFormula(
+    { op: 'str.substr', args: [astOf(s), astOf(start), astOf(length)] },
+    sorts, false, { stringResult: true, incompatible }
+  );
 }
 
-// mkAt(s, i) — `str.at`, single-char substring. JS charAt(i)
-// returns '' when i is out of range; Z3 str.at matches.
 function mkAt(s, i) {
   if (!s || !i) return null;
   if (s.value && s.value.kind === 'str' &&
@@ -18932,19 +18904,12 @@ function mkAt(s, i) {
     { formula: s, targetSort: 'String' },
     { formula: i, targetSort: 'Int' },
   ]);
-  const out = {
-    expr: '(str.at ' + s.expr + ' ' + i.expr + ')',
-    sorts,
-    isBool: false,
-    stringResult: true,
-  };
-  if (incompatible) out.incompatible = true;
-  return out;
+  return _mkFormula(
+    { op: 'str.at', args: [astOf(s), astOf(i)] },
+    sorts, false, { stringResult: true, incompatible }
+  );
 }
 
-// mkIndexOf(haystack, needle, offset) — `str.indexof`. JS
-// indexOf returns -1 when not found; Z3 str.indexof matches for
-// non-negative offsets.
 function mkIndexOf(haystack, needle, offset) {
   if (!haystack || !needle) return null;
   let off = offset || mkConst(0);
@@ -18961,21 +18926,16 @@ function mkIndexOf(haystack, needle, offset) {
     { formula: needle, targetSort: 'String' },
     { formula: off, targetSort: 'Int' },
   ]);
-  const out = {
-    expr: '(str.indexof ' + haystack.expr + ' ' + needle.expr + ' ' + off.expr + ')',
-    sorts,
-    isBool: false,
-  };
+  const extra = { incompatible };
   if (!incompatible && off.value && off.value.kind === 'int' && off.value.val === 0) {
-    out._indexOfZero = { haystack, needle };
+    extra._indexOfZero = { haystack, needle };
   }
-  if (incompatible) out.incompatible = true;
-  return out;
+  return _mkFormula(
+    { op: 'str.indexof', args: [astOf(haystack), astOf(needle), astOf(off)] },
+    sorts, false, extra
+  );
 }
 
-// mkReplace(s, from, to) — `str.replace`. Replaces FIRST match
-// only, matching JS's String.prototype.replace(string, string)
-// when `to` has no `$` replacement patterns.
 function mkReplace(s, from, to) {
   if (!s || !from || !to) return null;
   if (s.value && s.value.kind === 'str' &&
@@ -18990,19 +18950,12 @@ function mkReplace(s, from, to) {
     { formula: from, targetSort: 'String' },
     { formula: to, targetSort: 'String' },
   ]);
-  const out = {
-    expr: '(str.replace ' + s.expr + ' ' + from.expr + ' ' + to.expr + ')',
-    sorts,
-    isBool: false,
-    stringResult: true,
-  };
-  if (incompatible) out.incompatible = true;
-  return out;
+  return _mkFormula(
+    { op: 'str.replace', args: [astOf(s), astOf(from), astOf(to)] },
+    sorts, false, { stringResult: true, incompatible }
+  );
 }
 
-// mkReplaceAll(s, from, to) — `str.replace_all` (Z3 extension).
-// Matches JS String.prototype.replaceAll(string, string) when
-// `from` is non-empty and `to` has no `$` patterns.
 function mkReplaceAll(s, from, to) {
   if (!s || !from || !to) return null;
   if (s.value && s.value.kind === 'str' &&
@@ -19017,60 +18970,43 @@ function mkReplaceAll(s, from, to) {
     { formula: from, targetSort: 'String' },
     { formula: to, targetSort: 'String' },
   ]);
-  const out = {
-    expr: '(str.replace_all ' + s.expr + ' ' + from.expr + ' ' + to.expr + ')',
-    sorts,
-    isBool: false,
-    stringResult: true,
-  };
-  if (incompatible) out.incompatible = true;
-  return out;
+  return _mkFormula(
+    { op: 'str.replace_all', args: [astOf(s), astOf(from), astOf(to)] },
+    sorts, false, { stringResult: true, incompatible }
+  );
 }
 
-// mkToLower(s) / mkToUpper(s) — Z3 string-theory extensions.
 function mkToLower(s) {
   if (!s) return null;
   if (s.value && s.value.kind === 'str') return mkConst(s.value.val.toLowerCase());
   const { sorts, incompatible } = resolveOperandSorts([
     { formula: s, targetSort: 'String' },
   ]);
-  const out = {
-    expr: '(str.to_lower ' + s.expr + ')',
-    sorts,
-    isBool: false,
-    stringResult: true,
-  };
-  if (incompatible) out.incompatible = true;
-  return out;
+  return _mkFormula(
+    { op: 'str.to_lower', args: [astOf(s)] },
+    sorts, false, { stringResult: true, incompatible }
+  );
 }
+
 function mkToUpper(s) {
   if (!s) return null;
   if (s.value && s.value.kind === 'str') return mkConst(s.value.val.toUpperCase());
   const { sorts, incompatible } = resolveOperandSorts([
     { formula: s, targetSort: 'String' },
   ]);
-  const out = {
-    expr: '(str.to_upper ' + s.expr + ')',
-    sorts,
-    isBool: false,
-    stringResult: true,
-  };
-  if (incompatible) out.incompatible = true;
-  return out;
+  return _mkFormula(
+    { op: 'str.to_upper', args: [astOf(s)] },
+    sorts, false, { stringResult: true, incompatible }
+  );
 }
 
-// mkIte(cond, thenF, elseF) — SMT-LIB `ite`. This is the
-// symbolic-heap primitive: when two paths write different
-// values into the same heap cell, the merged cell's formula is
-// `ite(pathOfA, valueOnA, valueOnB)`, which keeps the causal
-// link between the branch that performed the write and the
-// value a later read observes.
 function mkIte(cond, thenF, elseF) {
   if (!cond || !thenF || !elseF) return null;
   if (cond.value) {
     return concreteTruthiness(cond.value) ? thenF : elseF;
   }
-  if (thenF === elseF || (thenF.expr === elseF.expr && sortOf(thenF) === sortOf(elseF) &&
+  if (thenF === elseF || (astEquals(astOf(thenF), astOf(elseF)) &&
+      sortOf(thenF) === sortOf(elseF) &&
       !thenF.incompatible && !elseF.incompatible)) {
     return thenF;
   }
@@ -19078,17 +19014,15 @@ function mkIte(cond, thenF, elseF) {
       elseF.value && elseF.value.kind === 'bool') {
     if (thenF.value.val === true && elseF.value.val === false) {
       if (cond.isBool) return cond;
-      const out = { expr: toBool(cond), sorts: cond.sorts, isBool: true };
-      if (cond.incompatible || (cond.sorts && cond.sorts.__conflict)) out.incompatible = true;
-      return out;
+      return _mkFormula(toBoolAst(cond), cond.sorts, true, {
+        incompatible: !!(cond.incompatible || (cond.sorts && cond.sorts.__conflict)),
+      });
     }
     if (thenF.value.val === false && elseF.value.val === true) {
       return mkNot(cond);
     }
   }
 
-  // Determine the common branch sort, upgrading a bare Int-default
-  // sym on one branch to match the other branch's fixed sort.
   const ts = sortOf(thenF);
   const es = sortOf(elseF);
   let branchSort;
@@ -19108,18 +19042,13 @@ function mkIte(cond, thenF, elseF) {
     { formula: elseF, targetSort: branchSort },
   ]);
 
-  const out = {
-    expr: '(ite ' + toBool(cond) + ' ' + thenF.expr + ' ' + elseF.expr + ')',
-    sorts,
-    isBool: branchSort === 'Bool',
-  };
-  if (branchSort === 'String') out.stringResult = true;
-  if (incompatible) out.incompatible = true;
-  return out;
+  return _mkFormula(
+    { op: 'ite', args: [toBoolAst(cond), astOf(thenF), astOf(elseF)] },
+    sorts, branchSort === 'Bool',
+    { stringResult: branchSort === 'String', incompatible }
+  );
 }
 
-// mkArith(op, l, r) — integer arithmetic. Supports +, -, *, div, mod.
-// Operands must both be Int-sorted; String/Bool → incompatible.
 function mkArith(op, l, r) {
   if (!l || !r) return null;
   if (l.value && l.value.kind === 'int' && r.value && r.value.kind === 'int') {
@@ -19139,13 +19068,10 @@ function mkArith(op, l, r) {
     { formula: l, targetSort: 'Int' },
     { formula: r, targetSort: 'Int' },
   ]);
-  const r2 = {
-    expr: '(' + smtOp + ' ' + l.expr + ' ' + r.expr + ')',
-    sorts,
-    isBool: false,
-  };
-  if (incompatible) r2.incompatible = true;
-  return r2;
+  return _mkFormula(
+    { op: smtOp, args: [astOf(l), astOf(r)] },
+    sorts, false, { incompatible }
+  );
 }
 
 // hasSym(o) — true iff the formula references at least one sym.
@@ -19394,8 +19320,8 @@ function nodeKey(root) {
 
 // Extract the leading static string literal prefix of an SMT string expression
 // before the first symbolic operand (iteratively walking `str.++` trees).
-function extractStaticPrefix(expr) {
-  const root = parseSmtExpr(expr);
+function extractStaticPrefix(formulaOrExpr) {
+  const root = astOf(formulaOrExpr);
   if (!root) return '';
   const stack = [root];
   let prefix = '';
@@ -19414,8 +19340,8 @@ function extractStaticPrefix(expr) {
 
 // Render an SMT `str.++` tree as a human-readable URL/endpoint pattern with
 // `<*>` placeholders for symbolic segments (used by fetch-trace).
-function extractConcatPattern(expr) {
-  const root = parseSmtExpr(expr);
+function extractConcatPattern(formulaOrExpr) {
+  const root = astOf(formulaOrExpr);
   if (!root) return null;
   const parts = [];
   let hasLit = false;
@@ -19613,9 +19539,9 @@ function decodeJsonStringInner(raw) {
 const _EVAL_UNSUPPORTED = Symbol('smt-eval-unsupported');
 
 // Strictly iterative concrete SMT expression evaluator under `witness`.
-function evalSmtString(expr, witness) {
+function evalSmtString(formulaOrExpr, witness) {
   if (!witness || typeof witness !== 'object') return null;
-  const root = parseSmtExpr(expr);
+  const root = astOf(formulaOrExpr);
   if (!root) return null;
 
   const stack = [{ node: root, idx: 0, vals: null }];
@@ -19629,7 +19555,12 @@ function evalSmtString(expr, witness) {
     if (n.int !== undefined) { lastVal = n.int; stack.pop(); continue; }
     if (n.bool !== undefined) { lastVal = n.bool; stack.pop(); continue; }
     if (n.sym !== undefined) {
-      lastVal = Object.prototype.hasOwnProperty.call(witness, n.sym) ? witness[n.sym] : _EVAL_UNSUPPORTED;
+      if (Object.prototype.hasOwnProperty.call(witness, n.sym)) {
+        lastVal = witness[n.sym];
+      } else {
+        const unq = unquoteName(n.sym);
+        lastVal = Object.prototype.hasOwnProperty.call(witness, unq) ? witness[unq] : _EVAL_UNSUPPORTED;
+      }
       stack.pop();
       continue;
     }
@@ -19821,11 +19752,7 @@ function rewriteSmtAst(root, visitor) {
 // replaces each call bottom-up with `INNER` and collects the sound guard
 // `(not (str.contains INNER NEEDLE))`.
 function reduceReplaceAllNoOp(formula) {
-  if (!formula || typeof formula.expr !== 'string' ||
-      formula.expr.indexOf('(str.replace_all ') === -1) {
-    return { formula, guards: [] };
-  }
-  const root = parseSmtExpr(formula.expr);
+  const root = astOf(formula);
   if (!root) return { formula, guards: [] };
   const guards = [];
   const seen = new Set();
@@ -19844,25 +19771,19 @@ function reduceReplaceAllNoOp(formula) {
   });
   if (guards.length === 0) return { formula, guards };
   return {
-    formula: {
-      expr: serializeSmtAst(rewritten),
-      sorts: formula.sorts,
-      isBool: formula.isBool,
+    formula: _mkFormula(rewritten, formula.sorts, formula.isBool, {
       stringResult: formula.stringResult,
-    },
+    }),
     guards,
   };
 }
 
-// Sound AST check: if `expr` is a direct `(str.replace_all ...)` chain where an
-// inner replacement eliminates a single character `c` present in `payload` and
-// no outer replacement re-introduces `c`, then `payload` is provably UNSAT.
-function replaceAllEliminatesSubstr(expr, payload) {
-  if (typeof expr !== 'string' || typeof payload !== 'string' || !payload ||
-      expr.indexOf('(str.replace_all ') === -1) {
-    return false;
-  }
-  let cur = parseSmtExpr(expr);
+// Sound AST check: if `formulaOrExpr` is a direct `(str.replace_all ...)` chain
+// where an inner replacement eliminates a single character `c` present in `payload`
+// and no outer replacement re-introduces `c`, then `payload` is provably UNSAT.
+function replaceAllEliminatesSubstr(formulaOrExpr, payload) {
+  if (!formulaOrExpr || typeof payload !== 'string' || !payload) return false;
+  let cur = astOf(formulaOrExpr);
   const outerRepls = [];
   while (cur && cur.op === 'str.replace_all' && Array.isArray(cur.args) && cur.args.length === 3) {
     const needle = cur.args[1] && cur.args[1].lit !== undefined ? cur.args[1].lit : null;
@@ -19883,12 +19804,11 @@ function replaceAllEliminatesSubstr(expr, payload) {
 // Sound iterative AST check: inspect top-level conjuncts of `basePath` for
 // `(not (str.contains valExpr lit))` or De Morgan `(not (or ... (str.contains valExpr lit) ...))`.
 function pathForbidsPayloadSubstr(basePath, valExpr, payload) {
-  if (!basePath || typeof basePath.expr !== 'string' ||
-      typeof valExpr !== 'string' || typeof payload !== 'string' || !payload) {
+  if (!basePath || !valExpr || typeof payload !== 'string' || !payload) {
     return false;
   }
-  const pathRoot = parseSmtExpr(basePath.expr);
-  const valRoot = parseSmtExpr(valExpr);
+  const pathRoot = astOf(basePath);
+  const valRoot = astOf(valExpr);
   if (!pathRoot || !valRoot) return false;
   const targetKey = nodeKey(valRoot);
   const targetLowerKey = nodeKey({ op: 'js.toLowerCase', args: [valRoot] });
@@ -19926,19 +19846,19 @@ function pathForbidsPayloadSubstr(basePath, valExpr, payload) {
 }
 
 module.exports = {
-  mkSym, mkConst, mkNot, mkAnd, mkOr, mkCmp,
+  mkSym, mkConst, mkApp, mkNot, mkAnd, mkOr, mkCmp,
   mkConcat, mkLength, mkContains, mkPrefixOf, mkSuffixOf, mkSubstr,
   mkAt, mkIndexOf, mkReplace, mkReplaceAll, mkToLower, mkToUpper,
   mkArith, mkIte,
   hasSym, emitDeclarations,
-  // Canonical SMT-LIB AST, rewriters, prefix/pattern queries, catch-free codecs & evaluator
-  parseSmtExpr, serializeSmtAst, rewriteSmtAst, nodeKey, readSmtSexp, parseSmtStringLit,
+  // Canonical AST-first SMT primitives, rewriters, prefix/pattern queries, catch-free codecs & evaluator
+  astOf, astEquals, parseSmtExpr, serializeSmtAst, rewriteSmtAst, nodeKey, readSmtSexp, parseSmtStringLit,
   extractStaticPrefix, extractConcatPattern, evalSmtString,
   reduceReplaceAllNoOp, replaceAllEliminatesSubstr, pathForbidsPayloadSubstr,
   encodeBase64Latin1, decodeBase64Latin1,
   encodePercentUtf8, decodePercentUtf8, decodeJsonStringInner,
   // Internals exposed for tests
-  _internals: { quoteName, unquoteName, quoteString, mergeSorts, toBool, isStringSide, sortOf },
+  _internals: { quoteName, unquoteName, quoteString, mergeSorts, toBool, toBoolAst, isStringSide, sortOf },
 };
 
   };
@@ -28177,11 +28097,9 @@ let _sharedSolverUses = 0;
 const _declaredSorts = new Map();   // symName → 'Int' | 'String' | 'Bool'
 let _solverQueue = Promise.resolve();
 
-// Z3 4.16's incremental `seq` theory can leave dangling enodes after `pop()`
-// on `str.replace_all` / `str.in_re` / `str.replace` assertions, eventually
-// triggering `smt::context::propagate_bool_var_enode` WASM OOB memory faults.
-// Run those queries on a fresh one-shot Solver and recycle `_sharedSolver`
-// periodically so long Node/browser sessions stay rock-solid.
+// Isolate heavy string/regex ops (`str.replace_all`, `str.replace`, `str.in_re`)
+// onto a fresh Solver released immediately via `.release()`, and recycle
+// `_sharedSolver` periodically so long Node/browser sessions stay rock-solid.
 const Z3_ISOLATED_OP_RE = /\((?:str\.replace_all|str\.replace|str\.in_re) /;
 const SHARED_SOLVER_RECYCLE_USES = 64;
 const SHARED_SOLVER_RECYCLE_DECLS = 128;
@@ -28475,25 +28393,42 @@ function _lowerCustomJsOpsForRefutation(expr, origSorts) {
   if (_hasUrlProtocolOp(cur)) {
     const rep = _replaceUrlOpsAst(cur, '__ru');
     cur = rep.expr;
-    for (const e of rep.entries) {
+    const hasPrefixConstraint =
+      cur.indexOf('(str.prefixof ') !== -1 || cur.indexOf('(str.++ ') !== -1;
+    for (let ei = 0; ei < rep.entries.length; ei++) {
+      const e = rep.entries[ei];
       sorts[e.symName] = 'String';
       const symTok = '|' + e.symName + '|';
+      // Only attach URL-scheme prefix implications when `cur` actually constrains
+      // a string prefix/equality — otherwise contrapositive case-splitting across
+      // 5 schemes against `(str.substr ...)` + `(str.contains ...)` causes Z3
+      // timeouts on trivially SAT branches.
+      const innerHasEq = cur.indexOf('(= ' + e.innerExpr + ' ') !== -1 ||
+        cur.indexOf(' ' + e.innerExpr + ')') !== -1;
+      if (!hasPrefixConstraint && !innerHasEq) continue;
+      let innerTok = e.innerExpr;
+      if (innerTok[0] === '(') {
+        const aliasName = '__ruin_' + ei;
+        sorts[aliasName] = 'String';
+        innerTok = '|' + aliasName + '|';
+        axioms.push('(= ' + innerTok + ' ' + e.innerExpr + ')');
+      }
       if (e.kind === 'protocol') {
-        axioms.push('(=> (str.prefixof "javascript:" ' + e.innerExpr + ') (= ' + symTok + ' "javascript:"))');
-        axioms.push('(=> (str.prefixof "data:" ' + e.innerExpr + ') (= ' + symTok + ' "data:"))');
-        axioms.push('(=> (str.prefixof "vbscript:" ' + e.innerExpr + ') (= ' + symTok + ' "vbscript:"))');
-        axioms.push('(=> (str.prefixof "https://" ' + e.innerExpr + ') (= ' + symTok + ' "https:"))');
-        axioms.push('(=> (str.prefixof "http://" ' + e.innerExpr + ') (= ' + symTok + ' "http:"))');
+        axioms.push('(=> (str.prefixof "javascript:" ' + innerTok + ') (= ' + symTok + ' "javascript:"))');
+        axioms.push('(=> (str.prefixof "data:" ' + innerTok + ') (= ' + symTok + ' "data:"))');
+        axioms.push('(=> (str.prefixof "vbscript:" ' + innerTok + ') (= ' + symTok + ' "vbscript:"))');
+        axioms.push('(=> (str.prefixof "https://" ' + innerTok + ') (= ' + symTok + ' "https:"))');
+        axioms.push('(=> (str.prefixof "http://" ' + innerTok + ') (= ' + symTok + ' "http:"))');
       } else if (e.kind === 'origin') {
-        axioms.push('(=> (str.prefixof "javascript:" ' + e.innerExpr + ') (= ' + symTok + ' "null"))');
-        axioms.push('(=> (str.prefixof "data:" ' + e.innerExpr + ') (= ' + symTok + ' "null"))');
-        axioms.push('(=> (str.prefixof "vbscript:" ' + e.innerExpr + ') (= ' + symTok + ' "null"))');
-        axioms.push('(=> (str.prefixof "https://" ' + e.innerExpr + ') (str.prefixof "https://" ' + symTok + '))');
-        axioms.push('(=> (str.prefixof "http://" ' + e.innerExpr + ') (str.prefixof "http://" ' + symTok + '))');
+        axioms.push('(=> (str.prefixof "javascript:" ' + innerTok + ') (= ' + symTok + ' "null"))');
+        axioms.push('(=> (str.prefixof "data:" ' + innerTok + ') (= ' + symTok + ' "null"))');
+        axioms.push('(=> (str.prefixof "vbscript:" ' + innerTok + ') (= ' + symTok + ' "null"))');
+        axioms.push('(=> (str.prefixof "https://" ' + innerTok + ') (str.prefixof "https://" ' + symTok + '))');
+        axioms.push('(=> (str.prefixof "http://" ' + innerTok + ') (str.prefixof "http://" ' + symTok + '))');
       } else {
-        axioms.push('(=> (and (str.prefixof "javascript:" ' + e.innerExpr + ') (not (str.prefixof "javascript://" ' + e.innerExpr + '))) (= ' + symTok + ' ""))');
-        axioms.push('(=> (str.prefixof "data:" ' + e.innerExpr + ') (= ' + symTok + ' ""))');
-        axioms.push('(=> (and (str.prefixof "vbscript:" ' + e.innerExpr + ') (not (str.prefixof "vbscript://" ' + e.innerExpr + '))) (= ' + symTok + ' ""))');
+        axioms.push('(=> (and (str.prefixof "javascript:" ' + innerTok + ') (not (str.prefixof "javascript://" ' + innerTok + '))) (= ' + symTok + ' ""))');
+        axioms.push('(=> (str.prefixof "data:" ' + innerTok + ') (= ' + symTok + ' ""))');
+        axioms.push('(=> (and (str.prefixof "vbscript:" ' + innerTok + ') (not (str.prefixof "vbscript://" ' + innerTok + '))) (= ' + symTok + ' ""))');
       }
     }
   }
@@ -29219,7 +29154,7 @@ async function _getModelRaw(formula, timeoutMs) {
             const rawName = String(typeof decl.name === 'function' ? decl.name() : decl.name);
             const origName = encodedToOrig[rawName] || SMT._internals.unquoteName(rawName);
             if (!formula.sorts || !(origName in formula.sorts) || origName === '__conflict') continue;
-            const ast = model.eval(decl.call());
+            const ast = model.eval(decl.call(), true);
             out[origName] = astToJs(ast, formula.sorts[origName]);
           }
         } finally {
@@ -29265,19 +29200,28 @@ function decodeZ3StringEscapes(s) {
 function astToJs(ast, sort) {
   if (ast == null) return undefined;
   const hasAsString = typeof ast.asString === 'function';
-  const raw = hasAsString ? ast.asString() : String(ast);
-  if (raw == null) return undefined;
   if (sort === 'String') {
+    // On real z3-solver 5.x `SeqImpl` objects (`typeof ast.ast === 'number'`),
+    // `asString()` throws `Not a string value` if the evaluated AST is not a
+    // concrete string literal (e.g. an uninterpreted/symbolic term). Check the
+    // SMT-LIB printer first so we stay 100% catch-free.
+    if (hasAsString && typeof ast.ast === 'number') {
+      const printed = String(ast);
+      if (printed.length >= 2 && printed[0] === '"' && printed[printed.length - 1] === '"') {
+        return decodeZ3StringEscapes(ast.asString());
+      }
+      return '';
+    }
+    const raw = hasAsString ? ast.asString() : String(ast);
+    if (raw == null) return undefined;
     let str = raw;
-    // `asString()` on the vendored build already returns the
-    // unquoted content; stripping outer quotes there would
-    // corrupt real string values like `"quoted"`. Only strip
-    // SMT-LIB outer quotes when falling back to `toString()`.
     if (!hasAsString && str.length >= 2 && str[0] === '"' && str[str.length - 1] === '"') {
       str = str.slice(1, -1).replace(/""/g, '"');
     }
     return decodeZ3StringEscapes(str);
   }
+  const raw = (hasAsString && typeof ast.ast !== 'number') ? ast.asString() : String(ast);
+  if (raw == null) return undefined;
   if (sort === 'Bool') {
     return raw === 'true';
   }
@@ -36433,17 +36377,12 @@ function applySmtCallOp(op, recv, args) {
     case 'jsTrim':
     case 'jsTrimStart':
     case 'jsTrimEnd': {
-      if (!recv || !recv.expr || !recv.stringResult) return null;
+      if (!recv || !recv.stringResult) return null;
       const fnName = op === 'jsToLowerCase' ? 'js.toLowerCase'
         : (op === 'jsToUpperCase' ? 'js.toUpperCase'
           : (op === 'jsTrim' ? 'js.trim'
             : (op === 'jsTrimStart' ? 'js.trimStart' : 'js.trimEnd')));
-      return {
-        expr: '(' + fnName + ' ' + recv.expr + ')',
-        sorts: recv.sorts || Object.create(null),
-        isBool: false,
-        stringResult: true,
-      };
+      return SMT.mkApp(fnName, [recv], { stringResult: true });
     }
     case 'charAt':
       return SMT.mkAt(recv, args[0] || SMT.mkConst(0));
