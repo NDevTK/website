@@ -117,39 +117,19 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
       let originVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
       let hostnameVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
       let hostVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
-      if (rawF && rawF.expr && rawF.stringResult) {
+      if (rawF && rawF.stringResult) {
         hrefVal = D.withFormula(hrefVal, rawF);
-        protoVal = D.withFormula(protoVal, {
-          expr: '(js.urlProtocol ' + rawF.expr + ')',
-          sorts: rawF.sorts || Object.create(null),
-          isBool: false,
-          stringResult: true,
-        });
-        originVal = D.withFormula(originVal, {
-          expr: '(js.urlOrigin ' + rawF.expr + ')',
-          sorts: rawF.sorts || Object.create(null),
-          isBool: false,
-          stringResult: true,
-        });
-        hostnameVal = D.withFormula(hostnameVal, {
-          expr: '(js.urlHostname ' + rawF.expr + ')',
-          sorts: rawF.sorts || Object.create(null),
-          isBool: false,
-          stringResult: true,
-        });
-        hostVal = D.withFormula(hostVal, {
-          expr: '(js.urlHost ' + rawF.expr + ')',
-          sorts: rawF.sorts || Object.create(null),
-          isBool: false,
-          stringResult: true,
-        });
+        protoVal = D.withFormula(protoVal, SMT.mkApp('js.urlProtocol', [rawF], { stringResult: true }));
+        originVal = D.withFormula(originVal, SMT.mkApp('js.urlOrigin', [rawF], { stringResult: true }));
+        hostnameVal = D.withFormula(hostnameVal, SMT.mkApp('js.urlHostname', [rawF], { stringResult: true }));
+        hostVal = D.withFormula(hostVal, SMT.mkApp('js.urlHost', [rawF], { stringResult: true }));
       }
       // Relative-path / http(s)-prefix URL scheme soundness:
       //   - `new URL('/items/' + x, location.origin)` (prefix `/[^/\\]` or `[?#]`
       //     with a safe `http:`/`https:` base) is guaranteed to inherit the base's
       //     `http:`/`https:` scheme and cannot ever produce `javascript:`/`data:`.
       //   - `new URL('https://...' + x)` is already `http:`/`https:`.
-      const staticPref = rawF && rawF.expr ? SMT.extractStaticPrefix(rawF.expr) : '';
+      const staticPref = rawF ? SMT.extractStaticPrefix(rawF) : '';
       const safePrefixScheme = /^https?:\/\//i.test(staticPref) ||
         ((/^\/[^/\\]/.test(staticPref) || /^[?#]/.test(staticPref)) && isSafeBaseUrlArg(ctx, baseArg));
       if (safePrefixScheme && urlLabels && urlLabels.size > 0) {

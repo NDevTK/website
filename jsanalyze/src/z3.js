@@ -1502,11 +1502,9 @@ async function solveWithBrowserInvariants(candFormula, symbolTable, timeoutMs) {
   if (inv) {
     let simpFormula = candFormula;
     const sl1Syms = [];
-    if (candFormula && typeof candFormula.expr === 'string' &&
-        candFormula.expr.indexOf('(str.substr ') !== -1 && symbolTable && candFormula.sorts) {
-      let expr = candFormula.expr;
-      let sorts = null;
-      const extraEqs = [];
+    const candRoot = SMT.astOf(candFormula);
+    if (candRoot && symbolTable && candFormula.sorts) {
+      const sliceBySym = new Map();
       for (const symName of Object.keys(candFormula.sorts)) {
         if (candFormula.sorts[symName] !== 'String') continue;
         const meta = symbolTable[symName];
@@ -1516,22 +1514,43 @@ async function solveWithBrowserInvariants(candFormula, symbolTable, timeoutMs) {
         else if (meta.prop === 'search' && meta.delivery === 'location-search' && !meta.queryParam) pfx = '?';
         else if (meta.prop === 'pathname' && meta.delivery === 'location-pathname') pfx = '/';
         if (!pfx) continue;
-        const qSym = SMT._internals.quoteName(symName);
-        const subPat = '(str.substr ' + qSym + ' 1 (- (str.len ' + qSym + ') 1))';
-        if (expr.indexOf(subPat) === -1) continue;
-        const tailSym = '__sl1_' + sl1Syms.length;
-        sl1Syms.push(tailSym);
-        if (!sorts) sorts = Object.assign(Object.create(null), candFormula.sorts);
-        sorts[tailSym] = 'String';
-        expr = expr.split(subPat).join('|' + tailSym + '|');
-        extraEqs.push('(= ' + qSym + ' (str.++ ' + SMT.mkConst(pfx).expr + ' |' + tailSym + '|))');
+        const encSym = SMT._internals.quoteName(symName).slice(1, -1);
+        sliceBySym.set(encSym, { symName, pfx, tailSym: null });
       }
-      if (extraEqs.length > 0) {
-        simpFormula = {
-          expr: '(and ' + expr + ' ' + extraEqs.join(' ') + ')',
-          sorts,
-          isBool: true,
-        };
+      if (sliceBySym.size > 0) {
+        let sorts = null;
+        const extraEqs = [];
+        const rewritten = SMT.rewriteSmtAst(candRoot, (n) => {
+          if (n && n.op === 'str.substr' && Array.isArray(n.args) && n.args.length === 3 &&
+              n.args[0] && n.args[0].sym !== undefined &&
+              n.args[1] && n.args[1].int === 1 &&
+              n.args[2] && n.args[2].op === '-' && Array.isArray(n.args[2].args) && n.args[2].args.length === 2 &&
+              n.args[2].args[1] && n.args[2].args[1].int === 1 &&
+              n.args[2].args[0] && n.args[2].args[0].op === 'str.len' &&
+              Array.isArray(n.args[2].args[0].args) && n.args[2].args[0].args.length === 1 &&
+              n.args[2].args[0].args[0] && n.args[2].args[0].args[0].sym === n.args[0].sym) {
+            const spec = sliceBySym.get(n.args[0].sym);
+            if (spec) {
+              if (!spec.tailSym) {
+                spec.tailSym = '__sl1_' + sl1Syms.length;
+                sl1Syms.push(spec.tailSym);
+                if (!sorts) sorts = Object.assign(Object.create(null), candFormula.sorts);
+                sorts[spec.tailSym] = 'String';
+                const qSym = SMT._internals.quoteName(spec.symName);
+                extraEqs.push('(= ' + qSym + ' (str.++ ' + SMT.mkConst(spec.pfx).expr + ' |' + spec.tailSym + '|))');
+              }
+              return { sym: spec.tailSym, piped: true };
+            }
+          }
+          return n;
+        });
+        if (extraEqs.length > 0) {
+          simpFormula = {
+            expr: '(and ' + SMT.serializeSmtAst(rewritten) + ' ' + extraEqs.join(' ') + ')',
+            sorts,
+            isBool: true,
+          };
+        }
       }
     }
     const preferred = sl1Syms.length > 0 ? simpFormula : SMT.mkAnd(candFormula, inv);
@@ -1690,19 +1709,26 @@ async function resolveVirtualDecoderRoots(witness, solveFormula, symbolTable, ti
     if (vr && activeRootSet.has(vr)) activeVirtualSyms.add(sym);
   }
 
-  let expr = (solveFormula && typeof solveFormula.expr === 'string') ? solveFormula.expr : 'true';
   const sorts = Object.assign(Object.create(null), (solveFormula && solveFormula.sorts) || Object.create(null));
-
+  const substMap = new Map();
   for (const sym of activeVirtualSyms) {
     const sort = sorts[sym] || 'String';
     delete sorts[sym];
-    const tok = SMT.mkSym(sym, sort).expr;
+    const encSym = SMT._internals.quoteName(sym).slice(1, -1);
     const rawVal = Object.prototype.hasOwnProperty.call(witness, sym)
       ? witness[sym]
       : (sort === 'Int' ? 0 : (sort === 'Bool' ? false : ''));
-    const lit = SMT.mkConst(rawVal).expr;
-    expr = expr.split(tok).join(lit);
+    const constAst = SMT.astOf(SMT.mkConst(rawVal));
+    substMap.set(encSym, constAst);
+    substMap.set(sym, constAst);
   }
+  const solveRoot = SMT.astOf(solveFormula);
+  const expr = solveRoot
+    ? SMT.serializeSmtAst(SMT.rewriteSmtAst(solveRoot, (n) => {
+        if (n && n.sym !== undefined && substMap.has(n.sym)) return substMap.get(n.sym);
+        return n;
+      }))
+    : 'true';
 
   const eqs = [];
   const relaxedEqs = [];

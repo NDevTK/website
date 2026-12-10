@@ -218,13 +218,8 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
       const reached = collectReachableHeapTaint(state, [arg]);
       let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
       const argF = formulaForValue(ctx, arg, loc);
-      if (argF && argF.expr && argF.stringResult) {
-        out = D.withFormula(out, {
-          expr: '(js.atob ' + argF.expr + ')',
-          sorts: argF.sorts || Object.create(null),
-          isBool: false,
-          stringResult: true,
-        });
+      if (argF && argF.stringResult) {
+        out = D.withFormula(out, SMT.mkApp('js.atob', [argF], { stringResult: true }));
       }
       return { state, value: out };
     }
@@ -252,13 +247,8 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
       const reached = collectReachableHeapTaint(state, [arg]);
       let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
       const argF = formulaForValue(ctx, arg, loc);
-      if (argF && argF.expr && argF.stringResult) {
-        out = D.withFormula(out, {
-          expr: '(js.' + opName + ' ' + argF.expr + ')',
-          sorts: argF.sorts || Object.create(null),
-          isBool: false,
-          stringResult: true,
-        });
+      if (argF && argF.stringResult) {
+        out = D.withFormula(out, SMT.mkApp('js.' + opName, [argF], { stringResult: true }));
       }
       return { state, value: out };
     }
@@ -294,13 +284,8 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
         out = D.withSanitizedFor(out, mergedSan);
       }
       const argF = formulaForValue(ctx, arg, loc);
-      if (argF && argF.expr && argF.stringResult) {
-        out = D.withFormula(out, {
-          expr: '(js.' + opName + ' ' + argF.expr + ')',
-          sorts: argF.sorts || Object.create(null),
-          isBool: false,
-          stringResult: true,
-        });
+      if (argF && argF.stringResult) {
+        out = D.withFormula(out, SMT.mkApp('js.' + opName, [argF], { stringResult: true }));
       }
       return { state, value: out };
     }
@@ -514,13 +499,8 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
         let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
         if (!hasCustomReplacer && arg && isStringLikeValue(arg)) {
           const argF = formulaForValue(ctx, arg, loc);
-          if (argF && argF.expr && argF.stringResult) {
-            const innerF = {
-              expr: '(js.jsonStringifyInner ' + argF.expr + ')',
-              sorts: argF.sorts || Object.create(null),
-              isBool: false,
-              stringResult: true,
-            };
+          if (argF && argF.stringResult) {
+            const innerF = SMT.mkApp('js.jsonStringifyInner', [argF], { stringResult: true });
             const quoted = SMT.mkConcat(SMT.mkConst('"'), SMT.mkConcat(innerF, SMT.mkConst('"')));
             if (quoted && !quoted.incompatible) out = D.withFormula(out, quoted);
           }

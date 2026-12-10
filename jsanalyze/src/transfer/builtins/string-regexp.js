@@ -534,11 +534,11 @@ function createStringRegexpBuiltins(deps) {
           return { state, value: D.concrete(reObj.test(strArg.value), 'boolean', loc, strArg.labels) };
         }
         const strF = strArg ? formulaForValue(ctx, strArg, loc) : null;
-        if (strF && strF.expr && strF.stringResult &&
+        if (strF && strF.stringResult &&
             reFlags.indexOf('m') === -1 && reFlags.indexOf('y') === -1) {
           const ci = reFlags.indexOf('i') !== -1;
           const targetF = ci
-            ? { expr: '(js.toLowerCase ' + strF.expr + ')', sorts: strF.sorts || Object.create(null), isBool: false, stringResult: true }
+            ? SMT.mkApp('js.toLowerCase', [strF], { stringResult: true })
             : strF;
   
           const expandLiteralAlts = (pat) => {
