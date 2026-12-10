@@ -437,6 +437,53 @@ const tests = [
         'pre-fetched external script converted cleanly: ' + preOut);
     },
   },
+
+  {
+    name: 'type-driven (not name-matched): aliased Document/tag/attr variables convert while shadowed plain `document` object is left untouched',
+    async fn() {
+      const files = {
+        'index.html': '<!doctype html><html><body><div id="b"></div><script src="app.js"></script></body></html>',
+        'app.js': [
+          // 1. Aliased Document, variable tag name, aliased head, variable attr name — ZERO literal 'document'/'style' names at the call sites!
+          'var d = document;',
+          'var tag = "style";',
+          'var s = d.createElement(tag);',
+          's.appendChild(d.createTextNode(".aliased { color: green; }"));',
+          'var h = d.head;',
+          'h.appendChild(s);',
+          'var attrName = "style";',
+          'var box = d.getElementById("b");',
+          'box.setAttribute(attrName, "color: purple");',
+          // 2. Shadowed plain JS object named `document` — MUST NOT be rewritten!
+          '(function () {',
+          '  var document = {',
+          '    createElement: function () { return { textContent: "" }; },',
+          '    head: { appendChild: function () {} },',
+          '  };',
+          '  var fakeStyle = document.createElement("style");',
+          '  fakeStyle.textContent = "plain-obj-data";',
+          '  document.head.appendChild(fakeStyle);',
+          '})();',
+        ].join('\n'),
+      };
+      const out = await domConvert.convertProject(files);
+      const appOut = out['app.js'];
+
+      assert(appOut.includes('var s = new CSSStyleSheet()'),
+        'aliased d.createElement(tag) must convert via TypeDB HTMLStyleElement: ' + appOut);
+      assert(appOut.includes('s.replaceSync(String(".aliased { color: green; }"))'),
+        'aliased d.createTextNode(...) must convert via TypeDB dom-text-create: ' + appOut);
+      assert(appOut.includes('adoptedStyleSheets'),
+        'aliased h.appendChild(s) must adopt CSSStyleSheet: ' + appOut);
+      assert(!appOut.includes('box.setAttribute(attrName'),
+        'variable attrName="style" on Element.setAttribute must convert via TypeDB: ' + appOut);
+      assert(appOut.includes('__e.style.setProperty("color","purple")'),
+        'box.setAttribute(attrName, ...) rewritten to setProperty: ' + appOut);
+      assert(appOut.includes('var fakeStyle = document.createElement("style")') &&
+             appOut.includes('fakeStyle.textContent = "plain-obj-data"'),
+        'shadowed plain JS `document` must NOT be corrupted by name matching: ' + appOut);
+    },
+  },
 ];
 
 module.exports = { tests };

@@ -3791,7 +3791,7 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
 // Invoke a dynamic callee Value (used by Function.prototype.call/apply,
 // Array higher-order methods, Promise.then chaining, and Disjunct
 // callee fan-out). Returns `{ state, value }`.
-function objectToStringTagSingle(state, val) {
+function objectToStringTagSingle(state, val, db) {
   const target = unwrapPromiseValue(val);
   if (!target || (target.kind === D.V.CONCRETE && target.value === undefined)) return 'Undefined';
   if (target.kind === D.V.CONCRETE && target.value === null) return 'Null';
@@ -3827,25 +3827,25 @@ function objectToStringTagSingle(state, val) {
     if (target.typeName === 'Bool' || target.typeName === 'Boolean') return 'Boolean';
     if (target.typeName === 'Number') return 'Number';
     if (target.typeName === 'Function') return 'Function';
-    if (target.typeName === 'Window') return 'Window';
     if (target.typeName === 'Document') return 'HTMLDocument';
+    if (db && dbType(db, target.typeName)) return target.typeName;
   }
   return null;
 }
 
-function objectToStringTag(state, val) {
+function objectToStringTag(state, val, db) {
   const target = unwrapPromiseValue(val);
   if (target && target.kind === D.V.DISJUNCT && Array.isArray(target.variants) && target.variants.length > 0) {
     let common = null;
     for (let i = 0; i < target.variants.length; i++) {
-      const t = objectToStringTagSingle(state, target.variants[i]);
+      const t = objectToStringTagSingle(state, target.variants[i], db);
       if (!t) return null;
       if (common === null) common = t;
       else if (common !== t) return null;
     }
     return common;
   }
-  return objectToStringTagSingle(state, target);
+  return objectToStringTagSingle(state, target, db);
 }
 
 async function dispatchBuiltinBoundMethod(ctx, state, instr, effCallee, effThis, effArgs, loc) {
@@ -3875,7 +3875,7 @@ async function dispatchBuiltinBoundMethod(ctx, state, instr, effCallee, effThis,
     return { state, value: D.opaque([], 'String', loc) };
   }
   if (bm.ownerType === 'Object' && bm.methodName === 'toString') {
-    const tag = objectToStringTag(state, effThis);
+    const tag = objectToStringTag(state, effThis, ctx.typeDB);
     if (tag) {
       return { state, value: D.concrete('[object ' + tag + ']', 'string', loc) };
     }

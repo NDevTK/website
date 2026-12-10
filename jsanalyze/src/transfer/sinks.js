@@ -929,6 +929,9 @@ function createSinks(deps) {
       let targetType = null;
       let prop = null;
       let effect = null;
+      let returnType = null;
+      const argStrings = argValues.map(a =>
+        (a && a.kind === D.V.CONCRETE && typeof a.value === 'string') ? a.value : null);
       for (const cv of calleeVariants) {
         if (cv && cv.kind === D.V.CLOSURE) continue;
         for (const tv of thisVariants) {
@@ -937,6 +940,9 @@ function createSinks(deps) {
             if (!targetType) targetType = res.targetType || null;
             if (!prop) prop = res.prop || null;
             if (!effect && res.desc.effect) effect = res.desc.effect;
+            if (!returnType && res.desc.returnType) {
+              returnType = TDB.resolveReturnType(res.desc, argStrings) || null;
+            }
             continue;
           }
           // Sound fallback for untyped opaque/top receivers (e.g. HTML id globals or
@@ -958,6 +964,9 @@ function createSinks(deps) {
                   if (!targetType) targetType = owner;
                   if (!prop) prop = instr.methodName;
                   if (!effect && d.effect) effect = d.effect;
+                  if (!returnType && d.returnType) {
+                    returnType = TDB.resolveReturnType(d, argStrings) || null;
+                  }
                   break;
                 }
               }
@@ -971,6 +980,7 @@ function createSinks(deps) {
           targetType,
           prop,
           effect: effect || null,
+          returnType: returnType || null,
         });
       }
     }
@@ -980,6 +990,7 @@ function createSinks(deps) {
         targetType: null,
         prop: null,
         effect: null,
+        returnType: null,
       });
     }
   

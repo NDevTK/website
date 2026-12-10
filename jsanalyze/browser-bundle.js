@@ -762,11 +762,13 @@ const DEFAULT_TYPE_DB = {
       methods: {
         createElement: {
           returnType: { fromArg: 0, map: {}, default: 'HTMLElement' },
+          effect: { kind: 'dom-element-create', tagArg: 0 },
         },
         createElementNS: {
           returnType: { fromArg: 1, map: {}, default: 'HTMLElement' },
+          effect: { kind: 'dom-element-create', tagArg: 1 },
         },
-        createTextNode:    { args: [{}], returnType: 'Node', preservesLabelsFromArg: 0, smtOp: 'identityArg0' },
+        createTextNode:    { args: [{}], returnType: 'Node', preservesLabelsFromArg: 0, smtOp: 'identityArg0', effect: { kind: 'dom-text-create', textArg: 0 } },
         createDocumentFragment: { returnType: 'DocumentFragment' },
         createRange:       { returnType: 'Range' },
         getElementById:    { returnType: 'HTMLElement', domIdentity: 'arg:0' },
@@ -25517,7 +25519,7 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
 // Invoke a dynamic callee Value (used by Function.prototype.call/apply,
 // Array higher-order methods, Promise.then chaining, and Disjunct
 // callee fan-out). Returns `{ state, value }`.
-function objectToStringTagSingle(state, val) {
+function objectToStringTagSingle(state, val, db) {
   const target = unwrapPromiseValue(val);
   if (!target || (target.kind === D.V.CONCRETE && target.value === undefined)) return 'Undefined';
   if (target.kind === D.V.CONCRETE && target.value === null) return 'Null';
@@ -25553,25 +25555,25 @@ function objectToStringTagSingle(state, val) {
     if (target.typeName === 'Bool' || target.typeName === 'Boolean') return 'Boolean';
     if (target.typeName === 'Number') return 'Number';
     if (target.typeName === 'Function') return 'Function';
-    if (target.typeName === 'Window') return 'Window';
     if (target.typeName === 'Document') return 'HTMLDocument';
+    if (db && dbType(db, target.typeName)) return target.typeName;
   }
   return null;
 }
 
-function objectToStringTag(state, val) {
+function objectToStringTag(state, val, db) {
   const target = unwrapPromiseValue(val);
   if (target && target.kind === D.V.DISJUNCT && Array.isArray(target.variants) && target.variants.length > 0) {
     let common = null;
     for (let i = 0; i < target.variants.length; i++) {
-      const t = objectToStringTagSingle(state, target.variants[i]);
+      const t = objectToStringTagSingle(state, target.variants[i], db);
       if (!t) return null;
       if (common === null) common = t;
       else if (common !== t) return null;
     }
     return common;
   }
-  return objectToStringTagSingle(state, target);
+  return objectToStringTagSingle(state, target, db);
 }
 
 async function dispatchBuiltinBoundMethod(ctx, state, instr, effCallee, effThis, effArgs, loc) {
@@ -25601,7 +25603,7 @@ async function dispatchBuiltinBoundMethod(ctx, state, instr, effCallee, effThis,
     return { state, value: D.opaque([], 'String', loc) };
   }
   if (bm.ownerType === 'Object' && bm.methodName === 'toString') {
-    const tag = objectToStringTag(state, effThis);
+    const tag = objectToStringTag(state, effThis, ctx.typeDB);
     if (tag) {
       return { state, value: D.concrete('[object ' + tag + ']', 'string', loc) };
     }
@@ -35518,6 +35520,9 @@ function createSinks(deps) {
       let targetType = null;
       let prop = null;
       let effect = null;
+      let returnType = null;
+      const argStrings = argValues.map(a =>
+        (a && a.kind === D.V.CONCRETE && typeof a.value === 'string') ? a.value : null);
       for (const cv of calleeVariants) {
         if (cv && cv.kind === D.V.CLOSURE) continue;
         for (const tv of thisVariants) {
@@ -35526,6 +35531,9 @@ function createSinks(deps) {
             if (!targetType) targetType = res.targetType || null;
             if (!prop) prop = res.prop || null;
             if (!effect && res.desc.effect) effect = res.desc.effect;
+            if (!returnType && res.desc.returnType) {
+              returnType = TDB.resolveReturnType(res.desc, argStrings) || null;
+            }
             continue;
           }
           // Sound fallback for untyped opaque/top receivers (e.g. HTML id globals or
@@ -35547,6 +35555,9 @@ function createSinks(deps) {
                   if (!targetType) targetType = owner;
                   if (!prop) prop = instr.methodName;
                   if (!effect && d.effect) effect = d.effect;
+                  if (!returnType && d.returnType) {
+                    returnType = TDB.resolveReturnType(d, argStrings) || null;
+                  }
                   break;
                 }
               }
@@ -35560,6 +35571,7 @@ function createSinks(deps) {
           targetType,
           prop,
           effect: effect || null,
+          returnType: returnType || null,
         });
       }
     }
@@ -35569,6 +35581,7 @@ function createSinks(deps) {
         targetType: null,
         prop: null,
         effect: null,
+        returnType: null,
       });
     }
   
@@ -43044,13 +43057,44 @@ function convertJsFile(jsSource, trace, filename) {
     siteContextByPos[site.pos + ':' + site.endPos] = site;
   }
 
-  // --- 0. Self-contained `document.createElement('style')` injections ---
-  // Convert clean `const s = document.createElement('style'); s.textContent = css;
-  // parent.appendChild(s);` blocks to Constructable Stylesheets (`new CSSStyleSheet()`
-  // + `s.replaceSync(...)` + `adoptedStyleSheets`) so strict `style-src 'self'`
-  // (`style-src-elem`) never blocks them. Track any `s.innerHTML = css` spans
-  // owned by these style injections so Step 1 doesn't rewrite them to DOM nodes.
-  const styleInjections = HtmlTemplates.findAllStyleElementInjections(jsSource, fileTag, astCache);
+  // --- 0. Self-contained `HTMLStyleElement` injections (TypeDB-driven) ---
+  // Derive `styleCreateSpans`, `textNodeCreateSpans`, `domAppendSpans`, and
+  // `walkedCallSpans` strictly from `trace.calls` (TypeDB returnType / effect /
+  // targetType), so aliased `Document` variables (`const d = document;
+  // const s = d.createElement(tag)`) are matched by type while shadowed plain
+  // JS objects (`const document = { createElement() {} }`) are never touched.
+  const styleCreateSpans = new Set();
+  const textNodeCreateSpans = new Set();
+  const domAppendSpans = new Set();
+  const walkedCallSpans = new Set();
+  for (const c of trace.calls || []) {
+    if (!matchesFile(c.site) || c.site.pos == null || c.site.endPos == null) continue;
+    const ck = c.site.pos + ':' + c.site.endPos;
+    walkedCallSpans.add(ck);
+    const res = c.resolved;
+    if (!res || res.isUserClosure) continue;
+    const eff = res.effect;
+    if (res.returnType === 'HTMLStyleElement') {
+      styleCreateSpans.add(ck);
+    } else if (eff && eff.kind === 'dom-element-create' && typeof eff.tagArg === 'number') {
+      const ta = c.args && c.args[eff.tagArg];
+      if (ta && ta.kind === 'concrete' && typeof ta.value === 'string' && ta.value.toLowerCase() === 'style') {
+        styleCreateSpans.add(ck);
+      }
+    }
+    if (eff && eff.kind === 'dom-text-create') {
+      textNodeCreateSpans.add(ck);
+    }
+    if (res.targetType && (res.prop === 'appendChild' || res.prop === 'append')) {
+      domAppendSpans.add(ck);
+    }
+  }
+  const styleInjections = HtmlTemplates.findAllStyleElementInjections(jsSource, fileTag, astCache, {
+    styleCreateSpans,
+    textNodeCreateSpans,
+    domAppendSpans,
+    walkedCallSpans,
+  });
   const styleOwnedInnerHtmlSpans = new Set();
   for (const inj of styleInjections) {
     replacements.push({
@@ -47453,67 +47497,94 @@ function findAllStyleSetAttrCalls(jsSource, filename, cache) {
   return out;
 }
 
-function isDocumentExpr(node) {
-  if (!node) return false;
-  if (node.type === 'Identifier' && node.name === 'document') return true;
-  if (node.type === 'MemberExpression' && !node.computed &&
-      node.object && node.object.type === 'Identifier' &&
-      (node.object.name === 'window' || node.object.name === 'globalThis' || node.object.name === 'self') &&
-      node.property && node.property.type === 'Identifier' && node.property.name === 'document') {
-    return true;
-  }
-  return false;
+// TypeDB-first helper predicates for `findAllStyleElementInjections`.
+// When a call site was walked by the engine (`typeInfo.walkedCallSpans`), the
+// TypeDB resolution from `trace.calls` is authoritative — aliased `Document`
+// receivers (`const d = document; d.createElement(tag)`) match by type, while
+// shadowed plain JS objects (`const document = { createElement() {} }`) are
+// rejected. Pure syntactic matching is used ONLY as an uncalled-function fallback.
+function callSpanKey(node) {
+  return node ? (node.start + ':' + node.end) : '';
 }
 
-function isCreateStyleElementCall(node) {
+function isCreateStyleElementCall(node, typeInfo, scopeStack) {
   if (!node || node.type !== 'CallExpression') return false;
+  const key = callSpanKey(node);
+  if (typeInfo) {
+    if (typeInfo.styleCreateSpans && typeInfo.styleCreateSpans.has(key)) return true;
+    if (typeInfo.walkedCallSpans && typeInfo.walkedCallSpans.has(key)) return false;
+  }
+  // Uncalled-function fallback: require non-shadowed `createElement("style")` on a non-plain receiver.
   const c = node.callee;
   if (!c || c.type !== 'MemberExpression' || c.computed) return false;
-  if (!isDocumentExpr(c.object)) return false;
+  if (scopeStack && isKnownNonDomReceiver(c.object, scopeStack)) return false;
   if (!c.property || c.property.type !== 'Identifier' || c.property.name !== 'createElement') return false;
   if (!Array.isArray(node.arguments) || node.arguments.length < 1) return false;
   const tagLit = isPureStringLiteral(node.arguments[0]);
   return tagLit !== null && tagLit.toLowerCase() === 'style';
 }
 
-function isCreateTextNodeCall(node) {
+function isCreateTextNodeCall(node, typeInfo) {
   if (!node || node.type !== 'CallExpression') return false;
+  if (!Array.isArray(node.arguments) || node.arguments.length !== 1) return false;
+  const key = callSpanKey(node);
+  if (typeInfo) {
+    if (typeInfo.textNodeCreateSpans && typeInfo.textNodeCreateSpans.has(key)) return true;
+    if (typeInfo.walkedCallSpans && typeInfo.walkedCallSpans.has(key)) return false;
+  }
   const c = node.callee;
   if (!c || c.type !== 'MemberExpression' || c.computed) return false;
-  if (!isDocumentExpr(c.object)) return false;
   if (!c.property || c.property.type !== 'Identifier' || c.property.name !== 'createTextNode') return false;
-  return Array.isArray(node.arguments) && node.arguments.length === 1;
+  return true;
 }
 
-// findAllStyleElementInjections(jsSource, filename, cache) — iterative AST
-// finder locating self-contained `const s = document.createElement('style');
-// s.textContent = ...; parent.appendChild(s);` patterns whose binding `s` is
-// used exclusively for CSS text injection and DOM appending, so dom-convert
-// can replace them with CSP-safe Constructable Stylesheets (`new CSSStyleSheet()`
-// + `replaceSync` + `adoptedStyleSheets`).
-function findAllStyleElementInjections(jsSource, filename, cache) {
+function isDomAppendCall(callNode, typeInfo) {
+  if (!callNode || callNode.type !== 'CallExpression') return false;
+  const key = callSpanKey(callNode);
+  if (typeInfo) {
+    if (typeInfo.domAppendSpans && typeInfo.domAppendSpans.has(key)) return true;
+    if (typeInfo.walkedCallSpans && typeInfo.walkedCallSpans.has(key)) return false;
+  }
+  return !!(callNode.callee && callNode.callee.type === 'MemberExpression' && !callNode.callee.computed &&
+    callNode.callee.property && callNode.callee.property.type === 'Identifier' &&
+    (callNode.callee.property.name === 'appendChild' || callNode.callee.property.name === 'append'));
+}
+
+// findAllStyleElementInjections(jsSource, filename, cache, typeInfo?) —
+// iterative AST + TypeDB finder locating self-contained `HTMLStyleElement`
+// injection blocks (`const s = doc.createElement(tag); s.textContent = ...;
+// parent.appendChild(s);`) whose binding `s` is used exclusively for CSS text
+// injection and DOM appending, so dom-convert can replace them with CSP-safe
+// Constructable Stylesheets (`new CSSStyleSheet()` + `replaceSync` +
+// `adoptedStyleSheets`).
+function findAllStyleElementInjections(jsSource, filename, cache, typeInfo) {
   const ast = parseAst(jsSource, filename, cache);
   if (!ast) return [];
 
-  // Pass 1: find candidate local declarations `var/let/const x = document.createElement('style')`
+  // Pass 1: find candidate local declarations initialized by a TypeDB-proven
+  // `HTMLStyleElement` creation (or uncalled `createElement('style')` fallback)
   // along with their enclosing scope node (function/program for `var`, block/program for `let`/`const`).
   const candidates = [];
   const fnStack = [ast];
   const blockStack = [ast];
+  const scopeStack = [new Map()];
   const walkStack = [{ n: ast }];
   while (walkStack.length > 0) {
     const item = walkStack.pop();
     if (item.kind === 'pop_fn') { fnStack.pop(); continue; }
     if (item.kind === 'pop_block') { blockStack.pop(); continue; }
+    if (item.kind === 'pop_scope') { scopeStack.pop(); continue; }
     const n = item.n;
     if (!n || typeof n !== 'object') continue;
 
-    if (n.type === 'VariableDeclaration' && Array.isArray(n.declarations)) {
+    if (n.type === 'VariableDeclarator' && n.id && n.id.type === 'Identifier') {
+      scopeStack[scopeStack.length - 1].set(n.id.name, isPlainNonDomInit(n.init) ? 'non-dom' : 'unknown');
+    } else if (n.type === 'VariableDeclaration' && Array.isArray(n.declarations)) {
       const scopeNode = n.kind === 'var'
         ? fnStack[fnStack.length - 1]
         : blockStack[blockStack.length - 1];
       for (const d of n.declarations) {
-        if (d && d.id && d.id.type === 'Identifier' && isCreateStyleElementCall(d.init)) {
+        if (d && d.id && d.id.type === 'Identifier' && isCreateStyleElementCall(d.init, typeInfo, scopeStack)) {
           candidates.push({
             varName: d.id.name,
             declIdNode: d.id,
@@ -47529,6 +47600,16 @@ function findAllStyleElementInjections(jsSource, filename, cache) {
     const isBlock = n.type === 'BlockStatement';
     if (isFn) { fnStack.push(n); walkStack.push({ kind: 'pop_fn' }); }
     if (isBlock) { blockStack.push(n); walkStack.push({ kind: 'pop_block' }); }
+    if (isFn || isBlock) {
+      scopeStack.push(new Map());
+      if (Array.isArray(n.params)) {
+        const sc = scopeStack[scopeStack.length - 1];
+        for (const p of n.params) {
+          if (p && p.type === 'Identifier') sc.set(p.name, 'unknown');
+        }
+      }
+      walkStack.push({ kind: 'pop_scope' });
+    }
 
     const keys = Object.keys(n);
     for (let ki = keys.length - 1; ki >= 0; ki--) {
@@ -47550,7 +47631,7 @@ function findAllStyleElementInjections(jsSource, filename, cache) {
 
   // Pass 2: for each candidate, verify EVERY reference to `varName` inside its
   // lexical scope is either the declaration, a CSS write (`s.textContent = expr`,
-  // `s.innerHTML = expr`, `s.innerText = expr`, or single `s.appendChild(document.createTextNode(expr))`),
+  // `s.innerHTML = expr`, `s.innerText = expr`, or single `s.appendChild(doc.createTextNode(expr))`),
   // or a single-arg DOM append (`parent.appendChild(s)` / `parent.append(s)`).
   const out = [];
   for (const cand of candidates) {
@@ -47614,7 +47695,7 @@ function findAllStyleElementInjections(jsSource, filename, cache) {
           }
           if (pName === 'appendChild' && gp && gp.type === 'CallExpression' && gpKey === 'callee' &&
               Array.isArray(gp.arguments) && gp.arguments.length === 1 &&
-              isCreateTextNodeCall(gp.arguments[0])) {
+              isCreateTextNodeCall(gp.arguments[0], typeInfo)) {
             textNodeAppends++;
             writes.push({
               kind: 'appendChildText',
@@ -47626,13 +47707,11 @@ function findAllStyleElementInjections(jsSource, filename, cache) {
             continue;
           }
         }
-        // Allowed use 2: `parent.appendChild(s)` or `parent.append(s)` (single argument)
+        // Allowed use 2: `parent.appendChild(s)` or `parent.append(s)` (TypeDB-verified when walked)
         if (parent && parent.type === 'CallExpression' && propKey === 'arguments' &&
             Array.isArray(parent.arguments) && parent.arguments.length === 1 &&
             parent.arguments[0] === n &&
-            parent.callee && parent.callee.type === 'MemberExpression' && !parent.callee.computed &&
-            parent.callee.property && parent.callee.property.type === 'Identifier' &&
-            (parent.callee.property.name === 'appendChild' || parent.callee.property.name === 'append')) {
+            isDomAppendCall(parent, typeInfo)) {
           appends.push({
             start: parent.start,
             end: parent.end,

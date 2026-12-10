@@ -1521,13 +1521,44 @@ function convertJsFile(jsSource, trace, filename) {
     siteContextByPos[site.pos + ':' + site.endPos] = site;
   }
 
-  // --- 0. Self-contained `document.createElement('style')` injections ---
-  // Convert clean `const s = document.createElement('style'); s.textContent = css;
-  // parent.appendChild(s);` blocks to Constructable Stylesheets (`new CSSStyleSheet()`
-  // + `s.replaceSync(...)` + `adoptedStyleSheets`) so strict `style-src 'self'`
-  // (`style-src-elem`) never blocks them. Track any `s.innerHTML = css` spans
-  // owned by these style injections so Step 1 doesn't rewrite them to DOM nodes.
-  const styleInjections = HtmlTemplates.findAllStyleElementInjections(jsSource, fileTag, astCache);
+  // --- 0. Self-contained `HTMLStyleElement` injections (TypeDB-driven) ---
+  // Derive `styleCreateSpans`, `textNodeCreateSpans`, `domAppendSpans`, and
+  // `walkedCallSpans` strictly from `trace.calls` (TypeDB returnType / effect /
+  // targetType), so aliased `Document` variables (`const d = document;
+  // const s = d.createElement(tag)`) are matched by type while shadowed plain
+  // JS objects (`const document = { createElement() {} }`) are never touched.
+  const styleCreateSpans = new Set();
+  const textNodeCreateSpans = new Set();
+  const domAppendSpans = new Set();
+  const walkedCallSpans = new Set();
+  for (const c of trace.calls || []) {
+    if (!matchesFile(c.site) || c.site.pos == null || c.site.endPos == null) continue;
+    const ck = c.site.pos + ':' + c.site.endPos;
+    walkedCallSpans.add(ck);
+    const res = c.resolved;
+    if (!res || res.isUserClosure) continue;
+    const eff = res.effect;
+    if (res.returnType === 'HTMLStyleElement') {
+      styleCreateSpans.add(ck);
+    } else if (eff && eff.kind === 'dom-element-create' && typeof eff.tagArg === 'number') {
+      const ta = c.args && c.args[eff.tagArg];
+      if (ta && ta.kind === 'concrete' && typeof ta.value === 'string' && ta.value.toLowerCase() === 'style') {
+        styleCreateSpans.add(ck);
+      }
+    }
+    if (eff && eff.kind === 'dom-text-create') {
+      textNodeCreateSpans.add(ck);
+    }
+    if (res.targetType && (res.prop === 'appendChild' || res.prop === 'append')) {
+      domAppendSpans.add(ck);
+    }
+  }
+  const styleInjections = HtmlTemplates.findAllStyleElementInjections(jsSource, fileTag, astCache, {
+    styleCreateSpans,
+    textNodeCreateSpans,
+    domAppendSpans,
+    walkedCallSpans,
+  });
   const styleOwnedInnerHtmlSpans = new Set();
   for (const inj of styleInjections) {
     replacements.push({

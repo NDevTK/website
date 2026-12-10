@@ -267,11 +267,13 @@ const DEFAULT_TYPE_DB = {
       methods: {
         createElement: {
           returnType: { fromArg: 0, map: {}, default: 'HTMLElement' },
+          effect: { kind: 'dom-element-create', tagArg: 0 },
         },
         createElementNS: {
           returnType: { fromArg: 1, map: {}, default: 'HTMLElement' },
+          effect: { kind: 'dom-element-create', tagArg: 1 },
         },
-        createTextNode:    { args: [{}], returnType: 'Node', preservesLabelsFromArg: 0, smtOp: 'identityArg0' },
+        createTextNode:    { args: [{}], returnType: 'Node', preservesLabelsFromArg: 0, smtOp: 'identityArg0', effect: { kind: 'dom-text-create', textArg: 0 } },
         createDocumentFragment: { returnType: 'DocumentFragment' },
         createRange:       { returnType: 'Range' },
         getElementById:    { returnType: 'HTMLElement', domIdentity: 'arg:0' },
