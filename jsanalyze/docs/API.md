@@ -105,6 +105,40 @@ type AnalyzeOptions = {
   // graph, string literals, and value sets. Default: true.
   taint?: boolean;
 
+  // Opt-in external script / ES module fetching. Default `false`
+  // (core analysis is strictly offline unless opted in).
+  //   * `true` → fetch `http:` / `https:` `<script src>` and static ES
+  //     `import` / `export ... from` URLs using `globalThis.fetch`.
+  //   * object → `{ baseUrl?, allowOrigins?, fetch?, timeoutMs?, headers?, credentials? }`
+  //     where `allowOrigins` may be `'same-origin'` or `string[]`.
+  // Any unresolved, disallowed, or failed external script raises a
+  // `REASONS.EXTERNAL_MODULE` soundness assumption and is recorded
+  // in `trace.htmlResources.scripts`.
+  fetchExternal?: boolean | {
+    baseUrl?: string;
+    allowOrigins?: 'same-origin' | string[];
+    fetch?: typeof fetch;
+    timeoutMs?: number;
+    headers?: Record<string, string>;
+    credentials?: 'omit' | 'same-origin' | 'include';
+  };
+
+  // Optional custom loader for external `<script src>` and ES module
+  // specifiers (invoked before `fetchExternal`). Return JS source text,
+  // `{ source, url? }`, or `null` to fall through.
+  loadExternal?: (specifier: string, info: {
+    fromFile: string | null;
+    kind: 'html-script' | 'es-import';
+    isModule: boolean;
+    resolvedUrl: string | null;
+    integrity: string | null;
+    crossorigin: string | null;
+  }) => Promise<string | { source: string; url?: string } | null> | string | { source: string; url?: string } | null;
+
+  // Base page URL used for resolving relative external scripts when
+  // `fetchExternal` is enabled and for PoC synthesis in `taint-report`.
+  contextUrl?: string;
+
   // Streaming watchers. Invoked during the walk rather than
   // after. Use for long-running analyses where incremental
   // feedback matters.

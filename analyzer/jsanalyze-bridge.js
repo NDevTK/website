@@ -124,6 +124,15 @@
     if (options && options.smtTimeoutMs != null) {
       opts.smtTimeoutMs = options.smtTimeoutMs;
     }
+    if (options && options.contextUrl) {
+      opts.contextUrl = options.contextUrl;
+    }
+    if (options && options.fetchExternal) {
+      opts.fetchExternal = options.fetchExternal;
+    }
+    if (options && typeof options.loadExternal === 'function') {
+      opts.loadExternal = options.loadExternal;
+    }
     return opts;
   }
 

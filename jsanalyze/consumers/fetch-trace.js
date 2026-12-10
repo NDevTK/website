@@ -87,6 +87,9 @@ async function trace(input, options) {
     accept: options.accept,
     watchers: options.watchers,
     smtTimeoutMs: options.smtTimeoutMs,
+    contextUrl: options.contextUrl,
+    fetchExternal: options.fetchExternal,
+    loadExternal: options.loadExternal,
   });
 
   // Correlate XMLHttpRequest.setRequestHeader and XMLHttpRequest.send calls

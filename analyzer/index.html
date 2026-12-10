@@ -746,6 +746,9 @@ body.drag-over::after {
   <label class="mode-label" for="contextUrl" title="The URL the PoC navigates the victim to. Default https://example.com/.">PoC target:</label>
   <input id="contextUrl" class="mode-select" type="url" placeholder="https://example.com/" style="width: 200px;" />
   <button id="applyContextUrl" class="secondary" title="Re-run PoC synthesis against this URL">Apply</button>
+  <label class="mode-label" style="display:inline-flex;align-items:center;gap:0.25rem;cursor:pointer;" title="Opt-in: use fetch() to load external <script src> and ES module URLs during analysis (subject to CORS).">
+    <input id="fetchExternalScripts" type="checkbox" /> Fetch external
+  </label>
   <button id="downloadCurrent" class="secondary" disabled>Download File</button>
   <button id="downloadAll" class="success" disabled>Download All</button>
   <button id="copy" class="secondary">Copy</button>

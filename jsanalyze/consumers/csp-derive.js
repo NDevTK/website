@@ -105,6 +105,9 @@ async function derive(input, options) {
     accept: options.accept,
     watchers: options.watchers,
     smtTimeoutMs: options.smtTimeoutMs,
+    contextUrl: options.contextUrl,
+    fetchExternal: options.fetchExternal,
+    loadExternal: options.loadExternal,
   });
 
   const defaultSrc = new Set(["'self'"]);

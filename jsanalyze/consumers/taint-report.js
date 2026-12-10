@@ -1162,6 +1162,9 @@ async function analyzeReport(input, options) {
     accept: options.accept,
     watchers: options.watchers,
     smtTimeoutMs: options.smtTimeoutMs,
+    contextUrl: options.contextUrl,
+    fetchExternal: options.fetchExternal,
+    loadExternal: options.loadExternal,
   });
 
   await synthesisePocs(trace, options);

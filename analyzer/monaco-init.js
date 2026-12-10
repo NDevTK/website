@@ -681,6 +681,7 @@
     var findingFilterQuery = '';
     var fileFilterQuery = '';
     var contextUrl = '';  // forwarded to the taint-report consumer's PoC builder
+    var fetchExternalScripts = false; // opt-in fetch() for external <script src> / ES modules
     var initTimer = null;
 
     function setStatusPill(text, cls) {
@@ -1071,6 +1072,9 @@
           var opts = {
             accept: currentAcceptSet(),
             contextUrl: contextUrl || undefined,
+            fetchExternal: fetchExternalScripts
+              ? { baseUrl: contextUrl || undefined }
+              : false,
           };
           var all = await globalThis.__runAllConsumers(folderFiles, opts);
           outputFiles         = all.convertedFiles || {};
@@ -2547,6 +2551,13 @@
     contextUrlInput.addEventListener('keydown', function (ev) {
       if (ev.key === 'Enter') { ev.preventDefault(); applyContextUrl(); }
     });
+    var fetchExternalChk = document.getElementById('fetchExternalScripts');
+    if (fetchExternalChk) {
+      fetchExternalChk.addEventListener('change', function () {
+        fetchExternalScripts = !!fetchExternalChk.checked;
+        convertAll();
+      });
+    }
 
     // --- Sidebar file filter -------------------------------------------
     var fileFilterInput = document.getElementById('fileFilter');

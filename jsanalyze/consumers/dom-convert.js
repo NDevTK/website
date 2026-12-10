@@ -2100,6 +2100,9 @@ async function convertProject(files, options) {
     if (options.accept !== undefined) analyzeOpts.accept = options.accept;
     if (options.smtTimeoutMs !== undefined) analyzeOpts.smtTimeoutMs = options.smtTimeoutMs;
     if (options.z3 !== undefined) analyzeOpts.z3 = options.z3;
+    if (options.contextUrl !== undefined) analyzeOpts.contextUrl = options.contextUrl;
+    if (options.fetchExternal !== undefined) analyzeOpts.fetchExternal = options.fetchExternal;
+    if (options.loadExternal !== undefined) analyzeOpts.loadExternal = options.loadExternal;
 
     const trace = canReusePrecomputedTrace
       ? options.trace

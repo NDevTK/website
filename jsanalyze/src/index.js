@@ -78,6 +78,7 @@ const HTML = require('./html.js');
 const DEFAULT_TYPEDB = require('./default-typedb.js');
 const query = require('./query.js');
 const { walkRegisteredCallback } = require('./transfer.js');
+const { createExternalLoader } = require('./external.js');
 
 // analyze(input, options) → Promise<Trace>
 //
@@ -261,6 +262,7 @@ async function analyze(input, options) {
     htmlResources: {
       directives: [],
       cssTexts: [],
+      scripts: [],
       hasInlineScript: false,
       hasInlineStyle: false,
       hasInlineHandler: false,
@@ -285,6 +287,21 @@ async function analyze(input, options) {
     solveWitness: null,
   };
   trace.solveWitness = (formula, opts) => Z3.solveWitness(formula, trace.symbolTable, opts);
+
+  const assumptions = new AssumptionTracker();
+
+  if (watchers && typeof watchers.onAssumption === 'function') {
+    const origRaise = assumptions.raise.bind(assumptions);
+    assumptions.raise = function (...args) {
+      const a = origRaise(...args);
+      watchers.onAssumption(a);
+      return a;
+    };
+  }
+
+  const externalLoader = createExternalLoader(options);
+  const moduleScanQueue = [];
+  const scannedModuleFiles = new Set();
 
   // Extract inline <script> content from HTML files so the
   // walker sees the JS. Skip non-JS data/template scripts
@@ -466,10 +483,93 @@ async function analyze(input, options) {
       if (t.tagName === 'script') {
         const srcAttr = t.attrs && t.attrs.find(a => a.name === 'src');
         if (srcAttr) {
-          if (isExecutableScriptAttrs(t.attrs) && !isModuleScriptAttrs(t.attrs)) {
+          if (isExecutableScriptAttrs(t.attrs)) {
+            const isMod = isModuleScriptAttrs(t.attrs);
+            const integAttr = t.attrs.find(a => a.name === 'integrity');
+            const corsAttr = t.attrs.find(a => a.name === 'crossorigin');
+            const asyncAttr = t.attrs.find(a => a.name === 'async');
+            const deferAttr = t.attrs.find(a => a.name === 'defer');
+            const scriptSite = {
+              file: filename,
+              pos: t.start || 0,
+              endPos: t.end || t.start || 0,
+              line: countNewlines(htmlSource, 0, t.start || 0) + 1,
+              col: 0,
+            };
             const resolved = resolveLocalScriptPath(filename, srcAttr.value, files);
-            if (resolved && !group.includes(resolved)) {
-              group.push(resolved);
+            if (resolved) {
+              trace.htmlResources.scripts.push({
+                url: srcAttr.value,
+                resolvedUrl: null,
+                resolvedPath: resolved,
+                fromFile: filename,
+                kind: 'html-script',
+                isModule: isMod,
+                integrity: integAttr ? String(integAttr.value || '') : null,
+                crossorigin: corsAttr ? String(corsAttr.value || '') : null,
+                async: !!asyncAttr,
+                defer: !!deferAttr,
+                status: 'local',
+                error: null,
+                site: scriptSite,
+              });
+              if (!isMod && !group.includes(resolved)) {
+                group.push(resolved);
+              }
+            } else {
+              const outcome = await externalLoader.resolveAndLoad(srcAttr.value, {
+                fromFile: filename,
+                kind: 'html-script',
+                isModule: isMod,
+                integrity: integAttr ? String(integAttr.value || '') : null,
+                crossorigin: corsAttr ? String(corsAttr.value || '') : null,
+              });
+              if (outcome.status === 'fetched' && typeof outcome.source === 'string') {
+                const fetchedKey = outcome.resolvedUrl || srcAttr.value;
+                extracted[fetchedKey] = outcome.source;
+                trace.htmlResources.scripts.push({
+                  url: srcAttr.value,
+                  resolvedUrl: outcome.resolvedUrl,
+                  resolvedPath: fetchedKey,
+                  fromFile: filename,
+                  kind: 'html-script',
+                  isModule: isMod,
+                  integrity: integAttr ? String(integAttr.value || '') : null,
+                  crossorigin: corsAttr ? String(corsAttr.value || '') : null,
+                  async: !!asyncAttr,
+                  defer: !!deferAttr,
+                  status: 'fetched',
+                  error: null,
+                  site: scriptSite,
+                });
+                if (!isMod) {
+                  if (!group.includes(fetchedKey)) group.push(fetchedKey);
+                } else {
+                  moduleScanQueue.push(fetchedKey);
+                }
+              } else {
+                trace.htmlResources.scripts.push({
+                  url: srcAttr.value,
+                  resolvedUrl: outcome.resolvedUrl,
+                  resolvedPath: null,
+                  fromFile: filename,
+                  kind: 'html-script',
+                  isModule: isMod,
+                  integrity: integAttr ? String(integAttr.value || '') : null,
+                  crossorigin: corsAttr ? String(corsAttr.value || '') : null,
+                  async: !!asyncAttr,
+                  defer: !!deferAttr,
+                  status: outcome.status,
+                  error: outcome.error || null,
+                  site: scriptSite,
+                });
+                assumptions.raise(
+                  REASONS.EXTERNAL_MODULE,
+                  'external script `' + srcAttr.value + '` was not analyzed' +
+                    (outcome.error ? ' (' + outcome.error + ')' : ' (pass fetchExternal: true or loadExternal to analyze)'),
+                  scriptSite
+                );
+              }
             }
           }
           continue;
@@ -614,15 +714,85 @@ async function analyze(input, options) {
   }
   const workingFiles = extracted;
 
-  const assumptions = new AssumptionTracker();
-
-  if (watchers && typeof watchers.onAssumption === 'function') {
-    const origRaise = assumptions.raise.bind(assumptions);
-    assumptions.raise = function (...args) {
-      const a = origRaise(...args);
-      watchers.onAssumption(a);
-      return a;
-    };
+  // Resolve static ES `import` / `export ... from` specifiers that are not in
+  // `workingFiles`. When `fetchExternal` or `loadExternal` is enabled, newly
+  // fetched modules are queued iteratively so transitive remote imports resolve
+  // cleanly (cycles terminate via `scannedModuleFiles`). Unresolved specifiers
+  // record an entry in `trace.htmlResources.scripts` and raise EXTERNAL_MODULE.
+  for (const fn of Object.keys(workingFiles)) {
+    moduleScanQueue.push(fn);
+  }
+  const ES_IMPORT_RE = /(?:^|[;\n\r])\s*(?:import\s+['"]([^'"\n\r]+)['"]|(?:import|export)\s+[^;'"]*\bfrom\s*['"]([^'"\n\r]+)['"])/g;
+  while (moduleScanQueue.length > 0) {
+    const fn = moduleScanQueue.shift();
+    if (scannedModuleFiles.has(fn)) continue;
+    scannedModuleFiles.add(fn);
+    const src = workingFiles[fn];
+    if (!src || (src.indexOf('import') < 0 && src.indexOf('export') < 0)) continue;
+    ES_IMPORT_RE.lastIndex = 0;
+    let m;
+    while ((m = ES_IMPORT_RE.exec(src)) !== null) {
+      const spec = m[1] || m[2];
+      if (!spec) continue;
+      if (resolveRelativeModulePath(fn, spec, workingFiles)) continue;
+      const impPos = m.index;
+      const impSite = remapLocation({
+        file: fn,
+        pos: impPos,
+        endPos: impPos + m[0].length,
+        line: countNewlines(src, 0, impPos) + 1,
+        col: 0,
+      }, inlineOrigin);
+      const outcome = await externalLoader.resolveAndLoad(spec, {
+        fromFile: fn,
+        kind: 'es-import',
+        isModule: true,
+      });
+      if (outcome.status === 'fetched' && typeof outcome.source === 'string') {
+        const fetchedKey = outcome.resolvedUrl || spec;
+        if (!(fetchedKey in workingFiles)) {
+          workingFiles[fetchedKey] = outcome.source;
+          moduleScanQueue.push(fetchedKey);
+        }
+        trace.htmlResources.scripts.push({
+          url: spec,
+          resolvedUrl: outcome.resolvedUrl,
+          resolvedPath: fetchedKey,
+          fromFile: impSite.file,
+          kind: 'es-import',
+          isModule: true,
+          integrity: null,
+          crossorigin: null,
+          async: false,
+          defer: false,
+          status: 'fetched',
+          error: null,
+          site: impSite,
+        });
+      } else {
+        trace.htmlResources.scripts.push({
+          url: spec,
+          resolvedUrl: outcome.resolvedUrl,
+          resolvedPath: null,
+          fromFile: impSite.file,
+          kind: 'es-import',
+          isModule: true,
+          integrity: null,
+          crossorigin: null,
+          async: false,
+          defer: false,
+          status: outcome.status,
+          error: outcome.error || null,
+          site: impSite,
+        });
+        assumptions.raise(
+          REASONS.EXTERNAL_MODULE,
+          'external ES module `' + spec + '` was not analyzed' +
+            (outcome.error ? ' (' + outcome.error + ')' : ' (pass fetchExternal: true or loadExternal to analyze)'),
+          impSite
+        );
+      }
+    }
   }
 
   const solverCheckPathSat = smtSkipped

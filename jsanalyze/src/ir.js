@@ -14,6 +14,7 @@
 
 const { parseModule, locFromNode } = require('./parse.js');
 const { REASONS } = require('./assumptions.js');
+const { isHttpUrl, resolveExternalUrl } = require('./external.js');
 
 // --- Instruction kinds (opcodes) -----------------------------------------
 //
@@ -1568,14 +1569,29 @@ function lowerStatement(ctx, node) {
   }
 }
 
-// Pure path resolution for local ES module relative/root-relative specifiers.
-// Returns the matching key in `fileSet` (a Set or plain Object) or null.
+// Pure path resolution for local ES module relative/root-relative specifiers
+// and fetched remote URL modules. Returns the matching key in `fileSet`
+// (a Set or plain Object) or null.
 function resolveRelativeModulePath(fromFile, specifier, fileSet) {
   if (!specifier || !fileSet) return null;
   let cleaned = String(specifier).trim();
   if (!cleaned) return null;
-  // Bare package specifiers (`"react"`, `"m"`) and URLs (`"https://..."`)
-  // are external dependencies, not local workspace files.
+  const hasFile = (k) => (fileSet instanceof Set ? fileSet.has(k) : Object.prototype.hasOwnProperty.call(fileSet, k));
+
+  // Direct hit (e.g. a fetched external URL `https://cdn.example/lib.js`
+  // or custom-loaded package specifier already present in `fileSet`).
+  if (hasFile(cleaned)) return cleaned;
+
+  // Remote URL or relative import inside a fetched remote URL module.
+  if (isHttpUrl(cleaned) || cleaned.startsWith('//') || isHttpUrl(fromFile)) {
+    const resolvedUrl = resolveExternalUrl(cleaned, fromFile, null, 'es-import');
+    if (resolvedUrl && hasFile(resolvedUrl)) return resolvedUrl;
+    if (!cleaned.startsWith('./') && !cleaned.startsWith('../') && !cleaned.startsWith('/')) {
+      return null;
+    }
+  }
+
+  // Bare package specifiers (`"react"`, `"m"`) not in `fileSet` are external.
   if (!cleaned.startsWith('./') && !cleaned.startsWith('../') && !cleaned.startsWith('/')) {
     return null;
   }
@@ -1584,7 +1600,6 @@ function resolveRelativeModulePath(fromFile, specifier, fileSet) {
   const hIdx = cleaned.indexOf('#');
   if (hIdx >= 0) cleaned = cleaned.slice(0, hIdx);
   if (!cleaned) return null;
-  const hasFile = (k) => (fileSet instanceof Set ? fileSet.has(k) : Object.prototype.hasOwnProperty.call(fileSet, k));
   const isRootRel = cleaned.startsWith('/');
   const baseParts = isRootRel
     ? []
