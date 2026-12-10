@@ -530,6 +530,23 @@ const tests = [
       assertEqual(calls[0].method, 'POST');
       assert(policy['connect-src'].indexOf('https://api.example.com') >= 0);
       assert(typeof converted === 'object');
+
+      // Stage-1 style-only `*.handlers.js` + extra standalone JS files must
+      // still reuse the caller-supplied `options.trace` per project!
+      const multi = {
+        'index.html': '<!doctype html><html><head><style>body{color:#fff}</style></head><body style="display:none"><script src="app.js"></script></body></html>',
+        'app.js': 'document.body.innerHTML = "<b>hi</b>";',
+        'worker.js': 'console.log("bg");',
+      };
+      const multiTrace = await analyze(multi, { typeDB: TDB });
+      const st1 = dc.convertHtmlMarkup(multi['index.html'], 'index.html');
+      assertEqual(st1.handlers.styleOnly, true, 'style-only handlers marked styleOnly=true');
+      const multiOut = await dc.convertProject(multi, { trace: multiTrace });
+      assert(multiOut['index.css'] && multiOut['index.handlers.js'] && multiOut['index.html'],
+        'HTML styles extracted cleanly');
+      assert(multiOut['app.js'] && multiOut['app.js'].indexOf('createElement("b")') >= 0,
+        'app.js converted cleanly using precomputed trace: ' + multiOut['app.js']);
+      assert(!multiOut['worker.js'], 'unchanged standalone worker.js omitted from output');
     },
   },
 ];
