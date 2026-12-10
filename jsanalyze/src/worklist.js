@@ -463,11 +463,47 @@ function computeBlockLiveIn(fn, defs) {
 //     converge at the lattice level rather than spawning
 //     per-iteration variants.
 //   * Otherwise the newcomer is appended and `added` is true.
-function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs, keepDeadRegs) {
+function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs, keepDeadRegs, exactForInIdxReg, noMergeRegs) {
   let list = blockVariants.get(blockId);
   if (!list) {
     list = [];
     blockVariants.set(blockId, list);
+  }
+  // Exact structurally-finite `for (k in obj)` back-edge join: collapse
+  // multiple intra-iteration branch variants that arrive at the header
+  // with the SAME concrete key index `idx = k` into ONE joined variant
+  // (preserving `idx = Concrete(k)` so each object key runs once in O(N)
+  // rather than branching 2^N across N keys).
+  if (exactForInIdxReg) {
+    const newIdxV = D.getReg(newState, exactForInIdxReg);
+    const newIdxNum = (newIdxV && newIdxV.kind === D.V.CONCRETE && typeof newIdxV.value === 'number')
+      ? newIdxV.value : null;
+    if (newIdxNum !== null) {
+      for (let i = 0; i < list.length; i++) {
+        const existing = list[i];
+        if (!existing || existing._fromBlock !== newState._fromBlock) continue;
+        const exIdxV = D.getReg(existing, exactForInIdxReg);
+        if (exIdxV && exIdxV.kind === D.V.CONCRETE && exIdxV.value === newIdxNum) {
+          const joined = D.joinStates(existing, newState);
+          if (D.liveStateSubsumes(existing, joined, liveRegs)) {
+            return { added: false, variantIdx: i };
+          }
+          list[i] = Object.freeze({
+            regs: joined.regs,
+            heap: joined.heap,
+            path: joined.path,
+            effects: joined.effects,
+            assumptionIds: joined.assumptionIds,
+            callStack: joined.callStack,
+            _fromBlock: existing._fromBlock,
+            _frozen: true,
+          });
+          return { added: true, variantIdx: i };
+        }
+      }
+      list.push(newState);
+      return { added: true, variantIdx: list.length - 1 };
+    }
   }
   // Back-edge widening: fold into any variant with the same
   // _fromBlock regardless of (regs, heap) equality. Use the
@@ -604,7 +640,7 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
   for (let i = 0; i < list.length; i++) {
     const existing = list[i];
     if (!existing) continue;
-    const merged = D.tryMergeVariantStates(existing, newState, liveRegs, keepDeadRegs);
+    const merged = D.tryMergeVariantStates(existing, newState, liveRegs, keepDeadRegs, noMergeRegs);
     if (!merged) continue;
     const mergedPath = D.joinPaths(existing.path, newState.path);
     const existingPcKey = existing.path ? existing.path.expr : '';
@@ -696,6 +732,13 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   const variantOutStates = new Map();    // BlockId → Array<State>
   const defs = buildDefs(fn);
   const liveAfterPhis = computeBlockLiveIn(fn, defs);
+  let noMergeRegs = null;
+  for (const [, blk] of cfg.blocks) {
+    if (blk._exactForInIdx && blk._exactForInIdx.idxReg) {
+      if (!noMergeRegs) noMergeRegs = new Set();
+      noMergeRegs.add(blk._exactForInIdx.idxReg);
+    }
+  }
   const isTopFn = !!(module && fn === module.top);
   let keepDeadRegs = false;
   if (isTopFn) {
@@ -804,17 +847,27 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     let stamped = withFromBlock(baked, fromBlock);
     const isBackEdge = fromBlock != null && backPreds.has(blockId) &&
       backPreds.get(blockId).has(fromBlock);
-    // Back-edge widening is a performance shortcut per D19.
-    // The `accept` set decides whether the engine is allowed
-    // to take it: if the consumer has opted out of
-    // `loop-widening`, we skip the widening and insert the
-    // back-edge variant as a normal distinct variant. Loops
-    // then converge only at the value-lattice level (and can
-    // take O(iterations) variants to reach fixpoint on
-    // bounded loops) — the consumer explicitly accepted that
-    // cost by rejecting the widening assumption.
-    const widenAllowed = ctx.accept == null ||
-      ctx.accept.has(REASONS.LOOP_WIDENING);
+    // Exact structurally-finite `for (k in obj)` iteration: when iterating
+    // over a concrete object's own finite key array (`idx = 0, 1, ..., len`),
+    // step through each concrete key index without widening `idx` so property-
+    // copy loops (`for (k in src) dst[k] = src[k]`) preserve exact per-key
+    // values. Termination is structurally guaranteed by `idx <= len`.
+    let isExactFiniteForInStep = false;
+    if (isBackEdge && target && target._exactForInIdx) {
+      const idxV = D.getReg(baked, target._exactForInIdx.idxReg);
+      const lenV = D.getReg(baked, target._exactForInIdx.lenReg);
+      const keysV = target._exactForInIdx.keysReg ? D.getReg(baked, target._exactForInIdx.keysReg) : null;
+      if (!(keysV && keysV._isArrayKeys) &&
+          idxV && idxV.kind === D.V.CONCRETE && typeof idxV.value === 'number' &&
+          Number.isInteger(idxV.value) && idxV.value >= 0 &&
+          lenV && lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number' &&
+          Number.isInteger(lenV.value) && lenV.value >= 0 &&
+          idxV.value <= lenV.value) {
+        isExactFiniteForInStep = true;
+      }
+    }
+    const widenAllowed = !isExactFiniteForInStep &&
+      (ctx.accept == null || ctx.accept.has(REASONS.LOOP_WIDENING));
     if (isBackEdge && widenAllowed && ctx.assumptions) {
       const headerLoc = cfg.blocks.get(blockId) &&
         cfg.blocks.get(blockId).instructions[0] &&
@@ -841,7 +894,9 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       blockVariants, blockId, stamped,
       isBackEdge && widenAllowed,
       liveAfterPhis.get(blockId),
-      keepDeadRegs
+      keepDeadRegs,
+      isExactFiniteForInStep ? target._exactForInIdx.idxReg : null,
+      noMergeRegs
     );
     // Update legacy pathConds projection: disjunction over all
     // variants at this block.

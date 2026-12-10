@@ -757,11 +757,22 @@ const DEFAULT_TYPE_DB = {
     XMLHttpRequest: {
       extends: 'EventTarget',
       props: {
-        responseText: { source: 'network', readType: 'String' },
-        response:     { source: 'network' },
-        responseXML:  { source: 'network' },
-        status:       {},
-        statusText:   {},
+        responseText:     { source: 'network', readType: 'String' },
+        response:         { source: 'network' },
+        responseXML:      { source: 'network' },
+        status:           {},
+        statusText:       {},
+        withCredentials:  { readType: 'Boolean' },
+        readyState:       {},
+        responseType:     { readType: 'String' },
+        responseURL:      { source: 'url', readType: 'String' },
+        timeout:          {},
+        upload:           { readType: 'EventTarget' },
+        onload:           {},
+        onerror:          {},
+        onabort:          {},
+        ontimeout:        {},
+        onreadystatechange: {},
       },
       methods: {
         open: {

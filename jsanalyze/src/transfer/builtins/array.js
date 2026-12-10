@@ -1134,7 +1134,15 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
           const c = D.overlayGet(state.heap, arg.objId);
           return { state, value: D.concrete(isArrayCell(arg, c), 'boolean', loc) };
         }
-        if (arg.kind === D.V.CONCRETE || arg.kind === D.V.INTERVAL || arg.kind === D.V.CLOSURE) {
+        if (arg.kind === D.V.CONCRETE || arg.kind === D.V.ONE_OF ||
+            arg.kind === D.V.INTERVAL || arg.kind === D.V.STR_PATTERN ||
+            arg.kind === D.V.CLOSURE || arg.boundMethod || arg.boundCall) {
+          return { state, value: D.concrete(false, 'boolean', loc) };
+        }
+        if (arg.kind === D.V.OPAQUE && arg.typeName &&
+            (arg.typeName === 'String' || arg.typeName === 'Bool' || arg.typeName === 'Boolean' ||
+             arg.typeName === 'Number' || arg.typeName === 'Function' ||
+             arg.typeName === 'Window' || arg.typeName === 'Document')) {
           return { state, value: D.concrete(false, 'boolean', loc) };
         }
         return { state, value: D.opaque([], 'Bool', loc) };

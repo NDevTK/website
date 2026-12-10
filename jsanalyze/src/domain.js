@@ -973,15 +973,17 @@ function objectRef(objId, typeName, provenance, labels) {
   });
 }
 
-function closure(functionId, captureValues, provenance, labels) {
-  return Object.freeze({
+function closure(functionId, captureValues, provenance, labels, fnCell) {
+  const rec = {
     kind: V.CLOSURE,
     functionId,
     captures: Object.freeze(captureValues.slice()),
     typeName: 'Function',
     provenance: freezeProvenance(provenance),
     labels: freezeLabels(labels),
-  });
+  };
+  if (fnCell) rec.fnCell = fnCell;
+  return Object.freeze(rec);
 }
 
 // Opaque values carry a chain of assumption ids explaining why they
@@ -995,6 +997,93 @@ function opaque(assumptionIds, typeName, provenance, labels) {
     provenance: freezeProvenance(provenance),
     labels: freezeLabels(labels),
   });
+}
+
+// Strictly iterative helper: break structural self-capture cycles in a
+// Closure's captured value (`Closure(F, [..., Closure(F, ...)])`) by
+// promoting any nested Closure whose `functionId` is in `ancestorFnIds`
+// to `top` (preserving labels and assumptionIds). Guarantees finite height
+// (<= |functions|) under widening for monkey-patching decorator loops like
+// `obj[k] = (() => { const prev = obj[k]; return () => prev(); })()`.
+function breakClosureCaptureCycles(val, fnId) {
+  if (!val || typeof val !== 'object') return val;
+  if (val.kind === V.CLOSURE) {
+    if (val.functionId === fnId) {
+      return top(val.provenance, val.labels, val.assumptionIds);
+    }
+    if (!val.captures || val.captures.length === 0) return val;
+    // Check iteratively if any nested capture reaches `fnId`.
+    let needsRewrite = false;
+    const scanStack = [val];
+    const visited = new Set();
+    while (scanStack.length > 0) {
+      const cur = scanStack.pop();
+      if (!cur || typeof cur !== 'object' || visited.has(cur)) continue;
+      visited.add(cur);
+      if (cur.kind === V.CLOSURE) {
+        if (cur !== val && cur.functionId === fnId) { needsRewrite = true; break; }
+        if (cur.captures) {
+          for (let i = 0; i < cur.captures.length; i++) {
+            if (cur.captures[i] && cur.captures[i].value) scanStack.push(cur.captures[i].value);
+          }
+        }
+      } else if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+        for (let i = 0; i < cur.variants.length; i++) scanStack.push(cur.variants[i]);
+      }
+    }
+    if (!needsRewrite) return val;
+    return top(val.provenance, val.labels, val.assumptionIds);
+  }
+  if (val.kind === V.DISJUNCT && Array.isArray(val.variants)) {
+    let changed = false;
+    const out = [];
+    for (let i = 0; i < val.variants.length; i++) {
+      const v = val.variants[i];
+      const nv = breakClosureCaptureCycles(v, fnId);
+      if (nv !== v) changed = true;
+      out.push(nv);
+    }
+    return changed ? disjunct(out, val.provenance) : val;
+  }
+  return val;
+}
+
+function widenClosurePair(a, b) {
+  const mergedLabels = unionLabels(a, b);
+  const mergedIds = unionAssumptionIds(a, b);
+  const mergedSan = mergeSanitizedFor(a, b);
+  const prov = mergeProvenance(a, b);
+  const byReg = new Map();
+  const order = [];
+  for (const c of a.captures || []) {
+    if (!c) continue;
+    byReg.set(c.innerReg, c);
+    order.push(c.innerReg);
+  }
+  for (const c of b.captures || []) {
+    if (!c) continue;
+    const prev = byReg.get(c.innerReg);
+    const cleanedBVal = c.value ? breakClosureCaptureCycles(c.value, a.functionId) : null;
+    if (!prev) {
+      byReg.set(c.innerReg, cleanedBVal === c.value ? c : Object.freeze(Object.assign({}, c, { value: cleanedBVal })));
+      order.push(c.innerReg);
+    } else {
+      const va = prev.value || null;
+      const vb = cleanedBVal;
+      const widenedVal = (va && vb) ? widen(va, vb) : (va || vb);
+      byReg.set(c.innerReg, Object.freeze({
+        innerReg: prev.innerReg,
+        outerReg: prev.outerReg != null ? prev.outerReg : c.outerReg,
+        slotKey: prev.slotKey || c.slotKey || null,
+        finalOuterReg: prev.finalOuterReg || c.finalOuterReg || null,
+        isTopSlot: !!(prev.isTopSlot || c.isTopSlot),
+        value: widenedVal,
+      }));
+    }
+  }
+  const caps = order.map(r => byReg.get(r));
+  const sharedFnCell = (a.fnCell && a.fnCell === b.fnCell) ? a.fnCell : (a.fnCell || b.fnCell || null);
+  return attachMeta(closure(a.functionId, caps, prov, mergedLabels, sharedFnCell), mergedIds, mergedSan);
 }
 
 // Helper: join two Closure capture lists pointwise by innerReg.
@@ -1039,7 +1128,8 @@ function mergeDuplicateVariant(a, b) {
   const prov = mergeProvenance(a, b);
   let out = a;
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
-    out = closure(a.functionId, joinClosureCaptures(a.captures, b.captures), prov, mergedLabels);
+    const sharedFnCell = (a.fnCell && a.fnCell === b.fnCell) ? a.fnCell : (a.fnCell || b.fnCell || null);
+    out = closure(a.functionId, joinClosureCaptures(a.captures, b.captures), prov, mergedLabels, sharedFnCell);
   } else {
     const base = Object.assign({}, a);
     base.provenance = prov;
@@ -1198,6 +1288,18 @@ function disjunct(variants, provenance) {
 
 // Structural key for a Value variant. Two variants with the same
 // key are merged within a Disjunct.
+function boundMethodKey(bm) {
+  if (!bm) return '';
+  return (bm.ownerType || '') + ':' + (bm.namespaceName || '') + ':' + (bm.methodName || '');
+}
+
+function forInKeyListEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 function variantKey(v) {
   if (!v) return 'null';
   switch (v.kind) {
@@ -1216,7 +1318,10 @@ function variantKey(v) {
     case V.OPAQUE: {
       const base = 'X:' + (v.typeName || '') +
         (v.innerType ? '<' + v.innerType + '>' : '') +
-        (v.domCell ? ':D[' + v.domCell + ']' : '');
+        (v.domCell ? ':D[' + v.domCell + ']' : '') +
+        (v.boundMethod ? ':BM[' + boundMethodKey(v.boundMethod) + ']' : '') +
+        (v.globalName ? ':GN[' + v.globalName + ']' : '') +
+        (v._forInKeyList ? ':KL[' + v._forInKeyList.join(',') + ']' : '');
       // Keep tainted or symbolically-constrained opaques distinct by their
       // labels, symbolic formula, and canonically sorted assumption chain;
       // untainted, formula-free opaques of the same type/domCell collapse
@@ -1298,12 +1403,15 @@ function valueFingerprint(v) {
     case V.OPAQUE: {
       const innerPart = v.innerType ? ':I[' + v.innerType + ']' : '';
       const cellPart = v.domCell ? ':D[' + v.domCell + ']' : '';
+      const bmPart = v.boundMethod ? ':BM[' + boundMethodKey(v.boundMethod) + ']' : '';
+      const gnPart = v.globalName ? ':GN[' + v.globalName + ']' : '';
+      const klPart = v._forInKeyList ? ':KL[' + v._forInKeyList.join(',') + ']' : '';
       const idsPart = (v.assumptionIds && v.assumptionIds.length > 0)
         ? ':A[' + v.assumptionIds.slice().sort(cmpIds).join(',') + ']'
         : '';
       const resPart = v.resolutionValue ? ':PR[' + valueFingerprint(v.resolutionValue) + ']' : '';
       const rejPart = v.rejectionValue ? ':PJ[' + valueFingerprint(v.rejectionValue) + ']' : '';
-      return 'O:' + (v.typeName || '?') + innerPart + cellPart + idsPart + resPart + rejPart + metaPart + formPart;
+      return 'O:' + (v.typeName || '?') + innerPart + cellPart + bmPart + gnPart + klPart + idsPart + resPart + rejPart + metaPart + formPart;
     }
     case V.OBJECT:   return 'R:' + v.objId + ':' + (v.typeName || '?') + metaPart;
     case V.CLOSURE: {
@@ -1417,7 +1525,30 @@ function widen(a, b) {
       for (const v of aStrs) other.push(v);
       for (const v of bStrs) other.push(v);
     }
-    return attachMeta(disjunct(other, mergeProvenance(a, b)), mergedIds, null);
+    // Widen matching Closure variants by functionId so recursive
+    // monkey-patch decorator loops converge in finite steps.
+    const aClosById = new Map();
+    const otherFinal = [];
+    for (let i = 0; i < other.length; i++) {
+      const v = other[i];
+      if (v && v.kind === V.CLOSURE) {
+        const prev = aClosById.get(v.functionId);
+        if (prev !== undefined) {
+          otherFinal[prev] = widenClosurePair(otherFinal[prev], v);
+        } else {
+          aClosById.set(v.functionId, otherFinal.length);
+          otherFinal.push(v);
+        }
+      } else {
+        otherFinal.push(v);
+      }
+    }
+    return attachMeta(disjunct(otherFinal, mergeProvenance(a, b)), mergedIds, null);
+  }
+
+  // Same-functionId Closure widening (breaks recursive capture cycles).
+  if (a.kind === V.CLOSURE && b.kind === V.CLOSURE && a.functionId === b.functionId) {
+    return widenClosurePair(a, b);
   }
 
   // Numeric widening path.
@@ -1565,6 +1696,19 @@ function join(a, b) {
     }
     if (a.domCell && a.domCell === b.domCell) {
       merged = withDomCell(merged, a.domCell);
+    }
+    if (a.boundMethod && b.boundMethod &&
+        boundMethodKey(a.boundMethod) === boundMethodKey(b.boundMethod)) {
+      merged = Object.freeze(Object.assign({}, merged, { boundMethod: a.boundMethod }));
+    }
+    if (a.globalName && b.globalName && a.globalName === b.globalName) {
+      merged = Object.freeze(Object.assign({}, merged, { globalName: a.globalName }));
+    }
+    if (a._forInKeyList && b._forInKeyList && forInKeyListEqual(a._forInKeyList, b._forInKeyList)) {
+      merged = Object.freeze(Object.assign({}, merged, {
+        _forInKeyList: a._forInKeyList,
+        _isArrayKeys: !!(a._isArrayKeys || b._isArrayKeys),
+      }));
     }
     if (a.formula && b.formula && a.formula.expr === b.formula.expr) {
       merged = withFormula(merged, a.formula);
@@ -1723,8 +1867,9 @@ function join(a, b) {
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
     if (a.functionId === b.functionId) {
       const joinedCaps = joinClosureCaptures(a.captures, b.captures);
+      const sharedFnCell = (a.fnCell && a.fnCell === b.fnCell) ? a.fnCell : (a.fnCell || b.fnCell || null);
       return attachMeta(
-        closure(a.functionId, joinedCaps, mergeProvenance(a, b), mergedLabels),
+        closure(a.functionId, joinedCaps, mergeProvenance(a, b), mergedLabels, sharedFnCell),
         mergedIds, mergedSan
       );
     }
@@ -1844,6 +1989,9 @@ function leq(a, b) {
     if (b.typeName && a.typeName !== b.typeName) return false;
     if (b.innerType && a.innerType !== b.innerType) return false;
     if (b.domCell && a.domCell !== b.domCell) return false;
+    if (b.boundMethod && boundMethodKey(a.boundMethod) !== boundMethodKey(b.boundMethod)) return false;
+    if (b.globalName && a.globalName !== b.globalName) return false;
+    if (b._forInKeyList && !forInKeyListEqual(a._forInKeyList, b._forInKeyList)) return false;
     if (!idsSubsetSorted(a.assumptionIds, b.assumptionIds)) return false;
     if (a.resolutionValue && (!b.resolutionValue || !leq(a.resolutionValue, b.resolutionValue))) return false;
     if (a.rejectionValue && (!b.rejectionValue || !leq(a.rejectionValue, b.rejectionValue))) return false;
@@ -1925,7 +2073,8 @@ function truthiness(v) {
   switch (v.kind) {
     case V.BOTTOM: return null;  // unreachable — caller handles
     case V.TOP:    return null;
-    case V.OPAQUE: return null;
+    case V.OPAQUE: return (v.boundMethod || v.boundCall || v.typeName === 'Function' ||
+      (v.strPattern && (v.strPattern.prefix || v.strPattern.suffix))) ? true : null;
     case V.CONCRETE: {
       const x = v.value;
       if (x === null || x === undefined) return false;
@@ -3213,7 +3362,7 @@ function hasClosureRec(v) {
 //      Because Cartesian product `{a, b} × {w}` has zero spurious cross-terms,
 //      this collapses `2^N` independent `x = a || fallback` chains to `O(N)`
 //      while keeping every B4 cross-variable correlation 100% intact.
-function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs) {
+function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMergeRegs) {
   let diffReg = null;   // { key, va, vb }
   let diffField = null; // { cellKey, field, va, vb, ca }
   let totalDiffs = 0;
@@ -3241,6 +3390,7 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs) {
   // Early-exit check on path/formula/obj/closure BEFORE touching heap if
   // we already found 1 reg diff!
   if (totalDiffs === 1) {
+    if (noMergeRegs && diffReg && noMergeRegs.has(diffReg.key)) return null;
     const pcA = existing.path ? existing.path.expr : '';
     const pcB = incoming.path ? incoming.path.expr : '';
     if (pcA !== pcB) return null;

@@ -235,6 +235,46 @@ function createStringRegexpBuiltins(deps) {
         if (v.value.value instanceof RegExp) return { pattern: v.value.value.source, flags: v.value.value.flags };
         return null;
       };
+      // Concrete receiver + concrete string/RegExp pattern:
+      //   1. If pattern does NOT match `tv.value`, return `tv` unchanged even
+      //      when `replArg` is Opaque (e.g. `"https://a/b".replace(/^\/\//, proto + "//")`).
+      //   2. If pattern matches and `replArg` is also a concrete string, fold directly.
+      if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string' && patArg) {
+        const reInfoC = parseRegexInfo(patArg);
+        if (patArg.kind === D.V.CONCRETE && typeof patArg.value === 'string') {
+          if (tv.value.indexOf(patArg.value) === -1) {
+            return { state, value: tv };
+          }
+          if (replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string') {
+            const folded = m === 'replaceAll'
+              ? tv.value.split(patArg.value).join(replArg.value)
+              : tv.value.replace(patArg.value, replArg.value);
+            const outLbls = mergeLabelSets(tv.labels, replArg.labels);
+            return { state, value: D.concrete(folded, 'string', loc, outLbls) };
+          }
+        } else if (reInfoC && patArg.value) {
+          const reObj = patArg.value instanceof RegExp
+            ? patArg.value
+            : (patArg.value.value instanceof RegExp
+              ? patArg.value.value
+              : new RegExp(reInfoC.pattern, reInfoC.flags));
+          if (reObj) {
+            reObj.lastIndex = 0;
+            const matched = reObj.test(tv.value);
+            reObj.lastIndex = 0;
+            if (!matched) {
+              return { state, value: tv };
+            }
+            if (replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string' &&
+                (m === 'replace' || reInfoC.flags.indexOf('g') !== -1)) {
+              const folded = tv.value.replace(reObj, replArg.value);
+              reObj.lastIndex = 0;
+              const outLbls = mergeLabelSets(tv.labels, replArg.labels);
+              return { state, value: D.concrete(folded, 'string', loc, outLbls) };
+            }
+          }
+        }
+      }
       const extractExactRegexLiteral = (pattern) => {
         if (typeof pattern !== 'string' || pattern.length === 0) return null;
         let out = '';
@@ -302,6 +342,23 @@ function createStringRegexpBuiltins(deps) {
         s.indexOf('"') === -1 && s.indexOf("'") === -1;
   
       const reInfo = parseRegexInfo(patArg);
+      const tvStaticPrefix = (tv.strPattern && typeof tv.strPattern.prefix === 'string' && tv.strPattern.prefix)
+        ? tv.strPattern.prefix
+        : ((tv.formula && typeof tv.formula.expr === 'string') ? SMT.extractStaticPrefix(tv.formula.expr) : '');
+      // Sound no-op short-circuit for anchored-prefix regexes on strings with a
+      // known static prefix (e.g. `("https://api.example.com/" + q).replace(/^\/\//, proto + "//")`):
+      // if the prefix already disagrees with `^LIT`, the pattern can never match.
+      if (tvStaticPrefix && reInfo && reInfo.pattern.startsWith('^') && reInfo.flags.indexOf('m') === -1) {
+        const anchoredLit = extractExactRegexLiteral(reInfo.pattern.slice(1));
+        if (anchoredLit && tvStaticPrefix.length >= anchoredLit.length) {
+          const ci = reInfo.flags.indexOf('i') !== -1;
+          const head = ci ? tvStaticPrefix.slice(0, anchoredLit.length).toLowerCase() : tvStaticPrefix.slice(0, anchoredLit.length);
+          const litCmp = ci ? anchoredLit.toLowerCase() : anchoredLit;
+          if (head !== litCmp) {
+            return { state, value: tv };
+          }
+        }
+      }
       const isGlobalReplace = (m === 'replaceAll' && patArg && patArg.kind === D.V.CONCRETE && typeof patArg.value === 'string') ||
         (reInfo && reInfo.flags.indexOf('g') !== -1);
       const isCaseSensitiveOrAsciiPunct = !reInfo || reInfo.flags.indexOf('i') === -1;
@@ -510,6 +567,48 @@ function createStringRegexpBuiltins(deps) {
         const mergedSan = rv ? D.mergeSanitizedFor(tv, rv) : null;
         if (mergedSan && outLabels.size > 0) outVal = D.withSanitizedFor(outVal, mergedSan);
         return { state, value: outVal };
+      }
+
+      // Sound prefix preservation for regex/string replace when the pattern's
+      // mandatory leading literal character cannot appear anywhere inside
+      // `tvStaticPrefix` (e.g. stripping `#.*$` from `"https://api.example.com/..." + q`):
+      // any match must begin at or after `tvStaticPrefix.length`, so the static
+      // prefix is invariant.
+      if (tvStaticPrefix && reInfo && reInfo.pattern.length > 0 &&
+          reInfo.pattern.indexOf('|') === -1 && !(replArg && isCallableValue(ctx, replArg))) {
+        let firstChar = null;
+        let nextIdx = 0;
+        if (reInfo.pattern[0] === '\\' && reInfo.pattern.length >= 2) {
+          const esc = reInfo.pattern[1];
+          if ('dDwWsSbBpPk0123456789cux'.indexOf(esc) === -1) {
+            firstChar = esc;
+            nextIdx = 2;
+          }
+        } else if ('^$*+?.()|[]{}'.indexOf(reInfo.pattern[0]) === -1) {
+          firstChar = reInfo.pattern[0];
+          nextIdx = 1;
+        }
+        const quant = reInfo.pattern[nextIdx];
+        if (firstChar && quant !== '?' && quant !== '*' && quant !== '{') {
+          const ci = reInfo.flags.indexOf('i') !== -1;
+          const hay = ci ? tvStaticPrefix.toLowerCase() : tvStaticPrefix;
+          const needle = ci ? firstChar.toLowerCase() : firstChar;
+          if (hay.indexOf(needle) === -1) {
+            const outLbls = mergeLabelSets(tv.labels, replArg && replArg.labels);
+            const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+            if (replArg && replArg.assumptionIds) {
+              for (const id of replArg.assumptionIds) outChain.push(id);
+            }
+            let outVal = Object.freeze(Object.assign({},
+              D.opaque(outChain, 'String', loc, outLbls),
+              { strPattern: Object.freeze({ prefix: tvStaticPrefix, suffix: '' }) }
+            ));
+            if (tv.sanitizedFor && outLbls.size > 0 && !(replArg && replArg.labels && replArg.labels.size > 0)) {
+              outVal = D.withSanitizedFor(outVal, tv.sanitizedFor);
+            }
+            return { state, value: outVal };
+          }
+        }
       }
     }
 
@@ -744,6 +843,7 @@ function createStringRegexpBuiltins(deps) {
             };
           }
         }
+        return { state, value: D.opaque((strArg && strArg.assumptionIds) || [], 'Bool', loc) };
       }
     }
 

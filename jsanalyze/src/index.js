@@ -78,7 +78,8 @@ const HTML = require('./html.js');
 const DEFAULT_TYPEDB = require('./default-typedb.js');
 const query = require('./query.js');
 const { walkRegisteredCallback } = require('./transfer.js');
-const { createExternalLoader } = require('./external.js');
+const EXTERNAL = require('./external.js');
+const { createExternalLoader } = EXTERNAL;
 
 // analyze(input, options) → Promise<Trace>
 //
@@ -195,6 +196,13 @@ function pruneUnreachableHeapCells(heap, rootRegs, callbacks) {
     if (v.domCell && !reachable.has(v.domCell)) {
       reachable.add(v.domCell);
       const cell = D.overlayGet(heap, v.domCell);
+      if (cell && cell.fields) {
+        for (const f in cell.fields) pushVal(cell.fields[f]);
+      }
+    }
+    if (v.fnCell && !reachable.has(v.fnCell)) {
+      reachable.add(v.fnCell);
+      const cell = D.overlayGet(heap, v.fnCell);
       if (cell && cell.fields) {
         for (const f in cell.fields) pushVal(cell.fields[f]);
       }
@@ -527,6 +535,7 @@ async function analyze(input, options) {
               if (outcome.status === 'fetched' && typeof outcome.source === 'string') {
                 const fetchedKey = outcome.resolvedUrl || srcAttr.value;
                 extracted[fetchedKey] = outcome.source;
+                if (!(fetchedKey in files)) files[fetchedKey] = outcome.source;
                 trace.htmlResources.scripts.push({
                   url: srcAttr.value,
                   resolvedUrl: outcome.resolvedUrl,
@@ -750,6 +759,7 @@ async function analyze(input, options) {
       });
       if (outcome.status === 'fetched' && typeof outcome.source === 'string') {
         const fetchedKey = outcome.resolvedUrl || spec;
+        if (!(fetchedKey in files)) files[fetchedKey] = outcome.source;
         if (!(fetchedKey in workingFiles)) {
           workingFiles[fetchedKey] = outcome.source;
           moduleScanQueue.push(fetchedKey);
@@ -1568,6 +1578,7 @@ module.exports = {
   smt: SMT,
   z3: Z3,
   html: HTML,
+  external: EXTERNAL,
   defaultTypeDB: DEFAULT_TYPEDB,
   resetCache,
   // Re-exports for consumers that want direct access to the

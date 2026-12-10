@@ -186,6 +186,38 @@ function computeBinOp(op, a, b, loc) {
 
   const plusIsString = (op === '+') && (isStringLikeValue(a) || isStringLikeValue(b));
 
+  // Strict/loose equality between a guaranteed non-nullish object/function
+  // (`ObjectRef` / `Closure`) and a concrete primitive: in JS, an object or
+  // function is NEVER `===` to any primitive and NEVER `==` to `null`/`undefined`.
+  const isRefVal = (v) => v && (v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE);
+  const isPrimConcrete = (v) => v && v.kind === D.V.CONCRETE && (v.value === null || typeof v.value !== 'object');
+  if ((isRefVal(a) && isPrimConcrete(b)) || (isRefVal(b) && isPrimConcrete(a))) {
+    const prim = isPrimConcrete(a) ? a.value : b.value;
+    if (op === '===') return attach(D.concrete(false, 'boolean', loc));
+    if (op === '!==') return attach(D.concrete(true, 'boolean', loc));
+    if (prim === null || prim === undefined) {
+      if (op === '==') return attach(D.concrete(false, 'boolean', loc));
+      if (op === '!=') return attach(D.concrete(true, 'boolean', loc));
+    }
+  }
+  // Strict comparison against `undefined` for typed non-undefined values
+  // (e.g. `void 0 !== strPattern`, `x !== undefined` where `x` is String/Number/Bool/Function).
+  if (op === '===' || op === '!==') {
+    const isUndef = (v) => v && v.kind === D.V.CONCRETE && v.value === undefined;
+    const isDefTyped = (v) => !!(v && (
+      v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN ||
+      (v.kind === D.V.OPAQUE && (
+        v.strPattern || v.boundMethod || v.boundCall ||
+        v.typeName === 'String' || v.typeName === 'Number' ||
+        v.typeName === 'Bool' || v.typeName === 'Boolean' ||
+        v.typeName === 'Function'
+      ))
+    ));
+    if ((isUndef(a) && isDefTyped(b)) || (isUndef(b) && isDefTyped(a))) {
+      return attach(D.concrete(op === '!==', 'boolean', loc));
+    }
+  }
+
   // Both concrete → fold directly.
   if (a && a.kind === D.V.CONCRETE && b && b.kind === D.V.CONCRETE) {
     const folded = evalJsBinOp(op, a.value, b.value);

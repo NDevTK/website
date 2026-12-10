@@ -219,6 +219,28 @@ function createObjectBuiltins(deps) {
           const resVal = evalObjectHasKey(state, objArg, keyArg, false, loc);
           return { state, value: resVal || D.opaque([], 'Bool', loc) };
         }
+        case 'getPrototypeOf': {
+          const arg = unwrapPromiseValue(effectiveArgs[0]);
+          if (arg && arg.kind === D.V.OBJECT && arg.objId) {
+            const c = D.overlayGet(state.heap, arg.objId);
+            if (c && c.nullProto) {
+              return { state, value: D.concrete(null, 'null', loc) };
+            }
+            if (c && (c.kind === 'Object' || c.kind === 'object')) {
+              const protoId = 'builtin:Object.prototype';
+              const existing = D.overlayGet(state.heap, protoId);
+              if (!existing) {
+                const pf = Object.create(null);
+                pf.constructor = Object.freeze(Object.assign({}, D.opaque([], 'Function', loc), { globalName: 'Object' }));
+                state = writeHeapCell(state, protoId, Object.freeze({
+                  kind: 'Object', fields: Object.freeze(pf), typeName: 'Object', origin: null,
+                }));
+              }
+              return { state, value: D.objectRef(protoId, 'Object', loc) };
+            }
+          }
+          return { state, value: D.opaque([], 'Object', loc) };
+        }
         case 'create': {
           const proto = unwrapPromiseValue(effectiveArgs[0]);
           const objId = siteObjId(ctx, state, instr, 'oc');

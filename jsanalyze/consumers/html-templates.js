@@ -2833,10 +2833,328 @@ function extractSyntaxSpans(jsSource, filename, astCache, wantedSpans) {
   return bySpan;
 }
 
+// findAllStyleSetAttrCalls(jsSource, filename, cache) — iterative AST walker
+// locating `el.setAttribute('style', ...)` and `el.setAttributeNS(ns, 'style', ...)`
+// calls across the file (including uncalled/exported helper functions) so
+// dom-convert can rewrite them to CSP-safe `style.setProperty` / `style.cssText`.
+function findAllStyleSetAttrCalls(jsSource, filename, cache) {
+  const ast = parseAst(jsSource, filename, cache);
+  if (!ast) return [];
+  const out = [];
+  const scopeStack = [new Map()];
+  const stack = [{ n: ast }];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (item.kind === 'pop_scope') {
+      scopeStack.pop();
+      continue;
+    }
+    const n = item.n;
+    if (!n || typeof n !== 'object') continue;
+    if (n.type === 'VariableDeclarator' && n.id && n.id.type === 'Identifier') {
+      scopeStack[scopeStack.length - 1].set(n.id.name, isPlainNonDomInit(n.init) ? 'non-dom' : 'unknown');
+    } else if (n.type === 'AssignmentExpression' && n.operator === '=' &&
+               n.left && n.left.type === 'Identifier') {
+      for (let si = scopeStack.length - 1; si >= 0; si--) {
+        if (scopeStack[si].has(n.left.name)) {
+          if (!isPlainNonDomInit(n.right)) scopeStack[si].set(n.left.name, 'unknown');
+          break;
+        }
+      }
+    }
+    if (n.type === 'CallExpression' && n.callee && n.callee.type === 'MemberExpression' &&
+        !n.callee.computed && n.callee.property && n.callee.property.type === 'Identifier') {
+      const mName = n.callee.property.name;
+      if ((mName === 'setAttribute' || mName === 'setAttributeNS') &&
+          !isKnownNonDomReceiver(n.callee.object, scopeStack)) {
+        const isNS = mName === 'setAttributeNS';
+        const attrIdx = isNS ? 1 : 0;
+        const valIdx = isNS ? 2 : 1;
+        if (Array.isArray(n.arguments) && n.arguments.length > valIdx) {
+          const attrLit = isPureStringLiteral(n.arguments[attrIdx]);
+          if (attrLit !== null && attrLit.toLowerCase() === 'style') {
+            out.push({
+              file: filename || '<input>.js',
+              methodName: mName,
+              pos: n.start,
+              endPos: n.end,
+              valIdx,
+              valLit: isPureStringLiteral(n.arguments[valIdx]),
+              syntax: {
+                kind: 'call',
+                start: n.start,
+                end: n.end,
+                callee: { start: n.callee.start, end: n.callee.end },
+                receiver: { start: n.callee.object.start, end: n.callee.object.end },
+                method: mName,
+                args: n.arguments.map(a => ({ start: a.start, end: a.end })),
+              },
+            });
+          }
+        }
+      }
+    }
+    const pushesScope = n.type === 'BlockStatement' ||
+      n.type === 'FunctionDeclaration' ||
+      n.type === 'FunctionExpression' ||
+      n.type === 'ArrowFunctionExpression';
+    if (pushesScope) {
+      scopeStack.push(new Map());
+      if (Array.isArray(n.params)) {
+        const sc = scopeStack[scopeStack.length - 1];
+        for (const p of n.params) {
+          if (p && p.type === 'Identifier') sc.set(p.name, 'unknown');
+        }
+      }
+      stack.push({ kind: 'pop_scope' });
+    }
+    const keys = Object.keys(n);
+    for (let ki = keys.length - 1; ki >= 0; ki--) {
+      const key = keys[ki];
+      if (key === 'loc' || key === 'range' || key === 'type' || key === 'start' || key === 'end') continue;
+      const v = n[key];
+      if (!v || typeof v !== 'object') continue;
+      if (Array.isArray(v)) {
+        for (let i = v.length - 1; i >= 0; i--) {
+          if (v[i] && typeof v[i] === 'object') stack.push({ n: v[i] });
+        }
+      } else if (v.type) {
+        stack.push({ n: v });
+      }
+    }
+  }
+  return out;
+}
+
+function isDocumentExpr(node) {
+  if (!node) return false;
+  if (node.type === 'Identifier' && node.name === 'document') return true;
+  if (node.type === 'MemberExpression' && !node.computed &&
+      node.object && node.object.type === 'Identifier' &&
+      (node.object.name === 'window' || node.object.name === 'globalThis' || node.object.name === 'self') &&
+      node.property && node.property.type === 'Identifier' && node.property.name === 'document') {
+    return true;
+  }
+  return false;
+}
+
+function isCreateStyleElementCall(node) {
+  if (!node || node.type !== 'CallExpression') return false;
+  const c = node.callee;
+  if (!c || c.type !== 'MemberExpression' || c.computed) return false;
+  if (!isDocumentExpr(c.object)) return false;
+  if (!c.property || c.property.type !== 'Identifier' || c.property.name !== 'createElement') return false;
+  if (!Array.isArray(node.arguments) || node.arguments.length < 1) return false;
+  const tagLit = isPureStringLiteral(node.arguments[0]);
+  return tagLit !== null && tagLit.toLowerCase() === 'style';
+}
+
+function isCreateTextNodeCall(node) {
+  if (!node || node.type !== 'CallExpression') return false;
+  const c = node.callee;
+  if (!c || c.type !== 'MemberExpression' || c.computed) return false;
+  if (!isDocumentExpr(c.object)) return false;
+  if (!c.property || c.property.type !== 'Identifier' || c.property.name !== 'createTextNode') return false;
+  return Array.isArray(node.arguments) && node.arguments.length === 1;
+}
+
+// findAllStyleElementInjections(jsSource, filename, cache) — iterative AST
+// finder locating self-contained `const s = document.createElement('style');
+// s.textContent = ...; parent.appendChild(s);` patterns whose binding `s` is
+// used exclusively for CSS text injection and DOM appending, so dom-convert
+// can replace them with CSP-safe Constructable Stylesheets (`new CSSStyleSheet()`
+// + `replaceSync` + `adoptedStyleSheets`).
+function findAllStyleElementInjections(jsSource, filename, cache) {
+  const ast = parseAst(jsSource, filename, cache);
+  if (!ast) return [];
+
+  // Pass 1: find candidate local declarations `var/let/const x = document.createElement('style')`
+  // along with their enclosing scope node (function/program for `var`, block/program for `let`/`const`).
+  const candidates = [];
+  const fnStack = [ast];
+  const blockStack = [ast];
+  const walkStack = [{ n: ast }];
+  while (walkStack.length > 0) {
+    const item = walkStack.pop();
+    if (item.kind === 'pop_fn') { fnStack.pop(); continue; }
+    if (item.kind === 'pop_block') { blockStack.pop(); continue; }
+    const n = item.n;
+    if (!n || typeof n !== 'object') continue;
+
+    if (n.type === 'VariableDeclaration' && Array.isArray(n.declarations)) {
+      const scopeNode = n.kind === 'var'
+        ? fnStack[fnStack.length - 1]
+        : blockStack[blockStack.length - 1];
+      for (const d of n.declarations) {
+        if (d && d.id && d.id.type === 'Identifier' && isCreateStyleElementCall(d.init)) {
+          candidates.push({
+            varName: d.id.name,
+            declIdNode: d.id,
+            createNode: d.init,
+            scopeNode,
+          });
+        }
+      }
+    }
+
+    const isFn = n.type === 'FunctionDeclaration' || n.type === 'FunctionExpression' ||
+      n.type === 'ArrowFunctionExpression';
+    const isBlock = n.type === 'BlockStatement';
+    if (isFn) { fnStack.push(n); walkStack.push({ kind: 'pop_fn' }); }
+    if (isBlock) { blockStack.push(n); walkStack.push({ kind: 'pop_block' }); }
+
+    const keys = Object.keys(n);
+    for (let ki = keys.length - 1; ki >= 0; ki--) {
+      const key = keys[ki];
+      if (key === 'loc' || key === 'range' || key === 'type' || key === 'start' || key === 'end') continue;
+      const v = n[key];
+      if (!v || typeof v !== 'object') continue;
+      if (Array.isArray(v)) {
+        for (let i = v.length - 1; i >= 0; i--) {
+          if (v[i] && typeof v[i] === 'object') walkStack.push({ n: v[i] });
+        }
+      } else if (v.type) {
+        walkStack.push({ n: v });
+      }
+    }
+  }
+
+  if (candidates.length === 0) return [];
+
+  // Pass 2: for each candidate, verify EVERY reference to `varName` inside its
+  // lexical scope is either the declaration, a CSS write (`s.textContent = expr`,
+  // `s.innerHTML = expr`, `s.innerText = expr`, or single `s.appendChild(document.createTextNode(expr))`),
+  // or a single-arg DOM append (`parent.appendChild(s)` / `parent.append(s)`).
+  const out = [];
+  for (const cand of candidates) {
+    const targetName = cand.varName;
+    const writes = [];
+    const appends = [];
+    let textNodeAppends = 0;
+    let valid = true;
+
+    const st = [{ n: cand.scopeNode, parent: null, propKey: null, gp: null, gpKey: null }];
+    while (st.length > 0 && valid) {
+      const { n, parent, propKey, gp, gpKey } = st.pop();
+      if (!n || typeof n !== 'object') continue;
+
+      // Skip nested functions/blocks that redeclare `targetName`.
+      if (n !== cand.scopeNode && (n.type === 'FunctionDeclaration' || n.type === 'FunctionExpression' ||
+          n.type === 'ArrowFunctionExpression')) {
+        if (n.id && n.id.type === 'Identifier' && n.id.name === targetName) continue;
+        if (Array.isArray(n.params) && n.params.some(p => p && p.type === 'Identifier' && p.name === targetName)) {
+          continue;
+        }
+      }
+      if (n !== cand.scopeNode && n.type === 'BlockStatement' && Array.isArray(n.body)) {
+        let shadowed = false;
+        for (const stmt of n.body) {
+          if (stmt && stmt.type === 'VariableDeclaration' && stmt.kind !== 'var' && Array.isArray(stmt.declarations)) {
+            if (stmt.declarations.some(d => d && d.id && d.id.type === 'Identifier' && d.id.name === targetName)) {
+              shadowed = true;
+              break;
+            }
+          }
+        }
+        if (shadowed) continue;
+      }
+
+      if (n.type === 'Identifier' && n.name === targetName) {
+        // Ignore non-computed property keys and object literal keys (`obj.s`, `{ s: 1 }`).
+        if (parent && parent.type === 'MemberExpression' && propKey === 'property' && !parent.computed) {
+          continue;
+        }
+        if (parent && parent.type === 'Property' && propKey === 'key' && !parent.computed) {
+          continue;
+        }
+        if (n === cand.declIdNode) {
+          continue;
+        }
+        // Allowed use 1: `s.textContent = expr` / `s.innerHTML = expr` / `s.innerText = expr`
+        if (parent && parent.type === 'MemberExpression' && propKey === 'object' && !parent.computed &&
+            parent.property && parent.property.type === 'Identifier') {
+          const pName = parent.property.name;
+          if ((pName === 'textContent' || pName === 'innerHTML' || pName === 'innerText') &&
+              gp && gp.type === 'AssignmentExpression' && gp.operator === '=' && gpKey === 'left') {
+            writes.push({
+              kind: pName,
+              start: gp.start,
+              end: gp.end,
+              exprStart: gp.right.start,
+              exprEnd: gp.right.end,
+            });
+            continue;
+          }
+          if (pName === 'appendChild' && gp && gp.type === 'CallExpression' && gpKey === 'callee' &&
+              Array.isArray(gp.arguments) && gp.arguments.length === 1 &&
+              isCreateTextNodeCall(gp.arguments[0])) {
+            textNodeAppends++;
+            writes.push({
+              kind: 'appendChildText',
+              start: gp.start,
+              end: gp.end,
+              exprStart: gp.arguments[0].arguments[0].start,
+              exprEnd: gp.arguments[0].arguments[0].end,
+            });
+            continue;
+          }
+        }
+        // Allowed use 2: `parent.appendChild(s)` or `parent.append(s)` (single argument)
+        if (parent && parent.type === 'CallExpression' && propKey === 'arguments' &&
+            Array.isArray(parent.arguments) && parent.arguments.length === 1 &&
+            parent.arguments[0] === n &&
+            parent.callee && parent.callee.type === 'MemberExpression' && !parent.callee.computed &&
+            parent.callee.property && parent.callee.property.type === 'Identifier' &&
+            (parent.callee.property.name === 'appendChild' || parent.callee.property.name === 'append')) {
+          appends.push({
+            start: parent.start,
+            end: parent.end,
+            parentStart: parent.callee.object.start,
+            parentEnd: parent.callee.object.end,
+          });
+          continue;
+        }
+        valid = false;
+        break;
+      }
+
+      const keys = Object.keys(n);
+      for (let ki = keys.length - 1; ki >= 0; ki--) {
+        const key = keys[ki];
+        if (key === 'loc' || key === 'range' || key === 'type' || key === 'start' || key === 'end') continue;
+        const v = n[key];
+        if (!v || typeof v !== 'object') continue;
+        if (Array.isArray(v)) {
+          for (let i = v.length - 1; i >= 0; i--) {
+            if (v[i] && typeof v[i] === 'object') {
+              st.push({ n: v[i], parent: n, propKey: key, gp: parent, gpKey: propKey });
+            }
+          }
+        } else if (v.type) {
+          st.push({ n: v, parent: n, propKey: key, gp: parent, gpKey: propKey });
+        }
+      }
+    }
+
+    if (valid && writes.length > 0 && appends.length > 0 && textNodeAppends <= 1) {
+      out.push({
+        varName: targetName,
+        createSpan: { start: cand.createNode.start, end: cand.createNode.end },
+        writes,
+        appends,
+      });
+    }
+  }
+
+  return out;
+}
+
 module.exports = {
   extractTemplate,
   extractCallArgTemplate,
   findAllAssignments,
   findAllHtmlSinkCalls,
+  findAllStyleSetAttrCalls,
+  findAllStyleElementInjections,
   extractSyntaxSpans,
 };

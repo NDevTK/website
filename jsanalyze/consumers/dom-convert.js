@@ -67,7 +67,7 @@
 
 'use strict';
 
-const { analyze, html, defaultTypeDB: DEFAULT_TDB } = require('../src/index.js');
+const { analyze, html, external, defaultTypeDB: DEFAULT_TDB } = require('../src/index.js');
 const HtmlTemplates = require('./html-templates.js');
 
 // Consumer-side DOM rewriter built on the public `jsanalyze` API:
@@ -223,7 +223,8 @@ function parseStyleDecls(styleVal) {
   for (const d of parts) {
     const colon = d.indexOf(':');
     if (colon < 0) continue;
-    const prop = d.slice(0, colon).trim().toLowerCase();
+    const rawProp = d.slice(0, colon).trim();
+    const prop = rawProp.startsWith('--') ? rawProp : rawProp.toLowerCase();
     let val = d.slice(colon + 1).trim();
     let important = false;
     const impIdx = val.toLowerCase().lastIndexOf('!important');
@@ -348,7 +349,15 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents) {  // eslint-d
         if (tokens[k].type === 'text') body += tokens[k].value;
       }
       body = body.trim();
-      if (!body) continue;
+      if (!body) {
+        // Strip empty inline <style></style> blocks cleanly so strict
+        // `style-src 'self'` never encounters an inline <style> element.
+        for (let k = ti; k <= closeIdx; k++) {
+          tokens[k] = { type: 'text', value: '', start: 0, end: 0 };
+        }
+        ti = closeIdx;
+        continue;
+      }
       const relName = styleIdx === 0 ? baseName + '.css' : baseName + '.' + styleIdx + '.css';
       const fullName = pageDir + relName;
       styleIdx++;
@@ -570,10 +579,40 @@ function createElementCall(tag, tagRaw, ns) {
   return 'document.createElement(' + JSON.stringify(tag) + ')';
 }
 
-// emitStaticAttrLines(varName, attr) — emit a safe setAttribute call for a
+// emitAdoptedStyleSheetCall(cssExpr, parentExpr) — emit a strict-CSP-safe
+// Constructable Stylesheet adoption (`new CSSStyleSheet().replaceSync(css)` +
+// `adoptedStyleSheets`), avoiding `document.createElement("style")` which
+// violates `style-src 'self'` (`style-src-elem`). Targets the ShadowRoot when
+// `parentExpr` lives inside Shadow DOM, falling back to `document`.
+function emitAdoptedStyleSheetCall(cssExpr, parentExpr) {
+  return '(function(){var __ss=new CSSStyleSheet();__ss.replaceSync(' + cssExpr + ');' +
+    'var __rn=(' + parentExpr + '&&' + parentExpr + '.getRootNode)?' + parentExpr + '.getRootNode():document;' +
+    'var __t=(__rn&&__rn.adoptedStyleSheets)?__rn:document;' +
+    '__t.adoptedStyleSheets=__t.adoptedStyleSheets.concat([__ss]);}());';
+}
+
+// emitStyleSetAttrReplacement(recv, valExpr, concreteVal) — rewrite
+// `recv.setAttribute("style", val)` to CSP-safe CSSOM calls (`style.setProperty`
+// for concrete declarations, `style.cssText` for dynamic values), avoiding
+// `style-src-attr` violations under strict `style-src 'self'`.
+function emitStyleSetAttrReplacement(recv, valExpr, concreteVal) {
+  if (typeof concreteVal === 'string') {
+    const decls = parseStyleDecls(concreteVal);
+    const stmts = ['__e.style.cssText=""'];
+    for (const d of decls) {
+      stmts.push('__e.style.setProperty(' + JSON.stringify(d.prop) + ',' +
+        JSON.stringify(d.value) + (d.important ? ',"important"' : '') + ')');
+    }
+    return '(function(__e){' + stmts.join(';') + '}(' + recv + '))';
+  }
+  return '(function(__e){__e.style.cssText=String(' + valExpr + ')}(' + recv + '))';
+}
+
+// emitStaticAttrLines(varName, attr) — emit a safe attribute assignment for a
 // static HTML/SVG attribute, stripping inline on* handlers, srcdoc, and dangerous
-// javascript:/vbscript:/data:text/html URLs. Preserves original attribute case
-// for SVG attributes (e.g. `viewBox`, `preserveAspectRatio`).
+// javascript:/vbscript:/data:text/html URLs. Rewrites `style="..."` to CSP-safe
+// `el.style.setProperty(...)` calls and preserves original attribute case for
+// SVG attributes (e.g. `viewBox`, `preserveAspectRatio`).
 function emitStaticAttrLines(varName, attr, lines, ns) {
   const name = String(attr.name || '').toLowerCase();
   if (isEventAttr(name) || name === 'srcdoc') {
@@ -582,6 +621,14 @@ function emitStaticAttrLines(varName, attr, lines, ns) {
   }
   if (isUrlAttr(name) && isDangerousStaticUrl(attr.value)) {
     lines.push('/* [blocked: unsafe URL attribute ' + JSON.stringify(name) + '] */');
+    return;
+  }
+  if (name === 'style') {
+    const decls = parseStyleDecls(String(attr.value || ''));
+    for (const d of decls) {
+      lines.push(varName + '.style.setProperty(' + JSON.stringify(d.prop) +
+        ', ' + JSON.stringify(d.value) + (d.important ? ', "important"' : '') + ');');
+    }
     return;
   }
   const emitName = (ns === SVG_NS && attr.nameRaw) ? attr.nameRaw : name;
@@ -630,6 +677,16 @@ function emitDomCalls(rootNode, receiverExpr, depth, varCounter, initialNs) {
     // would execute it! Replace with an inert comment node instead.
     if (child.tag === 'script') {
       lines.push(parent + '.appendChild(document.createComment("[inert script removed]"));');
+      continue;
+    }
+    if (child.tag === 'style') {
+      const cssText = (child.children || [])
+        .filter(c => c && c.type === 'text')
+        .map(c => c.value)
+        .join('');
+      if (cssText.trim()) {
+        lines.push(emitAdoptedStyleSheetCall(JSON.stringify(cssText), parent));
+      }
       continue;
     }
     const elemNs = elementNsFor(child.tag, ns);
@@ -745,6 +802,19 @@ function emitChildBlock(child, parentRef, jsSource, parentNs) {
   if (child.tag === 'script') {
     return [parentRef + '.appendChild(document.createComment("[inert script removed]"));'];
   }
+  if (child.tag === 'style') {
+    const cssPieces = [];
+    if (Array.isArray(child.textParts) && child.textParts.length > 0) {
+      for (const p of child.textParts) {
+        if (p.kind === 'literal' && p.value !== '') cssPieces.push(JSON.stringify(p.value));
+        else if (p.kind === 'expr') cssPieces.push('String(' + jsSource.slice(p.start, p.end) + ')');
+      }
+    } else if (child.textExpr) {
+      cssPieces.push('String(' + jsSource.slice(child.textExpr.start, child.textExpr.end) + ')');
+    }
+    if (cssPieces.length === 0) return [];
+    return [emitAdoptedStyleSheetCall(cssPieces.join(' + '), parentRef)];
+  }
   const elemNs = elementNsFor(child.tag, parentNs);
   const lines = [];
   lines.push('var __c = ' + createElementCall(child.tag, child.tagRaw, elemNs) + ';');
@@ -767,7 +837,9 @@ function emitChildBlock(child, parentRef, jsSource, parentNs) {
       return '(' + jsSource.slice(p.start, p.end) + ')';
     });
     const valExpr = pieces.join(' + ');
-    if (isUrlAttr(name)) {
+    if (name === 'style') {
+      lines.push('__c.style.cssText = ' + valExpr + ';');
+    } else if (isUrlAttr(name)) {
       lines.push('var __u = __safeNav(' + valExpr + ');');
       lines.push('if (__u !== undefined) __c.setAttribute(' +
         JSON.stringify(emitName) + ', __u);');
@@ -838,6 +910,21 @@ function emitTemplateTree(rootOrList, parentRef, jsSource, parentNs) {
         lines.push(parent + '.appendChild(document.createComment("[inert script removed]"));');
         continue;
       }
+      if (node.tag === 'style') {
+        const cssPieces = [];
+        for (const kid of node.children || []) {
+          if (kid && kid.type === 'text') {
+            for (const p of kid.parts || []) {
+              if (p.kind === 'literal' && p.value !== '') cssPieces.push(JSON.stringify(p.value));
+              else if (p.kind === 'expr') cssPieces.push('String(' + jsSource.slice(p.start, p.end) + ')');
+            }
+          }
+        }
+        if (cssPieces.length > 0) {
+          lines.push(emitAdoptedStyleSheetCall(cssPieces.join(' + '), parent));
+        }
+        continue;
+      }
       const elemNs = elementNsFor(node.tag, ns);
       const varName = '__c' + (varCounter++);
       lines.push('var ' + varName + ' = ' + createElementCall(node.tag, node.tagRaw, elemNs) + ';');
@@ -860,7 +947,9 @@ function emitTemplateTree(rootOrList, parentRef, jsSource, parentNs) {
           return '(' + jsSource.slice(p.start, p.end) + ')';
         });
         const valExpr = pieces.join(' + ');
-        if (isUrlAttr(name)) {
+        if (name === 'style') {
+          lines.push(varName + '.style.cssText = ' + valExpr + ';');
+        } else if (isUrlAttr(name)) {
           lines.push('var __u = __safeNav(' + valExpr + ');');
           lines.push('if (__u !== undefined) ' + varName + '.setAttribute(' +
             JSON.stringify(emitName) + ', __u);');
@@ -1432,13 +1521,54 @@ function convertJsFile(jsSource, trace, filename) {
     siteContextByPos[site.pos + ':' + site.endPos] = site;
   }
 
+  // --- 0. Self-contained `document.createElement('style')` injections ---
+  // Convert clean `const s = document.createElement('style'); s.textContent = css;
+  // parent.appendChild(s);` blocks to Constructable Stylesheets (`new CSSStyleSheet()`
+  // + `s.replaceSync(...)` + `adoptedStyleSheets`) so strict `style-src 'self'`
+  // (`style-src-elem`) never blocks them. Track any `s.innerHTML = css` spans
+  // owned by these style injections so Step 1 doesn't rewrite them to DOM nodes.
+  const styleInjections = HtmlTemplates.findAllStyleElementInjections(jsSource, fileTag, astCache);
+  const styleOwnedInnerHtmlSpans = new Set();
+  for (const inj of styleInjections) {
+    replacements.push({
+      start: inj.createSpan.start,
+      end: inj.createSpan.end,
+      replacement: 'new CSSStyleSheet()',
+    });
+    for (const w of inj.writes) {
+      const exprSrc = jsSource.slice(w.exprStart, w.exprEnd).trim();
+      if (w.kind === 'innerHTML') {
+        styleOwnedInnerHtmlSpans.add(w.start + ':' + w.end);
+        if (jsSource[w.end] === ';') {
+          styleOwnedInnerHtmlSpans.add(w.start + ':' + (w.end + 1));
+        }
+      }
+      replacements.push({
+        start: w.start,
+        end: w.end,
+        replacement: inj.varName + '.replaceSync(String(' + exprSrc + '))',
+      });
+    }
+    for (const a of inj.appends) {
+      const parentSrc = jsSource.slice(a.parentStart, a.parentEnd).trim();
+      replacements.push({
+        start: a.start,
+        end: a.end,
+        replacement: '(function(__rn){var __t=(__rn&&__rn.adoptedStyleSheets)?__rn:document;' +
+          'if(__t.adoptedStyleSheets.indexOf(' + inj.varName + ')<0)' +
+          '__t.adoptedStyleSheets=__t.adoptedStyleSheets.concat([' + inj.varName + ']);}' +
+          '((' + parentSrc + '&&' + parentSrc + '.getRootNode)?' + parentSrc + '.getRootNode():document))',
+      });
+    }
+  }
+
   const stmtOffsets = new Set();
   for (const site of siteList) {
     if (site.kind !== 'innerHTML' && site.kind !== 'outerHTML') continue;
     const key = site.pos + ':' + site.endPos;
     if (stmtOffsets.has(key)) continue;
     stmtOffsets.add(key);
-    if (walkedNonDom.has(key)) continue;
+    if (walkedNonDom.has(key) || styleOwnedInnerHtmlSpans.has(key)) continue;
 
     let ih = traceByPos[key];
     if (!ih || !ih.template) {
@@ -1592,6 +1722,7 @@ function convertJsFile(jsSource, trace, filename) {
   // as an HTML call sink, so Step 5's uncalled-function AST fallback never
   // rewrites plain-object methods like `buf.insertAdjacentHTML(...)`.
   const walkedNonDomCallSites = new Set();
+  const walkedNonDomAttrSites = new Set();
   for (const c of trace.calls || []) {
     if (!matchesFile(c.site)) continue;
     const eff = c.resolved && c.resolved.effect;
@@ -1599,6 +1730,10 @@ function convertJsFile(jsSource, trace, filename) {
       (eff.method === 'insertAdjacentHTML' || eff.method === 'setHTMLUnsafe' || eff.method === 'createContextualFragment'));
     if (!isHtmlCallEff) {
       walkedNonDomCallSites.add(c.site.pos + ':' + c.site.endPos);
+    }
+    const isAttrEff = !!(eff && eff.kind === 'dom-attr-write');
+    if (!isAttrEff) {
+      walkedNonDomAttrSites.add(c.site.pos + ':' + c.site.endPos);
     }
     if (!eff) continue;
     const isEval = eff.kind === 'code-eval' && eff.form === 'eval';
@@ -1733,6 +1868,22 @@ function convertJsFile(jsSource, trace, filename) {
           });
           continue;
         }
+        if (attrName === 'style') {
+          const synSet = syntaxBySpan[spanKey] || null;
+          if (synSet && synSet.kind === 'call' && synSet.receiver && synSet.args && synSet.args.length > valIdx) {
+            const recv = jsSource.slice(synSet.receiver.start, synSet.receiver.end).trim();
+            const valExpr = jsSource.slice(synSet.args[valIdx].start, synSet.args[valIdx].end).trim();
+            const concreteStyle = (valArg && valArg.kind === 'concrete' && typeof valArg.value === 'string')
+              ? valArg.value : null;
+            handledSinkSpans.add(spanKey);
+            replacements.push({
+              start: c.site.pos,
+              end: c.site.endPos,
+              replacement: emitStyleSetAttrReplacement(recv, valExpr, concreteStyle),
+            });
+          }
+          continue;
+        }
         if (isUrlAttr(attrName)) {
           if (valArg && valArg.kind === 'concrete' &&
               typeof valArg.value === 'string') {
@@ -1773,6 +1924,25 @@ function convertJsFile(jsSource, trace, filename) {
         }
       }
     }
+  }
+
+  // --- 3b. Uncalled/exported `el.setAttribute('style', ...)` fallback ---
+  // Rewrite `setAttribute('style', ...)` / `setAttributeNS(ns, 'style', ...)`
+  // inside uncalled helper functions as well (skipping walked non-DOM objects).
+  const astStyleAttrs = HtmlTemplates.findAllStyleSetAttrCalls(jsSource, fileTag, astCache);
+  for (const sc of astStyleAttrs) {
+    const key = sc.pos + ':' + sc.endPos;
+    if (handledSinkSpans.has(key) || walkedNonDomAttrSites.has(key)) continue;
+    const syn = sc.syntax;
+    if (!syn || !syn.receiver || !syn.args || syn.args.length <= sc.valIdx) continue;
+    const recv = jsSource.slice(syn.receiver.start, syn.receiver.end).trim();
+    const valExpr = jsSource.slice(syn.args[sc.valIdx].start, syn.args[sc.valIdx].end).trim();
+    handledSinkSpans.add(key);
+    replacements.push({
+      start: sc.pos,
+      end: sc.endPos,
+      replacement: emitStyleSetAttrReplacement(recv, valExpr, sc.valLit),
+    });
   }
 
   // --- 5. insertAdjacentHTML / setHTMLUnsafe / createContextualFragment -
@@ -1999,6 +2169,91 @@ function convertJsFile(jsSource, trace, filename) {
   return result;
 }
 
+// --- External script vendoring helpers (opt-in only) ---------------------
+
+const ES_IMPORT_SPEC_RE = /(?:^|[;\n\r])\s*(?:import\s+(['"])([^'"\n\r]+)\1|(?:import|export)\s+[^;'"]*\bfrom\s*(['"])([^'"\n\r]+)\3)/g;
+
+function isModuleScriptTag(attrs) {
+  const typeAttr = (attrs || []).find(a => a.name === 'type');
+  if (!typeAttr || typeAttr.value == null) return false;
+  return String(typeAttr.value).split(';')[0].trim().toLowerCase() === 'module';
+}
+
+function shortStableHash(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h.toString(36);
+}
+
+function vendorPathForUrl(rawUrl, usedPaths, urlToVendorPath) {
+  if (urlToVendorPath.has(rawUrl)) return urlToVendorPath.get(rawUrl);
+  let hostPart = 'remote';
+  let segs = [];
+  let querySuffix = '';
+  let parsed = null;
+  if (typeof URL === 'function') {
+    try { parsed = new URL(rawUrl); } catch (_) { parsed = null; }
+  }
+  if (parsed) {
+    hostPart = String(parsed.host || 'remote').replace(/[^a-zA-Z0-9._-]/g, '_');
+    segs = String(parsed.pathname || '')
+      .split('/')
+      .filter(s => s && s !== '.' && s !== '..')
+      .map(s => s.replace(/[^a-zA-Z0-9._-]/g, '_'));
+    if (parsed.search) querySuffix = '_' + shortStableHash(parsed.search);
+  } else {
+    const cleaned = String(rawUrl).replace(/^[a-z]+:\/\//i, '').split('#')[0];
+    const qIdx = cleaned.indexOf('?');
+    const pathOnly = qIdx >= 0 ? cleaned.slice(0, qIdx) : cleaned;
+    if (qIdx >= 0) querySuffix = '_' + shortStableHash(cleaned.slice(qIdx));
+    const parts = pathOnly.split('/').filter(s => s && s !== '.' && s !== '..');
+    if (parts.length > 0) {
+      hostPart = parts[0].replace(/[^a-zA-Z0-9._-]/g, '_');
+      segs = parts.slice(1).map(s => s.replace(/[^a-zA-Z0-9._-]/g, '_'));
+    }
+  }
+  if (segs.length === 0) segs = ['index.js'];
+  let last = segs[segs.length - 1];
+  let ext = '.js';
+  if (/\.mjs$/i.test(last)) {
+    ext = '.mjs';
+    last = last.slice(0, -4);
+  } else if (/\.js$/i.test(last)) {
+    ext = '.js';
+    last = last.slice(0, -3);
+  }
+  segs[segs.length - 1] = (last || 'script') + querySuffix + ext;
+  const basePath = 'external/' + hostPart + '/' + segs.join('/');
+  let candidate = basePath;
+  let counter = 1;
+  while (usedPaths.has(candidate)) {
+    const dot = basePath.lastIndexOf('.');
+    candidate = basePath.slice(0, dot) + '.' + (counter++) + basePath.slice(dot);
+  }
+  usedPaths.add(candidate);
+  urlToVendorPath.set(rawUrl, candidate);
+  return candidate;
+}
+
+function relativePathBetween(fromDir, toPath, requireDotPrefix) {
+  const fromSegs = String(fromDir || '').replace(/\\/g, '/').split('/').filter(Boolean);
+  const toSegs = String(toPath || '').replace(/\\/g, '/').split('/').filter(Boolean);
+  let common = 0;
+  while (common < fromSegs.length && common < toSegs.length && fromSegs[common] === toSegs[common]) {
+    common++;
+  }
+  const ups = [];
+  for (let i = common; i < fromSegs.length; i++) ups.push('..');
+  const rel = ups.concat(toSegs.slice(common)).join('/');
+  if (requireDotPrefix && !rel.startsWith('./') && !rel.startsWith('../')) {
+    return './' + rel;
+  }
+  return rel;
+}
+
 // --- Project-level entry point ------------------------------------------
 //
 // convertProject(files, options?) → { filename: content }
@@ -2008,11 +2263,60 @@ async function convertProject(files, options) {
   const keys = Object.keys(files);
   const htmlPaths = keys.filter(p => /\.html?$/i.test(p)).sort();
 
-  // --- Stage 1: HTML-side conversion ------------------------------------
-  const pageScripts = Object.create(null);  // page → [resolvedJsPath, ...] in source order
-  const pendingJs = Object.create(null);    // resolvedPath → source
-  const generatedJs = new Set();            // files newly generated by Stage 1
-  const styleOnlyJs = new Set();            // generated *.handlers.js containing only style.setProperty
+  // Build opt-in external script lookup:
+  //   1. Pre-fetched external scripts from `options.trace.htmlResources.scripts`
+  //   2. Live opt-in loader from `options.fetchExternal` / `options.loadExternal`
+  // Offline by default when neither is supplied.
+  const prefetchedByUrl = new Map();
+  if (options.trace && options.trace.files &&
+      options.trace.htmlResources && Array.isArray(options.trace.htmlResources.scripts)) {
+    for (const entry of options.trace.htmlResources.scripts) {
+      if (!entry || entry.status !== 'fetched' || !entry.resolvedPath) continue;
+      const src = options.trace.files[entry.resolvedPath];
+      if (typeof src !== 'string') continue;
+      const rec = { resolvedUrl: entry.resolvedUrl || entry.resolvedPath, source: src };
+      if (entry.resolvedUrl) prefetchedByUrl.set(entry.resolvedUrl, rec);
+      if (entry.resolvedPath) prefetchedByUrl.set(entry.resolvedPath, rec);
+      if (entry.url && (/^https?:\/\//i.test(entry.url) || entry.url.startsWith('//'))) {
+        prefetchedByUrl.set(entry.url, rec);
+      }
+    }
+  }
+  const externalLoader = external.createExternalLoader(options);
+  const externalEnabled = externalLoader.enabled || prefetchedByUrl.size > 0;
+  const externalBaseUrl = (options.fetchExternal && typeof options.fetchExternal === 'object' && options.fetchExternal.baseUrl)
+    ? options.fetchExternal.baseUrl
+    : (options.contextUrl || null);
+
+  async function loadExternalForConvert(specifier, fromFile, kind, isModule) {
+    const resolvedUrl = external.resolveExternalUrl(specifier, fromFile, externalBaseUrl, kind);
+    if (resolvedUrl && prefetchedByUrl.has(resolvedUrl)) {
+      const hit = prefetchedByUrl.get(resolvedUrl);
+      return { status: 'fetched', resolvedUrl: hit.resolvedUrl, source: hit.source };
+    }
+    if (prefetchedByUrl.has(specifier)) {
+      const hit = prefetchedByUrl.get(specifier);
+      return { status: 'fetched', resolvedUrl: hit.resolvedUrl, source: hit.source };
+    }
+    if (!externalLoader.enabled) {
+      return { status: 'external', resolvedUrl, source: null };
+    }
+    return await externalLoader.resolveAndLoad(specifier, { fromFile, kind, isModule });
+  }
+
+  // --- Stage 1: HTML-side conversion + opt-in external script vendoring ---
+  const pageScripts = Object.create(null);    // page → [resolvedJsPath, ...] in source order
+  const pendingJs = Object.create(null);      // resolvedPath → source
+  const generatedJs = new Set();              // files newly generated by Stage 1
+  const styleOnlyJs = new Set();              // generated *.handlers.js containing only style.setProperty
+  const vendoredPaths = new Set();            // external scripts vendored locally
+  const vendorUrlByPath = Object.create(null);// local vendorPath → original remote URL
+  const urlToVendorPath = new Map();          // original remote URL → local vendorPath
+  const usedPaths = new Set(keys);
+
+  const jsPaths = keys.filter(p => /\.m?js$/i.test(p));
+  for (const p of jsPaths) pendingJs[p] = files[p];
+
   for (const page of htmlPaths) {
     const pageDir = dirOf(page);
     const result = convertHtmlMarkup(files[page], page);
@@ -2021,56 +2325,179 @@ async function convertProject(files, options) {
       output[result.handlers.name] = result.handlers.content;
       pendingJs[result.handlers.name] = result.handlers.content;
       generatedJs.add(result.handlers.name);
+      usedPaths.add(result.handlers.name);
       if (result.handlers.styleOnly) styleOnlyJs.add(result.handlers.name);
+      anyChange = true;
+    }
+    for (const s of result.extractedScripts) {
+      output[s.name] = s.content;
+      pendingJs[s.name] = s.content;
+      generatedJs.add(s.name);
+      usedPaths.add(s.name);
+      anyChange = true;
+    }
+    for (const s of result.extractedStyles) {
+      output[s.name] = s.content;
+      usedPaths.add(s.name);
       anyChange = true;
     }
 
     const pageScriptList = [];
     const orderedTokens = html.tokenize(result.html);
+    let htmlRewrittenForExternal = false;
     for (const tok of orderedTokens) {
       if (tok.type !== 'start' || tok.tagName !== 'script') continue;
       if (!isJsScriptTag(tok.attrs)) continue;
       const srcAttr = (tok.attrs || []).find(a => a.name === 'src');
       if (!srcAttr) continue;
       const resolved = resolveRelativePath(pageDir, srcAttr.value);
+      if (resolved && (pendingJs[resolved] != null || Object.prototype.hasOwnProperty.call(files, resolved))) {
+        pageScriptList.push(resolved);
+        continue;
+      }
+      if (externalEnabled) {
+        const isMod = isModuleScriptTag(tok.attrs);
+        const outcome = await loadExternalForConvert(srcAttr.value, page, 'html-script', isMod);
+        if (outcome && outcome.status === 'fetched' && typeof outcome.source === 'string') {
+          const remoteKey = outcome.resolvedUrl || srcAttr.value;
+          const vendorPath = vendorPathForUrl(remoteKey, usedPaths, urlToVendorPath);
+          if (!vendoredPaths.has(vendorPath)) {
+            vendoredPaths.add(vendorPath);
+            vendorUrlByPath[vendorPath] = remoteKey;
+            pendingJs[vendorPath] = outcome.source;
+            output[vendorPath] = outcome.source;
+          }
+          srcAttr.value = relativePathBetween(pageDir, vendorPath, false);
+          // Strip stale SRI / CORS attributes since the script is now local and converted.
+          tok.attrs = (tok.attrs || []).filter(a => a.name !== 'integrity' && a.name !== 'crossorigin');
+          pageScriptList.push(vendorPath);
+          htmlRewrittenForExternal = true;
+          anyChange = true;
+          continue;
+        }
+      }
       if (resolved) pageScriptList.push(resolved);
     }
     pageScripts[page] = pageScriptList;
 
-    for (const s of result.extractedScripts) {
-      output[s.name] = s.content;
-      pendingJs[s.name] = s.content;
-      generatedJs.add(s.name);
-      anyChange = true;
+    const finalHtml = htmlRewrittenForExternal
+      ? html.serializeTokens(orderedTokens)
+      : result.html;
+    if (anyChange || finalHtml !== files[page]) {
+      output[page] = finalHtml;
     }
-    for (const s of result.extractedStyles) {
-      output[s.name] = s.content;
-      anyChange = true;
+  }
+
+  // Transitive external ES module vendoring (`import ... from 'https://...'` or
+  // relative imports inside a fetched remote ES module) when external loading is opted in.
+  const vendoredDepsByFile = Object.create(null);
+  if (externalEnabled) {
+    const moduleScanQueue = [];
+    const scannedModules = new Set();
+    for (const p of Object.keys(pendingJs)) {
+      if (!styleOnlyJs.has(p)) moduleScanQueue.push(p);
     }
-    if (anyChange || result.html !== files[page]) {
-      output[page] = result.html;
+    for (let qi = 0; qi < moduleScanQueue.length; qi++) {
+      const curPath = moduleScanQueue[qi];
+      if (scannedModules.has(curPath)) continue;
+      scannedModules.add(curPath);
+      const src = pendingJs[curPath];
+      if (!src || (src.indexOf('import') < 0 && src.indexOf('export') < 0)) continue;
+      const fromRef = vendorUrlByPath[curPath] || curPath;
+      const curDir = dirOf(curPath);
+      const specEdits = [];
+      ES_IMPORT_SPEC_RE.lastIndex = 0;
+      let m;
+      while ((m = ES_IMPORT_SPEC_RE.exec(src)) !== null) {
+        const spec = m[2] || m[4];
+        if (!spec) continue;
+        // Skip already-present local relative imports when `curPath` is local.
+        if (!vendorUrlByPath[curPath]) {
+          const localDep = resolveRelativePath(curDir, spec);
+          if (localDep && (pendingJs[localDep] != null || Object.prototype.hasOwnProperty.call(files, localDep))) {
+            continue;
+          }
+        }
+        const outcome = await loadExternalForConvert(spec, fromRef, 'es-import', true);
+        if (outcome && outcome.status === 'fetched' && typeof outcome.source === 'string') {
+          const remoteKey = outcome.resolvedUrl || spec;
+          const depVendorPath = vendorPathForUrl(remoteKey, usedPaths, urlToVendorPath);
+          if (!vendoredPaths.has(depVendorPath)) {
+            vendoredPaths.add(depVendorPath);
+            vendorUrlByPath[depVendorPath] = remoteKey;
+            pendingJs[depVendorPath] = outcome.source;
+            output[depVendorPath] = outcome.source;
+            moduleScanQueue.push(depVendorPath);
+          }
+          if (!vendoredDepsByFile[curPath]) vendoredDepsByFile[curPath] = [];
+          if (vendoredDepsByFile[curPath].indexOf(depVendorPath) < 0) {
+            vendoredDepsByFile[curPath].push(depVendorPath);
+          }
+          const relSpec = relativePathBetween(curDir, depVendorPath, true);
+          const matchStr = m[0];
+          const quoteChar = m[1] || m[3];
+          const needle = quoteChar + spec + quoteChar;
+          const relIdx = matchStr.lastIndexOf(needle);
+          if (relIdx >= 0) {
+            specEdits.push({
+              start: m.index + relIdx,
+              end: m.index + relIdx + needle.length,
+              replacement: quoteChar + relSpec + quoteChar,
+            });
+          }
+        }
+      }
+      if (specEdits.length > 0) {
+        specEdits.sort((a, b) => a.start - b.start);
+        let rewritten = src;
+        for (let ei = specEdits.length - 1; ei >= 0; ei--) {
+          rewritten = rewritten.slice(0, specEdits[ei].start) +
+            specEdits[ei].replacement +
+            rewritten.slice(specEdits[ei].end);
+        }
+        pendingJs[curPath] = rewritten;
+        output[curPath] = rewritten;
+      }
     }
   }
 
   // --- Stage 2: JS-side conversion with project-level scope ------------
-  const jsPaths = keys.filter(p => /\.m?js$/i.test(p));
-  for (const p of jsPaths) pendingJs[p] = files[p];
-
   const TDB = options.typeDB || DEFAULT_TDB;
 
   const projects = [];
   const seenInProject = new Set();
+  function addWithVendoredDeps(filePath, projFiles, projOrder) {
+    const stack = [{ p: filePath, expanded: false }];
+    const visiting = new Set();
+    while (stack.length > 0) {
+      const top = stack.pop();
+      if (projFiles[top.p] != null || pendingJs[top.p] == null) continue;
+      if (top.expanded) {
+        projFiles[top.p] = pendingJs[top.p];
+        projOrder.push(top.p);
+        seenInProject.add(top.p);
+        continue;
+      }
+      if (visiting.has(top.p)) continue;
+      visiting.add(top.p);
+      stack.push({ p: top.p, expanded: true });
+      const deps = vendoredDepsByFile[top.p];
+      if (deps) {
+        for (let di = deps.length - 1; di >= 0; di--) {
+          if (projFiles[deps[di]] == null && !visiting.has(deps[di])) {
+            stack.push({ p: deps[di], expanded: false });
+          }
+        }
+      }
+    }
+  }
   for (const page of htmlPaths) {
     const order = pageScripts[page] || [];
     if (order.length === 0) continue;
     const projFiles = Object.create(null);
     const projOrder = [];
     for (const p of order) {
-      if (pendingJs[p] != null && projFiles[p] == null) {
-        projFiles[p] = pendingJs[p];
-        projOrder.push(p);
-        seenInProject.add(p);
-      }
+      addWithVendoredDeps(p, projFiles, projOrder);
     }
     if (projOrder.length > 0) {
       projects.push({ page, order: projOrder, files: projFiles });
@@ -2078,7 +2505,12 @@ async function convertProject(files, options) {
   }
   for (const p of Object.keys(pendingJs)) {
     if (seenInProject.has(p)) continue;
-    projects.push({ page: null, order: [p], files: { [p]: pendingJs[p] } });
+    const projFiles = Object.create(null);
+    const projOrder = [];
+    addWithVendoredDeps(p, projFiles, projOrder);
+    if (projOrder.length > 0) {
+      projects.push({ page: null, order: projOrder, files: projFiles });
+    }
   }
 
   // Track latest rewritten content per JS path so a shared script loaded by

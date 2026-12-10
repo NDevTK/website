@@ -85,6 +85,7 @@ const testFiles = [
   'm33-dom-escaper-script-nodes-groupby-branches.test.js',
   'm34-realworld-hardening.test.js',
   'external-scripts.test.js',
+  'strict-csp-and-library-tracing.test.js',
   'architecture-boundary.test.js',
 ];
 

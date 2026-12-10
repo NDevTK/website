@@ -253,7 +253,9 @@ async function derive(input, options) {
     }
 
     if (eff.kind === 'css-rule-write') {
-      needsUnsafeInline = true;
+      // Constructable Stylesheets (`CSSStyleSheet.replaceSync` / `insertRule`)
+      // do not require `'unsafe-inline'` under CSP3 `style-src 'self'`, though
+      // `url(...)` and `@import` rules inside them still govern resource origins.
       if (typeof eff.cssTextArg === 'number') {
         const cssArg = c.args && c.args[eff.cssTextArg];
         if (cssArg && cssArg.kind === 'concrete' && typeof cssArg.value === 'string') {
@@ -314,8 +316,6 @@ async function derive(input, options) {
         routeElementUrl(t, prop, val, m.site);
       } else if ((prop === 'textContent' || prop === 'text' || prop === 'innerText') &&
                  (/Script|Style/i.test(t))) {
-        needsUnsafeInline = true;
-      } else if (prop === 'cssText' || /CSSStyleDeclaration/i.test(t)) {
         needsUnsafeInline = true;
       }
       continue;

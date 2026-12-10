@@ -2576,6 +2576,31 @@ function beginForInOf(ctx, node, loc) {
 
   const headerBlock = createBlock(ctx.module);
   ctx.blocks.set(headerBlock.id, headerBlock);
+
+  // For `for (k in obj)`, lower to an indexed loop over the object's own
+  // keys (`forInKeys`) so property-copy helpers (`for (k in src) dst[k] = src[k]`)
+  // preserve exact key→value correlations on concrete objects while falling
+  // back soundly to an opaque trip count / key on dynamic objects.
+  let forInMeta = null;
+  let updateBlock = null;
+  if (!isOf && isLiveOpenBlock(predExitBlock)) {
+    const keysReg = newRegister(ctx.module);
+    const lenReg = newRegister(ctx.module);
+    const zeroReg = newRegister(ctx.module);
+    const oneReg = newRegister(ctx.module);
+    emit(ctx.module, predExitBlock, {
+      op: OP.CAST, castKind: 'forInKeys', dest: keysReg, source: iterReg,
+    }, loc);
+    emit(ctx.module, predExitBlock, {
+      op: OP.GET_PROP, dest: lenReg, object: keysReg, propName: 'length',
+    }, loc);
+    emit(ctx.module, predExitBlock, { op: OP.CONST, dest: zeroReg, value: 0 }, loc);
+    emit(ctx.module, predExitBlock, { op: OP.CONST, dest: oneReg, value: 1 }, loc);
+    updateBlock = createBlock(ctx.module);
+    ctx.blocks.set(updateBlock.id, updateBlock);
+    forInMeta = { keysReg, lenReg, zeroReg, oneReg, idxReg: null, idxPhi: null };
+  }
+
   if (isLiveOpenBlock(predExitBlock)) {
     addEdge(predExitBlock, headerBlock);
     emit(ctx.module, predExitBlock, {
@@ -2590,6 +2615,21 @@ function beginForInOf(ctx, node, loc) {
 
   const exitBlock = createBlock(ctx.module);
   ctx.blocks.set(exitBlock.id, exitBlock);
+
+  if (forInMeta) {
+    const idxReg = newRegister(ctx.module);
+    const idxPhi = {
+      op: OP.PHI,
+      dest: idxReg,
+      incoming: predExitBlock.succs.includes(headerBlock.id)
+        ? [{ pred: predExitBlock.id, value: forInMeta.zeroReg }]
+        : [],
+    };
+    emit(ctx.module, headerBlock, idxPhi, loc);
+    headerBlock._exactForInIdx = { idxReg, lenReg: forInMeta.lenReg, keysReg: forInMeta.keysReg };
+    forInMeta.idxReg = idxReg;
+    forInMeta.idxPhi = idxPhi;
+  }
 
   const phis = [];
   for (const name of loopDefs) {
@@ -2615,16 +2655,23 @@ function beginForInOf(ctx, node, loc) {
   ctx.currentBlock = headerBlock;
   if (isLiveOpenBlock(headerBlock)) {
     const condReg = newRegister(ctx.module);
-    emit(ctx.module, headerBlock, {
-      op: OP.OPAQUE,
-      dest: condReg,
-      reason: REASONS.UNIMPLEMENTED,
-      details: 'for-' + (isOf ? 'of' : 'in') +
-        ' trip count is not derived from the iterable; the body is ' +
-        'analysed as may-execute, so the loop is entered and exited ' +
-        'without a bound',
-      affects: null,
-    }, loc);
+    if (forInMeta) {
+      emit(ctx.module, headerBlock, {
+        op: OP.BIN_OP, dest: condReg, operator: '<',
+        left: forInMeta.idxReg, right: forInMeta.lenReg,
+      }, loc);
+    } else {
+      emit(ctx.module, headerBlock, {
+        op: OP.OPAQUE,
+        dest: condReg,
+        reason: REASONS.UNIMPLEMENTED,
+        details: 'for-' + (isOf ? 'of' : 'in') +
+          ' trip count is not derived from the iterable; the body is ' +
+          'analysed as may-execute, so the loop is entered and exited ' +
+          'without a bound',
+        affects: null,
+      }, loc);
+    }
     emit(ctx.module, headerBlock, {
       op: OP.BRANCH,
       cond: condReg,
@@ -2639,25 +2686,32 @@ function beginForInOf(ctx, node, loc) {
 
   // Body: bind LEFT, then lower the user's body into the same block.
   ctx.currentBlock = bodyBlock;
-  const keyReg = newRegister(ctx.module);
-  emit(ctx.module, bodyBlock, {
-    op: OP.OPAQUE,
-    dest: keyReg,
-    reason: REASONS.UNIMPLEMENTED,
-    details: isOf
-      ? 'for-of element position is not tracked per iteration'
-      : 'for-in enumerates property names the analysis does not list',
-    affects: null,
-  }, loc);
-
   let boundReg;
-  if (isOf) {
+  if (forInMeta) {
     boundReg = newRegister(ctx.module);
     emit(ctx.module, bodyBlock, {
-      op: OP.GET_INDEX, dest: boundReg, object: iterReg, key: keyReg,
+      op: OP.GET_INDEX, dest: boundReg, object: forInMeta.keysReg, key: forInMeta.idxReg,
     }, loc);
   } else {
-    boundReg = keyReg;
+    const keyReg = newRegister(ctx.module);
+    emit(ctx.module, bodyBlock, {
+      op: OP.OPAQUE,
+      dest: keyReg,
+      reason: REASONS.UNIMPLEMENTED,
+      details: isOf
+        ? 'for-of element position is not tracked per iteration'
+        : 'for-in enumerates property names the analysis does not list',
+      affects: null,
+    }, loc);
+
+    if (isOf) {
+      boundReg = newRegister(ctx.module);
+      emit(ctx.module, bodyBlock, {
+        op: OP.GET_INDEX, dest: boundReg, object: iterReg, key: keyReg,
+      }, loc);
+    } else {
+      boundReg = keyReg;
+    }
   }
   bindForTarget(ctx, node.left, boundReg, loc);
 
@@ -2668,9 +2722,11 @@ function beginForInOf(ctx, node, loc) {
     condExitBlock: headerBlock,
     headerExitScope,
     bodyBlock,
+    updateBlock,
     exitBlock,
-    continueTarget: headerBlock,
+    continueTarget: updateBlock || headerBlock,
     phis,
+    forInMeta,
     hasLexicalFrame: isLexicalDecl,
     bodyScopeDepth,
     exitScopeDepth,
@@ -2942,6 +2998,14 @@ function finishLoopBodyStep(ctx, task) {
       if (loop.updateNode) {
         lowerExpression(ctx, loop.updateNode);
       }
+      let nextForInIdxReg = null;
+      if (loop.forInMeta) {
+        nextForInIdxReg = newRegister(ctx.module);
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.BIN_OP, dest: nextForInIdxReg, operator: '+',
+          left: loop.forInMeta.idxReg, right: loop.forInMeta.oneReg,
+        }, task.loc);
+      }
       backEdgeSource = ctx.currentBlock;
       backEdgeScope = trimSnapshotToDepth(snapshotScope(ctx.scope), loop.bodyScopeDepth);
       if (isLiveOpenBlock(backEdgeSource)) {
@@ -2949,6 +3013,9 @@ function finishLoopBodyStep(ctx, task) {
           op: OP.JUMP, target: loop.headerBlock.id,
         }, task.loc);
         addEdge(backEdgeSource, loop.headerBlock);
+        if (loop.forInMeta && nextForInIdxReg != null) {
+          loop.forInMeta.idxPhi.incoming.push({ pred: backEdgeSource.id, value: nextForInIdxReg });
+        }
         hasBackEdge = true;
       }
     } else {

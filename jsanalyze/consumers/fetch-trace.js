@@ -142,12 +142,12 @@ async function trace(input, options) {
       if (rm && typeof rm === 'string') method = rm.toUpperCase();
     }
     if (desc.methodArgIdx != null) {
-      const m = concreteString(c.args[desc.methodArgIdx]);
-      if (m) method = m.toUpperCase();
+      const m = extractMethodString(c.args[desc.methodArgIdx]);
+      if (m) method = m;
     } else if (desc.initArgIdx != null) {
       const init = c.args[desc.initArgIdx];
-      const m = readInitField(init, 'method');
-      if (m && typeof m === 'string') method = m.toUpperCase();
+      const m = extractMethodString(readInitFieldRaw(init, 'method'));
+      if (m) method = m;
     }
     if (desc.api === 'Beacon') method = 'POST';
 
@@ -208,8 +208,50 @@ function concreteString(v) {
   return null;
 }
 
+function extractMethodString(v) {
+  if (!v) return null;
+  const single = concreteString(v);
+  if (single) return single.toUpperCase();
+  const seen = new Set();
+  const stack = [v];
+  const methods = [];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur) continue;
+    if (cur.kind === 'concrete' && typeof cur.value === 'string') {
+      const m = cur.value.toUpperCase();
+      if (!seen.has(m)) { seen.add(m); methods.push(m); }
+    } else if (cur.kind === 'oneOf' && Array.isArray(cur.values)) {
+      for (const x of cur.values) {
+        if (typeof x === 'string') {
+          const m = x.toUpperCase();
+          if (!seen.has(m)) { seen.add(m); methods.push(m); }
+        }
+      }
+    } else if (cur.kind === 'disjunct' && Array.isArray(cur.variants)) {
+      for (let i = cur.variants.length - 1; i >= 0; i--) stack.push(cur.variants[i]);
+    }
+  }
+  if (methods.length === 0) return null;
+  methods.sort();
+  return methods.join(' | ');
+}
+
 function extractUrlPattern(v) {
   if (!v) return null;
+  if (v.kind === 'disjunct' && Array.isArray(v.variants) && v.variants.length > 0) {
+    const parts = [];
+    const seen = new Set();
+    for (const variant of v.variants) {
+      const c = concreteString(variant);
+      const p = c != null ? c : extractUrlPattern(variant);
+      if (p && !seen.has(p)) {
+        seen.add(p);
+        parts.push(p);
+      }
+    }
+    if (parts.length > 0) return parts.join(' | ');
+  }
   if (v.kind === 'strPattern') {
     const pre = typeof v.prefix === 'string' ? v.prefix : '';
     const suf = typeof v.suffix === 'string' ? v.suffix : '';
@@ -263,8 +305,20 @@ function extractQueryKeys(url) {
 function extractQueryKeysForValue(url, urlValue) {
   if (url) return extractQueryKeys(url);
   if (!urlValue) return [];
+  if (urlValue.kind === 'disjunct' && Array.isArray(urlValue.variants)) {
+    const all = new Set();
+    for (const v of urlValue.variants) {
+      const vc = concreteString(v);
+      for (const k of extractQueryKeysForValue(vc, v)) all.add(k);
+    }
+    return Array.from(all).sort();
+  }
   if (urlValue.kind === 'strPattern') {
     const pat = (urlValue.prefix || '') + '<*>' + (urlValue.suffix || '');
+    return extractQueryKeys(pat);
+  }
+  if (urlValue.strPattern && typeof urlValue.strPattern === 'object') {
+    const pat = (urlValue.strPattern.prefix || '') + '<*>' + (urlValue.strPattern.suffix || '');
     return extractQueryKeys(pat);
   }
   if (urlValue.kind === 'oneOf' && Array.isArray(urlValue.values)) {
