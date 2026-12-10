@@ -238,6 +238,49 @@ const tests = [
       assertEqual(trBare.assumptions.filter(a => a.reason === REASONS.EXTERNAL_MODULE).length, 1);
     },
   },
+  {
+    name: 'external: static fetch("data:...") avoids false network taint while dynamic https:// fetch preserves strPattern origin & URL pattern',
+    fn: async () => {
+      const mock = makeMockFetch({
+        'https://cdn.example/utils.js': {
+          body: `
+            async function dl(url, name) {
+              var a = document.createElement('a');
+              a.href = await fetch(url).then(r => r.blob()).then(b => URL.createObjectURL(b));
+              a.download = name;
+              a.click();
+            }
+          `,
+        },
+      });
+      const files = {
+        'static-data.html': `<!DOCTYPE html><html><body>
+          <script src="https://cdn.example/utils.js"></script>
+          <script>dl("data:text/html,Hello", "hello.txt");</script>
+        </body></html>`,
+        'remote-asset.html': `<!DOCTYPE html><html><body>
+          <script src="https://cdn.example/utils.js"></script>
+          <script>dl("https://assets.example/img/" + idx + ".png", "img.png");</script>
+        </body></html>`,
+      };
+      const tr = await analyze(files, { fetchExternal: { fetch: mock.fn } });
+      const rep = await taintReport.analyze(files, { trace: tr });
+      const csp = await cspDerive.derive(files, { trace: tr });
+      const fetches = await fetchTrace.trace(files, { trace: tr });
+
+      // Only the remote https:// fetch produces a network -> a.href flow;
+      // the hardcoded data: URL produces 0 false-positive network flows!
+      assertEqual(rep.flows.length, 1, 'static data: fetch must not false-positive as network taint');
+      assert(csp['connect-src'].indexOf('https://assets.example') >= 0,
+        'CSP connect-src locks exact origin from strPattern prefix: ' + JSON.stringify(csp['connect-src']));
+      assert(csp['connect-src'].indexOf('data:') >= 0,
+        'CSP connect-src includes data: scheme: ' + JSON.stringify(csp['connect-src']));
+      assert(csp['connect-src'].indexOf('*') < 0,
+        'CSP connect-src must not degrade to wildcard *: ' + JSON.stringify(csp['connect-src']));
+      assert(fetches.some(f => f.urlPattern === 'https://assets.example/img/<*>.png'),
+        'fetch-trace extracts exact urlPattern from strPattern: ' + JSON.stringify(fetches.map(f => f.url || f.urlPattern)));
+    },
+  },
 ];
 
 module.exports = { tests };

@@ -3638,6 +3638,29 @@ function join(a, b) {
     if (a.jsonDecoded && b.jsonDecoded) {
       merged = Object.freeze(Object.assign({}, merged, { jsonDecoded: true }));
     }
+    if (a.staticDataUrl && b.staticDataUrl) {
+      merged = Object.freeze(Object.assign({}, merged, { staticDataUrl: true }));
+    }
+    if (a.strPattern && b.strPattern) {
+      const pa = a.strPattern.prefix || '', pb = b.strPattern.prefix || '';
+      let preLen = 0;
+      const maxPre = Math.min(pa.length, pb.length);
+      while (preLen < maxPre && pa.charCodeAt(preLen) === pb.charCodeAt(preLen)) preLen++;
+      const sa = a.strPattern.suffix || '', sb = b.strPattern.suffix || '';
+      let sufLen = 0;
+      const maxSuf = Math.min(sa.length, sb.length);
+      while (sufLen < maxSuf &&
+             sa.charCodeAt(sa.length - 1 - sufLen) === sb.charCodeAt(sb.length - 1 - sufLen)) {
+        sufLen++;
+      }
+      const prefix = pa.slice(0, preLen);
+      const suffix = sufLen > 0 ? sa.slice(sa.length - sufLen) : '';
+      if (prefix || suffix) {
+        merged = Object.freeze(Object.assign({}, merged, {
+          strPattern: Object.freeze({ prefix, suffix }),
+        }));
+      }
+    }
     if (a.blobInfo || b.blobInfo) {
       let bi = null;
       if (a.blobInfo && b.blobInfo) {
@@ -32638,18 +32661,36 @@ function computeBinOp(op, a, b, loc) {
       }
     }
   }
+  // Helper: preserve static string prefix/suffix when concatenating a
+  // concrete string (or existing strPattern) with an Opaque value so
+  // URL-origin extraction (csp-derive) and URL patterns (fetch-trace)
+  // stay precise even when the interpolated operand has no SMT formula.
+  const attachStrPattern = (val) => {
+    if (!plusIsString || !val || val.kind !== D.V.OPAQUE) return val;
+    const pre = (a && a.kind === D.V.CONCRETE && typeof a.value === 'string')
+      ? a.value
+      : (a && a.strPattern && a.strPattern.prefix ? a.strPattern.prefix : '');
+    const suf = (b && b.kind === D.V.CONCRETE && typeof b.value === 'string')
+      ? b.value
+      : (b && b.strPattern && b.strPattern.suffix ? b.strPattern.suffix : '');
+    if (!pre && !suf) return val;
+    return Object.freeze(Object.assign({}, val, {
+      strPattern: Object.freeze({ prefix: pre, suffix: suf }),
+    }));
+  };
+
   // Opaque on either side propagates with merged chain + labels
   // (tagging string concatenation with `'String'` and comparisons
   // with `'Bool'` so short-circuit `&&` / `||` merge Phis narrow
   // accurately on Layer 2).
   if ((a && a.kind === D.V.OPAQUE) || (b && b.kind === D.V.OPAQUE)) {
-    return attach(D.opaque(chainIds, plusIsString ? 'String' : (isBoolCmp ? 'Bool' : null), loc, labels));
+    return attach(attachStrPattern(D.opaque(chainIds, plusIsString ? 'String' : (isBoolCmp ? 'Bool' : null), loc, labels)));
   }
   // Operands are of kinds we don't know how to combine for this
   // operator (e.g. Interval + StrPattern). Result is Top with
   // the merged labels and assumption chain.
   if (plusIsString) {
-    return attach(D.opaque(chainIds, 'String', loc, labels));
+    return attach(attachStrPattern(D.opaque(chainIds, 'String', loc, labels)));
   }
   if (isBoolCmp) {
     return attach(D.opaque(chainIds, 'Bool', loc, labels));
@@ -37127,7 +37168,25 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
       if (reVal) return { state, value: reVal };
       return null;
     }
-  
+
+    // `fetch("data:...")` on a static, untainted literal `data:` URL performs
+    // no network I/O and returns hardcoded page data rather than attacker-
+    // controlled network bytes. Tainted `data:` URLs fall through to normal
+    // taint-propagating TypeDB handling.
+    if ((callee && callee.typeName === 'GlobalFetch') || (effectiveName === 'fetch' && isWinThis)) {
+      const urlArg = unwrapPromiseValue(effectiveArgs[0]);
+      if (urlArg && urlArg.kind === D.V.CONCRETE && typeof urlArg.value === 'string' &&
+          /^data:/i.test(urlArg.value.trim()) && (!urlArg.labels || urlArg.labels.size === 0)) {
+        const staticResp = Object.freeze(Object.assign(
+          {},
+          D.opaque([], 'Response', loc),
+          { staticDataUrl: true }
+        ));
+        return { state, value: wrapPromiseValue(staticResp, loc) };
+      }
+      return null;
+    }
+
     return null;
   }
 
@@ -39420,6 +39479,20 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
   }
 
   async function handleInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    // --- 4a0. Static `data:` URL Response body readers (no network taint) ---
+    if (tv.typeName === 'Response' && tv.staticDataUrl) {
+      if (m === 'blob' || m === 'text' || m === 'json' || m === 'arrayBuffer' || m === 'formData') {
+        const inner = m === 'blob' ? 'Blob'
+          : (m === 'text' ? 'String'
+            : (m === 'json' ? 'Object'
+              : (m === 'formData' ? 'FormData' : 'ArrayBuffer')));
+        return { state, value: wrapPromiseValue(D.opaque([], inner, loc), loc) };
+      }
+      if (m === 'clone') {
+        return { state, value: tv };
+      }
+    }
+
     if (tv.kind === D.V.OBJECT && tv.objId) {
       const mCell = D.overlayGet(state.heap, tv.objId);
       // --- 4d3. Live URL instance methods (`toString()`, `toJSON()`) ---
@@ -40355,6 +40428,16 @@ function addOrigins(value, set, sources, site) {
     return;
   }
   if (value.kind === 'opaque') {
+    if (value.strPattern && typeof value.strPattern.prefix === 'string' && value.strPattern.prefix) {
+      const locked = extractLockedOriginFromPrefix(value.strPattern.prefix);
+      if (locked) {
+        if (locked !== "'self'") {
+          set.add(locked);
+          sources.push({ origin: locked, site, source: 'strPattern.prefix' });
+        }
+        return;
+      }
+    }
     if (value.formula && typeof value.formula.expr === 'string') {
       const locked = extractLockedOriginFromFormula(value.formula.expr);
       if (locked) {
@@ -40387,15 +40470,8 @@ function addOrigins(value, set, sources, site) {
   }
 }
 
-// Extract the leading concrete string prefix from an SMT-LIB formula via the
-// engine's canonical `SMT.extractStaticPrefix`. If that static prefix already
-// locks the URL's origin (complete authority followed by `/`, `?`, or `#`,
-// or a non-protocol-relative path starting with `/x` where `x` is neither
-// `/` nor `\`, or `data:`/`blob:`), return the locked origin (`'self'` for
-// same-origin paths); otherwise return null so the caller falls back to `*`.
-function extractLockedOriginFromFormula(expr) {
-  const prefix = SMT.extractStaticPrefix(expr);
-  const trimmed = prefix.replace(/[\t\n\r]+/g, '').trim();
+function extractLockedOriginFromPrefix(prefix) {
+  const trimmed = String(prefix || '').replace(/[\t\n\r]+/g, '').trim();
   if (!trimmed) return null;
   if (/^(?:data|blob|filesystem|mediastream):/i.test(trimmed)) {
     return originOf(trimmed);
@@ -40407,6 +40483,16 @@ function extractLockedOriginFromFormula(expr) {
     return "'self'";
   }
   return null;
+}
+
+// Extract the leading concrete string prefix from an SMT-LIB formula via the
+// engine's canonical `SMT.extractStaticPrefix`. If that static prefix already
+// locks the URL's origin (complete authority followed by `/`, `?`, or `#`,
+// or a non-protocol-relative path starting with `/x` where `x` is neither
+// `/` nor `\`, or `data:`/`blob:`), return the locked origin (`'self'` for
+// same-origin paths); otherwise return null so the caller falls back to `*`.
+function extractLockedOriginFromFormula(expr) {
+  return extractLockedOriginFromPrefix(SMT.extractStaticPrefix(expr));
 }
 
 // originOf(url) → 'https://example.com' | 'data:' | 'blob:' | ... | null.
@@ -42845,6 +42931,11 @@ function extractUrlPattern(v) {
     const suf = typeof v.suffix === 'string' ? v.suffix : '';
     if (!pre && !suf) return null;
     return pre + '<*>' + suf;
+  }
+  if (v.strPattern && typeof v.strPattern === 'object') {
+    const pre = typeof v.strPattern.prefix === 'string' ? v.strPattern.prefix : '';
+    const suf = typeof v.strPattern.suffix === 'string' ? v.strPattern.suffix : '';
+    if (pre || suf) return pre + '<*>' + suf;
   }
   if (v.kind === 'oneOf' && Array.isArray(v.values)) {
     const strs = v.values.filter(x => typeof x === 'string');

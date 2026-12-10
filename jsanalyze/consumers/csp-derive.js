@@ -431,6 +431,16 @@ function addOrigins(value, set, sources, site) {
     return;
   }
   if (value.kind === 'opaque') {
+    if (value.strPattern && typeof value.strPattern.prefix === 'string' && value.strPattern.prefix) {
+      const locked = extractLockedOriginFromPrefix(value.strPattern.prefix);
+      if (locked) {
+        if (locked !== "'self'") {
+          set.add(locked);
+          sources.push({ origin: locked, site, source: 'strPattern.prefix' });
+        }
+        return;
+      }
+    }
     if (value.formula && typeof value.formula.expr === 'string') {
       const locked = extractLockedOriginFromFormula(value.formula.expr);
       if (locked) {
@@ -463,15 +473,8 @@ function addOrigins(value, set, sources, site) {
   }
 }
 
-// Extract the leading concrete string prefix from an SMT-LIB formula via the
-// engine's canonical `SMT.extractStaticPrefix`. If that static prefix already
-// locks the URL's origin (complete authority followed by `/`, `?`, or `#`,
-// or a non-protocol-relative path starting with `/x` where `x` is neither
-// `/` nor `\`, or `data:`/`blob:`), return the locked origin (`'self'` for
-// same-origin paths); otherwise return null so the caller falls back to `*`.
-function extractLockedOriginFromFormula(expr) {
-  const prefix = SMT.extractStaticPrefix(expr);
-  const trimmed = prefix.replace(/[\t\n\r]+/g, '').trim();
+function extractLockedOriginFromPrefix(prefix) {
+  const trimmed = String(prefix || '').replace(/[\t\n\r]+/g, '').trim();
   if (!trimmed) return null;
   if (/^(?:data|blob|filesystem|mediastream):/i.test(trimmed)) {
     return originOf(trimmed);
@@ -483,6 +486,16 @@ function extractLockedOriginFromFormula(expr) {
     return "'self'";
   }
   return null;
+}
+
+// Extract the leading concrete string prefix from an SMT-LIB formula via the
+// engine's canonical `SMT.extractStaticPrefix`. If that static prefix already
+// locks the URL's origin (complete authority followed by `/`, `?`, or `#`,
+// or a non-protocol-relative path starting with `/x` where `x` is neither
+// `/` nor `\`, or `data:`/`blob:`), return the locked origin (`'self'` for
+// same-origin paths); otherwise return null so the caller falls back to `*`.
+function extractLockedOriginFromFormula(expr) {
+  return extractLockedOriginFromPrefix(SMT.extractStaticPrefix(expr));
 }
 
 // originOf(url) → 'https://example.com' | 'data:' | 'blob:' | ... | null.

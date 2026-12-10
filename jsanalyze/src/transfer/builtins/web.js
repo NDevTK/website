@@ -272,6 +272,20 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
   }
 
   async function handleInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    // --- 4a0. Static `data:` URL Response body readers (no network taint) ---
+    if (tv.typeName === 'Response' && tv.staticDataUrl) {
+      if (m === 'blob' || m === 'text' || m === 'json' || m === 'arrayBuffer' || m === 'formData') {
+        const inner = m === 'blob' ? 'Blob'
+          : (m === 'text' ? 'String'
+            : (m === 'json' ? 'Object'
+              : (m === 'formData' ? 'FormData' : 'ArrayBuffer')));
+        return { state, value: wrapPromiseValue(D.opaque([], inner, loc), loc) };
+      }
+      if (m === 'clone') {
+        return { state, value: tv };
+      }
+    }
+
     if (tv.kind === D.V.OBJECT && tv.objId) {
       const mCell = D.overlayGet(state.heap, tv.objId);
       // --- 4d3. Live URL instance methods (`toString()`, `toJSON()`) ---

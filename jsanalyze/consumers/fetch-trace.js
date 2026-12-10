@@ -216,6 +216,11 @@ function extractUrlPattern(v) {
     if (!pre && !suf) return null;
     return pre + '<*>' + suf;
   }
+  if (v.strPattern && typeof v.strPattern === 'object') {
+    const pre = typeof v.strPattern.prefix === 'string' ? v.strPattern.prefix : '';
+    const suf = typeof v.strPattern.suffix === 'string' ? v.strPattern.suffix : '';
+    if (pre || suf) return pre + '<*>' + suf;
+  }
   if (v.kind === 'oneOf' && Array.isArray(v.values)) {
     const strs = v.values.filter(x => typeof x === 'string');
     if (strs.length > 0) return strs.join(' | ');

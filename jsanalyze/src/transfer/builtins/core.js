@@ -311,7 +311,25 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
       if (reVal) return { state, value: reVal };
       return null;
     }
-  
+
+    // `fetch("data:...")` on a static, untainted literal `data:` URL performs
+    // no network I/O and returns hardcoded page data rather than attacker-
+    // controlled network bytes. Tainted `data:` URLs fall through to normal
+    // taint-propagating TypeDB handling.
+    if ((callee && callee.typeName === 'GlobalFetch') || (effectiveName === 'fetch' && isWinThis)) {
+      const urlArg = unwrapPromiseValue(effectiveArgs[0]);
+      if (urlArg && urlArg.kind === D.V.CONCRETE && typeof urlArg.value === 'string' &&
+          /^data:/i.test(urlArg.value.trim()) && (!urlArg.labels || urlArg.labels.size === 0)) {
+        const staticResp = Object.freeze(Object.assign(
+          {},
+          D.opaque([], 'Response', loc),
+          { staticDataUrl: true }
+        ));
+        return { state, value: wrapPromiseValue(staticResp, loc) };
+      }
+      return null;
+    }
+
     return null;
   }
 

@@ -281,18 +281,36 @@ function computeBinOp(op, a, b, loc) {
       }
     }
   }
+  // Helper: preserve static string prefix/suffix when concatenating a
+  // concrete string (or existing strPattern) with an Opaque value so
+  // URL-origin extraction (csp-derive) and URL patterns (fetch-trace)
+  // stay precise even when the interpolated operand has no SMT formula.
+  const attachStrPattern = (val) => {
+    if (!plusIsString || !val || val.kind !== D.V.OPAQUE) return val;
+    const pre = (a && a.kind === D.V.CONCRETE && typeof a.value === 'string')
+      ? a.value
+      : (a && a.strPattern && a.strPattern.prefix ? a.strPattern.prefix : '');
+    const suf = (b && b.kind === D.V.CONCRETE && typeof b.value === 'string')
+      ? b.value
+      : (b && b.strPattern && b.strPattern.suffix ? b.strPattern.suffix : '');
+    if (!pre && !suf) return val;
+    return Object.freeze(Object.assign({}, val, {
+      strPattern: Object.freeze({ prefix: pre, suffix: suf }),
+    }));
+  };
+
   // Opaque on either side propagates with merged chain + labels
   // (tagging string concatenation with `'String'` and comparisons
   // with `'Bool'` so short-circuit `&&` / `||` merge Phis narrow
   // accurately on Layer 2).
   if ((a && a.kind === D.V.OPAQUE) || (b && b.kind === D.V.OPAQUE)) {
-    return attach(D.opaque(chainIds, plusIsString ? 'String' : (isBoolCmp ? 'Bool' : null), loc, labels));
+    return attach(attachStrPattern(D.opaque(chainIds, plusIsString ? 'String' : (isBoolCmp ? 'Bool' : null), loc, labels)));
   }
   // Operands are of kinds we don't know how to combine for this
   // operator (e.g. Interval + StrPattern). Result is Top with
   // the merged labels and assumption chain.
   if (plusIsString) {
-    return attach(D.opaque(chainIds, 'String', loc, labels));
+    return attach(attachStrPattern(D.opaque(chainIds, 'String', loc, labels)));
   }
   if (isBoolCmp) {
     return attach(D.opaque(chainIds, 'Bool', loc, labels));

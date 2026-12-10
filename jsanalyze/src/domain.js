@@ -1572,6 +1572,29 @@ function join(a, b) {
     if (a.jsonDecoded && b.jsonDecoded) {
       merged = Object.freeze(Object.assign({}, merged, { jsonDecoded: true }));
     }
+    if (a.staticDataUrl && b.staticDataUrl) {
+      merged = Object.freeze(Object.assign({}, merged, { staticDataUrl: true }));
+    }
+    if (a.strPattern && b.strPattern) {
+      const pa = a.strPattern.prefix || '', pb = b.strPattern.prefix || '';
+      let preLen = 0;
+      const maxPre = Math.min(pa.length, pb.length);
+      while (preLen < maxPre && pa.charCodeAt(preLen) === pb.charCodeAt(preLen)) preLen++;
+      const sa = a.strPattern.suffix || '', sb = b.strPattern.suffix || '';
+      let sufLen = 0;
+      const maxSuf = Math.min(sa.length, sb.length);
+      while (sufLen < maxSuf &&
+             sa.charCodeAt(sa.length - 1 - sufLen) === sb.charCodeAt(sb.length - 1 - sufLen)) {
+        sufLen++;
+      }
+      const prefix = pa.slice(0, preLen);
+      const suffix = sufLen > 0 ? sa.slice(sa.length - sufLen) : '';
+      if (prefix || suffix) {
+        merged = Object.freeze(Object.assign({}, merged, {
+          strPattern: Object.freeze({ prefix, suffix }),
+        }));
+      }
+    }
     if (a.blobInfo || b.blobInfo) {
       let bi = null;
       if (a.blobInfo && b.blobInfo) {
