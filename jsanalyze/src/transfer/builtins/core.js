@@ -161,6 +161,7 @@ function deepCloneValue(ctx, state, instr, val, loc, cloneMap) {
 function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {
     if (callee && callee.kind === D.V.CLOSURE) return null;
     const isWinThis = !thisValue ||
+      (thisValue.kind === D.V.CONCRETE && thisValue.value === undefined) ||
       thisValue.typeName === 'Window' ||
       thisValue.globalName === 'window' ||
       thisValue.globalName === 'self' ||
@@ -168,6 +169,23 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
     const gName = TDB.builtinNameOf(ctx.typeDB, callee) || (!thisValue ? instr.calleeName : null);
     const mName = thisValue && isWinThis ? instr.methodName : null;
     const effectiveName = gName || mName;
+
+    if (effectiveName === 'Boolean' && isWinThis) {
+      if (effectiveArgs.length === 0) {
+        return { state, value: D.concrete(false, 'boolean', loc) };
+      }
+      const arg = unwrapPromiseValue(effectiveArgs[0]);
+      if (!arg || arg.kind === D.V.BOTTOM) {
+        return { state, value: D.opaque([], 'Boolean', loc) };
+      }
+      const tr = D.truthiness(arg);
+      if (tr !== null) {
+        let out = D.concrete(tr, 'boolean', loc, arg.labels);
+        if (arg.assumptionIds && arg.assumptionIds.length > 0) out = D.withAssumptionIds(out, arg.assumptionIds);
+        return { state, value: out };
+      }
+      return { state, value: D.opaque(arg.assumptionIds || [], 'Boolean', loc, arg.labels) };
+    }
   
     if (effectiveName === 'String' && isWinThis) {
       if (effectiveArgs.length === 0) {

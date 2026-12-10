@@ -66,6 +66,7 @@ function remapLocationField(obj, inlineOrigin) {
   }
 }
 
+const { createTokenizer } = require('./lex.js');
 const { buildModule, buildProjectModule, resolveRelativeModulePath } = require('./ir.js');
 const { parseModule } = require('./parse.js');
 const { analyseFunction } = require('./worklist.js');
@@ -748,24 +749,21 @@ async function analyze(input, options) {
   for (const fn of Object.keys(workingFiles)) {
     moduleScanQueue.push(fn);
   }
-  const ES_IMPORT_RE = /(?:^|[;\n\r])\s*(?:import\s+['"]([^'"\n\r]+)['"]|(?:import|export)\s+[^;'"]*\bfrom\s*['"]([^'"\n\r]+)['"])/g;
   while (moduleScanQueue.length > 0) {
     const fn = moduleScanQueue.shift();
     if (scannedModuleFiles.has(fn)) continue;
     scannedModuleFiles.add(fn);
     const src = workingFiles[fn];
     if (!src || (src.indexOf('import') < 0 && src.indexOf('export') < 0)) continue;
-    ES_IMPORT_RE.lastIndex = 0;
-    let m;
-    while ((m = ES_IMPORT_RE.exec(src)) !== null) {
-      const spec = m[1] || m[2];
+    const foundSpecs = scanStaticModuleSpecifiers(src, fn);
+    for (let si = 0; si < foundSpecs.length; si++) {
+      const { spec, pos: impPos, endPos: impEndPos } = foundSpecs[si];
       if (!spec) continue;
       if (resolveRelativeModulePath(fn, spec, workingFiles)) continue;
-      const impPos = m.index;
       const impSite = remapLocation({
         file: fn,
         pos: impPos,
-        endPos: impPos + m[0].length,
+        endPos: impEndPos,
         line: countNewlines(src, 0, impPos) + 1,
         col: 0,
       }, inlineOrigin);
@@ -1073,6 +1071,29 @@ async function analyze(input, options) {
       // (path conditions carrying preconditions across
       // handlers). Both are additive improvements.
       let persistedState = result.exitState;
+      if (persistedState && module.top && module.top._finalSlotRegs) {
+        const topEnvFields = Object.create(null);
+        let anyTopSlot = false;
+        for (const sk in module.top._finalSlotRegs) {
+          const v = D.getReg(persistedState, module.top._finalSlotRegs[sk]);
+          if (v && v.kind !== D.V.BOTTOM) {
+            topEnvFields[sk] = v;
+            anyTopSlot = true;
+          }
+        }
+        if (anyTopSlot) {
+          const topEnvCell = Object.freeze({
+            kind: 'Env',
+            fields: Object.freeze(topEnvFields),
+            typeName: null,
+            origin: null,
+          });
+          persistedState = D.withHeap(
+            persistedState,
+            D.overlaySet(persistedState.heap, 'env:' + module.top.id, topEnvCell)
+          );
+        }
+      }
       const callbacks = ctx._registeredCallbacks || [];
       if (callbacks.length > 0 && persistedState) {
         let iter = 0;
@@ -1622,15 +1643,84 @@ function resolveLocalScriptPath(htmlFilename, srcAttr, files) {
   return null;
 }
 
+// Scan top-level static ES `import` / `export ... from` specifiers using our
+// ECMA-262 lexer (`createTokenizer`) so minified forms (`import{a}from"..."`,
+// `import*as x from"..."`, `export{a}from"..."`), comments, strings, and
+// nested `{ ... }` blocks are handled cleanly per ECMAScript syntax.
+function scanStaticModuleSpecifiers(src, fn) {
+  const specs = [];
+  if (!src || (src.indexOf('import') < 0 && src.indexOf('export') < 0)) return specs;
+  const lex = createTokenizer(src, fn);
+  let depth = 0;
+  let tok = lex.getToken();
+  while (tok && tok.type.label !== 'eof') {
+    const lbl = tok.type.label;
+    if (lbl === '{' || lbl === '${') {
+      depth++;
+      tok = lex.getToken();
+      continue;
+    }
+    if (lbl === '}') {
+      if (depth > 0) depth--;
+      tok = lex.getToken();
+      continue;
+    }
+    if (depth === 0 && (lbl === 'import' || lbl === 'export')) {
+      const startPos = tok.start;
+      const isImport = lbl === 'import';
+      let t = lex.getToken();
+      // Skip dynamic `import(...)` and `import.meta`.
+      if (isImport && t && (t.type.label === '(' || t.type.label === '.')) {
+        tok = t;
+        continue;
+      }
+      // Bare side-effect import: `import "spec"`.
+      if (isImport && t && t.type.label === 'string' && typeof t.value === 'string') {
+        specs.push({ spec: t.value, pos: startPos, endPos: t.end, specStart: t.start, specEnd: t.end });
+        tok = lex.getToken();
+        continue;
+      }
+      let clauseBrace = 0;
+      while (t && t.type.label !== 'eof') {
+        const tl = t.type.label;
+        if (tl === '{') { clauseBrace++; t = lex.getToken(); continue; }
+        if (tl === '}') {
+          if (clauseBrace > 0) { clauseBrace--; t = lex.getToken(); continue; }
+          break;
+        }
+        if (clauseBrace === 0) {
+          if (tl === 'name' && t.value === 'from') {
+            const sTok = lex.getToken();
+            if (sTok && sTok.type.label === 'string' && typeof sTok.value === 'string') {
+              specs.push({ spec: sTok.value, pos: startPos, endPos: sTok.end, specStart: sTok.start, specEnd: sTok.end });
+            }
+            t = lex.getToken();
+            break;
+          }
+          if (tl === ';' || tl === '=' || tl === '(' ||
+              tl === 'function' || tl === 'class' || tl === 'var' ||
+              tl === 'let' || tl === 'const' || tl === 'default' ||
+              tl === 'import' || tl === 'export') {
+            break;
+          }
+        }
+        t = lex.getToken();
+      }
+      tok = t;
+      continue;
+    }
+    tok = lex.getToken();
+  }
+  return specs;
+}
+
 function extractStaticModuleDeps(filename, source, workingFiles) {
   if (!source || (source.indexOf('import') < 0 && source.indexOf('export') < 0)) return [];
   const deps = [];
   const seen = new Set();
-  const re = /(?:^|[;\n\r])\s*(?:import\s+['"]([^'"\n\r]+)['"]|(?:import|export)\s+[^;'"]*\bfrom\s*['"]([^'"\n\r]+)['"])/g;
-  let m;
-  while ((m = re.exec(source)) !== null) {
-    const spec = m[1] || m[2];
-    const resolved = resolveRelativeModulePath(filename, spec, workingFiles);
+  const found = scanStaticModuleSpecifiers(source, filename);
+  for (let i = 0; i < found.length; i++) {
+    const resolved = resolveRelativeModulePath(filename, found[i].spec, workingFiles);
     if (resolved && resolved !== filename && !seen.has(resolved)) {
       seen.add(resolved);
       deps.push(resolved);

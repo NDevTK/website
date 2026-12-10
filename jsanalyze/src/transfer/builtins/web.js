@@ -375,24 +375,9 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           return { state, value: D.opaque([], 'Boolean', loc) };
         }
         if (m === 'toString') {
-          const fields = mCell.fields || Object.create(null);
-          if (!fields.__tainted__ && !fields.__any__ && typeof URLSearchParams === 'function') {
-            let allConcrete = true;
-            const sp = new URLSearchParams();
-            for (const k in fields) {
-              if (!k.startsWith('p:')) continue;
-              const fv = fields[k];
-              if (fv && fv.kind === D.V.CONCRETE && fv.value !== undefined) {
-                sp.append(k.slice(2), String(fv.value));
-              } else {
-                allConcrete = false;
-                break;
-              }
-            }
-            if (allConcrete) {
-              const reachedC = collectReachableHeapTaint(state, [tv]);
-              return { state, value: D.concrete(sp.toString(), 'string', loc, reachedC.labels) };
-            }
+          if (serializeUrlSearchParamsValue) {
+            const ser = serializeUrlSearchParamsValue(state, tv, loc);
+            if (ser) return { state, value: ser };
           }
           const vals = [tv];
           if (mCell.fields) {

@@ -919,6 +919,150 @@ const tests = [
       assert(wOpq.labels.has('network') && wOpq.labels.has('url'), 'union of taint labels preserved on widen');
     },
   },
+
+  {
+    name: 'general engine: exact for-of closures, nested for-of Object.entries, cross-ESM forward const capture, Request+URLSearchParams+replace strPattern',
+    async fn() {
+      const cdnBase = 'https://cdn.example.com';
+      const clientMod = [
+        'const methods = ["get", "post", "put"];',
+        'const mergeAll = (...args) => deepMerge({}, ...args);',
+        'const deepMerge = (...args) => {',
+        '  let out = {};',
+        '  for (const r of args) {',
+        '    if (r && typeof r === "object") {',
+        '      for (let [k, v] of Object.entries(r)) { out = { ...out, [k]: v }; }',
+        '    }',
+        '  }',
+        '  return out;',
+        '};',
+        'function run(url, opts) {',
+        '  const m = (opts.method || "get").toUpperCase();',
+        '  const f = globalThis.fetch.bind(globalThis);',
+        '  let req = new Request(url, { method: m });',
+        '  if (opts.searchParams) {',
+        '    const qs = "?" + new URLSearchParams(opts.searchParams).toString();',
+        '    const nextUrl = req.url.replace(/(?:\\?.*?)?(?=#|$)/, qs);',
+        '    req = new Request(new Request(nextUrl, { method: req.method }), { method: m });',
+        '  }',
+        '  return f(req);',
+        '}',
+        'const api = (u, o) => run(u, mergeAll(o));',
+        'for (const m of methods) api[m] = (u, o) => run(u, mergeAll(o, { method: m }));',
+        'export default api;',
+      ].join('\n');
+      const mockFetch = makeMockFetch({ [cdnBase + '/client.mjs']: clientMod });
+      const files = {
+        'index.html': [
+          '<!doctype html><html><body>',
+          '<script type="module">',
+          '  import api from "' + cdnBase + '/client.mjs";',
+          '  api.get("https://api.example.com/search", { searchParams: { q: location.hash.slice(1) } });',
+          '  api.post("https://cdn.example.org/events", { ok: true });',
+          '</script>',
+          '</body></html>',
+        ].join('\n'),
+      };
+      const tr = await analyze(files, { fetchExternal: { fetch: mockFetch } });
+      const fetches = await fetchTrace.trace(files, { trace: tr });
+      const fetchCalls = fetches.filter(f => f.api === 'fetch');
+      assert(fetchCalls.length >= 1, 'bound globalThis.fetch reached through modern ESM client');
+      assertEqual(fetchCalls[0].method, 'GET | POST', 'exact for-of + nested Object.entries preserves GET | POST: ' + fetchCalls[0].method);
+      assert(fetchCalls[0].urlPattern && fetchCalls[0].urlPattern.includes('https://api.example.com/search?q=<*>'),
+        'URLSearchParams.toString + concrete replace(re, strPattern) preserves query key: ' + fetchCalls[0].urlPattern);
+      assert(fetchCalls[0].urlPattern && fetchCalls[0].urlPattern.includes('https://cdn.example.org/events'),
+        'POST concrete URL preserved: ' + fetchCalls[0].urlPattern);
+      assert(fetchCalls[0].queryKeys.includes('q'), 'query key q extracted');
+      assert(fetchCalls[0].urlLabels.includes('url'), 'url taint propagated');
+      const csp = await cspDerive.derive(files, { trace: tr });
+      assert(csp['connect-src'].includes('https://api.example.com') &&
+             csp['connect-src'].includes('https://cdn.example.org') &&
+             !csp['connect-src'].includes('*'),
+        'tight connect-src derived: ' + JSON.stringify(csp['connect-src']));
+    },
+  },
+
+  {
+    name: 'general engine: minified transitive ES imports (import{...}from"/..."), arr.filter(Boolean), strPattern.startsWith, and Error.captureStackTrace',
+    async fn() {
+      const cdnBase = 'https://cdn.example.com';
+      const queryMod = [
+        'export function withQuery(base, q) {',
+        '  const s = Object.keys(q).filter(k => q[k] !== void 0).map(k => k + "=" + encodeURIComponent(q[k])).filter(Boolean).join("&");',
+        '  const sep = s ? (s.startsWith("?") ? "" : "?") + s : "";',
+        '  return base + sep;',
+        '}',
+      ].join('\n');
+      // Minified esbuild-style `import{withQuery as P}from"/npm/query.mjs"` (no spaces around `{...}` or `from`)
+      const fetchMod = [
+        'import{withQuery as P}from"/npm/query.mjs";',
+        'export function req(url, opts = {}) {',
+        '  const finalUrl = opts.query ? P(url, opts.query) : url;',
+        '  if (Error.captureStackTrace) Error.captureStackTrace({}, req);',
+        '  return fetch(finalUrl, opts);',
+        '}',
+      ].join('\n');
+      const mockFetch = makeMockFetch({
+        [cdnBase + '/fetch.mjs']: fetchMod,
+        [cdnBase + '/npm/query.mjs']: queryMod,
+      });
+      const files = {
+        'index.html': [
+          '<!doctype html><html><body>',
+          '<script type="module">',
+          '  import{req}from"' + cdnBase + '/fetch.mjs";',
+          '  req("https://api.example.com/search", { query: { q: location.hash.slice(1) } });',
+          '  req("https://cdn.example.org/events", { method: "POST" });',
+          '</script>',
+          '</body></html>',
+        ].join('\n'),
+      };
+      const tr = await analyze(files, { fetchExternal: { fetch: mockFetch } });
+      assertEqual(mockFetch.calls.length, 2, 'fetched both fetch.mjs and minified root-relative /npm/query.mjs');
+      const fetches = await fetchTrace.trace(files, { trace: tr });
+      assertEqual(fetches.length, 1, 'single fetch call site traced');
+      assertEqual(fetches[0].method, 'GET | POST', 'omitted method arm defaults to GET alongside POST: ' + fetches[0].method);
+      assert(fetches[0].urlPattern && fetches[0].urlPattern.includes('https://api.example.com/search?q=<*>'),
+        'arr.filter(Boolean) + strPattern.startsWith preserves query prefix: ' + fetches[0].urlPattern);
+      assert(fetches[0].urlPattern && fetches[0].urlPattern.includes('https://cdn.example.org/events'),
+        'POST URL preserved: ' + fetches[0].urlPattern);
+      assert(fetches[0].queryKeys.includes('q'), 'query key q extracted');
+      const csp = await cspDerive.derive(files, { trace: tr });
+      assert(csp['connect-src'].includes('https://api.example.com') &&
+             csp['connect-src'].includes('https://cdn.example.org') &&
+             !csp['connect-src'].includes('*'),
+        'tight connect-src (Error.captureStackTrace did not invoke req with opaque args): ' + JSON.stringify(csp['connect-src']));
+    },
+  },
+
+  {
+    name: 'general engine: Map-backed event bus isolates tainted vs constant channels without false positives',
+    async fn() {
+      const tr = await analyze([
+        'function createBus() {',
+        '  var all = new Map();',
+        '  return {',
+        '    on: function (type, handler) {',
+        '      var handlers = all.get(type);',
+        '      if (handlers) handlers.push(handler);',
+        '      else all.set(type, [handler]);',
+        '    },',
+        '    emit: function (type, evt) {',
+        '      var handlers = all.get(type);',
+        '      if (handlers) handlers.slice().map(function (h) { h(evt); });',
+        '    },',
+        '  };',
+        '}',
+        'var bus = createBus();',
+        'bus.on("render", function (html) { document.getElementById("a").innerHTML = html; });',
+        'bus.on("safe", function (txt) { document.getElementById("b").innerHTML = txt; });',
+        'bus.emit("render", location.hash.slice(1));',
+        'bus.emit("safe", "<b>ok</b>");',
+      ].join('\n'));
+      assertEqual(tr.taintFlows.length, 1, 'exact Map channel dispatch flags only the tainted channel');
+      assertEqual(tr.taintFlows[0].sink.location.line, 16, 'taint flow pinpoints line 16 ("render"), not line 17 ("safe")');
+    },
+  },
 ];
 
 module.exports = { tests };

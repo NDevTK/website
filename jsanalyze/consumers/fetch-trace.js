@@ -124,30 +124,78 @@ async function trace(input, options) {
     if (!desc) continue;
 
     const rawUrlArg = c.args[desc.urlArgIdx] || null;
-    const isReqObj = !!(rawUrlArg && rawUrlArg.kind === 'object' && rawUrlArg.typeName === 'Request');
-    let urlValue = isReqObj
-      ? (readInitFieldRaw(rawUrlArg, 'url') || rawUrlArg)
-      : rawUrlArg;
-    if (urlValue && urlValue.kind === 'object' && urlValue.typeName === 'URL') {
-      urlValue = readInitFieldRaw(urlValue, 'href') || urlValue;
+    // Unwrap Request / URL objects (including Disjuncts of Request objects from
+    // shared `fetch(req)` helpers) to extract their underlying URL and method.
+    const rawVars = rawUrlArg
+      ? (rawUrlArg.kind === 'disjunct' && Array.isArray(rawUrlArg.variants) ? rawUrlArg.variants : [rawUrlArg])
+      : [];
+    const isReqObj = rawVars.some(rv => rv && rv.kind === 'object' && rv.typeName === 'Request');
+    let urlValue = rawUrlArg;
+    const reqMethods = [];
+    let anyUnwrapped = false;
+    const unwrappedUrls = [];
+    for (let vi = 0; vi < rawVars.length; vi++) {
+      const rv = rawVars[vi];
+      if (!rv) continue;
+      if (rv.kind === 'object' && rv.typeName === 'Request') {
+        anyUnwrapped = true;
+        const u = readInitFieldRaw(rv, 'url');
+        if (u) unwrappedUrls.push(u);
+        const rm = readInitField(rv, 'method');
+        if (rm && typeof rm === 'string') {
+          for (const part of rm.split(' | ')) {
+            const up = part.trim().toUpperCase();
+            if (up && reqMethods.indexOf(up) === -1) reqMethods.push(up);
+          }
+        }
+      } else if (rv.kind === 'object' && rv.typeName === 'URL') {
+        anyUnwrapped = true;
+        const u = readInitFieldRaw(rv, 'href');
+        if (u) unwrappedUrls.push(u);
+      } else {
+        unwrappedUrls.push(rv);
+      }
+    }
+    if (anyUnwrapped && unwrappedUrls.length > 0) {
+      urlValue = unwrappedUrls.length === 1
+        ? unwrappedUrls[0]
+        : { kind: 'disjunct', variants: unwrappedUrls, labels: valueLabels(rawUrlArg) };
     }
     const url = concreteString(urlValue);
     const urlPattern = url != null ? null : extractUrlPattern(urlValue);
     const queryKeys = extractQueryKeysForValue(url, urlValue);
     const urlLabels = valueLabels(urlValue);
 
-    let method = 'GET';
-    if (isReqObj) {
-      const rm = readInitField(rawUrlArg, 'method');
-      if (rm && typeof rm === 'string') method = rm.toUpperCase();
-    }
+    let method = reqMethods.length > 0 ? reqMethods.sort().join(' | ') : 'GET';
     if (desc.methodArgIdx != null) {
       const m = extractMethodString(c.args[desc.methodArgIdx]);
       if (m) method = m;
     } else if (desc.initArgIdx != null) {
       const init = c.args[desc.initArgIdx];
-      const m = extractMethodString(readInitFieldRaw(init, 'method'));
-      if (m) method = m;
+      const initVars = init
+        ? (init.kind === 'disjunct' && Array.isArray(init.variants) ? init.variants : [init])
+        : [];
+      const mSet = new Set();
+      let anyDefaultGet = false;
+      for (let vi = 0; vi < initVars.length; vi++) {
+        const iv = initVars[vi];
+        const rawM = readInitFieldRaw(iv, 'method');
+        const m = extractMethodString(rawM);
+        if (m) {
+          for (const part of m.split(' | ')) mSet.add(part);
+          // If the method value itself includes an `undefined` variant, that arm defaults to GET.
+          if (rawM && rawM.kind === 'disjunct' && Array.isArray(rawM.variants) &&
+              rawM.variants.some(v => v && v.kind === 'concrete' && v.value === undefined)) {
+            anyDefaultGet = true;
+          }
+        } else if (iv && (iv.kind === 'object' || (iv.kind === 'concrete' && iv.value === undefined))) {
+          anyDefaultGet = true;
+        }
+      }
+      if (mSet.size > 0) {
+        if (anyDefaultGet && reqMethods.length === 0) mSet.add('GET');
+        method = Array.from(mSet).sort().join(' | ');
+      }
     }
     if (desc.api === 'Beacon') method = 'POST';
 

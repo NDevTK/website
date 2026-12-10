@@ -138,6 +138,11 @@ function createObjectBuiltins(deps) {
                 dynSrc = dynSrc ? D.join(dynSrc, ds) : ds;
               }
             }
+            const firstCid = (variants[0] && variants[0].kind === D.V.OBJECT && variants[0].objId)
+              ? variants[0].objId
+              : ((variants[0] && variants[0].kind === D.V.CLOSURE && variants[0].fnCell) ? variants[0].fnCell : null);
+            const srcBaseM = firstCid ? /^O:[^:]+:(i\d+|u\d+)/.exec(firstCid) : null;
+            const srcTagSuf = srcBaseM ? ('_' + srcBaseM[1]) : '';
             const items = [];
             let pairIdx = 0;
             for (let ki = 0; ki < keyOrder.length; ki++) {
@@ -149,7 +154,7 @@ function createObjectBuiltins(deps) {
                 items.push(fv);
               } else {
                 const pair = allocArrayFromValues(
-                  ctx, state, instr, 'oe' + (pairIdx++),
+                  ctx, state, instr, 'oe' + (pairIdx++) + srcTagSuf,
                   [D.concrete(k, 'string', loc), fv], 2, loc
                 );
                 state = pair.state;
@@ -164,18 +169,14 @@ function createObjectBuiltins(deps) {
                 items.push(dynSrc);
               } else {
                 const pair = allocArrayFromValues(
-                  ctx, state, instr, 'oe' + (pairIdx++),
+                  ctx, state, instr, 'oe' + (pairIdx++) + srcTagSuf,
                   [dynKey, dynSrc], 2, loc
                 );
                 state = pair.state;
                 items.push(pair.ref);
               }
             }
-            const firstCid = (variants[0] && variants[0].kind === D.V.OBJECT && variants[0].objId)
-              ? variants[0].objId
-              : ((variants[0] && variants[0].kind === D.V.CLOSURE && variants[0].fnCell) ? variants[0].fnCell : null);
-            const srcBaseM = firstCid ? /^O:[^:]+:(i\d+|u\d+)/.exec(firstCid) : null;
-            const ovTag = srcBaseM ? ('ov_' + srcBaseM[1]) : 'ov';
+            const ovTag = 'ov' + srcTagSuf;
             const res = allocArrayFromValues(ctx, state, instr, ovTag, items, items.length, loc);
             return { state: res.state, value: res.ref };
           }

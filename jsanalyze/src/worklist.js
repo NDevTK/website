@@ -638,6 +638,20 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
         if (!existing || existing._fromBlock !== newState._fromBlock) continue;
         const exIdxV = D.getReg(existing, exactForInIdxReg);
         if (exIdxV && exIdxV.kind === D.V.CONCRETE && exIdxV.value === newIdxNum) {
+          // Preserve enclosing outer exact-loop indices (`noMergeRegs`) in
+          // nested loops (`for (r of list) for ([k, v] of Object.entries(r))`)
+          // so inner iteration `j` from outer `i = 2` never collapses with
+          // inner `j` from outer `i = 3` and widens the outer loop.
+          let outerIdxMatches = true;
+          if (noMergeRegs) {
+            for (const nmr of noMergeRegs) {
+              if (nmr === exactForInIdxReg) continue;
+              const va = D.getReg(existing, nmr);
+              const vb = D.getReg(newState, nmr);
+              if (va !== vb && !D.equals(va, vb)) { outerIdxMatches = false; break; }
+            }
+          }
+          if (!outerIdxMatches) continue;
           const joined = D.joinStates(existing, newState);
           if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB)) {
             return { added: false, variantIdx: i };
@@ -1175,12 +1189,29 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       const idxV = D.getReg(baked, target._exactForInIdx.idxReg);
       const lenV = D.getReg(baked, target._exactForInIdx.lenReg);
       const keysV = target._exactForInIdx.keysReg ? D.getReg(baked, target._exactForInIdx.keysReg) : null;
-      if (!(keysV && keysV.kind === D.V.KEY_LIST && keysV.isArrayKeys) &&
-          idxV && idxV.kind === D.V.CONCRETE && typeof idxV.value === 'number' &&
-          Number.isInteger(idxV.value) && idxV.value >= 0 &&
-          lenV && lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number' &&
-          Number.isInteger(lenV.value) && lenV.value >= 0 &&
-          idxV.value <= lenV.value) {
+      let exactOk = !(keysV && keysV.kind === D.V.KEY_LIST && keysV.isArrayKeys) &&
+        idxV && idxV.kind === D.V.CONCRETE && typeof idxV.value === 'number' &&
+        Number.isInteger(idxV.value) && idxV.value >= 0 &&
+        lenV && lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number' &&
+        Number.isInteger(lenV.value) && lenV.value >= 0 &&
+        idxV.value <= lenV.value;
+      if (exactOk && target._exactForInIdx.isForOf) {
+        exactOk = false;
+        if (keysV && keysV.kind === D.V.OBJECT && keysV.objId) {
+          const ac = D.overlayGet(baked.heap, keysV.objId);
+          if (ac && ac.fields && !ac.fields.__widened__ &&
+              (ac.kind === 'Array' || ac.kind === 'Arguments' || keysV.typeName === 'Array')) {
+            exactOk = true;
+            for (let ki = 0; ki < lenV.value; ki++) {
+              if (!Object.prototype.hasOwnProperty.call(ac.fields, String(ki))) {
+                exactOk = false;
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (exactOk) {
         isExactFiniteForInStep = true;
         exactLoopIdxReg = target._exactForInIdx.idxReg;
       }

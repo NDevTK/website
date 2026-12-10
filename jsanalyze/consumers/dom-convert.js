@@ -2202,7 +2202,7 @@ function convertJsFile(jsSource, trace, filename) {
 
 // --- External script vendoring helpers (opt-in only) ---------------------
 
-const ES_IMPORT_SPEC_RE = /(?:^|[;\n\r])\s*(?:import\s+(['"])([^'"\n\r]+)\1|(?:import|export)\s+[^;'"]*\bfrom\s*(['"])([^'"\n\r]+)\3)/g;
+const ES_IMPORT_SPEC_RE = /(?:^|[;\n\r])\s*(?:import\s*(['"])([^'"\n\r]+)\1|(?:import|export)\s*(?:\*|\{[^}]*\}|[^;'"{}\n\r]+)\s*from\s*(['"])([^'"\n\r]+)\3)/g;
 
 function isModuleScriptTag(attrs) {
   const typeAttr = (attrs || []).find(a => a.name === 'type');

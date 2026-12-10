@@ -3076,11 +3076,14 @@ function callStackContains(state, frame) {
   if (!state.callStack || state.callStack.length === 0) return false;
   const fRec = frame.recFp || frame.argsFp;
   let seenSameFn = false;
+  let seenRecursiveSameFn = false;
   let ancestorObjIds = null;
+  let ancestorObjSites = null;
   let ancestorScalars = null;
   for (const f of state.callStack) {
     if (f.funcId !== frame.funcId) continue;
     seenSameFn = true;
+    if (f.isRecursive) seenRecursiveSameFn = true;
     if ((f.recFp || f.argsFp) === fRec) return true;
     // Once a recursive frame has already been widened against an active
     // recursive ancestor (`widenedRec`), matching on widened parameter/this
@@ -3103,6 +3106,10 @@ function callStackContains(state, frame) {
       if (!ancestorObjIds) ancestorObjIds = new Set();
       for (const id of f.argObjIds) ancestorObjIds.add(id);
     }
+    if (f.argObjSites) {
+      if (!ancestorObjSites) ancestorObjSites = new Set();
+      for (const s of f.argObjSites) ancestorObjSites.add(s);
+    }
     if (f.argScalars) {
       if (!ancestorScalars) ancestorScalars = new Set();
       for (const s of f.argScalars) ancestorScalars.add(s);
@@ -3110,13 +3117,21 @@ function callStackContains(state, frame) {
   }
   // Heap-graph cycle detection: if `frame.funcId` is already active on the
   // call stack, passes at least one heap ObjectRef, and introduces ZERO fresh
-  // ObjectRef `objId`s and ZERO fresh non-nullish concrete scalars relative to
-  // its active ancestor frames, we have closed a cycle in the heap object graph
-  // (e.g. recursive deep-merge / clone on a cyclic or summary heap cell).
+  // ObjectRef `objId`s (or at recursive depth >= 2, ZERO fresh allocation sites,
+  // e.g. recursive helpers passing `arr.slice()` copies from the same site) and
+  // ZERO fresh non-nullish concrete scalars relative to its active ancestor
+  // frames, we have closed a cycle in the heap object graph.
   if (seenSameFn && frame.argObjIds && frame.argObjIds.size > 0 && ancestorObjIds) {
     let hasFreshObj = false;
     for (const id of frame.argObjIds) {
       if (!ancestorObjIds.has(id)) { hasFreshObj = true; break; }
+    }
+    if (hasFreshObj && seenRecursiveSameFn && frame.argObjSites && frame.argObjSites.size > 0 && ancestorObjSites) {
+      let hasFreshSite = false;
+      for (const s of frame.argObjSites) {
+        if (!ancestorObjSites.has(s)) { hasFreshSite = true; break; }
+      }
+      if (!hasFreshSite) hasFreshObj = false;
     }
     if (!hasFreshObj) {
       let hasFreshScalar = false;

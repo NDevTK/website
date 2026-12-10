@@ -245,6 +245,34 @@ function createStringRegexpBuiltins(deps) {
       }
     }
 
+    // Prefix/suffix decision on `Opaque('String')` carrying `strPattern`
+    // (`"q=<*>".startsWith("?") === false`, `"https://a/<*>".startsWith("https://") === true`).
+    if ((m === 'startsWith' || m === 'endsWith') &&
+        tv && tv.kind === D.V.OPAQUE && tv.strPattern &&
+        effectiveArgs.length >= 1 &&
+        (effectiveArgs.length < 2 || !effectiveArgs[1] ||
+         (effectiveArgs[1].kind === D.V.CONCRETE && effectiveArgs[1].value === undefined))) {
+      const needle = unwrapPromiseValue(effectiveArgs[0]);
+      if (needle && needle.kind === D.V.CONCRETE && typeof needle.value === 'string') {
+        const ns = needle.value;
+        if (ns.length === 0) return { state, value: D.concrete(true, 'boolean', loc) };
+        if (m === 'startsWith' && tv.strPattern.prefix) {
+          const pre = tv.strPattern.prefix;
+          if (pre.startsWith(ns)) return { state, value: D.concrete(true, 'boolean', loc) };
+          if (pre.length >= ns.length || !ns.startsWith(pre)) {
+            return { state, value: D.concrete(false, 'boolean', loc) };
+          }
+        }
+        if (m === 'endsWith' && tv.strPattern.suffix) {
+          const suf = tv.strPattern.suffix;
+          if (suf.endsWith(ns)) return { state, value: D.concrete(true, 'boolean', loc) };
+          if (suf.length >= ns.length || !ns.endsWith(suf)) {
+            return { state, value: D.concrete(false, 'boolean', loc) };
+          }
+        }
+      }
+    }
+
     // --- 9b. String.prototype.replace / replaceAll: global literal regexes -> SMT str.replace_all + sound HTML escaper tracking ---
     if ((m === 'replace' || m === 'replaceAll') &&
         (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) {
@@ -592,6 +620,41 @@ function createStringRegexpBuiltins(deps) {
         const mergedSan = rv ? D.mergeSanitizedFor(tv, rv) : null;
         if (mergedSan && outLabels.size > 0) outVal = D.withSanitizedFor(outVal, mergedSan);
         return { state, value: outVal };
+      }
+
+      // Exact prefix/suffix preservation when replacing in a concrete string
+      // with a concrete non-global RegExp and an Opaque replacement carrying
+      // `strPattern` (per ECMA-262 GetSubstitution: segments without `$` in
+      // `prefix`/`suffix` are emitted verbatim around the match span).
+      if (tv && tv.kind === D.V.CONCRETE && typeof tv.value === 'string' &&
+          reInfo && reInfo.flags.indexOf('g') === -1 &&
+          replArg && replArg.kind === D.V.OPAQUE && replArg.strPattern &&
+          !(replArg && isCallableValue(ctx, replArg))) {
+        const reObj = (patArg && patArg.kind === D.V.CONCRETE && patArg.value)
+          ? (patArg.value instanceof RegExp
+            ? patArg.value
+            : (patArg.value.value instanceof RegExp ? patArg.value.value : null))
+          : null;
+        if (reObj) {
+          const match = reObj.exec(tv.value);
+          if (!match) return { state, value: tv };
+          const before = tv.value.slice(0, match.index);
+          const after = tv.value.slice(match.index + match[0].length);
+          const rp = replArg.strPattern.prefix || '';
+          const rs = replArg.strPattern.suffix || '';
+          const pre = rp.indexOf('$') === -1 ? (before + rp) : before;
+          const suf = rs.indexOf('$') === -1 ? (rs + after) : after;
+          const outLbls = mergeLabelSets(tv.labels, replArg.labels);
+          const outChain = (tv.assumptionIds || []).concat(replArg.assumptionIds || []);
+          let outVal = Object.freeze(Object.assign({},
+            D.opaque(outChain, 'String', loc, outLbls),
+            (pre || suf) ? { strPattern: Object.freeze({ prefix: pre, suffix: suf }) } : {}
+          ));
+          if (replArg.sanitizedFor && outLbls.size > 0 && !(tv.labels && tv.labels.size > 0)) {
+            outVal = D.withSanitizedFor(outVal, replArg.sanitizedFor);
+          }
+          return { state, value: outVal };
+        }
       }
 
       // Sound prefix preservation for regex/string replace when the pattern's

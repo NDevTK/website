@@ -2577,19 +2577,20 @@ function beginForInOf(ctx, node, loc) {
   const headerBlock = createBlock(ctx.module);
   ctx.blocks.set(headerBlock.id, headerBlock);
 
-  // For `for (k in obj)`, lower to an indexed loop over the object's own
-  // keys (`forInKeys`) so property-copy helpers (`for (k in src) dst[k] = src[k]`)
-  // preserve exact key→value correlations on concrete objects while falling
-  // back soundly to an opaque trip count / key on dynamic objects.
+  // Lower both `for (k in obj)` (`forInKeys`) and `for (v of iterable)`
+  // (`forOfItems`) to an indexed loop over the materialized key/element array
+  // so concrete objects/arrays/sets/maps/entries preserve exact per-iteration
+  // bindings and closure captures, while dynamic/opaque iterables fall back
+  // soundly to an opaque length and over-approximated element.
   let forInMeta = null;
   let updateBlock = null;
-  if (!isOf && isLiveOpenBlock(predExitBlock)) {
+  if (isLiveOpenBlock(predExitBlock)) {
     const keysReg = newRegister(ctx.module);
     const lenReg = newRegister(ctx.module);
     const zeroReg = newRegister(ctx.module);
     const oneReg = newRegister(ctx.module);
     emit(ctx.module, predExitBlock, {
-      op: OP.CAST, castKind: 'forInKeys', dest: keysReg, source: iterReg,
+      op: OP.CAST, castKind: isOf ? 'forOfItems' : 'forInKeys', dest: keysReg, source: iterReg,
     }, loc);
     emit(ctx.module, predExitBlock, {
       op: OP.GET_PROP, dest: lenReg, object: keysReg, propName: 'length',
@@ -2598,7 +2599,7 @@ function beginForInOf(ctx, node, loc) {
     emit(ctx.module, predExitBlock, { op: OP.CONST, dest: oneReg, value: 1 }, loc);
     updateBlock = createBlock(ctx.module);
     ctx.blocks.set(updateBlock.id, updateBlock);
-    forInMeta = { keysReg, lenReg, zeroReg, oneReg, idxReg: null, idxPhi: null };
+    forInMeta = { keysReg, lenReg, zeroReg, oneReg, idxReg: null, idxPhi: null, isForOf: isOf };
   }
 
   if (isLiveOpenBlock(predExitBlock)) {
@@ -2626,7 +2627,12 @@ function beginForInOf(ctx, node, loc) {
         : [],
     };
     emit(ctx.module, headerBlock, idxPhi, loc);
-    headerBlock._exactForInIdx = { idxReg, lenReg: forInMeta.lenReg, keysReg: forInMeta.keysReg };
+    headerBlock._exactForInIdx = {
+      idxReg,
+      lenReg: forInMeta.lenReg,
+      keysReg: forInMeta.keysReg,
+      isForOf: !!forInMeta.isForOf,
+    };
     forInMeta.idxReg = idxReg;
     forInMeta.idxPhi = idxPhi;
   }

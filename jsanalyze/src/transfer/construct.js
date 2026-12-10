@@ -390,30 +390,36 @@ function createConstruct(deps) {
       const initArg = unwrapPromiseValue(effectiveArgs[1]);
       const reqId = siteObjId(ctx, state, instr, 'nreq');
       const reqFields = Object.create(null);
-      let baseCell = null;
-      if (inputArg && inputArg.kind === D.V.OBJECT && inputArg.objId) {
-        const c = D.overlayGet(state.heap, inputArg.objId);
-        if (c && (c.kind === 'Request' || inputArg.typeName === 'Request')) {
-          baseCell = c;
+      let baseUrl = null, baseMethod = null, baseHeaders = null, baseBody = null;
+      const inputVars = inputArg ? D.disjunctVariants(inputArg) : [];
+      for (let vi = 0; vi < inputVars.length; vi++) {
+        const iv = inputVars[vi];
+        let uv = iv;
+        if (iv && iv.kind === D.V.OBJECT && iv.objId) {
+          const c = D.overlayGet(state.heap, iv.objId);
+          if (c && c.fields && (c.kind === 'Request' || iv.typeName === 'Request')) {
+            uv = c.fields.url || D.opaque([], 'String', loc);
+            if (c.fields.method) baseMethod = baseMethod ? D.join(baseMethod, c.fields.method) : c.fields.method;
+            if (c.fields.headers) baseHeaders = baseHeaders ? D.join(baseHeaders, c.fields.headers) : c.fields.headers;
+            if (c.fields.body) baseBody = baseBody ? D.join(baseBody, c.fields.body) : c.fields.body;
+          } else if (c && c.fields && (c.kind === 'URL' || iv.typeName === 'URL') && c.fields.href) {
+            uv = c.fields.href;
+          }
         }
+        if (uv && uv.kind !== D.V.BOTTOM) baseUrl = baseUrl ? D.join(baseUrl, uv) : uv;
       }
-      reqFields.url = baseCell && baseCell.fields && baseCell.fields.url
-        ? baseCell.fields.url
-        : (inputArg || D.opaque([], 'String', loc));
-      reqFields.method = (baseCell && baseCell.fields && baseCell.fields.method)
-        || D.concrete('GET', 'string', loc);
-      if (baseCell && baseCell.fields && baseCell.fields.headers) {
-        reqFields.headers = baseCell.fields.headers;
-      }
-      if (baseCell && baseCell.fields && baseCell.fields.body) {
-        reqFields.body = baseCell.fields.body;
-      }
+      reqFields.url = baseUrl || D.opaque([], 'String', loc);
+      reqFields.method = baseMethod || D.concrete('GET', 'string', loc);
+      if (baseHeaders) reqFields.headers = baseHeaders;
+      if (baseBody) reqFields.body = baseBody;
+      const isDefVal = (v) => !!(v && v.kind !== D.V.BOTTOM &&
+        !(v.kind === D.V.CONCRETE && v.value === undefined));
       if (initArg && initArg.kind === D.V.OBJECT && initArg.objId) {
         const ic = D.overlayGet(state.heap, initArg.objId);
         if (ic && ic.fields) {
-          if (ic.fields.method !== undefined) reqFields.method = ic.fields.method;
-          if (ic.fields.headers !== undefined) reqFields.headers = ic.fields.headers;
-          if (ic.fields.body !== undefined) reqFields.body = ic.fields.body;
+          if (isDefVal(ic.fields.method)) reqFields.method = ic.fields.method;
+          if (isDefVal(ic.fields.headers)) reqFields.headers = ic.fields.headers;
+          if (isDefVal(ic.fields.body)) reqFields.body = ic.fields.body;
         }
       }
       const reqCell = Object.freeze({
@@ -626,27 +632,32 @@ function createConstruct(deps) {
       const spId = siteObjId(ctx, state, instr, 'nusp');
       const spFields = Object.create(null);
       let initTainted = false;
-      if (initArg && initArg.kind !== D.V.BOTTOM &&
-          !(initArg.kind === D.V.CONCRETE && (initArg.value === undefined || initArg.value === null))) {
-        if (initArg.kind === D.V.CONCRETE && typeof initArg.value === 'string') {
-          const parsedSp = new URLSearchParams(initArg.value);
+      const initVars = initArg ? D.disjunctVariants(initArg) : [];
+      for (let ivi = 0; ivi < initVars.length; ivi++) {
+        const iv = initVars[ivi];
+        if (!iv || iv.kind === D.V.BOTTOM ||
+            (iv.kind === D.V.CONCRETE && (iv.value === undefined || iv.value === null))) {
+          continue;
+        }
+        if (iv.kind === D.V.CONCRETE && typeof iv.value === 'string') {
+          const parsedSp = new URLSearchParams(iv.value);
           for (const pair of parsedSp) {
             const slot = 'p:' + pair[0];
-            let v = D.concrete(pair[1], 'string', loc, initArg.labels);
-            if (initArg.assumptionIds && initArg.assumptionIds.length > 0) {
-              v = D.withAssumptionIds(v, initArg.assumptionIds);
+            let v = D.concrete(pair[1], 'string', loc, iv.labels);
+            if (iv.assumptionIds && iv.assumptionIds.length > 0) {
+              v = D.withAssumptionIds(v, iv.assumptionIds);
             }
             spFields[slot] = spFields[slot] ? D.join(spFields[slot], v) : v;
           }
-        } else if (initArg.kind === D.V.OBJECT && initArg.objId) {
-          const ic = D.overlayGet(state.heap, initArg.objId);
+        } else if (iv.kind === D.V.OBJECT && iv.objId) {
+          const ic = D.overlayGet(state.heap, iv.objId);
           if (ic && ic.kind === 'URLSearchParams' && ic.fields) {
             for (const k in ic.fields) {
               if (k === '__ownerUrl__') continue;
               if (k === '__tainted__') { initTainted = true; continue; }
-              spFields[k] = ic.fields[k];
+              spFields[k] = spFields[k] ? D.join(spFields[k], ic.fields[k]) : ic.fields[k];
             }
-          } else if (ic && isArrayCell(initArg, ic)) {
+          } else if (ic && isArrayCell(iv, ic)) {
             const info = inspectArrayCell(ic);
             for (const k in info.fields) {
               if (k === 'length') continue;

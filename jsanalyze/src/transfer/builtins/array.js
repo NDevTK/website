@@ -379,18 +379,23 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
             const finalSan = (sanCarrier && sanCarrier.sanitizedFor && labels.size > 0)
               ? sanCarrier.sanitizedFor
               : null;
-            // Single-element `[x].join(sep)` never inserts `sep`; map
-            // `x == null ? "" : String(x)` pointwise over `Disjunct` variants
-            // so `strPattern`, concrete strings, formulas, and taint labels on
-            // each variant survive (e.g. `["q=" + dyn | "q"].join("&")`).
-            if (info.exactLen === 1 && info.numKeys.length === 1 &&
+            // Single-element `[x].join(sep)` (or 0-or-1 element `[x].filter(pred).join(sep)`)
+            // never inserts `sep`; map `x == null ? "" : String(x)` pointwise over
+            // `Disjunct` variants so `strPattern`, concrete strings, formulas, and
+            // taint labels on each variant survive (e.g. `["q=" + dyn | "q"].join("&")`).
+            const isZeroOrOneLen = info.exactLen === null && info.numKeys.length === 1 &&
+              hasOwn(info.fields, '0') && info.fields.length &&
+              info.fields.length.kind === D.V.ONE_OF &&
+              Array.isArray(info.fields.length.values) &&
+              info.fields.length.values.every(n => n === 0 || n === 1);
+            if (((info.exactLen === 1 && info.numKeys.length === 1) || isZeroOrOneLen) &&
                 hasOwn(info.fields, '0')) {
               const ev0 = info.fields['0'];
               const vars0 = D.disjunctVariants(ev0);
               if (vars0.length > 0 && vars0.every(v =>
                   v && (v.kind === D.V.CONCRETE ||
                     (v.kind === D.V.OPAQUE && v.typeName === 'String')))) {
-                let acc0 = null;
+                let acc0 = isZeroOrOneLen ? D.concrete('', 'string', loc) : null;
                 for (let vi = 0; vi < vars0.length; vi++) {
                   const v = vars0[vi];
                   let sv;
@@ -982,6 +987,19 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
               if (m === 'filter') {
                 if (filterExact) {
                   const res = allocArrayFromValues(ctx, state, instr, 'afl', filtered, filtered.length, loc);
+                  return { state: res.state, value: res.ref };
+                }
+                if (filtered.length === 1) {
+                  const res = allocArrayFromValues(ctx, state, instr, 'afl', [filtered[0]], null, loc);
+                  const ac = D.overlayGet(res.state.heap, res.ref.objId);
+                  if (ac && ac.fields) {
+                    const nf = Object.assign(Object.create(null), ac.fields);
+                    nf.length = D.oneOf([0, 1], 'number', loc);
+                    const nextState = replaceHeapCell(res.state, res.ref.objId, Object.freeze(Object.assign({}, ac, {
+                      fields: Object.freeze(nf),
+                    })), false);
+                    return { state: nextState, value: res.ref };
+                  }
                   return { state: res.state, value: res.ref };
                 }
                 let joined = null;
