@@ -109,6 +109,7 @@
 
 const { OP } = require('./ir.js');
 const D = require('./domain.js');
+const TDB = require('./typedb.js');
 const { applyInstruction } = require('./transfer.js');
 const SMT = require('./smt.js');
 const { REASONS } = require('./assumptions.js');
@@ -463,7 +464,7 @@ function computeBlockLiveIn(fn, defs) {
 //     converge at the lattice level rather than spawning
 //     per-iteration variants.
 //   * Otherwise the newcomer is appended and `added` is true.
-function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs, keepDeadRegs, exactForInIdxReg, noMergeRegs) {
+function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs, keepDeadRegs, exactForInIdxReg, noMergeRegs, typeDB) {
   let list = blockVariants.get(blockId);
   if (!list) {
     list = [];
@@ -485,7 +486,7 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
         const exIdxV = D.getReg(existing, exactForInIdxReg);
         if (exIdxV && exIdxV.kind === D.V.CONCRETE && exIdxV.value === newIdxNum) {
           const joined = D.joinStates(existing, newState);
-          if (D.liveStateSubsumes(existing, joined, liveRegs)) {
+          if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB)) {
             return { added: false, variantIdx: i };
           }
           list[i] = Object.freeze({
@@ -513,12 +514,13 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
   // lattice finite height without any iteration cap /
   // value-set cap / cartesian-product cap. See D14.
   if (wideningJoin) {
+    const widenOpts = (liveRegs || typeDB) ? { liveRegs: liveRegs || null, typeDB: typeDB || null } : undefined;
     for (let i = 0; i < list.length; i++) {
       const existing = list[i];
       if (!existing) continue;
       if (existing._fromBlock !== newState._fromBlock) continue;
-      const joined = D.widenStates(existing, newState, liveRegs ? { liveRegs } : undefined);
-      if (D.liveStateSubsumes(existing, joined, liveRegs)) {
+      const joined = D.widenStates(existing, newState, widenOpts);
+      if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB)) {
         // Widening is a no-op on (liveRegs, heap): widen the path
         // condition structurally (conjunct intersection) and
         // merge assumption ids so back-edges always converge.
@@ -576,7 +578,7 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
   for (let i = 0; i < list.length; i++) {
     const existing = list[i];
     if (!existing) continue;
-    if (D.liveStateSubsumes(existing, newState, liveRegs)) {
+    if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB)) {
       const seen = new Set(existing.assumptionIds);
       const mergedIds = existing.assumptionIds.slice();
       let idsChanged = false;
@@ -608,7 +610,7 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
   for (let i = 0; i < list.length; i++) {
     const existing = list[i];
     if (!existing) continue;
-    if (D.liveStateSubsumes(newState, existing, liveRegs)) {
+    if (D.liveStateSubsumes(newState, existing, liveRegs, typeDB)) {
       if (keepDeadRegs) {
         const deadMerge = D.mergeDeadRegs(
           { regs: subsumedRegs }, existing, liveRegs, keepDeadRegs
@@ -857,7 +859,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       const idxV = D.getReg(baked, target._exactForInIdx.idxReg);
       const lenV = D.getReg(baked, target._exactForInIdx.lenReg);
       const keysV = target._exactForInIdx.keysReg ? D.getReg(baked, target._exactForInIdx.keysReg) : null;
-      if (!(keysV && keysV._isArrayKeys) &&
+      if (!(keysV && keysV.kind === D.V.KEY_LIST && keysV.isArrayKeys) &&
           idxV && idxV.kind === D.V.CONCRETE && typeof idxV.value === 'number' &&
           Number.isInteger(idxV.value) && idxV.value >= 0 &&
           lenV && lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number' &&
@@ -896,7 +898,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       liveAfterPhis.get(blockId),
       keepDeadRegs,
       isExactFiniteForInStep ? target._exactForInIdx.idxReg : null,
-      noMergeRegs
+      noMergeRegs,
+      ctx.typeDB
     );
     // Update legacy pathConds projection: disjunction over all
     // variants at this block.
@@ -1279,7 +1282,7 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
   // Narrow Bool-typed Opaque condition register itself so
   // short-circuit `&&` / `||` merge Phis fold immediately on Layer 2.
   const condVal = D.getReg(state, condReg);
-  if (condVal && condVal.kind === D.V.OPAQUE && condVal.typeName === 'Bool') {
+  if (condVal && condVal.kind === D.V.OPAQUE && condVal.typeName === 'Boolean') {
     const narrowed = D.withFormula(
       D.concrete(curTaken, undefined, condVal.provenance, condVal.labels, condVal.assumptionIds),
       SMT.mkConst(curTaken)
@@ -1473,7 +1476,7 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
     let hasOwnKeyReg = null;
     if (def.methodName === 'hasOwn' && def.thisArg != null && def.args && def.args.length >= 2) {
       const recvVal = D.getReg(state, def.thisArg);
-      if (recvVal && recvVal.globalName === 'Object') {
+      if (TDB.builtinNameOf(db, recvVal) === 'Object') {
         hasOwnObjReg = def.args[0];
         hasOwnKeyReg = def.args[1];
       }
@@ -1645,7 +1648,7 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
           if (d && d.op === OP.CALL && d.methodName === 'parse' &&
               d.thisArg != null && d.args && d.args.length >= 1 && trustedDataRegs.has(d.args[0])) {
             const recvV = D.getReg(next, d.thisArg);
-            if (recvV && recvV.globalName === 'JSON') {
+            if (TDB.builtinNameOf(db, recvV) === 'JSON') {
               trustedDataRegs.add(regId);
             }
           }

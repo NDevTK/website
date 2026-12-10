@@ -820,10 +820,31 @@ function propIsEverASink(db, propName) {
   return false;
 }
 
+function canonicalTypeName(t) {
+  if (!t || typeof t !== 'string') return t || null;
+  if (t === 'Bool' || t === 'boolean') return 'Boolean';
+  if (t === 'Int' || t === 'number') return 'Number';
+  if (t === 'string') return 'String';
+  if (t === 'function') return 'Function';
+  if (t === 'object') return 'Object';
+  return t;
+}
+
+function builtinNameOf(db, val) {
+  if (!val) return null;
+  if (db && val.typeName) {
+    const td = getType(db, val.typeName);
+    if (td && typeof td.builtinName === 'string') return td.builtinName;
+  }
+  return val.globalName || null;
+}
+
 module.exports = {
   lookupProp,
   lookupMethod,
   resolveReturnType,
+  canonicalTypeName,
+  builtinNameOf,
   defaultSinkSeverity,
   sinkInfoFromPropDescriptor,
   classifySinkByTypeViaDB,

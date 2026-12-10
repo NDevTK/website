@@ -1128,6 +1128,70 @@ async function analyze(input, options) {
         }
         result = Object.assign({}, result, { exitState: persistedState });
       }
+
+      // Opt-in uncalled-function TypeDB pass (used by dom-convert so even
+      // uncalled helpers receive full TypeDB resolution for DOM vs plain-object
+      // discrimination without emitting reachable taint flows or assumptions).
+      if (options.includeUncalledFunctions && module.functions && result && result.exitState) {
+        const savedFlows = ctx.taintFlows;
+        const savedCalls = ctx.calls;
+        const savedDomMut = ctx.domMutations;
+        const savedAssumptions = ctx.assumptions;
+        const savedCbs = ctx._registeredCallbacks;
+        const savedStrLits = ctx.stringLiterals;
+        const uncalledCalls = [];
+        try {
+          ctx.taintFlows = [];
+          ctx.domMutations = [];
+          ctx.assumptions = new AssumptionTracker();
+          ctx._registeredCallbacks = [];
+          ctx.stringLiterals = [];
+          for (const ufn of module.functions) {
+            if (!ufn || ufn === module.top || !ufn.cfg) continue;
+            if (ufn.cfg._lastReachability && ufn.cfg._lastReachability.get(ufn.cfg.entry) === 'reachable') {
+              continue;
+            }
+            const prevReach = ufn.cfg._lastReachability;
+            let uInit = D.createStateSharingHeap(result.exitState);
+            const uLoc = ufn.loc || { file: filename, line: 0, col: 0, pos: 0 };
+            if (Array.isArray(ufn.params)) {
+              for (const pReg of ufn.params) {
+                uInit = D.setReg(uInit, pReg, D.opaque([], null, uLoc));
+              }
+            }
+            if (Array.isArray(ufn.captures) && result.exitState.regs) {
+              for (const cap of ufn.captures) {
+                if (!cap || cap.innerReg == null) continue;
+                const outerV = cap.finalOuterReg != null
+                  ? D.getReg(result.exitState, cap.finalOuterReg)
+                  : (cap.outerReg != null ? D.getReg(result.exitState, cap.outerReg) : null);
+                if (outerV && outerV.kind !== D.V.BOTTOM) {
+                  uInit = D.setReg(uInit, cap.innerReg, outerV);
+                }
+              }
+            }
+            ctx.calls = [];
+            try {
+              await analyseFunction(module, ufn, uInit, ctx);
+            } finally {
+              ufn.cfg._lastReachability = prevReach;
+            }
+            for (const uc of ctx.calls) {
+              uncalledCalls.push(Object.assign({}, uc, { reachability: 'unreachable' }));
+            }
+          }
+        } finally {
+          ctx.taintFlows = savedFlows;
+          ctx.calls = savedCalls;
+          ctx.domMutations = savedDomMut;
+          ctx.assumptions = savedAssumptions;
+          ctx._registeredCallbacks = savedCbs;
+          ctx.stringLiterals = savedStrLits;
+        }
+        for (const uc of uncalledCalls) {
+          ctx.calls.push(uc);
+        }
+      }
     } catch (e) {
       console.error('[jsanalyze] worklist error in', filename, e && (e.stack || e.message), e);
       trace.partial = true;

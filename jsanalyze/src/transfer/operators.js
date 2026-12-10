@@ -189,7 +189,8 @@ function computeBinOp(op, a, b, loc) {
   // Strict/loose equality between a guaranteed non-nullish object/function
   // (`ObjectRef` / `Closure`) and a concrete primitive: in JS, an object or
   // function is NEVER `===` to any primitive and NEVER `==` to `null`/`undefined`.
-  const isRefVal = (v) => v && (v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE);
+  const isRefVal = (v) => v && (v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE ||
+    v.kind === D.V.BOUND_METHOD || v.kind === D.V.KEY_LIST);
   const isPrimConcrete = (v) => v && v.kind === D.V.CONCRETE && (v.value === null || typeof v.value !== 'object');
   if ((isRefVal(a) && isPrimConcrete(b)) || (isRefVal(b) && isPrimConcrete(a))) {
     const prim = isPrimConcrete(a) ? a.value : b.value;
@@ -201,16 +202,16 @@ function computeBinOp(op, a, b, loc) {
     }
   }
   // Strict comparison against `undefined` for typed non-undefined values
-  // (e.g. `void 0 !== strPattern`, `x !== undefined` where `x` is String/Number/Bool/Function).
+  // (e.g. `void 0 !== strPattern`, `x !== undefined` where `x` is String/Number/Boolean/Function).
   if (op === '===' || op === '!==') {
     const isUndef = (v) => v && v.kind === D.V.CONCRETE && v.value === undefined;
     const isDefTyped = (v) => !!(v && (
       v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN ||
       (v.kind === D.V.OPAQUE && (
-        v.strPattern || v.boundMethod || v.boundCall ||
+        v.strPattern || v.boundCall ||
         v.typeName === 'String' || v.typeName === 'Number' ||
-        v.typeName === 'Bool' || v.typeName === 'Boolean' ||
-        v.typeName === 'Function'
+        v.typeName === 'Boolean' || v.typeName === 'Function' ||
+        (v.typeName && v.typeName.startsWith('Global'))
       ))
     ));
     if ((isUndef(a) && isDefTyped(b)) || (isUndef(b) && isDefTyped(a))) {
@@ -257,7 +258,7 @@ function computeBinOp(op, a, b, loc) {
     }
     if (results.length > 0) {
       if (labels && labels.size > 0) {
-        return attach(D.opaque(chainIds, plusIsString ? 'String' : (isBoolCmp ? 'Bool' : undefined), loc, labels));
+        return attach(D.opaque(chainIds, plusIsString ? 'String' : (isBoolCmp ? 'Boolean' : undefined), loc, labels));
       }
       if (results.length === 1) return attach(D.concrete(results[0], undefined, loc));
       return attach(D.oneOf(results, undefined, loc));
@@ -271,7 +272,7 @@ function computeBinOp(op, a, b, loc) {
     }
     if (results.length > 0) {
       if (labels && labels.size > 0) {
-        return attach(D.opaque(chainIds, plusIsString ? 'String' : (isBoolCmp ? 'Bool' : undefined), loc, labels));
+        return attach(D.opaque(chainIds, plusIsString ? 'String' : (isBoolCmp ? 'Boolean' : undefined), loc, labels));
       }
       if (results.length === 1) return attach(D.concrete(results[0], undefined, loc));
       return attach(D.oneOf(results, undefined, loc));
@@ -333,10 +334,10 @@ function computeBinOp(op, a, b, loc) {
 
   // Opaque on either side propagates with merged chain + labels
   // (tagging string concatenation with `'String'` and comparisons
-  // with `'Bool'` so short-circuit `&&` / `||` merge Phis narrow
+  // with `'Boolean'` so short-circuit `&&` / `||` merge Phis narrow
   // accurately on Layer 2).
   if ((a && a.kind === D.V.OPAQUE) || (b && b.kind === D.V.OPAQUE)) {
-    return attach(attachStrPattern(D.opaque(chainIds, plusIsString ? 'String' : (isBoolCmp ? 'Bool' : null), loc, labels)));
+    return attach(attachStrPattern(D.opaque(chainIds, plusIsString ? 'String' : (isBoolCmp ? 'Boolean' : null), loc, labels)));
   }
   // Operands are of kinds we don't know how to combine for this
   // operator (e.g. Interval + StrPattern). Result is Top with
@@ -345,7 +346,7 @@ function computeBinOp(op, a, b, loc) {
     return attach(attachStrPattern(D.opaque(chainIds, 'String', loc, labels)));
   }
   if (isBoolCmp) {
-    return attach(D.opaque(chainIds, 'Bool', loc, labels));
+    return attach(D.opaque(chainIds, 'Boolean', loc, labels));
   }
   return attach(D.top(loc, labels, chainIds.length > 0 ? chainIds : null));
 }

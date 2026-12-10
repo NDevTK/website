@@ -109,7 +109,7 @@ function collectMapEntries(cell, loc) {
 
   async function handleGroupBy(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     // --- 4a2. Map.groupBy (ES2024) & Proxy.revocable ---
-    if (tv.globalName === 'Map' && m === 'groupBy') {
+    if (TDB.builtinNameOf(ctx.typeDB, tv) === 'Map' && m === 'groupBy') {
       const itemsArg = unwrapPromiseValue(effectiveArgs[0]);
       const cb = effectiveArgs[1];
       const mapId = siteObjId(ctx, state, instr, 'mgb');
@@ -244,12 +244,12 @@ if (isMapCell(tv, mCell)) {
                     disj = disj ? SMT.mkOr(disj, eqF) : eqF;
                   }
                   if (disj && !disj.incompatible) {
-                    return { state, value: D.withFormula(D.opaque([], 'Bool', loc), disj) };
+                    return { state, value: D.withFormula(D.opaque([], 'Boolean', loc), disj) };
                   }
                 }
               }
             }
-            return { state, value: D.opaque([], 'Bool', loc) };
+            return { state, value: D.opaque([], 'Boolean', loc) };
           }
           case 'delete': {
             const keyVal = unwrapPromiseValue(effectiveArgs[0]);
@@ -260,7 +260,7 @@ if (isMapCell(tv, mCell)) {
               const nc = Object.freeze(Object.assign({}, mCell, { fields: Object.freeze(nf) }));
               state = replaceHeapCell(state, tv.objId, nc, false);
             }
-            return { state, value: D.opaque([], 'Bool', loc) };
+            return { state, value: D.opaque([], 'Boolean', loc) };
           }
           case 'clear': {
             if (!weak) {
@@ -351,14 +351,14 @@ if (isMapCell(tv, mCell)) {
                   disj = disj ? SMT.mkOr(disj, eqF) : eqF;
                 }
                 if (disj && !disj.incompatible) {
-                  return { state, value: D.withFormula(D.opaque([], 'Bool', loc), disj) };
+                  return { state, value: D.withFormula(D.opaque([], 'Boolean', loc), disj) };
                 }
               }
             }
-            return { state, value: D.opaque([], 'Bool', loc) };
+            return { state, value: D.opaque([], 'Boolean', loc) };
           }
           case 'delete':
-            return { state, value: D.opaque([], 'Bool', loc) };
+            return { state, value: D.opaque([], 'Boolean', loc) };
           case 'clear': {
             if (!weak) {
               const nf = Object.create(null);
@@ -449,7 +449,7 @@ if (isMapCell(tv, mCell)) {
                 }
                 return { state, value: D.concrete(ans, 'boolean', loc) };
               }
-              return { state, value: D.opaque([], 'Bool', loc) };
+              return { state, value: D.opaque([], 'Boolean', loc) };
             }
             if (m === 'intersection') {
               if (isExactConcreteSet(seA) && isExactConcreteSet(seB)) {
@@ -505,7 +505,7 @@ if (isMapCell(tv, mCell)) {
         const resId = siteObjId(ctx, state, instr, 'gn');
         const resFields = Object.freeze({
           value: se.joined || D.concrete(undefined, undefined, loc),
-          done: D.opaque([], 'Bool', loc),
+          done: D.opaque([], 'Boolean', loc),
         });
         const resCell = Object.freeze({
           kind: 'object', fields: resFields, typeName: null, origin: loc,

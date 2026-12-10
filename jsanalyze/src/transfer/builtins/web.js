@@ -202,7 +202,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           }
         }
       }
-      return { state, value: D.opaque([], 'Bool', loc) };
+      return { state, value: D.opaque([], 'Boolean', loc) };
     }
 
     // --- 4b3. MessagePort / BroadcastChannel postMessage(payload) ---
@@ -372,7 +372,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
               return { state, value: D.concrete(false, 'boolean', loc) };
             }
           }
-          return { state, value: D.opaque([], 'Bool', loc) };
+          return { state, value: D.opaque([], 'Boolean', loc) };
         }
         if (m === 'toString') {
           const fields = mCell.fields || Object.create(null);
@@ -473,7 +473,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
               return { state, value: D.concrete(false, 'boolean', loc) };
             }
           }
-          return { state, value: D.opaque([], 'Bool', loc) };
+          return { state, value: D.opaque([], 'Boolean', loc) };
         }
         if (m === 'get' || (!isHeaders && m === 'getAll')) {
           const keyArg = unwrapPromiseValue(effectiveArgs[0]);
@@ -661,7 +661,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         if (arg && arg.kind === D.V.CONCRETE && arg.typeName !== expected) {
           return { state, value: D.concrete(false, 'boolean', loc) };
         }
-        return { state, value: D.opaque([], 'Bool', loc) };
+        return { state, value: D.opaque([], 'Boolean', loc) };
       }
     }
 
@@ -768,7 +768,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           const ok = baseArg ? URL.canParse(urlArg.value, baseArg.value) : URL.canParse(urlArg.value);
           return { state, value: D.concrete(ok, 'boolean', loc) };
         }
-        return { state, value: D.opaque([], 'Bool', loc) };
+        return { state, value: D.opaque([], 'Boolean', loc) };
       }
     }
     return null;

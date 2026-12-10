@@ -924,12 +924,12 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
               if (m === 'some') {
                 if (boolAnyTrue) return { state, value: D.concrete(true, 'boolean', loc) };
                 if (!boolUnknown) return { state, value: D.concrete(false, 'boolean', loc) };
-                return { state, value: D.opaque([], 'Bool', loc) };
+                return { state, value: D.opaque([], 'Boolean', loc) };
               }
               if (m === 'every') {
                 if (!boolAllTrue) return { state, value: D.concrete(false, 'boolean', loc) };
                 if (!boolUnknown) return { state, value: D.concrete(true, 'boolean', loc) };
-                return { state, value: D.opaque([], 'Bool', loc) };
+                return { state, value: D.opaque([], 'Boolean', loc) };
               }
             }
             // Imprecise-length array: invoke callback once on joined elements.
@@ -965,7 +965,7 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
               if (m === 'findIndex' || m === 'findLastIndex') {
                 return { state, value: D.interval(-1, Infinity, loc, undefined, true) };
               }
-              return { state, value: D.opaque([], 'Bool', loc) };
+              return { state, value: D.opaque([], 'Boolean', loc) };
             }
             if (m === 'map' || m === 'flatMap' || m === 'filter') {
               const res = allocArrayFromValues(ctx, state, instr, 'am', [], 0, loc);
@@ -1081,7 +1081,7 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
                       return { state, value: D.concrete(false, 'boolean', loc) };
                     }
                     if (disj && !disj.incompatible) {
-                      return { state, value: D.withFormula(D.opaque([], 'Bool', loc), disj) };
+                      return { state, value: D.withFormula(D.opaque([], 'Boolean', loc), disj) };
                     }
                   } else {
                     if (elems.length === 0) {
@@ -1108,7 +1108,7 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
             return {
               state,
               value: m === 'includes'
-                ? D.opaque([], 'Bool', loc)
+                ? D.opaque([], 'Boolean', loc)
                 : D.interval(-1, Infinity, loc, undefined, true),
             };
           }
@@ -1122,7 +1122,7 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
 
   async function handleStatics(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     // --- 6. Array static methods ---
-    if (tv.globalName === 'Array') {
+    if (TDB.builtinNameOf(ctx.typeDB, tv) === 'Array') {
       if (m === 'of') {
         const res = allocArrayFromValues(ctx, state, instr, 'ao', effectiveArgs, effectiveArgs.length, loc);
         return { state: res.state, value: res.ref };
@@ -1130,22 +1130,24 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
       if (m === 'isArray') {
         const arg = unwrapPromiseValue(effectiveArgs[0]);
         if (!arg || arg.kind === D.V.BOTTOM) return { state, value: D.concrete(false, 'boolean', loc) };
+        if (arg.kind === D.V.KEY_LIST) return { state, value: D.concrete(true, 'boolean', loc) };
         if (arg.kind === D.V.OBJECT && arg.objId) {
           const c = D.overlayGet(state.heap, arg.objId);
           return { state, value: D.concrete(isArrayCell(arg, c), 'boolean', loc) };
         }
         if (arg.kind === D.V.CONCRETE || arg.kind === D.V.ONE_OF ||
             arg.kind === D.V.INTERVAL || arg.kind === D.V.STR_PATTERN ||
-            arg.kind === D.V.CLOSURE || arg.boundMethod || arg.boundCall) {
+            arg.kind === D.V.CLOSURE || arg.kind === D.V.BOUND_METHOD || arg.boundCall) {
           return { state, value: D.concrete(false, 'boolean', loc) };
         }
-        if (arg.kind === D.V.OPAQUE && arg.typeName &&
-            (arg.typeName === 'String' || arg.typeName === 'Bool' || arg.typeName === 'Boolean' ||
-             arg.typeName === 'Number' || arg.typeName === 'Function' ||
-             arg.typeName === 'Window' || arg.typeName === 'Document')) {
-          return { state, value: D.concrete(false, 'boolean', loc) };
+        if (arg.kind === D.V.OPAQUE && arg.typeName && arg.typeName !== 'Array' && arg.typeName !== 'Object') {
+          if (arg.typeName === 'String' || arg.typeName === 'Boolean' ||
+              arg.typeName === 'Number' || arg.typeName === 'Function' ||
+              (ctx.typeDB && dbType(ctx.typeDB, arg.typeName))) {
+            return { state, value: D.concrete(false, 'boolean', loc) };
+          }
         }
-        return { state, value: D.opaque([], 'Bool', loc) };
+        return { state, value: D.opaque([], 'Boolean', loc) };
       }
       if (m === 'from') {
         const iter = unwrapPromiseValue(effectiveArgs[0]);
@@ -1322,7 +1324,7 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
         if (m === 'findIndex' || m === 'findLastIndex') {
           return { state, value: D.interval(-1, Infinity, loc, undefined, true) };
         }
-        return { state, value: D.opaque([], 'Bool', loc) };
+        return { state, value: D.opaque([], 'Boolean', loc) };
       }
     }
     return null;

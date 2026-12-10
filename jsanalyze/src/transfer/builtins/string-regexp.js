@@ -839,16 +839,16 @@ function createStringRegexpBuiltins(deps) {
           if (predF && !predF.incompatible) {
             return {
               state,
-              value: D.withFormula(D.opaque(strArg.assumptionIds || [], 'Bool', loc), predF),
+              value: D.withFormula(D.opaque(strArg.assumptionIds || [], 'Boolean', loc), predF),
             };
           }
         }
-        return { state, value: D.opaque((strArg && strArg.assumptionIds) || [], 'Bool', loc) };
+        return { state, value: D.opaque((strArg && strArg.assumptionIds) || [], 'Boolean', loc) };
       }
     }
 
     // --- 9d. String.raw(template, ...substitutions) tagged template builtin ---
-    if (tv.globalName === 'String' && m === 'raw') {
+    if (TDB.builtinNameOf(ctx.typeDB, tv) === 'String' && m === 'raw') {
       const tplArg = unwrapPromiseValue(effectiveArgs[0]);
       if (tplArg && tplArg.kind === D.V.OBJECT && tplArg.objId) {
         const tplCell = D.overlayGet(state.heap, tplArg.objId);

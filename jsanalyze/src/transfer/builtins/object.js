@@ -30,8 +30,9 @@ function createObjectBuiltins(deps) {
   } = deps.shared;
 
   async function handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    const tvBuiltin = TDB.builtinNameOf(ctx.typeDB, tv);
     // --- 4. Object static methods ---
-    if (tv.globalName === 'Object') {
+    if (tvBuiltin === 'Object') {
       switch (m) {
         case 'assign': {
           const target = unwrapPromiseValue(effectiveArgs[0]);
@@ -216,24 +217,39 @@ function createObjectBuiltins(deps) {
         case 'hasOwn': {
           const objArg = unwrapPromiseValue(effectiveArgs[0]);
           const keyArg = unwrapPromiseValue(effectiveArgs[1]);
-          const resVal = evalObjectHasKey(state, objArg, keyArg, false, loc);
-          return { state, value: resVal || D.opaque([], 'Bool', loc) };
+          const resVal = evalObjectHasKey(state, objArg, keyArg, false, loc, ctx.typeDB);
+          return { state, value: resVal || D.opaque([], 'Boolean', loc) };
         }
         case 'getPrototypeOf': {
           const arg = unwrapPromiseValue(effectiveArgs[0]);
           if (arg && arg.kind === D.V.OBJECT && arg.objId) {
             const c = D.overlayGet(state.heap, arg.objId);
-            if (c && c.nullProto) {
+            if (c && (c.proto === null || c.nullProto)) {
               return { state, value: D.concrete(null, 'null', loc) };
+            }
+            if (c && typeof c.proto === 'string') {
+              return { state, value: D.objectRef(c.proto, 'Object', loc) };
+            }
+            if (c && (c.kind === 'Array' || arg.typeName === 'Array')) {
+              const protoId = 'builtin:Array.prototype';
+              if (!D.overlayGet(state.heap, protoId)) {
+                const pf = Object.create(null);
+                pf.constructor = D.opaque([], 'GlobalArrayCtor', loc);
+                state = writeHeapCell(state, protoId, Object.freeze({
+                  kind: 'Object', fields: Object.freeze(pf), typeName: 'Object', origin: null,
+                  proto: 'builtin:Object.prototype',
+                }));
+              }
+              return { state, value: D.objectRef(protoId, 'Object', loc) };
             }
             if (c && (c.kind === 'Object' || c.kind === 'object')) {
               const protoId = 'builtin:Object.prototype';
-              const existing = D.overlayGet(state.heap, protoId);
-              if (!existing) {
+              if (!D.overlayGet(state.heap, protoId)) {
                 const pf = Object.create(null);
-                pf.constructor = Object.freeze(Object.assign({}, D.opaque([], 'Function', loc), { globalName: 'Object' }));
+                pf.constructor = D.opaque([], 'GlobalObjectCtor', loc);
                 state = writeHeapCell(state, protoId, Object.freeze({
                   kind: 'Object', fields: Object.freeze(pf), typeName: 'Object', origin: null,
+                  proto: null, nullProto: true,
                 }));
               }
               return { state, value: D.objectRef(protoId, 'Object', loc) };
@@ -241,26 +257,44 @@ function createObjectBuiltins(deps) {
           }
           return { state, value: D.opaque([], 'Object', loc) };
         }
+        case 'setPrototypeOf': {
+          const target = unwrapPromiseValue(effectiveArgs[0]);
+          const proto = unwrapPromiseValue(effectiveArgs[1]);
+          if (target && target.kind === D.V.OBJECT && target.objId) {
+            const tc = D.overlayGet(state.heap, target.objId);
+            if (tc) {
+              const isNullP = !!(proto && proto.kind === D.V.CONCRETE && proto.value === null);
+              const nextProto = isNullP
+                ? null
+                : ((proto && proto.kind === D.V.OBJECT && proto.objId) ? proto.objId : undefined);
+              const nextCell = Object.freeze(Object.assign({}, tc, {
+                proto: nextProto,
+                nullProto: isNullP,
+              }));
+              state = replaceHeapCell(state, target.objId, nextCell, false);
+            }
+            return { state, value: target };
+          }
+          return { state, value: target || D.opaque([], 'Object', loc) };
+        }
         case 'create': {
           const proto = unwrapPromiseValue(effectiveArgs[0]);
           const objId = siteObjId(ctx, state, instr, 'oc');
           const fields = Object.create(null);
           const isNullProto = !!(proto && proto.kind === D.V.CONCRETE && proto.value === null);
-          if (proto && proto.kind === D.V.OBJECT && proto.objId) {
-            const pc = D.overlayGet(state.heap, proto.objId);
-            if (pc && pc.fields) {
-              for (const k in pc.fields) fields[k] = pc.fields[k];
-            }
-          }
-          const cell = Object.freeze({
+          const protoId = isNullProto
+            ? null
+            : ((proto && proto.kind === D.V.OBJECT && proto.objId) ? proto.objId : undefined);
+          const cellObj = {
             kind: 'object',
             fields: Object.freeze(fields),
-            typeName: null,
+            typeName: 'Object',
             origin: loc,
-            nullProto: isNullProto,
-          });
-          state = writeHeapCell(state, objId, cell);
-          return { state, value: D.objectRef(objId, null, loc) };
+          };
+          if (protoId !== undefined) cellObj.proto = protoId;
+          if (isNullProto) cellObj.nullProto = true;
+          state = writeHeapCell(state, objId, Object.freeze(cellObj));
+          return { state, value: D.objectRef(objId, 'Object', loc) };
         }
         case 'defineProperty': {
           const target = unwrapPromiseValue(effectiveArgs[0]);
@@ -430,7 +464,7 @@ function createObjectBuiltins(deps) {
       }
     }
 
-if (tv.globalName === 'Proxy' && m === 'revocable') {
+    if (tvBuiltin === 'Proxy' && m === 'revocable') {
       const pTarget = unwrapPromiseValue(effectiveArgs[0]) || D.concrete(undefined, undefined, loc);
       const pHandler = unwrapPromiseValue(effectiveArgs[1]) || D.concrete(undefined, undefined, loc);
       const proxyId = siteObjId(ctx, state, instr, 'prxp');
@@ -454,7 +488,7 @@ if (tv.globalName === 'Proxy' && m === 'revocable') {
     }
 
     // --- 4b. Reflect static methods ---
-    if (tv.globalName === 'Reflect') {
+    if (tvBuiltin === 'Reflect') {
       if (m === 'get') {
         const target = unwrapPromiseValue(effectiveArgs[0]);
         const keyVal = unwrapPromiseValue(effectiveArgs[1]);
@@ -489,7 +523,7 @@ if (tv.globalName === 'Proxy' && m === 'revocable') {
             }
           }
         }
-        return { state, value: D.opaque([], 'Bool', loc) };
+        return { state, value: D.opaque([], 'Boolean', loc) };
       }
       if (m === 'apply') {
         const fnVal = effectiveArgs[0];
@@ -512,7 +546,7 @@ if (tv.globalName === 'Proxy' && m === 'revocable') {
         if (target && target.kind === D.V.OBJECT && target.objId && keyCands.length === 1) {
           state = deletePropFromObjectCell(state, target.objId, keyCands[0], false, loc);
         }
-        return { state, value: D.opaque([], 'Bool', loc) };
+        return { state, value: D.opaque([], 'Boolean', loc) };
       }
     }
 

@@ -8,6 +8,7 @@
 const { OP } = require('../ir.js');
 const D = require('../domain.js');
 const SMT = require('../smt.js');
+const TDB = require('../typedb.js');
 
 function createConstruct(deps) {
   const {
@@ -96,9 +97,10 @@ function createConstruct(deps) {
     // produces a consistent record: the ctor's name goes into
     // `calleeName` (matching the legacy engine's flat-callable
     // view).
+    const ctorBuiltin = TDB.builtinNameOf(ctx.typeDB, ctorValue);
     const newInstr = {
       _id: instr._id,
-      calleeName: (instr.op === OP.NEW && instr.calleeName) ? instr.calleeName : (ctorValue && ctorValue.globalName) || null,
+      calleeName: (instr.op === OP.NEW && instr.calleeName) ? instr.calleeName : ctorBuiltin,
       methodName: null,
       thisArg: null,
       args: instr.args,
@@ -111,7 +113,7 @@ function createConstruct(deps) {
     maybeEmitSinkFlowForCall(ctx, newInstr, null, effectiveArgs, loc, ctorValue, true);
   
     // Builtin `new Array(...)`.
-    if (ctorValue && ctorValue.globalName === 'Array') {
+    if (ctorBuiltin === 'Array') {
       if (effectiveArgs.length === 1 &&
           effectiveArgs[0] && effectiveArgs[0].kind === D.V.CONCRETE &&
           typeof effectiveArgs[0].value === 'number' &&
@@ -124,8 +126,8 @@ function createConstruct(deps) {
     }
   
     // Builtin `new Map(entries?)` / `new WeakMap(entries?)`.
-    if (ctorValue && (ctorValue.globalName === 'Map' || ctorValue.globalName === 'WeakMap')) {
-      const kind = ctorValue.globalName;
+    if (ctorBuiltin === 'Map' || ctorBuiltin === 'WeakMap') {
+      const kind = ctorBuiltin;
       const objId = siteObjId(ctx, state, instr, kind === 'Map' ? 'nm' : 'nwm');
       const fields = Object.create(null);
       const initArg = unwrapPromiseValue(effectiveArgs[0]);
@@ -166,13 +168,13 @@ function createConstruct(deps) {
     // Builtin `new RegExp(pattern, flags?)` — fold concrete patterns/flags into a
     // concrete RegExp lattice value so `.test()`, `.exec()`, `.match()`, `.matchAll()`,
     // `.replace()`, and anchored validation/protocol guards work identically to literals.
-    if (ctorValue && ctorValue.globalName === 'RegExp') {
+    if (ctorBuiltin === 'RegExp') {
       const reVal = buildConcreteRegExpValue(effectiveArgs[0], effectiveArgs[1], loc);
       if (reVal) return D.setReg(state, instr.dest, reVal);
     }
   
     // Builtin `new Set(iterable?)`.
-    if (ctorValue && ctorValue.globalName === 'Set') {
+    if (ctorBuiltin === 'Set') {
       const objId = siteObjId(ctx, state, instr, 'ns');
       const fields = Object.create(null);
       const initArg = unwrapPromiseValue(effectiveArgs[0]);
@@ -228,7 +230,7 @@ function createConstruct(deps) {
     }
   
     // Builtin `new Promise((resolve, reject) => ...)`.
-    if (ctorValue && ctorValue.globalName === 'Promise') {
+    if (ctorBuiltin === 'Promise') {
       const execFn = effectiveArgs[0];
       if (!ctx._promiseResolveBoxes) ctx._promiseResolveBoxes = new Map();
       const token = 'pr_' + instr._id + '_' + ctx._promiseResolveBoxes.size;
@@ -433,7 +435,7 @@ function createConstruct(deps) {
     // Builtin `new Proxy(target, handler)` — live Proxy cell forwarding
     // property/index reads and writes through `handler.get`/`handler.set` traps
     // or directly to `target`.
-    if (ctorValue && ctorValue.globalName === 'Proxy') {
+    if (ctorBuiltin === 'Proxy') {
       const pTarget = unwrapPromiseValue(effectiveArgs[0]) || D.concrete(undefined, undefined, loc);
       const pHandler = unwrapPromiseValue(effectiveArgs[1]) || D.concrete(undefined, undefined, loc);
       const proxyId = siteObjId(ctx, state, instr, 'pxy');
@@ -458,13 +460,13 @@ function createConstruct(deps) {
     }
   
     // Builtin `new Error(msg, { cause })` / `TypeError` / `AggregateError`.
-    if (ctorValue && ctorValue.globalName && ERROR_CTORS.has(ctorValue.globalName)) {
-      const errRes = buildErrorObject(ctx, state, instr, ctorValue.globalName, effectiveArgs, loc);
+    if (ctorBuiltin && ERROR_CTORS.has(ctorBuiltin)) {
+      const errRes = buildErrorObject(ctx, state, instr, ctorBuiltin, effectiveArgs, loc);
       return D.setReg(errRes.state, instr.dest, errRes.value);
     }
   
     // Builtin `new WeakRef(target)` — live cell exposing `deref() -> target`.
-    if (ctorValue && ctorValue.globalName === 'WeakRef') {
+    if (ctorBuiltin === 'WeakRef') {
       const target = unwrapPromiseValue(effectiveArgs[0]) || D.concrete(undefined, undefined, loc);
       const refId = siteObjId(ctx, state, instr, 'wref');
       const wCell = Object.freeze({
@@ -484,8 +486,8 @@ function createConstruct(deps) {
     }
   
     // Builtin `new CustomEvent(type, { detail })` / `new Event(type)`.
-    if (ctorValue && (ctorValue.globalName === 'CustomEvent' || ctorValue.globalName === 'Event')) {
-      const evCtorName = ctorValue.globalName;
+    if (ctorBuiltin === 'CustomEvent' || ctorBuiltin === 'Event') {
+      const evCtorName = ctorBuiltin;
       const typeArg = unwrapPromiseValue(effectiveArgs[0]) || D.concrete('', 'string', loc);
       const initArg = unwrapPromiseValue(effectiveArgs[1]);
       const evFields = Object.create(null);
@@ -827,7 +829,7 @@ function createConstruct(deps) {
       } else if (
         instr.calleeName &&
         (!ctorValue || ctorValue.kind === D.V.BOTTOM ||
-         (ctorValue.kind === D.V.OPAQUE && !ctorValue.typeName && !ctorValue.boundMethod))
+         (ctorValue.kind === D.V.OPAQUE && !ctorValue.typeName))
       ) {
         calleeFn = resolveUserFunctionByName(ctx, instr.calleeName);
       }
@@ -855,6 +857,22 @@ function createConstruct(deps) {
     const objId = siteObjId(ctx, state, instr, 'n');
     const thisRef = D.objectRef(objId, typeName, loc);
     let newState = initHeapCell(state, objId, typeName);
+
+    // Link `[[Prototype]]` (`cell.proto`) on instances of user constructors
+    // (`new Foo()` -> `Foo.prototype`, honoring reassigned `Foo.prototype = p`).
+    if (ctorValue && ctorValue.kind === D.V.CLOSURE && ctorValue.fnCell) {
+      const fnCell = D.overlayGet(newState.heap, ctorValue.fnCell);
+      const customProto = fnCell && fnCell.fields && fnCell.fields.prototype;
+      const protoId = (customProto && customProto.kind === D.V.OBJECT && customProto.objId)
+        ? customProto.objId
+        : (ctorValue.fnCell + ':proto');
+      const instCell0 = D.overlayGet(newState.heap, objId);
+      if (instCell0 && instCell0.proto === undefined) {
+        newState = writeHeapCell(newState, objId, Object.freeze(Object.assign({}, instCell0, {
+          proto: protoId,
+        })));
+      }
+    }
   
     // Install prototype methods (`__proto_<name>`) from the inheritance
     // chain in root-to-leaf order onto the new instance so methods are

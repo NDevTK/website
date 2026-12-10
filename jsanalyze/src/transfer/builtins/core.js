@@ -32,7 +32,7 @@ function createCoreBuiltins(deps) {
 
 function isCallableValue(ctx, v) {
     if (!v || v.kind === D.V.BOTTOM) return false;
-    if (v.kind === D.V.CLOSURE || v.boundCall || v.boundMethod) return true;
+    if (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall) return true;
     if (v.typeName && ctx.typeDB) {
       const td = dbType(ctx.typeDB, v.typeName);
       if (td && (td.call || td.construct)) return true;
@@ -165,7 +165,7 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
       thisValue.globalName === 'window' ||
       thisValue.globalName === 'self' ||
       thisValue.globalName === 'globalThis';
-    const gName = (callee && callee.globalName) || (!thisValue ? instr.calleeName : null);
+    const gName = TDB.builtinNameOf(ctx.typeDB, callee) || (!thisValue ? instr.calleeName : null);
     const mName = thisValue && isWinThis ? instr.methodName : null;
     const effectiveName = gName || mName;
   
@@ -417,7 +417,7 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
         let outVal = null;
         if (hasFulfillArg && resolvedParam) {
           const hasUserCb = D.disjunctVariants(onFulfilled).some(v =>
-            v && (v.kind === D.V.CLOSURE || v.boundCall || v.boundMethod));
+            v && (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall));
           if (hasUserCb) {
             const res = await invokeCalleeValue(
               ctx, state, instr, onFulfilled, D.concrete(undefined, undefined, loc),
@@ -436,7 +436,7 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
         }
         if (hasRejectArg) {
           const hasRejCb = D.disjunctVariants(onRejected).some(v =>
-            v && (v.kind === D.V.CLOSURE || v.boundCall || v.boundMethod));
+            v && (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall));
           if (hasRejCb) {
             const rjRes = await invokeCalleeValue(
               ctx, state, instr, onRejected, D.concrete(undefined, undefined, loc),
@@ -459,7 +459,7 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
           box.onRejected.push({ cb: onRejected, loc, instr });
         }
         const hasUserCb = onRejected && D.disjunctVariants(onRejected).some(v =>
-          v && (v.kind === D.V.CLOSURE || v.boundCall || v.boundMethod));
+          v && (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall));
         if (hasUserCb) {
           const res = await invokeCalleeValue(
             ctx, state, instr, onRejected, D.concrete(undefined, undefined, loc),
@@ -478,8 +478,9 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
   }
 
   async function handleStatics(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    const tvBuiltin = TDB.builtinNameOf(ctx.typeDB, tv);
     // --- 5. JSON static methods ---
-    if (tv.globalName === 'JSON') {
+    if (tvBuiltin === 'JSON') {
       if (m === 'stringify') {
         const arg = unwrapPromiseValue(effectiveArgs[0]);
         const replacerArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
@@ -571,7 +572,7 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
     }
 
     // --- 5b. Math.* and Number.* static numeric methods (concrete folding; TypeDB handles sanitization) ---
-    if ((tv.globalName === 'Math' || tv.typeName === 'GlobalMath') && typeof Math[m] === 'function' && m !== 'random') {
+    if ((tvBuiltin === 'Math' || tv.typeName === 'GlobalMath') && typeof Math[m] === 'function' && m !== 'random') {
       const allNum = effectiveArgs.every(a => {
         const u = unwrapPromiseValue(a);
         return u && u.kind === D.V.CONCRETE && (typeof u.value === 'number' || typeof u.value === 'string' || typeof u.value === 'boolean');
@@ -583,7 +584,7 @@ function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveA
       }
     }
 
-if ((tv.globalName === 'Number' || tv.typeName === 'GlobalNumber') && typeof Number[m] === 'function') {
+    if ((tvBuiltin === 'Number' || tv.typeName === 'GlobalNumber') && typeof Number[m] === 'function') {
       const allPrim = effectiveArgs.every(a => {
         const u = unwrapPromiseValue(a);
         return u && u.kind === D.V.CONCRETE && (typeof u.value === 'number' || typeof u.value === 'string' || typeof u.value === 'boolean');
@@ -597,7 +598,7 @@ if ((tv.globalName === 'Number' || tv.typeName === 'GlobalNumber') && typeof Num
     }
 
     // --- 7. Promise static methods ---
-    if (tv.globalName === 'Promise') {
+    if (tvBuiltin === 'Promise') {
       if (m === 'resolve') {
         return { state, value: wrapPromiseValue(effectiveArgs[0], loc) };
       }

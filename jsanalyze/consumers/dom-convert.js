@@ -1799,8 +1799,8 @@ function convertJsFile(jsSource, trace, filename) {
       const arg0 = c.args[0];
       const isCallable = !!(arg0 && (
         arg0.kind === 'closure' ||
+        arg0.kind === 'boundMethod' ||
         arg0.boundCall ||
-        arg0.boundMethod ||
         arg0.typeName === 'Function'
       ));
       const isStringOrTaintedCode = !!(arg0 && !isCallable && (
@@ -2572,6 +2572,7 @@ async function convertProject(files, options) {
       const analyzeOpts = {
         typeDB: TDB,
         project: project.order,
+        includeUncalledFunctions: true,
       };
       if (project.page && files[project.page]) {
         analyzeOpts.htmlSchemaSources = [files[project.page]];

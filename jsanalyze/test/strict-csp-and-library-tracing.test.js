@@ -15,7 +15,8 @@
 
 'use strict';
 
-const { analyze, DEFAULT_ACCEPT } = require('../src/index.js');
+const { analyze, DEFAULT_ACCEPT, defaultTypeDB } = require('../src/index.js');
+const D = require('../src/domain.js');
 const domConvert = require('../consumers/dom-convert.js');
 const cspDerive = require('../consumers/csp-derive.js');
 const fetchTrace = require('../consumers/fetch-trace.js');
@@ -482,6 +483,184 @@ const tests = [
       assert(appOut.includes('var fakeStyle = document.createElement("style")') &&
              appOut.includes('fakeStyle.textContent = "plain-obj-data"'),
         'shadowed plain JS `document` must NOT be corrupted by name matching: ' + appOut);
+    },
+  },
+
+  {
+    name: 'type system P1+P2: canonical types, TypeDB JS builtins, and first-class BOUND_METHOD / KEY_LIST lattice kinds',
+    async fn() {
+      // Canonical normalization: Bool -> Boolean, Int -> Number
+      assertEqual(D.opaque([], 'Bool').typeName, 'Boolean');
+      assertEqual(D.opaque([], 'Int').typeName, 'Number');
+      assertEqual(D.opaque([], 'boolean').typeName, 'Boolean');
+      assertEqual(D.opaque([], 'string').typeName, 'String');
+
+      // First-class BOUND_METHOD and KEY_LIST lattice laws
+      const bm1 = D.boundMethod('Object', 'toString');
+      const bm2 = D.boundMethod('Object', 'toString');
+      const bm3 = D.boundMethod('Array', 'slice');
+      assertEqual(bm1.kind, D.V.BOUND_METHOD);
+      assertEqual(bm1.typeName, 'Function');
+      assertEqual(D.truthiness(bm1), true);
+      assertEqual(D.leq(bm1, bm2), true);
+      assertEqual(D.leq(bm1, bm3), false);
+      assertEqual(D.join(bm1, bm2).kind, D.V.BOUND_METHOD);
+      assertEqual(D.join(bm1, bm3).kind, D.V.DISJUNCT);
+
+      const kl1 = D.keyList(['a', 'b'], false);
+      const kl2 = D.keyList(['a', 'b'], false);
+      const kl3 = D.keyList(['c'], false);
+      assertEqual(kl1.kind, D.V.KEY_LIST);
+      assertEqual(D.leq(kl1, kl2), true);
+      assertEqual(D.leq(kl1, D.opaque([], 'Array')), true);
+      assertEqual(D.join(kl1, kl3).kind, D.V.OPAQUE);
+      assertEqual(D.join(kl1, kl3).typeName, 'Array');
+
+      // TypeDB JS builtins resolve without opaque-call assumptions and with exact typeof
+      const code = [
+        'var tMath = typeof Math;',
+        'var tJson = typeof JSON;',
+        'var tRefl = typeof Reflect;',
+        'var tObj = typeof Object;',
+        'var tArr = typeof Array;',
+        'var tStr = typeof String;',
+        'var m1 = ({}).toString;',
+        'var m2 = Array.isArray;',
+      ].join('\n');
+      const tr = await analyze(code);
+      const opaques = tr.assumptions.filter(a => a.reason === 'opaque-call');
+      assertEqual(opaques.length, 0, 'standard JS globals must resolve in TypeDB without opaque-call: ' + JSON.stringify(opaques));
+      assertEqual(tr.mayBe.tMath.value, 'object', 'typeof Math === "object"');
+      assertEqual(tr.mayBe.tJson.value, 'object', 'typeof JSON === "object"');
+      assertEqual(tr.mayBe.tRefl.value, 'object', 'typeof Reflect === "object"');
+      assertEqual(tr.mayBe.tObj.value, 'function', 'typeof Object === "function"');
+      assertEqual(tr.mayBe.tArr.value, 'function', 'typeof Array === "function"');
+      assertEqual(tr.mayBe.tStr.value, 'function', 'typeof String === "function"');
+      assertEqual(tr.mayBe.m1.kind, D.V.BOUND_METHOD, '({}).toString is first-class BOUND_METHOD');
+      assertEqual(tr.mayBe.m2.kind, D.V.BOUND_METHOD, 'Array.isArray is first-class BOUND_METHOD');
+    },
+  },
+
+  {
+    name: 'type system P3: real heap cell.proto chains (Object.create live mutations, Object.create(null), Object.setPrototypeOf, Ctor.prototype)',
+    async fn() {
+      // 1. Live Object.create(proto) link + hasOwn vs `in` + getPrototypeOf
+      const t1 = await analyze([
+        'var proto = { inherited: "ok" };',
+        'var child = Object.create(proto);',
+        'proto.late = location.hash;',
+        'var hasOwnLate = Object.hasOwn(child, "late");',
+        'var inLate = "late" in child;',
+        'var sameProto = Object.getPrototypeOf(child) === proto;',
+        'eval(child.late);',
+      ].join('\n'));
+      assertEqual(t1.mayBe.hasOwnLate.value, false, 'inherited property is NOT an own property');
+      assertEqual(t1.mayBe.inLate.value, true, 'inherited property IS found by `in`');
+      assertEqual(t1.taintFlows.length, 1, 'live mutation on proto flows through cell.proto to child.late -> eval');
+
+      // 2. Object.create(null) has null prototype (no Object.prototype inheritance)
+      const t2 = await analyze([
+        'var dict = Object.create(null);',
+        'var p = Object.getPrototypeOf(dict);',
+        'var ts = dict.toString;',
+        'var hasTs = "toString" in dict;',
+      ].join('\n'));
+      assertEqual(t2.mayBe.p.value, null, 'Object.getPrototypeOf(Object.create(null)) === null');
+      assertEqual(t2.mayBe.ts.value, undefined, 'Object.create(null).toString === undefined');
+      assertEqual(t2.mayBe.hasTs.value, false, '"toString" in Object.create(null) === false');
+
+      // 3. Object.setPrototypeOf updates cell.proto live
+      const t3 = await analyze([
+        'var base = { secret: location.hash };',
+        'var o = {};',
+        'Object.setPrototypeOf(o, base);',
+        'eval(o.secret);',
+      ].join('\n'));
+      assertEqual(t3.taintFlows.length, 1, 'Object.setPrototypeOf propagates taint through live cell.proto');
+
+      // 4. User constructor Ctor.prototype inheritance via cell.proto
+      const t4 = await analyze([
+        'function Widget() {}',
+        'Widget.prototype.render = function (html) { document.body.innerHTML = html; };',
+        'var w = new Widget();',
+        'w.render(location.hash);',
+      ].join('\n'));
+      assertEqual(t4.taintFlows.length, 1, 'new Widget().render() resolves via Widget.prototype cell.proto');
+    },
+  },
+
+  {
+    name: 'type system P4: TypeDB subtype leq and typeLUB widening collapse multi-subtype DOM loops to HTMLElement',
+    async fn() {
+      // Subtype ordering in leq(a, b, db)
+      assertEqual(D.leq(D.opaque([], 'HTMLAnchorElement'), D.opaque([], 'HTMLElement'), defaultTypeDB), true);
+      assertEqual(D.leq(D.opaque([], 'HTMLAnchorElement'), D.opaque([], 'Element'), defaultTypeDB), true);
+      assertEqual(D.leq(D.opaque([], 'HTMLElement'), D.opaque([], 'HTMLAnchorElement'), defaultTypeDB), false);
+
+      // Direct subtype widening collapses to supertype
+      const wDirect = D.widen(D.opaque([], 'HTMLAnchorElement'), D.opaque([], 'HTMLElement'), defaultTypeDB);
+      assertEqual(wDirect.kind, D.V.OPAQUE);
+      assertEqual(wDirect.typeName, 'HTMLElement');
+
+      // 3+ distinct subtypes growing in a loop widen to their TypeDB LUB (HTMLElement)
+      const prev = D.disjunct([D.opaque([], 'HTMLAnchorElement'), D.opaque([], 'HTMLIFrameElement')]);
+      const next = D.opaque([], 'HTMLScriptElement');
+      const wLub = D.widen(prev, next, defaultTypeDB);
+      assertEqual(wLub.kind, D.V.OPAQUE, '3+ distinct DOM subtypes widen to single LUB Opaque');
+      assertEqual(wLub.typeName, 'HTMLElement', 'LUB of Anchor|IFrame|Script is HTMLElement');
+
+      // End-to-end loop: creating multiple tag types still retains HTMLElement so innerHTML sink fires
+      const tr = await analyze([
+        'var tags = ["a", "iframe", "script", "form"];',
+        'var el = document.createElement("a");',
+        'for (var i = 0; i < tags.length; i++) {',
+        '  el = document.createElement(tags[i]);',
+        '}',
+        'el.innerHTML = location.hash;',
+      ].join('\n'));
+      assert(tr.taintFlows.length >= 1, 'widened loop element retains HTMLElement type and catches innerHTML sink');
+    },
+  },
+
+  {
+    name: 'type system P5: uncalled-function TypeDB pass resolves aliased DOM and rejects shadowed plain objects inside uncalled helpers',
+    async fn() {
+      const files = {
+        'index.html': '<!doctype html><html><body><div id="x"></div><script src="app.js"></script></body></html>',
+        'app.js': [
+          'var topDoc = document;',
+          'function uncalledAliasedStyle() {',
+          '  var tag = "style";',
+          '  var st = topDoc.createElement(tag);',
+          '  st.textContent = ".u { color: red; }";',
+          '  topDoc.head.appendChild(st);',
+          '}',
+          'function uncalledShadowedDoc() {',
+          '  var document = {',
+          '    createElement: function () { return { textContent: "" }; },',
+          '    head: { appendChild: function () {} },',
+          '  };',
+          '  var fake = document.createElement("style");',
+          '  fake.textContent = "not-css";',
+          '  document.head.appendChild(fake);',
+          '  var plain = { setAttribute: function () {} };',
+          '  plain.setAttribute("style", "keep");',
+          '}',
+        ].join('\n'),
+      };
+      // Default analyze() must still produce 0 taint flows / 0 reachable calls for uncalled helpers
+      const tr = await analyze(files);
+      assertEqual(tr.taintFlows.length, 0, 'uncalled functions must not produce reachable taint flows');
+
+      // dom-convert uses includeUncalledFunctions: true so TypeDB resolves BOTH helpers accurately
+      const out = await domConvert.convertProject(files);
+      const appOut = out['app.js'];
+      assert(appOut.includes('var st = new CSSStyleSheet()'),
+        'uncalled helper with aliased topDoc.createElement(tag) converted via TypeDB: ' + appOut);
+      assert(appOut.includes('var fake = document.createElement("style")'),
+        'uncalled helper with shadowed plain `document` left untouched: ' + appOut);
+      assert(appOut.includes('plain.setAttribute("style", "keep")'),
+        'uncalled helper with plain non-DOM setAttribute left untouched: ' + appOut);
     },
   },
 ];

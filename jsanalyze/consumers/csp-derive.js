@@ -62,7 +62,7 @@ const { analyze, query, defaultTypeDB: TDB, smt: SMT } = require('../src/index.j
 function isDefinitelyCallableValue(v) {
   if (!v) return false;
   if (v.kind === 'closure') return true;
-  if (v.boundCall || v.boundMethod) return true;
+  if (v.kind === 'boundMethod' || v.boundCall) return true;
   if (v.typeName === 'Function') return true;
   if (v.kind === 'disjunct' && Array.isArray(v.variants) && v.variants.length > 0) {
     return v.variants.every(isDefinitelyCallableValue);

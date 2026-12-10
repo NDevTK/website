@@ -808,11 +808,10 @@ function createSinks(deps) {
         return { desc, prop: instr.methodName, targetType: thisValue.typeName };
       }
     }
-    if (callee && callee.boundMethod) {
-      const bm = callee.boundMethod;
-      const desc = TDB.lookupMethod(db, bm.ownerType, bm.methodName);
+    if (callee && callee.kind === D.V.BOUND_METHOD) {
+      const desc = TDB.lookupMethod(db, callee.ownerType, callee.methodName);
       if (desc) {
-        return { desc, prop: bm.methodName, targetType: bm.ownerType };
+        return { desc, prop: callee.methodName, targetType: callee.ownerType };
       }
     }
     if (callee && callee.kind !== D.V.CLOSURE && callee.typeName) {
@@ -908,9 +907,9 @@ function createSinks(deps) {
 
   function recordCallSite(ctx, instr, callee, thisValue, argValues, loc, state, isConstruct) {
     if (!ctx.calls) return;
-    const effMethod = instr.methodName || (callee && callee.boundMethod && callee.boundMethod.methodName) || null;
+    const effMethod = instr.methodName || (callee && callee.kind === D.V.BOUND_METHOD && callee.methodName) || null;
     const effType = (thisValue && thisValue.typeName) ||
-      (callee && callee.boundMethod && callee.boundMethod.ownerType) || null;
+      (callee && callee.kind === D.V.BOUND_METHOD && callee.ownerType) || null;
     const text = effMethod
       ? (effType ? effType + '.' + effMethod : effMethod)
       : (instr.calleeName || '<anonymous>');

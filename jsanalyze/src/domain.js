@@ -6,22 +6,26 @@
 
 'use strict';
 
+const { canonicalTypeName, typeLUB } = require('./typedb.js');
+
 // --- Value kinds ---------------------------------------------------------
 //
 // Closed enumeration. The worklist joins always produce one of these
 // kinds; no ad-hoc representations leak into the public API.
 
 const V = Object.freeze({
-  BOTTOM:      'bottom',      // ⊥ — no value / unreachable
-  CONCRETE:    'concrete',    // single primitive or ObjRef
-  ONE_OF:      'oneOf',       // finite set of concretes
-  INTERVAL:    'interval',    // numeric [lo, hi]
-  STR_PATTERN: 'strPattern',  // string with prefix/suffix/contains refinements
-  OBJECT:      'object',      // heap object reference
-  CLOSURE:     'closure',     // function closure
-  OPAQUE:      'opaque',      // unknown; records an assumption chain
-  DISJUNCT:    'disjunct',    // disjunction of incompatible-shape variants
-  TOP:         'top',         // ⊤ — any value
+  BOTTOM:       'bottom',      // ⊥ — no value / unreachable
+  CONCRETE:     'concrete',    // single primitive or ObjRef
+  ONE_OF:       'oneOf',       // finite set of concretes
+  INTERVAL:     'interval',    // numeric [lo, hi]
+  STR_PATTERN:  'strPattern',  // string with prefix/suffix/contains refinements
+  OBJECT:       'object',      // heap object reference
+  CLOSURE:      'closure',     // function closure
+  BOUND_METHOD: 'boundMethod', // detached/native built-in or host method reference
+  KEY_LIST:     'keyList',     // immutable own-key list for exact for-in iteration
+  OPAQUE:       'opaque',      // unknown; records an assumption chain
+  DISJUNCT:     'disjunct',    // disjunction of incompatible-shape variants
+  TOP:          'top',         // ⊤ — any value
 });
 
 // --- DISJUNCT (per-path type / shape tracking) --------------------------
@@ -649,7 +653,10 @@ function refineByType(value, typeStr, db) {
     const t = (value.typeName && value.typeName.startsWith('class:')) ? 'function' : 'object';
     return typeStr === t ? value : bottom();
   }
-  if (value.kind === V.CLOSURE || value.boundCall || value.boundMethod) {
+  if (value.kind === V.KEY_LIST) {
+    return typeStr === 'object' ? value : bottom();
+  }
+  if (value.kind === V.CLOSURE || value.kind === V.BOUND_METHOD || value.boundCall) {
     return typeStr === 'function' ? value : bottom();
   }
   if (value.kind === V.INTERVAL)    return typeStr === 'number' ? value : bottom();
@@ -688,7 +695,10 @@ function refineNotByType(value, typeStr, db) {
     const t = (value.typeName && value.typeName.startsWith('class:')) ? 'function' : 'object';
     return typeStr === t ? bottom() : value;
   }
-  if (value.kind === V.CLOSURE || value.boundCall || value.boundMethod) {
+  if (value.kind === V.KEY_LIST) {
+    return typeStr === 'object' ? bottom() : value;
+  }
+  if (value.kind === V.CLOSURE || value.kind === V.BOUND_METHOD || value.boundCall) {
     return typeStr === 'function' ? bottom() : value;
   }
   if (value.kind === V.INTERVAL)    return typeStr === 'number' ? bottom() : value;
@@ -708,47 +718,53 @@ function jsTypeof(v) {
   return typeof v;
 }
 
-// typeNameToTypeof — map a TypeDB type name to the JS typeof
-// category of values of that type, or null if unknown. Callable
-// globals (`Global*`, `class:*`, or TypeDB descriptors with
-// `.call`/`.construct`) map to `'function'`; `Int` / `Bool` map
-// to `'number'` / `'boolean'`.
+// typeNameToTypeof — map a canonical TypeDB type name to the JS typeof
+// category of values of that type, or null if unknown. TypeDB descriptors
+// with `.call`/`.construct` map to `'function'`; non-callable host/namespace
+// descriptors (like `GlobalMath`, `GlobalJSON`, `GlobalReflect`, `Window`)
+// map to `'object'`.
 function typeNameToTypeof(typeName, db) {
   if (!typeName || typeof typeName !== 'string') return null;
-  if (typeName === 'string' || typeName === 'String') return 'string';
-  if (typeName === 'number' || typeName === 'Number' || typeName === 'Int') return 'number';
-  if (typeName === 'boolean' || typeName === 'Boolean' || typeName === 'Bool') return 'boolean';
-  if (typeName === 'undefined') return 'undefined';
-  if (typeName === 'function' || typeName === 'Function') return 'function';
-  if (typeName === 'bigint' || typeName === 'BigInt') return 'bigint';
-  if (typeName === 'symbol' || typeName === 'Symbol') return 'symbol';
-  if (typeName === 'null') return 'object';
-  if (typeName === 'unknown' || typeName === 'any') return null;
-  if (typeName.startsWith('Global') || typeName.startsWith('class:')) return 'function';
+  const cn = canonicalTypeName(typeName);
+  if (cn === 'String')    return 'string';
+  if (cn === 'Number')    return 'number';
+  if (cn === 'Boolean')   return 'boolean';
+  if (cn === 'undefined') return 'undefined';
+  if (cn === 'Function')  return 'function';
+  if (cn === 'BigInt' || cn === 'bigint') return 'bigint';
+  if (cn === 'Symbol' || cn === 'symbol') return 'symbol';
+  if (cn === 'null')      return 'object';
+  if (cn === 'unknown' || cn === 'any') return null;
+  if (cn.startsWith('class:')) return 'function';
   if (db && db.types) {
-    if (Object.prototype.hasOwnProperty.call(db.types, typeName)) {
-      const td = db.types[typeName];
+    if (Object.prototype.hasOwnProperty.call(db.types, cn)) {
+      const td = db.types[cn];
       if (td && (td.call || td.construct)) return 'function';
       return 'object';
     }
-    if (typeName === 'Object' || typeName === 'Array' || typeName === 'RegExp' ||
-        typeName === 'Date' || typeName === 'Map' || typeName === 'Set' ||
-        typeName === 'Error' || typeName === 'Promise') {
+    if (cn.startsWith('Global')) {
+      return (cn === 'GlobalMath' || cn === 'GlobalJSON' || cn === 'GlobalReflect') ? 'object' : 'function';
+    }
+    if (cn === 'Object' || cn === 'Array' || cn === 'RegExp' ||
+        cn === 'Date' || cn === 'Map' || cn === 'Set' ||
+        cn === 'Error' || cn === 'Promise') {
       return 'object';
     }
     return null;
+  }
+  if (cn.startsWith('Global')) {
+    return (cn === 'GlobalMath' || cn === 'GlobalJSON' || cn === 'GlobalReflect') ? 'object' : 'function';
   }
   // Without a TypeDB, named DOM/host/builtin types default to 'object'.
   return 'object';
 }
 
 function isPrimitiveTypeName(tn) {
-  return tn === 'string' || tn === 'String' ||
-         tn === 'number' || tn === 'Number' || tn === 'Int' ||
-         tn === 'boolean' || tn === 'Boolean' || tn === 'Bool' ||
-         tn === 'undefined' || tn === 'null' ||
-         tn === 'bigint' || tn === 'BigInt' ||
-         tn === 'symbol' || tn === 'Symbol';
+  const cn = canonicalTypeName(tn);
+  return cn === 'String' || cn === 'Number' || cn === 'Boolean' ||
+         cn === 'undefined' || cn === 'null' ||
+         cn === 'BigInt' || cn === 'bigint' ||
+         cn === 'Symbol' || cn === 'symbol';
 }
 
 function hasTypeInDB(db, name) {
@@ -967,7 +983,7 @@ function objectRef(objId, typeName, provenance, labels) {
   return Object.freeze({
     kind: V.OBJECT,
     objId,
-    typeName: typeName || null,
+    typeName: canonicalTypeName(typeName) || null,
     provenance: freezeProvenance(provenance),
     labels: freezeLabels(labels),
   });
@@ -986,6 +1002,36 @@ function closure(functionId, captureValues, provenance, labels, fnCell) {
   return Object.freeze(rec);
 }
 
+// First-class detached/native method reference (`Object.prototype.toString`,
+// `Array.prototype.slice`, `Object.getPrototypeOf`, `Window.addEventListener`, etc.).
+function boundMethod(ownerType, methodName, provenance, labels, assumptionIds, namespaceName) {
+  const rec = {
+    kind: V.BOUND_METHOD,
+    ownerType: canonicalTypeName(ownerType) || null,
+    methodName: methodName || null,
+    typeName: 'Function',
+    provenance: freezeProvenance(provenance),
+    labels: freezeLabels(labels),
+    assumptionIds: Object.freeze(assumptionIds ? assumptionIds.slice() : []),
+  };
+  if (namespaceName) rec.namespaceName = namespaceName;
+  return Object.freeze(rec);
+}
+
+// First-class immutable own-key list produced by `CAST('forInKeys', obj)` for
+// exact finite `for-in` property iteration without heap pollution.
+function keyList(keys, isArrayKeys, provenance) {
+  return Object.freeze({
+    kind: V.KEY_LIST,
+    keys: Object.freeze(Array.isArray(keys) ? keys.slice() : []),
+    isArrayKeys: !!isArrayKeys,
+    typeName: 'Array',
+    provenance: freezeProvenance(provenance),
+    labels: EMPTY_LABELS,
+    assumptionIds: Object.freeze([]),
+  });
+}
+
 // Opaque values carry a chain of assumption ids explaining why they
 // are opaque. Consumers can walk backwards through the chain to find
 // the root cause.
@@ -993,7 +1039,7 @@ function opaque(assumptionIds, typeName, provenance, labels) {
   return Object.freeze({
     kind: V.OPAQUE,
     assumptionIds: Object.freeze(assumptionIds.slice()),
-    typeName: typeName || null,
+    typeName: canonicalTypeName(typeName) || null,
     provenance: freezeProvenance(provenance),
     labels: freezeLabels(labels),
   });
@@ -1288,11 +1334,6 @@ function disjunct(variants, provenance) {
 
 // Structural key for a Value variant. Two variants with the same
 // key are merged within a Disjunct.
-function boundMethodKey(bm) {
-  if (!bm) return '';
-  return (bm.ownerType || '') + ':' + (bm.namespaceName || '') + ':' + (bm.methodName || '');
-}
-
 function forInKeyListEqual(a, b) {
   if (a === b) return true;
   if (!a || !b || a.length !== b.length) return false;
@@ -1315,13 +1356,15 @@ function variantKey(v) {
     case V.STR_PATTERN: return 'P:' + JSON.stringify(v.pattern);
     case V.OBJECT:      return 'R:' + v.objId + ':' + (v.typeName || '');
     case V.CLOSURE:     return 'F:' + v.functionId;
+    case V.BOUND_METHOD:
+      return 'BM:' + (v.ownerType || '') + ':' + (v.namespaceName || '') + ':' + (v.methodName || '');
+    case V.KEY_LIST:
+      return 'KL:' + (v.isArrayKeys ? '1:' : '0:') + v.keys.join(',');
     case V.OPAQUE: {
       const base = 'X:' + (v.typeName || '') +
         (v.innerType ? '<' + v.innerType + '>' : '') +
         (v.domCell ? ':D[' + v.domCell + ']' : '') +
-        (v.boundMethod ? ':BM[' + boundMethodKey(v.boundMethod) + ']' : '') +
-        (v.globalName ? ':GN[' + v.globalName + ']' : '') +
-        (v._forInKeyList ? ':KL[' + v._forInKeyList.join(',') + ']' : '');
+        (v.globalName ? ':GN[' + v.globalName + ']' : '');
       // Keep tainted or symbolically-constrained opaques distinct by their
       // labels, symbolic formula, and canonically sorted assumption chain;
       // untainted, formula-free opaques of the same type/domCell collapse
@@ -1400,18 +1443,20 @@ function valueFingerprint(v) {
       const p = v.pattern || {};
       return 's:' + JSON.stringify(p.prefix || '') + ':' + JSON.stringify(p.suffix || '') + metaPart + formPart;
     }
+    case V.BOUND_METHOD:
+      return 'BM:' + (v.ownerType || '') + ':' + (v.namespaceName || '') + ':' + (v.methodName || '') + metaPart;
+    case V.KEY_LIST:
+      return 'KL:' + (v.isArrayKeys ? '1:' : '0:') + v.keys.join(',');
     case V.OPAQUE: {
       const innerPart = v.innerType ? ':I[' + v.innerType + ']' : '';
       const cellPart = v.domCell ? ':D[' + v.domCell + ']' : '';
-      const bmPart = v.boundMethod ? ':BM[' + boundMethodKey(v.boundMethod) + ']' : '';
       const gnPart = v.globalName ? ':GN[' + v.globalName + ']' : '';
-      const klPart = v._forInKeyList ? ':KL[' + v._forInKeyList.join(',') + ']' : '';
       const idsPart = (v.assumptionIds && v.assumptionIds.length > 0)
         ? ':A[' + v.assumptionIds.slice().sort(cmpIds).join(',') + ']'
         : '';
       const resPart = v.resolutionValue ? ':PR[' + valueFingerprint(v.resolutionValue) + ']' : '';
       const rejPart = v.rejectionValue ? ':PJ[' + valueFingerprint(v.rejectionValue) + ']' : '';
-      return 'O:' + (v.typeName || '?') + innerPart + cellPart + bmPart + gnPart + klPart + idsPart + resPart + rejPart + metaPart + formPart;
+      return 'O:' + (v.typeName || '?') + innerPart + cellPart + gnPart + idsPart + resPart + rejPart + metaPart + formPart;
     }
     case V.OBJECT:   return 'R:' + v.objId + ':' + (v.typeName || '?') + metaPart;
     case V.CLOSURE: {
@@ -1459,7 +1504,7 @@ function labelsLeq(a, b) {
 // Extrapolates growing numeric bounds to ±Infinity and growing
 // non-numeric OneOf sets (including inside Disjuncts) to Top,
 // guaranteeing finite ascending chain height without arbitrary caps.
-function widen(a, b) {
+function widen(a, b, db) {
   if (!a || a.kind === V.BOTTOM) return b;
   if (!b || b.kind === V.BOTTOM) return a;
   const mergedLabels = unionLabels(a, b);
@@ -1508,7 +1553,7 @@ function widen(a, b) {
       for (let i = 1; i < aNums.length; i++) an = join(an, aNums[i]);
       let bn = bNums[0];
       for (let i = 1; i < bNums.length; i++) bn = join(bn, bNums[i]);
-      other.push(widen(an, bn));
+      other.push(widen(an, bn, db));
     } else {
       for (const v of aNums) other.push(v);
       for (const v of bNums) other.push(v);
@@ -1520,7 +1565,7 @@ function widen(a, b) {
       for (let i = 1; i < aStrs.length; i++) as = join(as, aStrs[i]);
       let bs = bStrs[0];
       for (let i = 1; i < bStrs.length; i++) bs = join(bs, bStrs[i]);
-      other.push(widen(as, bs));
+      other.push(widen(as, bs, db));
     } else {
       for (const v of aStrs) other.push(v);
       for (const v of bStrs) other.push(v);
@@ -1528,19 +1573,94 @@ function widen(a, b) {
     // Widen matching Closure variants by functionId so recursive
     // monkey-patch decorator loops converge in finite steps.
     const aClosById = new Map();
-    const otherFinal = [];
+    const otherClos = [];
     for (let i = 0; i < other.length; i++) {
       const v = other[i];
       if (v && v.kind === V.CLOSURE) {
         const prev = aClosById.get(v.functionId);
         if (prev !== undefined) {
-          otherFinal[prev] = widenClosurePair(otherFinal[prev], v);
+          otherClos[prev] = widenClosurePair(otherClos[prev], v);
         } else {
-          aClosById.set(v.functionId, otherFinal.length);
-          otherFinal.push(v);
+          aClosById.set(v.functionId, otherClos.length);
+          otherClos.push(v);
         }
       } else {
-        otherFinal.push(v);
+        otherClos.push(v);
+      }
+    }
+    // TypeDB supertype widening: when a loop accumulates 3+ distinct plain
+    // Opaque subtypes sharing a TypeDB common ancestor (e.g. `HTMLDivElement |
+    // HTMLSpanElement | HTMLParagraphElement`), collapse them to their
+    // `typeLUB` (`HTMLElement`) instead of growing unboundedly. Also fold any
+    // direct subtype into an already-present TypeDB supertype.
+    let otherFinal = otherClos;
+    if (db) {
+      const plainTypedIdx = [];
+      for (let i = 0; i < otherClos.length; i++) {
+        const v = otherClos[i];
+        if (v && v.kind === V.OPAQUE && v.typeName && !v.domCell && !v.innerType &&
+            !v.globalName && !v.formula && !v.strPattern && !v.resolutionValue && !v.rejectionValue) {
+          plainTypedIdx.push(i);
+        }
+      }
+      if (plainTypedIdx.length >= 2) {
+        const dropped = new Set();
+        // 1. Fold direct subtypes when a matching supertype with same labels is already present.
+        for (let ii = 0; ii < plainTypedIdx.length; ii++) {
+          const i = plainTypedIdx[ii];
+          if (dropped.has(i)) continue;
+          const vi = otherClos[i];
+          for (let jj = 0; jj < plainTypedIdx.length; jj++) {
+            if (ii === jj) continue;
+            const j = plainTypedIdx[jj];
+            if (dropped.has(j)) continue;
+            const vj = otherClos[j];
+            if (vi.typeName !== vj.typeName &&
+                typeChainIncludes(db, vi.typeName, vj.typeName) &&
+                labelsSubset(vi.labels, vj.labels)) {
+              const mergedAids = unionAssumptionIds(vi, vj) || [];
+              otherClos[j] = opaque(mergedAids, vj.typeName, mergeProvenance(vi, vj), unionLabels(vi, vj));
+              dropped.add(i);
+              break;
+            }
+          }
+        }
+        // 2. If 3+ distinct subtypes remain with a shared TypeDB ancestor, collapse to their LUB.
+        const alive = plainTypedIdx.filter(i => !dropped.has(i));
+        const distinctTypes = new Set(alive.map(i => otherClos[i].typeName));
+        if (distinctTypes.size >= 3) {
+          const aTypeSet = new Set();
+          for (const av of aVars) {
+            if (av && av.kind === V.OPAQUE && av.typeName) aTypeSet.add(av.typeName);
+          }
+          let sawNewType = false;
+          for (const t of distinctTypes) {
+            if (!aTypeSet.has(t)) { sawNewType = true; break; }
+          }
+          if (sawNewType) {
+            let lub = otherClos[alive[0]].typeName;
+            for (let k = 1; k < alive.length && lub; k++) {
+              lub = typeLUB(db, lub, otherClos[alive[k]].typeName);
+            }
+            if (lub) {
+              let acc = otherClos[alive[0]];
+              for (let k = 1; k < alive.length; k++) {
+                const vk = otherClos[alive[k]];
+                acc = opaque(
+                  unionAssumptionIds(acc, vk) || [],
+                  lub,
+                  mergeProvenance(acc, vk),
+                  unionLabels(acc, vk)
+                );
+                dropped.add(alive[k]);
+              }
+              otherClos[alive[0]] = acc;
+            }
+          }
+        }
+        if (dropped.size > 0) {
+          otherFinal = otherClos.filter((_, idx) => !dropped.has(idx));
+        }
       }
     }
     return attachMeta(disjunct(otherFinal, mergeProvenance(a, b)), mergedIds, null);
@@ -1549,6 +1669,20 @@ function widen(a, b) {
   // Same-functionId Closure widening (breaks recursive capture cycles).
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE && a.functionId === b.functionId) {
     return widenClosurePair(a, b);
+  }
+
+  // Direct subtype/supertype Opaque widening via TypeDB `extends` chain.
+  if (db && a.kind === V.OPAQUE && b.kind === V.OPAQUE &&
+      a.typeName && b.typeName && a.typeName !== b.typeName &&
+      !a.domCell && !b.domCell && !a.innerType && !b.innerType &&
+      !a.formula && !b.formula && !a.resolutionValue && !b.resolutionValue &&
+      !a.rejectionValue && !b.rejectionValue) {
+    if (typeChainIncludes(db, a.typeName, b.typeName)) {
+      return attachMeta(opaque(mergedIds || [], b.typeName, mergeProvenance(a, b), mergedLabels), null, mergedSan);
+    }
+    if (typeChainIncludes(db, b.typeName, a.typeName)) {
+      return attachMeta(opaque(mergedIds || [], a.typeName, mergeProvenance(a, b), mergedLabels), null, mergedSan);
+    }
   }
 
   // Numeric widening path.
@@ -1673,6 +1807,29 @@ function join(a, b) {
     return attachMeta(disjunct(aVariants.concat(bVariants), mergeProvenance(a, b)), mergedIds, null);
   }
 
+  // First-class BoundMethod + BoundMethod: identical methods collapse, distinct form a Disjunct.
+  if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
+    if (a.ownerType === b.ownerType && a.namespaceName === b.namespaceName && a.methodName === b.methodName) {
+      return attachMeta(
+        boundMethod(a.ownerType, a.methodName, mergeProvenance(a, b), mergedLabels, mergedIds || [], a.namespaceName),
+        null, mergedSan
+      );
+    }
+    return disjunct([a, b], mergeProvenance(a, b));
+  }
+
+  // First-class KeyList + KeyList: identical key lists stay exact; differing key lists widen to Opaque('Array').
+  if (a.kind === V.KEY_LIST && b.kind === V.KEY_LIST) {
+    if (forInKeyListEqual(a.keys, b.keys)) {
+      return keyList(a.keys, !!(a.isArrayKeys || b.isArrayKeys), mergeProvenance(a, b));
+    }
+    return opaque([], 'Array', mergeProvenance(a, b));
+  }
+  if ((a.kind === V.KEY_LIST && b.kind === V.OPAQUE && b.typeName === 'Array') ||
+      (b.kind === V.KEY_LIST && a.kind === V.OPAQUE && a.typeName === 'Array')) {
+    return attachMeta(opaque(mergedIds || [], 'Array', mergeProvenance(a, b), mergedLabels), null, mergedSan);
+  }
+
   // Opaque + Opaque: preserve monotonicity — if one side has
   // unknown typeName (null), the join's typeName MUST be null
   // (not narrowed to the other side's typeName!).
@@ -1697,18 +1854,8 @@ function join(a, b) {
     if (a.domCell && a.domCell === b.domCell) {
       merged = withDomCell(merged, a.domCell);
     }
-    if (a.boundMethod && b.boundMethod &&
-        boundMethodKey(a.boundMethod) === boundMethodKey(b.boundMethod)) {
-      merged = Object.freeze(Object.assign({}, merged, { boundMethod: a.boundMethod }));
-    }
     if (a.globalName && b.globalName && a.globalName === b.globalName) {
       merged = Object.freeze(Object.assign({}, merged, { globalName: a.globalName }));
-    }
-    if (a._forInKeyList && b._forInKeyList && forInKeyListEqual(a._forInKeyList, b._forInKeyList)) {
-      merged = Object.freeze(Object.assign({}, merged, {
-        _forInKeyList: a._forInKeyList,
-        _isArrayKeys: !!(a._isArrayKeys || b._isArrayKeys),
-      }));
     }
     if (a.formula && b.formula && a.formula.expr === b.formula.expr) {
       merged = withFormula(merged, a.formula);
@@ -1915,7 +2062,7 @@ function idsSubsetSorted(aIds, bIds) {
   return true;
 }
 
-function leq(a, b) {
+function leq(a, b, db) {
   if (a === b) return true;
   if (!a || a.kind === V.BOTTOM) return true;
   if (!b || b.kind === V.BOTTOM) return a.kind === V.BOTTOM;
@@ -1928,14 +2075,14 @@ function leq(a, b) {
   if (a.kind === V.DISJUNCT) {
     const avs = a.variants;
     for (let i = 0; i < avs.length; i++) {
-      if (!leq(avs[i], b)) return false;
+      if (!leq(avs[i], b, db)) return false;
     }
     return true;
   }
   if (b.kind === V.DISJUNCT) {
     const bvs = b.variants;
     for (let i = 0; i < bvs.length; i++) {
-      if (leq(a, bvs[i])) return true;
+      if (leq(a, bvs[i], db)) return true;
     }
     return false;
   }
@@ -1985,16 +2132,27 @@ function leq(a, b) {
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
     return a.functionId === b.functionId && closureCapturesLeq(a.captures, b.captures);
   }
+  if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
+    if (a.ownerType !== b.ownerType || a.namespaceName !== b.namespaceName || a.methodName !== b.methodName) {
+      return false;
+    }
+    return idsSubsetSorted(a.assumptionIds, b.assumptionIds);
+  }
+  if (a.kind === V.KEY_LIST) {
+    if (b.kind === V.KEY_LIST) return forInKeyListEqual(a.keys, b.keys);
+    if (b.kind === V.OPAQUE && (!b.typeName || b.typeName === 'Array')) return true;
+    return false;
+  }
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
-    if (b.typeName && a.typeName !== b.typeName) return false;
+    if (b.typeName && a.typeName !== b.typeName) {
+      if (!(db && a.typeName && typeChainIncludes(db, a.typeName, b.typeName))) return false;
+    }
     if (b.innerType && a.innerType !== b.innerType) return false;
     if (b.domCell && a.domCell !== b.domCell) return false;
-    if (b.boundMethod && boundMethodKey(a.boundMethod) !== boundMethodKey(b.boundMethod)) return false;
     if (b.globalName && a.globalName !== b.globalName) return false;
-    if (b._forInKeyList && !forInKeyListEqual(a._forInKeyList, b._forInKeyList)) return false;
     if (!idsSubsetSorted(a.assumptionIds, b.assumptionIds)) return false;
-    if (a.resolutionValue && (!b.resolutionValue || !leq(a.resolutionValue, b.resolutionValue))) return false;
-    if (a.rejectionValue && (!b.rejectionValue || !leq(a.rejectionValue, b.rejectionValue))) return false;
+    if (a.resolutionValue && (!b.resolutionValue || !leq(a.resolutionValue, b.resolutionValue, db))) return false;
+    if (a.rejectionValue && (!b.rejectionValue || !leq(a.rejectionValue, b.rejectionValue, db))) return false;
     return true;
   }
   return false;
@@ -2073,7 +2231,8 @@ function truthiness(v) {
   switch (v.kind) {
     case V.BOTTOM: return null;  // unreachable — caller handles
     case V.TOP:    return null;
-    case V.OPAQUE: return (v.boundMethod || v.boundCall || v.typeName === 'Function' ||
+    case V.OPAQUE: return (v.boundCall || v.typeName === 'Function' ||
+      (v.typeName && v.typeName.startsWith('Global')) ||
       (v.strPattern && (v.strPattern.prefix || v.strPattern.suffix))) ? true : null;
     case V.CONCRETE: {
       const x = v.value;
@@ -2104,7 +2263,9 @@ function truthiness(v) {
       return null;
     case V.OBJECT:
     case V.CLOSURE:
-      return true;  // objects/closures are always truthy
+    case V.BOUND_METHOD:
+    case V.KEY_LIST:
+      return true;  // objects/closures/methods/keyLists are always truthy
     case V.DISJUNCT: {
       // The disjunct is truthy iff EVERY variant is truthy, falsy
       // iff every variant is falsy, otherwise unknown. This is
@@ -2904,6 +3065,7 @@ const GATHER_OPTS = Object.freeze({ preferSymbolic: true });
 // identical.
 function joinStatesCore(a, b, combine, opts) {
   const isWidening = combine === widen;
+  const db = (opts && opts.typeDB) || null;
 
   // Fast path: persistent-trie structural diff skips every unchanged
   // subtree in O(1), so only keys that differ between `a` and `b`
@@ -2921,7 +3083,7 @@ function joinStatesCore(a, b, combine, opts) {
           const va = trieGet(ta, name) || bottom();
           const vb = trieGet(tb, name) || bottom();
           if (va === vb) continue;
-          const joined = combine(va, vb);
+          const joined = isWidening ? widen(va, vb, db) : combine(va, vb);
           if (joined !== va) {
             if (!newRegsOwn) newRegsOwn = new Map();
             newRegsOwn.set(name, joined);
@@ -2933,7 +3095,7 @@ function joinStatesCore(a, b, combine, opts) {
       for (const name of regsDelta.keys) {
         const va = overlayGet(a.regs, name) || bottom();
         const vb = overlayGet(b.regs, name) || bottom();
-        const joined = combine(va, vb);
+        const joined = isWidening ? widen(va, vb, db) : combine(va, vb);
         if (joined !== va) {
           if (!newRegsOwn) newRegsOwn = new Map();
           newRegsOwn.set(name, joined);
@@ -3204,6 +3366,7 @@ function preferSymbolicDenotation(fa, fb) {
 function joinObject(a, b, pathA, pathB, opts, combine) {
   const comb = combine || join;
   const isWidening = comb === widen;
+  const db = (opts && opts.typeDB) || null;
   const fields = new Set();
   for (const k in a.fields) fields.add(k);
   for (const k in b.fields) fields.add(k);
@@ -3211,7 +3374,7 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
   for (const k of fields) {
     const fa = a.fields[k] || bottom();
     const fb = b.fields[k] || bottom();
-    let merged = comb(fa, fb);
+    let merged = isWidening ? widen(fa, fb, db) : comb(fa, fb);
     if (!merged.formula) {
       if (equals(fa, fb)) {
         // Preserve matching symbolic formula when a sibling field changed.
@@ -3230,15 +3393,26 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
     }
     newFields[k] = merged;
   }
-  return Object.freeze({
+  const cell = {
     kind: a.kind || b.kind,
     fields: Object.freeze(newFields),
     typeName: (a.typeName && b.typeName && a.typeName === b.typeName) ? a.typeName : null,
     origin: a.origin || b.origin,
-  });
+  };
+  if (a.proto !== undefined && a.proto === b.proto) {
+    cell.proto = a.proto;
+  } else if (a.proto !== undefined && b.proto === undefined) {
+    cell.proto = a.proto;
+  } else if (b.proto !== undefined && a.proto === undefined) {
+    cell.proto = b.proto;
+  }
+  if (cell.proto === null || (a.nullProto && b.nullProto)) {
+    cell.nullProto = true;
+  }
+  return Object.freeze(cell);
 }
 
-function objectCellLeq(ca, cb) {
+function objectCellLeq(ca, cb, db) {
   if (ca === cb) return true;
   if (!ca) return true;
   if (!cb) return false;
@@ -3248,12 +3422,12 @@ function objectCellLeq(ca, cb) {
   for (const f in fa) {
     const va = fa[f] || bottom();
     const vb = (fb && fb[f]) || bottom();
-    if (!leq(va, vb)) return false;
+    if (!leq(va, vb, db)) return false;
   }
   return true;
 }
 
-function stateLeq(a, b) {
+function stateLeq(a, b, db) {
   // a ⊑ b iff every register and every field of every heap cell
   // in a is ⊑ the corresponding entry in b.
   if (a.regs === b.regs && a.heap === b.heap) return true;
@@ -3261,14 +3435,14 @@ function stateLeq(a, b) {
   for (const k of regsDelta.keys) {
     const va = overlayGet(a.regs, k) || bottom();
     const vb = overlayGet(b.regs, k) || bottom();
-    if (!leq(va, vb)) return false;
+    if (!leq(va, vb, db)) return false;
   }
   const heapDelta = overlaysDelta(a.heap, b.heap);
   for (const k of heapDelta.keys) {
     const ca = overlayGet(a.heap, k);
     if (!ca) continue;
     const cb = overlayGet(b.heap, k);
-    if (!cb || !objectCellLeq(ca, cb)) return false;
+    if (!cb || !objectCellLeq(ca, cb, db)) return false;
   }
   return true;
 }
@@ -3640,7 +3814,7 @@ function valuePreservesSymFormula(a, b) {
 // execution represented by `smaller` is already covered by `bigger` with zero
 // loss of precision or correlation (e.g. a widened loop-exit state subsuming
 // stale pre-widening 0-iter / 1-iter exit variants).
-function liveStateSubsumes(bigger, smaller, liveRegs) {
+function liveStateSubsumes(bigger, smaller, liveRegs, db) {
   const pcA = smaller.path ? smaller.path.expr : '';
   const pcB = bigger.path ? bigger.path.expr : '';
   if (pcA !== pcB) return false;
@@ -3652,7 +3826,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs) {
         const va = trieGet(ta, k) || bottom();
         const vb = trieGet(tb, k) || bottom();
         if (va === vb) continue;
-        if (!leq(va, vb)) return false;
+        if (!leq(va, vb, db)) return false;
         if (!valuePreservesSymFormula(va, vb)) return false;
       }
     }
@@ -3673,7 +3847,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs) {
           const va = fa[f] || bottom();
           const vb = (fb && fb[f]) || bottom();
           if (va === vb) continue;
-          if (!leq(va, vb)) return false;
+          if (!leq(va, vb, db)) return false;
           if (!valuePreservesSymFormula(va, vb)) return false;
         }
         return true;
@@ -3685,7 +3859,8 @@ function liveStateSubsumes(bigger, smaller, liveRegs) {
 
 module.exports = {
   V,
-  bottom, top, concrete, oneOf, interval, strPattern, objectRef, closure, opaque,
+  bottom, top, concrete, oneOf, interval, strPattern, objectRef, closure, boundMethod, keyList, opaque,
+  canonicalTypeName,
   disjunct, disjunctMap, disjunctVariants, variantKey,
   join, widen, leq, equals, truthiness,
   withLabels, unionLabels, freezeLabels, EMPTY_LABELS,
