@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <title>HTML DOM Security Analyzer</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.53.0/ 'wasm-unsafe-eval' 'inline-speculation-rules'; connect-src 'self'; style-src 'self' https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.53.0/ 'unsafe-inline'; font-src 'self' https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.53.0/ data:; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; worker-src 'self' blob:;" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.53.0/ 'wasm-unsafe-eval' 'inline-speculation-rules'; connect-src 'self' https: http:; style-src 'self' https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.53.0/ 'unsafe-inline'; font-src 'self' https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.53.0/ data:; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; worker-src 'self' blob:;" />
 <!--
   Register the cross-origin isolation service worker before any
   other script. Z3's WASM build uses pthreads, which require

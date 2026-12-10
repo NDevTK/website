@@ -427,6 +427,7 @@
       accept:  options.accept || null,
       allAssumptions:      trace.assumptions || [],
       rejectedAssumptions: trace.rejectedAssumptions || [],
+      externalScripts:     (trace.htmlResources && trace.htmlResources.scripts) || [],
       // Contained per-file and per-consumer failures. Zero
       // findings from a partial run is not a clean result and
       // must not render as one.

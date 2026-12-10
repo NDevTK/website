@@ -5750,7 +5750,7 @@ function createExternalLoader(options) {
   const allowOrigins = normalizeAllowedOrigins(fetchObj.allowOrigins, baseUrl);
   const timeoutMs = fetchObj.timeoutMs != null ? Number(fetchObj.timeoutMs) : 10000;
   const headers = fetchObj.headers || undefined;
-  const credentials = fetchObj.credentials || undefined;
+  const credentials = fetchObj.credentials !== undefined ? fetchObj.credentials : 'omit';
   const fetchImpl = typeof fetchObj.fetch === 'function'
     ? fetchObj.fetch
     : (typeof globalThis !== 'undefined' && typeof globalThis.fetch === 'function'

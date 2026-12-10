@@ -825,6 +825,52 @@ const tests = [
         'FormData bodyFields emitted as shell-escaped -F flags: ' + fdCmd);
       assert(monacoSrc.includes('activeFileOnly') && monacoSrc.includes('s.urlPattern'),
         'M17 per-file finding filter and urlPattern rendering present in analyzer/monaco-init.js');
+      assert(htmlSrc.includes('id="fetchExternalScripts"') &&
+             htmlSrc.includes("connect-src 'self' https: http:;"),
+        'analyzer/index.html exposes opt-in #fetchExternalScripts checkbox and allows http/https fetch in CSP');
+      assert(monacoSrc.includes('fetchExternalScripts') && monacoSrc.includes('externalScriptsList'),
+        'analyzer/monaco-init.js wires opt-in fetchExternalScripts toggle and status reporting');
+    },
+  },
+  {
+    name: 'M34: browser bridge __runAllConsumers forwards fetchExternal and returns externalScripts with cross-script taint/fetch/CSP',
+    async fn() {
+      const { sandbox } = createBrowserSandbox();
+      const mockFetch = async (url, init) => {
+        assertEqual(init && init.credentials, 'omit', 'browser external fetch must omit credentials by default');
+        if (url === 'https://cdn.example/ext.js') {
+          return {
+            ok: true,
+            status: 200,
+            url,
+            headers: { get: () => 'application/javascript' },
+            text: async () => 'function show(x) { document.getElementById("out").innerHTML = x; } fetch("https://api.ext.example/log");',
+          };
+        }
+        return { ok: false, status: 404, url, headers: { get: () => 'text/plain' }, text: async () => 'Not Found' };
+      };
+      const files = {
+        'page.html': '<!doctype html><html><body><div id="out"></div><script src="https://cdn.example/ext.js"></script><script>show(location.hash.slice(1));</script></body></html>',
+      };
+      // 1. Default offline: 0 findings, status=external
+      const offRes = await sandbox.__runAllConsumers(files, { contextUrl: 'https://app.example/' });
+      assertEqual(offRes.taint.findings.length, 0, 'offline run must not fetch external script');
+      assertEqual(offRes.externalScripts.length, 1);
+      assertEqual(offRes.externalScripts[0].status, 'external');
+
+      // 2. Opt-in fetchExternal: cross-script taint + PoC + fetch + CSP + no remote URL in convertedFiles
+      const onRes = await sandbox.__runAllConsumers(files, {
+        contextUrl: 'https://app.example/',
+        fetchExternal: { fetch: mockFetch },
+      });
+      assertEqual(onRes.externalScripts.length, 1);
+      assertEqual(onRes.externalScripts[0].status, 'fetched');
+      assertEqual(onRes.taint.findings.length, 1, 'cross-script finding detected via browser bridge');
+      assertEqual(onRes.taint.findings[0].poc.verdict, 'synthesised', 'PoC synthesised via browser bridge');
+      assertEqual(onRes.fetches.length, 1, 'fetch inside fetched script surfaced');
+      assert(onRes.csp['connect-src'].includes('https://api.ext.example'), 'CSP includes fetched script connect-src');
+      assert(!Object.keys(onRes.convertedFiles).some(k => k.startsWith('https://')),
+        'convertedFiles must not include remote URLs');
     },
   },
 ];

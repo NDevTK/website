@@ -682,6 +682,7 @@
     var fileFilterQuery = '';
     var contextUrl = '';  // forwarded to the taint-report consumer's PoC builder
     var fetchExternalScripts = false; // opt-in fetch() for external <script src> / ES modules
+    var externalScriptsList = [];     // latest trace.htmlResources.scripts summary
     var initTimer = null;
 
     function setStatusPill(text, cls) {
@@ -1083,10 +1084,12 @@
           fetchResults        = all.fetches || [];
           rejectedAssumptions = all.rejectedAssumptions || [];
           allAssumptions      = all.allAssumptions || [];
+          externalScriptsList = all.externalScripts || [];
           analysisPartial     = !!all.partial;
           analysisWarnings    = all.warnings || [];
         } else {
           outputFiles = {};
+          externalScriptsList = [];
         }
         var elapsedMs = Math.max(0, Math.round(
           ((typeof performance !== 'undefined' && performance.now)
@@ -1116,6 +1119,14 @@
           ];
           if (pocReadyCount > 0) statusParts.push(pocReadyCount + ' PoC');
           if (refutedCount > 0) statusParts.push(refutedCount + ' refuted');
+          var fetchedExtCount = 0;
+          var failedExtCount = 0;
+          for (var ei = 0; ei < externalScriptsList.length; ei++) {
+            if (externalScriptsList[ei].status === 'fetched') fetchedExtCount++;
+            else if (externalScriptsList[ei].status === 'fetch-failed') failedExtCount++;
+          }
+          if (fetchedExtCount > 0) statusParts.push(fetchedExtCount + ' ext fetched');
+          if (failedExtCount > 0) statusParts.push(failedExtCount + ' ext failed');
           setStatusPill(statusParts.join(' · '), 'ok');
         }
         renderFileList();
