@@ -20,7 +20,7 @@ const tests = [
           const user = JSON.parse(location.hash.slice(1));
           document.getElementById('card').innerHTML =
             '<div class="card"><h3>' + user.name + '</h3><a href="' + user.url + '" onclick="evil()">Profile</a><p>' + user.bio + '</p></div>';
-        `, [/createElement\("div"\)/, /createElement\("h3"\)/, /createElement\("a"\)/, /__safeNav/, /blocked: unsafe attribute "onclick"/]],
+        `, [/createElement\("div"\)/, /createElement\("h3"\)/, /createElement\("a"\)/, /__safeNav/, /addEventListener\("click", function\(event\)/]],
         ['nested map+join list with link', `
           const items = JSON.parse(location.hash.slice(1));
           document.getElementById('list').innerHTML =

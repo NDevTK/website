@@ -42,7 +42,11 @@ const tests = [
     name: 'html: decodeEntities leaves unknown refs alone',
     fn: () => {
       // Unknown named ref passes through untouched (legacy-friendly).
-      assertEqual(html.decodeEntities('&notanent;'), '&notanent;');
+      assertEqual(html.decodeEntities('&zzyzx;'), '&zzyzx;');
+      // `&not` is one of the legacy names that need no semicolon, so in
+      // text `&notanent;` is `&not` followed by `anent;` (HTML Standard,
+      // named character reference state).
+      assertEqual(html.decodeEntities('&notanent;'), '\u00ACanent;');
     },
   },
 
@@ -437,9 +441,11 @@ const tests = [
     name: 'html: <tr><td><td> auto-closes the first td',
     fn: () => {
       const doc = html.parse('<table><tr><td>a<td>b</tr></table>');
-      // Walk down: table → tr → [td, td]
+      // Walk down: table → (implied) tbody → tr → [td, td]
       const table = firstElement(doc);
-      const tr = table.children.find(c => c.type === 'element' && c.tag === 'tr');
+      const tbody = firstElement(table);
+      assertEqual(tbody.tag, 'tbody');
+      const tr = tbody.children.find(c => c.type === 'element' && c.tag === 'tr');
       const tds = tr.children.filter(c => c.type === 'element' && c.tag === 'td');
       assertEqual(tds.length, 2);
       assertEqual(tds[0].children[0].value, 'a');
@@ -451,7 +457,8 @@ const tests = [
     fn: () => {
       const doc = html.parse('<table><tr><td>a<tr><td>b</table>');
       const table = firstElement(doc);
-      const trs = table.children.filter(c => c.type === 'element' && c.tag === 'tr');
+      // The rows live in the <tbody> the standard implies.
+      const trs = firstElement(table).children.filter(c => c.type === 'element' && c.tag === 'tr');
       assertEqual(trs.length, 2);
       assertEqual(trs[0].children[0].children[0].value, 'a');
       assertEqual(trs[1].children[0].children[0].value, 'b');

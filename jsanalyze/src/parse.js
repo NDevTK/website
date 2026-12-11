@@ -2,101 +2,61 @@
 //
 // Uses our self-contained iterative lexer (`src/lex.js`) and a
 // hand-written iterative parser on top. The parser never recurses:
-// expressions go through a Pratt-style algorithm with explicit
-// operand and operator stacks, and statements are driven by an
-// explicit work stack of parse-state tasks.
+// statements, expressions, binding patterns, function bodies and
+// class bodies are all driven by ONE explicit stack of frames, so
+// the JavaScript call stack stays flat no matter how deeply the
+// input nests — including functions inside expressions inside
+// functions.
 //
 // The output is an ESTree-compatible AST with exact `start`/`end`/`loc`
 // spans so both the IR builder and HTML-template extractor share a
 // single parser with zero external parser dependencies.
+//
+// Shape notes (deliberate, consumed by `src/ir.js`):
+//   * no ChainExpression wrapper: `optional: true` sits on the link that
+//     carries the `?.`, and a parenthesised sub-expression is marked with
+//     the non-enumerable `_paren` property;
+//   * a tagged template is a CallExpression whose first argument is an
+//     ArrayExpression of the cooked strings carrying `_templateRaw`;
+//   * `import(x)` is a CallExpression with callee Identifier `import`;
+//   * private names are Identifiers named `#x` (PrivateIdentifier only
+//     for the `#x in obj` brand check);
+//   * the left side of an assignment stays an Array/ObjectExpression
+//     (validated here, converted to a pattern by the IR builder).
 
 'use strict';
 
-const { createTokenizer } = require('./lex.js');
+const { createTokenizer, PUNCT_TYPES } = require('./lex.js');
 
-// --- Lexer adapter -----------------------------------------------------
+// --- Span helpers -----------------------------------------------------
 //
-// Wraps `src/lex.js` with a peek/advance/peek2 stream interface so the
-// parser can look ahead by one token. Strictly iterative.
+// A parenthesised expression keeps its own span (ESTree has no
+// parenthesis node) but its parent must cover the parentheses. The
+// paren span lives in the non-enumerable `_paren` property; these
+// helpers return the OUTER boundary of a node, and work unchanged on
+// tokens (which never carry `_paren`).
 
-function createLexer(source, filename) {
-  const iter = createTokenizer(source, filename);
-  const state = {
-    source,
-    filename,
-    current: null,    // peeked token
-    lookahead: null,  // one-token lookahead buffer (null if not yet fetched)
-    prev: null,       // most recently consumed token
+function sPos(n) { const p = n._paren; return p ? p.start : n.start; }
+function ePos(n) { const p = n._paren; return p ? p.end : n.end; }
+function sLoc(n) { const p = n._paren; return p ? p.startLoc : n.loc.start; }
+function eLoc(n) { const p = n._paren; return p ? p.endLoc : n.loc.end; }
+
+// Stamp `node` with the span from the start of `s` to the end of `e`
+// (each a token or a node).
+function span(node, s, e) {
+  node.loc = { start: sLoc(s), end: eLoc(e) };
+  node.start = sPos(s);
+  node.end = ePos(e);
+  return node;
+}
+
+function setParen(node, openTok, closeTok) {
+  const p = {
+    start: openTok.start, end: closeTok.end,
+    startLoc: openTok.loc.start, endLoc: closeTok.loc.end,
   };
-  function advance() {
-    state.prev = state.current;
-    // If we had a lookahead token buffered, promote it; otherwise
-    // pull a fresh one from the tokenizer. Tokenizer exceptions
-    // propagate: a failure means the source contains invalid
-    // lexical structure (unterminated string, bad escape, etc.);
-    // parse.js converts this into a visible error at the
-    // parseModule boundary where the caller sees it in
-    // `trace.warnings`. No silent recovery.
-    if (state.lookahead) {
-      state.current = state.lookahead;
-      state.lookahead = null;
-    } else {
-      state.current = iter.getToken();
-    }
-    return state.prev;
-  }
-  // Return the token AFTER `current` without consuming either.
-  // Used by contextual-keyword disambiguation (e.g. deciding
-  // whether `let` at statement position is a declaration keyword
-  // or a plain identifier reference).
-  function peek2() {
-    if (!state.lookahead) {
-      state.lookahead = iter.getToken();
-    }
-    return state.lookahead;
-  }
-  function hasLineBreakBetween(a, b) {
-    if (!a || !b) return false;
-    if (a.loc && b.loc) return a.loc.end.line !== b.loc.start.line;
-    if (typeof a.end === 'number' && typeof b.start === 'number' && b.start >= a.end) {
-      return /[\r\n\u2028\u2029]/.test(source.slice(a.end, b.start));
-    }
-    return false;
-  }
-  // Re-lex the current `/` or `/=` token as a RegExp literal.
-  // The standalone lexer sets `exprAllowed = false` after
-  // contextual keywords like `await`, which turns `await /re/g`
-  // into division unless primary position re-lexes it with
-  // `exprAllowed = true`.
-  function relexRegExp() {
-    const t = state.current;
-    if (!t || (t.type.label !== '/' && t.type.label !== '/=')) return t;
-    iter.pos = t.start;
-    if (t.loc && t.loc.start) {
-      iter.curLine = t.loc.start.line;
-      iter.lineStart = t.start - t.loc.start.column;
-    }
-    iter.exprAllowed = true;
-    state.lookahead = null;
-    state.current = iter.getToken();
-    return state.current;
-  }
-  // Prime with the first token.
-  advance();
-  return {
-    state,
-    peek()  { return state.current; },
-    peek2,
-    advance,
-    eof()   { return !state.current || state.current.type.label === 'eof'; },
-    hasNewlineBefore()      { return hasLineBreakBetween(state.prev, state.current); },
-    hasNewlineBeforePeek2() { return hasLineBreakBetween(state.current, peek2()); },
-    relexRegExp,
-    inAsync: 0,
-    inGenerator: 0,
-    filename,
-    source,
-  };
+  if (node._paren) node._paren = p;
+  else Object.defineProperty(node, '_paren', { value: p, configurable: true, writable: true });
 }
 
 // --- ESTree node factories --------------------------------------------
@@ -105,2061 +65,68 @@ function createLexer(source, filename) {
 // consumes. `loc` and `range`-style `start`/`end` are populated so
 // downstream location reporting works.
 
-function mkProgram(body, sourceType) {
-  const loc = body.length > 0
-    ? { start: body[0].loc ? body[0].loc.start : { line: 1, column: 0 },
-        end:   body[body.length - 1].loc ? body[body.length - 1].loc.end : { line: 1, column: 0 } }
-    : { start: { line: 1, column: 0 }, end: { line: 1, column: 0 } };
-  return {
-    type: 'Program',
-    body,
-    sourceType: sourceType || 'script',
-    loc,
-    start: body.length > 0 ? body[0].start : 0,
-    end:   body.length > 0 ? body[body.length - 1].end : 0,
-  };
-}
-
 function mkLiteral(value, raw, tok) {
-  return {
-    type: 'Literal',
-    value,
-    raw,
-    loc: tok && tok.loc ? { start: tok.loc.start, end: tok.loc.end } : null,
-    start: tok ? tok.start : 0,
-    end:   tok ? tok.end   : 0,
-  };
-}
-
-function nodeOuterStart(node) {
-  if (!node) return 0;
-  return node._outerStart != null ? node._outerStart : (node.start || 0);
-}
-
-function nodeOuterEnd(node) {
-  if (!node) return 0;
-  return node._outerEnd != null ? node._outerEnd : (node.end || 0);
-}
-
-function nodeOuterStartLoc(node) {
-  if (!node) return null;
-  return node._outerStartLoc || (node.loc && node.loc.start) || null;
-}
-
-function nodeOuterEndLoc(node) {
-  if (!node) return null;
-  return node._outerEndLoc || (node.loc && node.loc.end) || null;
-}
-
-function mkUnary(operator, argument, prefix, tok) {
-  const endLoc = nodeOuterEndLoc(argument);
-  return {
-    type: 'UnaryExpression',
-    operator,
-    prefix: prefix !== false,
-    argument,
-    loc: tok && tok.loc && endLoc
-      ? { start: tok.loc.start, end: endLoc }
-      : null,
-    start: tok ? tok.start : 0,
-    end:   nodeOuterEnd(argument),
-  };
-}
-
-function mkUpdate(operator, argument, prefix, tok) {
-  const startLoc = prefix ? (tok && tok.loc ? tok.loc.start : null) : nodeOuterStartLoc(argument);
-  const endLoc = prefix ? nodeOuterEndLoc(argument) : (tok && tok.loc ? tok.loc.end : null);
-  return {
-    type: 'UpdateExpression',
-    operator,
-    prefix: !!prefix,
-    argument,
-    loc: startLoc && endLoc
-      ? { start: startLoc, end: endLoc }
-      : null,
-    start: prefix ? (tok ? tok.start : 0) : nodeOuterStart(argument),
-    end:   prefix ? nodeOuterEnd(argument) : (tok ? tok.end : 0),
-  };
-}
-
-function mkMember(object, property, computed, endTok) {
-  const startLoc = nodeOuterStartLoc(object);
-  const endLoc = (endTok && endTok.loc && endTok.loc.end) || nodeOuterEndLoc(property);
-  return {
-    type: 'MemberExpression',
-    object,
-    property,
-    computed: !!computed,
-    optional: false,
-    loc: startLoc && endLoc
-      ? { start: startLoc, end: endLoc }
-      : null,
-    start: nodeOuterStart(object),
-    end:   endTok ? endTok.end : nodeOuterEnd(property),
-  };
-}
-
-function mkCall(callee, args, endPos) {
-  const startLoc = nodeOuterStartLoc(callee);
-  const endLoc = nodeOuterEndLoc(callee);
-  return {
-    type: 'CallExpression',
-    callee,
-    arguments: args,
-    optional: false,
-    loc: startLoc
-      ? { start: startLoc, end: endLoc || startLoc }
-      : null,
-    start: nodeOuterStart(callee),
-    end:   endPos || nodeOuterEnd(callee),
-  };
-}
-
-function mkAssign(operator, left, right) {
-  const startLoc = nodeOuterStartLoc(left);
-  const endLoc = nodeOuterEndLoc(right);
-  return {
-    type: 'AssignmentExpression',
-    operator,
-    left,
-    right,
-    loc: startLoc && endLoc
-      ? { start: startLoc, end: endLoc }
-      : null,
-    start: nodeOuterStart(left),
-    end:   nodeOuterEnd(right),
-  };
-}
-
-function mkConditional(test, consequent, alternate) {
-  const startLoc = nodeOuterStartLoc(test);
-  const endLoc = nodeOuterEndLoc(alternate);
-  return {
-    type: 'ConditionalExpression',
-    test,
-    consequent,
-    alternate,
-    loc: startLoc && endLoc
-      ? { start: startLoc, end: endLoc }
-      : null,
-    start: nodeOuterStart(test),
-    end:   nodeOuterEnd(alternate),
-  };
-}
-
-function mkVariableDeclaration(kind, declarations, startTok, semiTok) {
-  const last = declarations[declarations.length - 1];
-  const endNode = semiTok || last;
-  return {
-    type: 'VariableDeclaration',
-    kind,
-    declarations,
-    loc: startTok && startTok.loc && endNode && endNode.loc
-      ? { start: startTok.loc.start, end: endNode.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   endNode ? endNode.end : 0,
-  };
-}
-
-function mkVariableDeclarator(id, init) {
-  const endLoc = init ? nodeOuterEndLoc(init) : (id.loc && id.loc.end);
-  return {
-    type: 'VariableDeclarator',
-    id,
-    init,
-    loc: id.loc && endLoc
-      ? { start: id.loc.start, end: endLoc }
-      : null,
-    start: id.start || 0,
-    end:   init ? nodeOuterEnd(init) : (id.end || 0),
-  };
-}
-
-function mkExpressionStatement(expression, semiTok) {
-  const startLoc = nodeOuterStartLoc(expression);
-  const endLoc = (semiTok && semiTok.loc ? semiTok.loc.end : nodeOuterEndLoc(expression));
-  return {
-    type: 'ExpressionStatement',
-    expression,
-    loc: startLoc && endLoc
-      ? { start: startLoc, end: endLoc }
-      : null,
-    start: nodeOuterStart(expression),
-    end:   semiTok ? semiTok.end : nodeOuterEnd(expression),
-  };
-}
-
-function mkWhileStatement(test, body, startTok) {
-  return {
-    type: 'WhileStatement',
-    test,
-    body,
-    loc: startTok && startTok.loc && body && body.loc
-      ? { start: startTok.loc.start, end: body.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   body ? body.end : 0,
-  };
-}
-
-function mkDoWhileStatement(body, test, startTok, endTok) {
-  const endNode = endTok || test || body;
-  return {
-    type: 'DoWhileStatement',
-    body,
-    test,
-    loc: startTok && startTok.loc && endNode && endNode.loc
-      ? { start: startTok.loc.start, end: endNode.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   endNode ? endNode.end : 0,
-  };
-}
-
-function mkForStatement(init, test, update, body, startTok) {
-  return {
-    type: 'ForStatement',
-    init,
-    test,
-    update,
-    body,
-    loc: startTok && startTok.loc && body && body.loc
-      ? { start: startTok.loc.start, end: body.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   body ? body.end : 0,
-  };
-}
-
-// `for (LEFT of RIGHT) BODY` / `for (LEFT in RIGHT) BODY`.
-// `left` is a VariableDeclaration (the declaring form) or an
-// arbitrary assignment target (the bare form).
-function mkForInOfStatement(isOf, left, right, body, startTok, isAwait) {
-  return {
-    type: isOf ? 'ForOfStatement' : 'ForInStatement',
-    left,
-    right,
-    body,
-    await: !!(isOf && isAwait),
-    loc: startTok && startTok.loc && body && body.loc
-      ? { start: startTok.loc.start, end: body.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   body ? body.end : 0,
-  };
-}
-
-function mkTryStatement(block, handler, finalizer, startTok) {
-  return {
-    type: 'TryStatement',
-    block,
-    handler,
-    finalizer,
-    loc: startTok && startTok.loc
-      ? { start: startTok.loc.start,
-          end: (finalizer || handler || block || {loc:null}).loc
-            ? (finalizer || handler || block).loc.end
-            : startTok.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   (finalizer || handler || block)
-      ? (finalizer || handler || block).end
-      : 0,
-  };
-}
-
-function mkCatchClause(param, body, startTok) {
-  return {
-    type: 'CatchClause',
-    param,
-    body,
-    loc: startTok && startTok.loc && body && body.loc
-      ? { start: startTok.loc.start, end: body.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   body ? body.end : 0,
-  };
-}
-
-function mkThrowStatement(argument, startTok) {
-  const endLoc = argument ? nodeOuterEndLoc(argument) : (startTok && startTok.loc ? startTok.loc.end : null);
-  return {
-    type: 'ThrowStatement',
-    argument,
-    loc: startTok && startTok.loc
-      ? { start: startTok.loc.start, end: endLoc || startTok.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   argument ? nodeOuterEnd(argument) : (startTok ? startTok.end : 0),
-  };
-}
-
-function mkBreakStatement(label, startTok) {
-  return {
-    type: 'BreakStatement',
-    label: label ? mkIdentifier(label, startTok) : null,
-    loc: startTok && startTok.loc
-      ? { start: startTok.loc.start, end: startTok.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   startTok ? startTok.end : 0,
-  };
-}
-
-function mkContinueStatement(label, startTok) {
-  return {
-    type: 'ContinueStatement',
-    label: label ? mkIdentifier(label, startTok) : null,
-    loc: startTok && startTok.loc
-      ? { start: startTok.loc.start, end: startTok.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   startTok ? startTok.end : 0,
-  };
-}
-
-function mkBlockStatement(body, startTok, endTok) {
-  return {
-    type: 'BlockStatement',
-    body,
-    loc: startTok && endTok && startTok.loc && endTok.loc
-      ? { start: startTok.loc.start, end: endTok.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   endTok ? endTok.end : 0,
-  };
-}
-
-function mkIfStatement(test, consequent, alternate, startTok) {
-  const endNode = alternate || consequent;
-  return {
-    type: 'IfStatement',
-    test,
-    consequent,
-    alternate,
-    loc: startTok && startTok.loc && endNode && endNode.loc
-      ? { start: startTok.loc.start, end: endNode.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   endNode ? endNode.end : 0,
-  };
-}
-
-function mkReturnStatement(argument, startTok, endTok) {
-  const endLoc = (endTok && endTok.loc ? endTok.loc.end : null) ||
-    (argument ? nodeOuterEndLoc(argument) : null) ||
-    (startTok && startTok.loc ? startTok.loc.end : null);
-  return {
-    type: 'ReturnStatement',
-    argument,
-    loc: startTok && startTok.loc
-      ? { start: startTok.loc.start, end: endLoc || startTok.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   endTok ? endTok.end : (argument ? nodeOuterEnd(argument) : (startTok ? startTok.end : 0)),
-  };
-}
-
-function mkEmptyStatement(tok) {
-  return {
-    type: 'EmptyStatement',
-    loc: tok && tok.loc ? { start: tok.loc.start, end: tok.loc.end } : null,
-    start: tok ? tok.start : 0,
-    end:   tok ? tok.end   : 0,
-  };
-}
-
-// Unimplemented markers — produced when the parser encounters a
-// construct it doesn't yet model. They carry the original token
-// label and a source range so the IR builder can emit an Opaque
-// instruction with an `unimplemented` assumption at the right
-// location. The parser skips forward past the construct so
-// analysis of the surrounding code continues.
-function mkUnimplementedStatement(kind, startTok, endTok) {
-  return {
-    type: 'UnimplementedStatement',
-    kind,
-    loc: startTok && startTok.loc
-      ? { start: startTok.loc.start, end: endTok && endTok.loc ? endTok.loc.end : startTok.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   endTok ? endTok.end : (startTok ? startTok.end : 0),
-  };
-}
-
-function mkUnimplementedExpression(kind, startTok, endTok) {
-  return {
-    type: 'UnimplementedExpression',
-    kind,
-    loc: startTok && startTok.loc
-      ? { start: startTok.loc.start, end: endTok && endTok.loc ? endTok.loc.end : startTok.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   endTok ? endTok.end : (startTok ? startTok.end : 0),
-  };
-}
-
-function mkFunctionDeclaration(id, params, body, isAsync, isGenerator, startTok) {
-  return {
-    type: 'FunctionDeclaration',
-    id,
-    params,
-    body,
-    async: !!isAsync,
-    generator: !!isGenerator,
-    loc: startTok && startTok.loc && body && body.loc
-      ? { start: startTok.loc.start, end: body.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   body ? body.end : 0,
-  };
-}
-
-function mkFunctionExpr(params, body, isArrow, isAsync, startTok) {
-  return {
-    type: isArrow ? 'ArrowFunctionExpression' : 'FunctionExpression',
-    id: null,
-    params,
-    body,
-    async: !!isAsync,
-    generator: false,
-    expression: isArrow && body.type !== 'BlockStatement',
-    loc: startTok && startTok.loc && body.loc
-      ? { start: startTok.loc.start, end: body.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   body ? body.end : 0,
-  };
-}
-
-function mkNew(callee, args, startTokOrPos, endTokOrPos) {
-  const startPos = typeof startTokOrPos === 'number'
-    ? startTokOrPos
-    : (startTokOrPos ? startTokOrPos.start : 0);
-  const endPos = typeof endTokOrPos === 'number'
-    ? endTokOrPos
-    : (endTokOrPos ? endTokOrPos.end : (callee ? callee.end : 0));
-  const startLoc = (startTokOrPos && typeof startTokOrPos === 'object' && startTokOrPos.loc)
-    ? startTokOrPos.loc.start
-    : (callee && callee.loc ? callee.loc.start : null);
-  const endLoc = (endTokOrPos && typeof endTokOrPos === 'object' && endTokOrPos.loc)
-    ? endTokOrPos.loc.end
-    : (callee && callee.loc ? callee.loc.end : startLoc);
-  return {
-    type: 'NewExpression',
-    callee,
-    arguments: args,
-    loc: startLoc && endLoc ? { start: startLoc, end: endLoc } : null,
-    start: startPos || 0,
-    end:   endPos   || 0,
-  };
-}
-
-function mkLabeledStatement(label, body, startTok) {
-  return {
-    type: 'LabeledStatement',
-    label,
-    body,
-    loc: startTok && startTok.loc && body && body.loc
-      ? { start: startTok.loc.start, end: body.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   body ? body.end : (startTok ? startTok.end : 0),
-  };
-}
-
-function mkBinary(type, operator, left, right) {
-  const startLoc = nodeOuterStartLoc(left);
-  const endLoc = nodeOuterEndLoc(right);
-  return {
-    type,
-    operator,
-    left,
-    right,
-    loc: startLoc && endLoc
-      ? { start: startLoc, end: endLoc }
-      : null,
-    start: nodeOuterStart(left),
-    end:   nodeOuterEnd(right),
-  };
+  return span({ type: 'Literal', value, raw }, tok, tok);
 }
 
 function mkIdentifier(name, tok) {
-  return {
-    type: 'Identifier',
-    name,
-    loc: tok && tok.loc ? { start: tok.loc.start, end: tok.loc.end } : null,
-    start: tok ? tok.start : 0,
-    end:   tok ? tok.end   : 0,
-  };
+  return span({ type: 'Identifier', name }, tok, tok);
 }
 
-function mkThisExpression(tok) {
-  return {
-    type: 'ThisExpression',
-    loc: tok && tok.loc ? { start: tok.loc.start, end: tok.loc.end } : null,
-    start: tok ? tok.start : 0,
-    end:   tok ? tok.end   : 0,
-  };
+function mkUnary(operator, argument, tok) {
+  return span({ type: 'UnaryExpression', operator, prefix: true, argument }, tok, argument);
 }
 
-// Prefix unary operators consumed before a primary expression.
-// These form a loop so `!!x`, `-+x`, `typeof !x` all parse
-// iteratively. `new` is handled here too since it's a prefix that
-// eventually wraps a call-like suffix.
-const UNARY_PREFIX = new Set(['!', '~', '+', '-', 'typeof', 'void', 'delete']);
-
-function formatLiteralRaw(v) {
-  if (typeof v === 'bigint') return v.toString() + 'n';
-  if (typeof v === 'string') return JSON.stringify(v);
-  return String(v);
+function mkUpdate(operator, argument, prefix, tok) {
+  const node = { type: 'UpdateExpression', operator, prefix: !!prefix, argument };
+  return prefix ? span(node, tok, argument) : span(node, argument, tok);
 }
 
-// Unified iterative expression parser (Principle 2 — zero JS call-stack
-// growth across arbitrarily deep nesting of `()`, `[]`, `{}`, `` `${}` ``,
-// `f()`, `a[i]`, `a => b => c`, `a ? b : c`, `a = b = c`, `a + b * c`).
-//
-// `rootMode` is one of:
-//   'comma'   — Expression (CommaExpression)
-//   'assign'  — AssignmentExpression (default for parseExpression)
-//   'binary'  — BinaryExpression / LogicalExpression
-//   'operand' — Unary/Update/New/Postfix operand
-//   'primary' — PrimaryExpression
-function runExprMachine(lexer, rootMode) {
-  const outerNoIn = noIn;
-  const outerInAsync = lexer.inAsync;
-  const outerInGen = lexer.inGenerator;
-  const frames = [];
-
-  // Control state of the iterative machine:
-  //   mode !== null  → dispatch a new expression of `mode`
-  //   hasVal === true → deliver `val` to the top frame on `frames`
-  let mode = rootMode;
-  let hasVal = false;
-  let val = null;
-
-  function deliver(node) {
-    val = node;
-    hasVal = true;
-    mode = null;
-  }
-
-  function startMode(m) {
-    mode = m;
-    hasVal = false;
-    val = null;
-  }
-
-  function startArrowAfterFatArrow(params, startTok) {
-    let isAsync = false;
-    let arrowStart = startTok;
-    if (frames.length > 0 && frames[frames.length - 1].kind === 'mark_async') {
-      const af = frames.pop();
-      isAsync = true;
-      arrowStart = af.startTok;
-    }
-    const next = lexer.peek();
-    if (next && next.type.label === '{') {
-      const block = parseClassMethodBody(lexer, isAsync, false);
-      const node = mkArrowFunctionExpression(params, block, false, arrowStart);
-      node.async = isAsync;
-      deliver(node);
-      return;
-    }
-    frames.push({
-      kind: 'arrow_expr',
-      params,
-      startTok: arrowStart,
-      isAsync,
-      savedInAsync: lexer.inAsync,
-      savedInGen: lexer.inGenerator,
-    });
-    lexer.inAsync = isAsync ? 1 : 0;
-    lexer.inGenerator = 0;
-    startMode('assign');
-  }
-
-  function stepParenNext(frame) {
-    if (lexer.eof()) throw parseError(lexer, 'unterminated `(`');
-    if (lexer.peek().type.label === '...') {
-      const restTok = lexer.advance();
-      frame.items.push(mkRestElement(parseBindingTarget(lexer), restTok));
-      if (lexer.peek() && lexer.peek().type.label === ',') {
-        lexer.advance();
-        if (lexer.peek() && lexer.peek().type.label === ')') {
-          finishParen(frame);
-          return;
-        }
-        stepParenNext(frame);
-        return;
-      }
-      finishParen(frame);
-      return;
-    }
-    startMode('assign');
-  }
-
-  function finishParen(frame) {
-    const closeTok = lexer.peek();
-    expect(lexer, ')');
-    noIn = frame.savedNoIn;
-    frames.pop();
-    if (!lexer.hasNewlineBefore() && lexer.peek() && lexer.peek().type.label === '=>') {
-      lexer.advance();
-      startArrowAfterFatArrow(frame.items.map(toBindingPattern), frame.startTok);
-      return;
-    }
-    for (const it of frame.items) {
-      if (it.type === 'RestElement') {
-        throw parseError(lexer, 'rest element outside a parameter list');
-      }
-    }
-    const inner = frame.items.length === 1
-      ? frame.items[0]
-      : mkSequenceExpression(frame.items);
-    if (inner && frame.startTok) {
-      Object.defineProperty(inner, '_paren', {
-        value: true, configurable: true, writable: true,
-      });
-      Object.defineProperty(inner, '_outerStart', {
-        value: frame.startTok.start, configurable: true, writable: true,
-      });
-      if (frame.startTok.loc && frame.startTok.loc.start) {
-        Object.defineProperty(inner, '_outerStartLoc', {
-          value: frame.startTok.loc.start, configurable: true, writable: true,
-        });
-      }
-    }
-    if (inner && closeTok) {
-      Object.defineProperty(inner, '_outerEnd', {
-        value: closeTok.end, configurable: true, writable: true,
-      });
-      if (closeTok.loc && closeTok.loc.end) {
-        Object.defineProperty(inner, '_outerEndLoc', {
-          value: closeTok.loc.end, configurable: true, writable: true,
-        });
-      }
-    }
-    deliver(inner);
-  }
-
-  function stepCallArgsNext(frame) {
-    if (lexer.eof()) throw parseError(lexer, 'unterminated call argument list');
-    if (lexer.peek().type.label === ')') {
-      finishCallArgs(frame);
-      return;
-    }
-    if (lexer.peek().type.label === '...') {
-      frame.spreadTok = lexer.advance();
-    } else {
-      frame.spreadTok = null;
-    }
-    startMode('assign');
-  }
-
-  function finishCallArgs(frame) {
-    const closeTok = lexer.peek();
-    expect(lexer, ')');
-    noIn = frame.savedNoIn;
-    frames.pop();
-    const opFrame = frames[frames.length - 1];
-    if (frame.optional) {
-      const call = mkCall(opFrame.base, frame.args, closeTok ? closeTok.end : opFrame.base.end);
-      call.optional = true;
-      opFrame.base = call;
-    } else {
-      const claimed = opFrame.pendingNew.length > 0 ? opFrame.pendingNew.pop() : null;
-      opFrame.base = claimed
-        ? mkNew(opFrame.base, frame.args, claimed.tok, closeTok || opFrame.base)
-        : mkCall(opFrame.base, frame.args, closeTok ? closeTok.end : opFrame.base.end);
-    }
-    runOperandPostfix(opFrame);
-  }
-
-  function stepArrayNext(frame) {
-    while (!lexer.eof() && lexer.peek().type.label !== ']') {
-      if (lexer.peek().type.label === ',') {
-        frame.elements.push(null);
-        lexer.advance();
-        continue;
-      }
-      if (lexer.peek().type.label === '...') {
-        frame.spreadTok = lexer.advance();
-      } else {
-        frame.spreadTok = null;
-      }
-      startMode('assign');
-      return;
-    }
-    const endTok = lexer.peek();
-    expect(lexer, ']');
-    noIn = frame.savedNoIn;
-    frames.pop();
-    deliver(mkArrayExpression(frame.elements, frame.startTok, endTok));
-  }
-
-  function stepObjectNext(frame) {
-    while (!lexer.eof() && lexer.peek().type.label !== '}') {
-      const t = lexer.peek();
-      // Spread: `...expr`
-      if (t.type.label === '...') {
-        frame.propMeta = { kind: 'spread', tok: lexer.advance() };
-        startMode('assign');
-        return;
-      }
-      // Check optional `async` / `*` / `get` / `set` method modifiers.
-      let isAsync = false;
-      let isGenerator = false;
-      let modStartTok = t;
-      if (t.type.label === 'name' && t.value === 'async' && !lexer.hasNewlineBeforePeek2()) {
-        const n2 = lexer.peek2();
-        if (n2 && n2.type.label !== ':' && n2.type.label !== ',' &&
-            n2.type.label !== '}' && n2.type.label !== '(' &&
-            n2.type.label !== '=' && n2.type.label !== 'eof') {
-          lexer.advance();
-          isAsync = true;
-        }
-      }
-      if (lexer.peek() && lexer.peek().type.label === '*') {
-        lexer.advance();
-        isGenerator = true;
-      }
-      const cur = lexer.peek();
-      if (!cur || lexer.eof()) break;
-
-      // Getter / setter: `get foo() {}`, `get [k]() {}`, `get default() {}`, `get "a"() {}`.
-      if (!isAsync && !isGenerator && cur.type.label === 'name' &&
-          (cur.value === 'get' || cur.value === 'set') &&
-          !lexer.hasNewlineBeforePeek2()) {
-        const next = lexer.peek2();
-        if (next && next.type.label !== ':' && next.type.label !== ',' &&
-            next.type.label !== '}' && next.type.label !== '(' &&
-            next.type.label !== '=' && next.type.label !== 'eof') {
-          const kindName = cur.value;
-          if (next.type.label === '[') {
-            lexer.advance(); // consume `get`/`set`
-            const openTok = lexer.advance(); // consume `[`
-            frame.propMeta = { kind: 'accessor_computed_key', accessorKind: kindName, tok: modStartTok, openTok };
-            startMode('assign');
-            return;
-          }
-          if (next.type.label === 'name' || next.type.label === 'string' ||
-              next.type.label === 'num' || next.type.keyword) {
-            lexer.advance(); // consume `get`/`set`
-            const nameTok2 = lexer.advance();
-            expect(lexer, '(');
-            const params = parseParamList(lexer);
-            expect(lexer, ')');
-            const body = parseClassMethodBody(lexer, false, false);
-            const propKey = String(nameTok2.value != null ? nameTok2.value : nameTok2.type.label);
-            const mangledName = '__' + kindName + '_' + propKey + '__';
-            const fnExpr = mkFunctionExpression(null, params, body, false, false, nameTok2);
-            frame.properties.push(mkProperty(
-              mkIdentifier(mangledName, nameTok2), fnExpr, 'init', false, false, true, modStartTok));
-            if (lexer.peek() && lexer.peek().type.label === ',') lexer.advance();
-            continue;
-          }
-        }
-      }
-
-      // Computed key: `[expr]: value`, `[expr]() {}`, `*[expr]() {}`, `async [expr]() {}`.
-      if (cur.type.label === '[') {
-        lexer.advance();
-        frame.propMeta = { kind: 'computed_key', tok: modStartTok, isAsync, isGenerator };
-        startMode('assign');
-        return;
-      }
-
-      // String / number / BigInt literal key.
-      if (cur.type.label === 'string' || cur.type.label === 'num') {
-        lexer.advance();
-        const key = mkLiteral(cur.value, formatLiteralRaw(cur.value), cur);
-        if (isAsync || isGenerator || (lexer.peek() && lexer.peek().type.label === '(')) {
-          expect(lexer, '(');
-          const params = parseParamList(lexer);
-          expect(lexer, ')');
-          const body = parseClassMethodBody(lexer, isAsync, isGenerator);
-          const fnExpr = mkFunctionExpression(null, params, body, isAsync, isGenerator, cur);
-          frame.properties.push(mkProperty(key, fnExpr, 'init', false, false, true, modStartTok));
-          if (lexer.peek() && lexer.peek().type.label === ',') lexer.advance();
-          continue;
-        }
-        expect(lexer, ':');
-        frame.propMeta = { kind: 'prop_val', key, shorthand: false, computed: false, tok: cur };
-        startMode('assign');
-        return;
-      }
-
-      // Identifier or reserved-word key (`extends: 'X'`, `default: 1`, shorthand `{ a }`,
-      // cover-initialized `{ a = 1 }`, method `{ m() {} }`, `{ async m() {} }`, `{ *g() {} }`).
-      if (cur.type.label === 'name' || cur.type.keyword) {
-        lexer.advance();
-        const propName = String(cur.value != null ? cur.value : cur.type.label);
-        if (isAsync || isGenerator || (lexer.peek() && lexer.peek().type.label === '(')) {
-          expect(lexer, '(');
-          const params = parseParamList(lexer);
-          expect(lexer, ')');
-          const body = parseClassMethodBody(lexer, isAsync, isGenerator);
-          const fnExpr = mkFunctionExpression(null, params, body, isAsync, isGenerator, cur);
-          frame.properties.push(mkProperty(
-            mkIdentifier(propName, cur), fnExpr, 'init', false, false, true, modStartTok));
-          if (lexer.peek() && lexer.peek().type.label === ',') lexer.advance();
-          continue;
-        }
-        if (lexer.peek() && lexer.peek().type.label === ':') {
-          lexer.advance();
-          frame.propMeta = {
-            kind: 'prop_val',
-            key: mkIdentifier(propName, cur),
-            shorthand: false,
-            computed: false,
-            tok: cur,
-          };
-          startMode('assign');
-          return;
-        }
-        // Cover-initialized shorthand property: `({ a = 1 }) => a`.
-        if (lexer.peek() && lexer.peek().type.label === '=') {
-          lexer.advance();
-          const ident = mkIdentifier(propName, cur);
-          frame.propMeta = { kind: 'cover_init', ident, tok: cur };
-          startMode('assign');
-          return;
-        }
-        // Plain shorthand: `{ name }`.
-        const ident = mkIdentifier(propName, cur);
-        frame.properties.push(mkProperty(ident, ident, 'init', true, false, false, cur));
-        if (lexer.peek() && lexer.peek().type.label === ',') lexer.advance();
-        continue;
-      }
-
-      throw parseError(lexer, 'unexpected token in object literal: `' + cur.type.label + '`');
-    }
-    const endTok = lexer.peek();
-    expect(lexer, '}');
-    noIn = frame.savedNoIn;
-    frames.pop();
-    deliver(mkObjectExpression(frame.properties, frame.startTok, endTok));
-  }
-
-  function stepTemplateNext(frame) {
-    while (true) {
-      const t = lexer.peek();
-      if (!t || lexer.eof()) throw parseError(lexer, 'unterminated template literal');
-      if (t.type.label === '`') {
-        if (frame.quasis.length === 0) {
-          frame.quasis.push(mkTemplateElement('', true, t));
-        } else {
-          frame.quasis[frame.quasis.length - 1].tail = true;
-        }
-        const endTok = lexer.advance();
-        noIn = frame.savedNoIn;
-        frames.pop();
-        deliver(mkTemplateLiteral(frame.quasis, frame.expressions, frame.startTok, endTok));
-        return;
-      }
-      if (t.type.label === 'template') {
-        lexer.advance();
-        frame.quasis.push(mkTemplateElement(t.value || '', false, t, t.raw != null ? t.raw : (t.value || '')));
-        continue;
-      }
-      if (t.type.label === '${') {
-        lexer.advance();
-        startMode('comma');
-        return;
-      }
-      throw parseError(lexer, 'unexpected token in template literal: `' + t.type.label + '`');
-    }
-  }
-
-  function runOperandPostfix(frame) {
-    let base = frame.base;
-    while (true) {
-      const t = lexer.peek();
-      if (!t || lexer.eof()) break;
-      const label = t.type.label;
-      if (label === '.') {
-        lexer.advance();
-        const nameTok = lexer.peek();
-        if (!nameTok || (nameTok.type.label !== 'name' &&
-                         nameTok.type.label !== 'privateId' &&
-                         !nameTok.type.keyword)) {
-          throw parseError(lexer, 'expected property name after `.`');
-        }
-        lexer.advance();
-        const baseName = nameTok.value || nameTok.type.label;
-        const propName = nameTok.type.label === 'privateId' ? '#' + baseName : baseName;
-        base = mkMember(base, mkIdentifier(propName, nameTok), false);
-        frame.base = base;
-        continue;
-      }
-      if (label === '[') {
-        lexer.advance();
-        frame.base = base;
-        frames.push({ kind: 'computed_member', optional: false, savedNoIn: noIn });
-        noIn = false;
-        startMode('comma');
-        return;
-      }
-      if (label === '(') {
-        lexer.advance();
-        frame.base = base;
-        if (lexer.peek() && lexer.peek().type.label === ')') {
-          const closeTok = lexer.advance();
-          const claimed = frame.pendingNew.length > 0 ? frame.pendingNew.pop() : null;
-          base = claimed
-            ? mkNew(base, [], claimed.tok, closeTok)
-            : mkCall(base, [], closeTok.end);
-          frame.base = base;
-          continue;
-        }
-        const callFrame = { kind: 'call_args', optional: false, args: [], spreadTok: null, savedNoIn: noIn };
-        frames.push(callFrame);
-        noIn = false;
-        stepCallArgsNext(callFrame);
-        return;
-      }
-      if (label === '`') {
-        frame.base = base;
-        frames.push({ kind: 'tagged_template', tagTok: t });
-        const tplTok = lexer.advance();
-        const tplFrame = { kind: 'template', startTok: tplTok, quasis: [], expressions: [], savedNoIn: noIn };
-        frames.push(tplFrame);
-        noIn = false;
-        stepTemplateNext(tplFrame);
-        return;
-      }
-      // Postfix `++` / `--`: per spec `[no LineTerminator here]`.
-      if (label === '++/--' && !lexer.hasNewlineBefore()) {
-        base = mkUpdate(t.value, base, false, t);
-        frame.base = base;
-        lexer.advance();
-        continue;
-      }
-      if (label === '?.') {
-        lexer.advance();
-        const after = lexer.peek();
-        if (!after || lexer.eof()) throw parseError(lexer, 'unexpected end after `?.`');
-        if (after.type.label === '[') {
-          lexer.advance();
-          frame.base = base;
-          frames.push({ kind: 'computed_member', optional: true, savedNoIn: noIn });
-          noIn = false;
-          startMode('comma');
-          return;
-        }
-        if (after.type.label === '(') {
-          lexer.advance();
-          frame.base = base;
-          if (lexer.peek() && lexer.peek().type.label === ')') {
-            const closeTok = lexer.advance();
-            base = mkCall(base, [], closeTok.end);
-            base.optional = true;
-            frame.base = base;
-            continue;
-          }
-          const callFrame = { kind: 'call_args', optional: true, args: [], spreadTok: null, savedNoIn: noIn };
-          frames.push(callFrame);
-          noIn = false;
-          stepCallArgsNext(callFrame);
-          return;
-        }
-        if (after.type.label !== 'name' && after.type.label !== 'privateId' && !after.type.keyword) {
-          throw parseError(lexer, 'expected property name after `?.`');
-        }
-        lexer.advance();
-        const propName = after.type.label === 'privateId'
-          ? '#' + (after.value || '')
-          : (after.value || after.type.label);
-        base = mkMember(base, mkIdentifier(propName, after), false);
-        base.optional = true;
-        frame.base = base;
-        continue;
-      }
-      break;
-    }
-
-    // Argument-less `new Date` forms.
-    while (frame.pendingNew.length > 0) {
-      const p = frame.pendingNew.pop();
-      base = mkNew(base, [], p.tok, base);
-    }
-    // Apply prefix unary/update/await operators innermost-first.
-    while (frame.prefixes.length > 0) {
-      const p = frame.prefixes.pop();
-      if (p.kind === 'unary') {
-        base = mkUnary(p.op, base, true, p.tok);
-      } else if (p.kind === 'update_prefix') {
-        base = mkUpdate(p.op, base, true, p.tok);
-      } else if (p.kind === 'await') {
-        base = {
-          type: 'AwaitExpression',
-          argument: base,
-          loc: p.tok && p.tok.loc && base && base.loc
-            ? { start: p.tok.loc.start, end: base.loc.end }
-            : (p.tok && p.tok.loc ? { start: p.tok.loc.start, end: p.tok.loc.end } : null),
-          start: p.tok ? p.tok.start : 0,
-          end: base ? base.end : (p.tok ? p.tok.end : 0),
-        };
-      }
-    }
-    frames.pop();
-    deliver(base);
-  }
-
-  try {
-    while (true) {
-      if (mode !== null) {
-        const curMode = mode;
-        mode = null;
-        if (curMode === 'comma') {
-          frames.push({ kind: 'comma', items: [] });
-          startMode('assign');
-          continue;
-        }
-        if (curMode === 'assign') {
-          const t = lexer.peek();
-          if (t && t.type.label === 'name' && t.value === 'yield') {
-            if (isYieldOperandStart(lexer)) {
-              lexer.advance();
-              let delegate = false;
-              if (lexer.peek() && lexer.peek().type.label === '*') {
-                lexer.advance();
-                delegate = true;
-              }
-              frames.push({ kind: 'yield', tok: t, delegate });
-              startMode('assign');
-              continue;
-            }
-            if (lexer.inGenerator > 0) {
-              lexer.advance();
-              deliver(mkYieldExpression(null, t, false));
-              continue;
-            }
-          }
-          frames.push({ kind: 'assign', innerFrames: [], pendingTests: 0 });
-          startMode('binary');
-          continue;
-        }
-        if (curMode === 'binary') {
-          frames.push({ kind: 'binary', output: [], ops: [] });
-          startMode('operand');
-          continue;
-        }
-        if (curMode === 'operand') {
-          const prefixes = [];
-          const pendingNew = [];
-          let metaPrimary = null;
-          while (true) {
-            const t = lexer.peek();
-            if (!t || lexer.eof()) break;
-            if (t.type.label === 'new') {
-              lexer.advance();
-              const afterNew = lexer.peek();
-              if (afterNew && afterNew.type.label === '.') {
-                lexer.advance();
-                const metaTok = lexer.peek();
-                if (metaTok && metaTok.type.label === 'name') lexer.advance();
-                metaPrimary = {
-                  type: 'MetaProperty',
-                  meta: mkIdentifier('new', t),
-                  property: mkIdentifier((metaTok && metaTok.value) || 'target', metaTok || t),
-                  loc: t.loc && metaTok && metaTok.loc
-                    ? { start: t.loc.start, end: metaTok.loc.end }
-                    : (t.loc ? { start: t.loc.start, end: t.loc.end } : null),
-                  start: t.start,
-                  end: metaTok ? metaTok.end : t.end,
-                };
-                break;
-              }
-              pendingNew.push({ tok: t });
-              continue;
-            }
-            if (t.type.label === 'name' && t.value === 'await' && isAwaitOperandStart(lexer)) {
-              prefixes.push({ kind: 'await', tok: t });
-              lexer.advance();
-              continue;
-            }
-            const isLiteralToken =
-              t.type.label === 'string' || t.type.label === 'num' ||
-              t.type.label === 'regexp' || t.type.label === 'template';
-            if (!isLiteralToken &&
-                (UNARY_PREFIX.has(t.type.label) || UNARY_PREFIX.has(t.value))) {
-              const op = t.type.label === 'name' ? t.value : (t.value || t.type.label);
-              const realOp = (op === '+/-') ? t.value : op;
-              prefixes.push({ kind: 'unary', op: realOp, tok: t });
-              lexer.advance();
-              continue;
-            }
-            if (t.type.label === '++/--') {
-              prefixes.push({ kind: 'update_prefix', op: t.value, tok: t });
-              lexer.advance();
-              continue;
-            }
-            break;
-          }
-          frames.push({ kind: 'operand', prefixes, pendingNew, base: null });
-          if (metaPrimary) {
-            deliver(metaPrimary);
-          } else {
-            startMode('primary');
-          }
-          continue;
-        }
-        if (curMode === 'primary') {
-          let t = lexer.peek();
-          if (!t || lexer.eof()) throw parseError(lexer, 'unexpected end of input');
-          if (t.type.label === '/' || t.type.label === '/=') {
-            t = lexer.relexRegExp();
-          }
-          const label = t.type.label;
-          if (label === 'num') {
-            lexer.advance();
-            deliver(mkLiteral(t.value, formatLiteralRaw(t.value), t));
-            continue;
-          }
-          if (label === 'string') {
-            lexer.advance();
-            deliver(mkLiteral(t.value, JSON.stringify(t.value), t));
-            continue;
-          }
-          if (label === 'regexp') {
-            lexer.advance();
-            const v = t.value;
-            const raw = '/' + (v && v.pattern) + '/' + (v && v.flags || '');
-            deliver(mkLiteral(v, raw, t));
-            continue;
-          }
-          if (label === 'true') { lexer.advance(); deliver(mkLiteral(true, 'true', t)); continue; }
-          if (label === 'false') { lexer.advance(); deliver(mkLiteral(false, 'false', t)); continue; }
-          if (label === 'null') { lexer.advance(); deliver(mkLiteral(null, 'null', t)); continue; }
-          if (label === 'this') { lexer.advance(); deliver(mkThisExpression(t)); continue; }
-          if (label === 'super') {
-            lexer.advance();
-            deliver({ type: 'Super', loc: t.loc ? { start: t.loc.start, end: t.loc.end } : null, start: t.start, end: t.end });
-            continue;
-          }
-          // Dynamic `import(url)` or `import.meta`.
-          if (label === 'import' && lexer.peek2() &&
-              (lexer.peek2().type.label === '(' || lexer.peek2().type.label === '.')) {
-            lexer.advance();
-            if (lexer.peek() && lexer.peek().type.label === '.') {
-              lexer.advance();
-              const propTok = lexer.peek();
-              if (propTok && propTok.type.label === 'name') lexer.advance();
-              deliver({
-                type: 'MetaProperty',
-                meta: mkIdentifier('import', t),
-                property: mkIdentifier((propTok && propTok.value) || 'meta', propTok || t),
-                loc: t.loc && propTok && propTok.loc
-                  ? { start: t.loc.start, end: propTok.loc.end }
-                  : (t.loc ? { start: t.loc.start, end: t.loc.end } : null),
-                start: t.start,
-                end: propTok ? propTok.end : t.end,
-              });
-              continue;
-            }
-            deliver(mkIdentifier('import', t));
-            continue;
-          }
-          // ES2022 private brand check `#field in obj`:
-          if (label === 'privateId') {
-            lexer.advance();
-            deliver({
-              type: 'PrivateIdentifier',
-              name: '#' + (t.value || ''),
-              loc: t.loc ? { start: t.loc.start, end: t.loc.end } : null,
-              start: t.start,
-              end: t.end,
-            });
-            continue;
-          }
-          if (label === 'name' && t.value === 'async' && isAsyncFunctionStart(lexer)) {
-            lexer.advance();
-            frames.push({ kind: 'mark_async', startTok: t });
-            startMode('primary');
-            continue;
-          }
-          if (label === 'name') {
-            const next = lexer.peek2();
-            if (!lexer.hasNewlineBeforePeek2() && next && next.type.label === '=>') {
-              lexer.advance();
-              lexer.advance();
-              startArrowAfterFatArrow([mkIdentifier(t.value, t)], t);
-              continue;
-            }
-            lexer.advance();
-            deliver(mkIdentifier(t.value, t));
-            continue;
-          }
-          if (label === 'function') {
-            let isAsync = false;
-            let fnStart = t;
-            if (frames.length > 0 && frames[frames.length - 1].kind === 'mark_async') {
-              const af = frames.pop();
-              isAsync = true;
-              fnStart = af.startTok;
-            }
-            lexer.advance();
-            let isGenerator = false;
-            if (lexer.peek() && lexer.peek().type.label === '*') {
-              lexer.advance();
-              isGenerator = true;
-            }
-            let id = null;
-            if (lexer.peek() && lexer.peek().type.label === 'name') {
-              const idTok = lexer.advance();
-              id = mkIdentifier(idTok.value, idTok);
-            }
-            expect(lexer, '(');
-            const params = parseParamList(lexer);
-            expect(lexer, ')');
-            const body = parseClassMethodBody(lexer, isAsync, isGenerator);
-            deliver(mkFunctionExpression(id, params, body, isAsync, isGenerator, fnStart));
-            continue;
-          }
-          if (label === 'class') {
-            lexer.advance();
-            let id = null;
-            const nameTok = lexer.peek();
-            if (nameTok && nameTok.type.label === 'name') {
-              lexer.advance();
-              id = mkIdentifier(nameTok.value, nameTok);
-            }
-            if (lexer.peek() && lexer.peek().type.label === 'extends') {
-              lexer.advance();
-              frames.push({ kind: 'class_extends', startTok: t, id, savedNoIn: noIn });
-              noIn = false;
-              startMode('operand');
-              continue;
-            }
-            const body = parseClassBody(lexer);
-            const node = mkClassDeclaration(id, null, body, t);
-            node.type = 'ClassExpression';
-            deliver(node);
-            continue;
-          }
-          if (label === '(') {
-            lexer.advance();
-            if (lexer.peek() && lexer.peek().type.label === ')') {
-              lexer.advance();
-              if (!lexer.hasNewlineBefore() && lexer.peek() && lexer.peek().type.label === '=>') {
-                lexer.advance();
-                startArrowAfterFatArrow([], t);
-                continue;
-              }
-              throw parseError(lexer, '`()` is not a valid expression');
-            }
-            const parenFrame = { kind: 'paren', startTok: t, items: [], savedNoIn: noIn };
-            frames.push(parenFrame);
-            noIn = false;
-            stepParenNext(parenFrame);
-            continue;
-          }
-          if (label === '[') {
-            lexer.advance();
-            const arrFrame = { kind: 'array', startTok: t, elements: [], spreadTok: null, savedNoIn: noIn };
-            frames.push(arrFrame);
-            noIn = false;
-            stepArrayNext(arrFrame);
-            continue;
-          }
-          if (label === '{') {
-            lexer.advance();
-            const objFrame = { kind: 'object', startTok: t, properties: [], propMeta: null, savedNoIn: noIn };
-            frames.push(objFrame);
-            noIn = false;
-            stepObjectNext(objFrame);
-            continue;
-          }
-          if (label === '`') {
-            lexer.advance();
-            const tplFrame = { kind: 'template', startTok: t, quasis: [], expressions: [], savedNoIn: noIn };
-            frames.push(tplFrame);
-            noIn = false;
-            stepTemplateNext(tplFrame);
-            continue;
-          }
-          // Unknown primary -> UnimplementedExpression.
-          const startTok = lexer.advance();
-          let endTok = startTok;
-          if (startTok.type.label === '[' || startTok.type.label === '{') {
-            const opener = startTok.type.label;
-            const closer = opener === '[' ? ']' : '}';
-            let depth = 1;
-            while (!lexer.eof() && depth > 0) {
-              const t2 = lexer.advance();
-              endTok = t2;
-              if (t2.type.label === opener) depth++;
-              else if (t2.type.label === closer) depth--;
-            }
-          }
-          deliver(mkUnimplementedExpression(label, startTok, endTok));
-          continue;
-        }
-      }
-
-      if (hasVal) {
-        if (frames.length === 0) return val;
-        const curVal = val;
-        hasVal = false;
-        val = null;
-        const frame = frames[frames.length - 1];
-
-        switch (frame.kind) {
-          case 'mark_async': {
-            frames.pop();
-            if (curVal && (curVal.type === 'FunctionExpression' ||
-                           curVal.type === 'ArrowFunctionExpression')) {
-              curVal.async = true;
-            }
-            deliver(curVal);
-            break;
-          }
-          case 'arrow_expr': {
-            frames.pop();
-            lexer.inAsync = frame.savedInAsync;
-            lexer.inGenerator = frame.savedInGen;
-            const node = mkArrowFunctionExpression(frame.params, curVal, true, frame.startTok);
-            node.async = frame.isAsync;
-            deliver(node);
-            break;
-          }
-          case 'class_extends': {
-            frames.pop();
-            noIn = frame.savedNoIn;
-            const body = parseClassBody(lexer);
-            const node = mkClassDeclaration(frame.id, curVal, body, frame.startTok);
-            node.type = 'ClassExpression';
-            deliver(node);
-            break;
-          }
-          case 'computed_member': {
-            const closeTok = expect(lexer, ']');
-            noIn = frame.savedNoIn;
-            frames.pop();
-            const opFrame = frames[frames.length - 1];
-            const mem = mkMember(opFrame.base, curVal, true, closeTok);
-            if (frame.optional) mem.optional = true;
-            opFrame.base = mem;
-            runOperandPostfix(opFrame);
-            break;
-          }
-          case 'tagged_template': {
-            frames.pop();
-            const opFrame = frames[frames.length - 1];
-            const strings = mkArrayExpression(
-              (curVal.quasis || []).map(q => mkLiteral(
-                q.value ? q.value.cooked : '',
-                JSON.stringify(q.value ? q.value.cooked : ''), frame.tagTok)),
-              frame.tagTok, frame.tagTok);
-            strings._templateRaw = (curVal.quasis || []).map(q =>
-              q.value && q.value.raw != null ? q.value.raw : (q.value ? q.value.cooked : ''));
-            opFrame.base = mkCall(opFrame.base, [strings].concat(curVal.expressions || []), curVal.end);
-            runOperandPostfix(opFrame);
-            break;
-          }
-          case 'call_args': {
-            frame.args.push(frame.spreadTok ? mkSpreadElement(curVal, frame.spreadTok) : curVal);
-            frame.spreadTok = null;
-            if (lexer.peek() && lexer.peek().type.label === ',') {
-              lexer.advance();
-              if (lexer.peek() && lexer.peek().type.label === ')') {
-                finishCallArgs(frame);
-              } else {
-                stepCallArgsNext(frame);
-              }
-            } else {
-              finishCallArgs(frame);
-            }
-            break;
-          }
-          case 'paren': {
-            frame.items.push(curVal);
-            if (lexer.peek() && lexer.peek().type.label === ',') {
-              lexer.advance();
-              if (lexer.peek() && lexer.peek().type.label === ')') {
-                finishParen(frame);
-              } else {
-                stepParenNext(frame);
-              }
-            } else {
-              finishParen(frame);
-            }
-            break;
-          }
-          case 'array': {
-            frame.elements.push(frame.spreadTok ? mkSpreadElement(curVal, frame.spreadTok) : curVal);
-            frame.spreadTok = null;
-            if (lexer.peek() && lexer.peek().type.label === ',') lexer.advance();
-            stepArrayNext(frame);
-            break;
-          }
-          case 'object': {
-            const pm = frame.propMeta;
-            frame.propMeta = null;
-            if (pm.kind === 'spread') {
-              frame.properties.push(mkSpreadElement(curVal, pm.tok));
-              if (lexer.peek() && lexer.peek().type.label === ',') lexer.advance();
-              stepObjectNext(frame);
-            } else if (pm.kind === 'accessor_computed_key') {
-              expect(lexer, ']');
-              expect(lexer, '(');
-              const params = parseParamList(lexer);
-              expect(lexer, ')');
-              const body = parseClassMethodBody(lexer, false, false);
-              const fnExpr = mkFunctionExpression(null, params, body, false, false, pm.openTok);
-              frame.properties.push(mkProperty(
-                curVal, fnExpr, pm.accessorKind, false, true, false, pm.tok));
-              if (lexer.peek() && lexer.peek().type.label === ',') lexer.advance();
-              stepObjectNext(frame);
-            } else if (pm.kind === 'computed_key') {
-              expect(lexer, ']');
-              if (pm.isAsync || pm.isGenerator || (lexer.peek() && lexer.peek().type.label === '(')) {
-                expect(lexer, '(');
-                const params = parseParamList(lexer);
-                expect(lexer, ')');
-                const body = parseClassMethodBody(lexer, pm.isAsync, pm.isGenerator);
-                const fnExpr = mkFunctionExpression(null, params, body, pm.isAsync, pm.isGenerator, pm.tok);
-                frame.properties.push(mkProperty(curVal, fnExpr, 'init', false, true, true, pm.tok));
-                if (lexer.peek() && lexer.peek().type.label === ',') lexer.advance();
-                stepObjectNext(frame);
-              } else {
-                expect(lexer, ':');
-                frame.propMeta = { kind: 'prop_val', key: curVal, shorthand: false, computed: true, tok: pm.tok };
-                startMode('assign');
-              }
-            } else if (pm.kind === 'prop_val') {
-              frame.properties.push(mkProperty(pm.key, curVal, 'init', pm.shorthand, pm.computed, false, pm.tok));
-              if (lexer.peek() && lexer.peek().type.label === ',') lexer.advance();
-              stepObjectNext(frame);
-            } else if (pm.kind === 'cover_init') {
-              frame.properties.push(mkProperty(
-                pm.ident, mkAssignmentPattern(pm.ident, curVal), 'init', true, false, false, pm.tok));
-              if (lexer.peek() && lexer.peek().type.label === ',') lexer.advance();
-              stepObjectNext(frame);
-            }
-            break;
-          }
-          case 'template': {
-            frame.expressions.push(curVal);
-            expect(lexer, '}');
-            stepTemplateNext(frame);
-            break;
-          }
-          case 'operand': {
-            frame.base = curVal;
-            runOperandPostfix(frame);
-            break;
-          }
-          case 'binary': {
-            frame.output.push(curVal);
-            const t = lexer.peek();
-            const opStr = tokenAsBinOp(t);
-            if (opStr) {
-              const info = BINOP_PRECEDENCE[opStr];
-              const prec = info.prec;
-              const rightAssoc = RIGHT_ASSOC.has(opStr);
-              while (frame.ops.length > 0) {
-                const top = frame.ops[frame.ops.length - 1];
-                const shouldReduce = rightAssoc ? top.prec > prec : top.prec >= prec;
-                if (!shouldReduce) break;
-                frame.ops.pop();
-                const right = frame.output.pop();
-                const left = frame.output.pop();
-                frame.output.push(mkBinary(top.nodeType, top.op, left, right));
-              }
-              frame.ops.push({ op: opStr, prec, nodeType: info.nodeType, rightAssoc });
-              lexer.advance();
-              startMode('operand');
-            } else {
-              while (frame.ops.length > 0) {
-                const top = frame.ops.pop();
-                const right = frame.output.pop();
-                const left = frame.output.pop();
-                frame.output.push(mkBinary(top.nodeType, top.op, left, right));
-              }
-              if (frame.output.length !== 1) {
-                throw parseError(lexer, 'internal: expression parser left ' + frame.output.length + ' operands');
-              }
-              frames.pop();
-              deliver(frame.output[0]);
-            }
-            break;
-          }
-          case 'yield': {
-            frames.pop();
-            deliver(mkYieldExpression(curVal, frame.tok, frame.delegate));
-            break;
-          }
-          case 'assign': {
-            let value = curVal;
-            const t = lexer.peek();
-            if (t && !lexer.eof()) {
-              const label = t.type.label;
-              const isNonAssignToken =
-                label === 'name' || label === 'string' || label === 'num' ||
-                label === 'regexp' || label === 'template';
-              if (!isNonAssignToken && (ASSIGN_OPS.has(label) || ASSIGN_OPS.has(t.value))) {
-                const op = t.value || label;
-                frame.innerFrames.push({ kind: 'assign', op, lhs: value });
-                lexer.advance();
-                // RHS of `=` can itself start with `yield` (`a = yield b`).
-                const nt = lexer.peek();
-                if (nt && nt.type.label === 'name' && nt.value === 'yield' &&
-                    (isYieldOperandStart(lexer) || lexer.inGenerator > 0)) {
-                  startMode('assign');
-                } else {
-                  startMode('binary');
-                }
-                break;
-              }
-              if (label === '?') {
-                frame.innerFrames.push({ kind: 'ternary-test', test: value });
-                frame.pendingTests++;
-                lexer.advance();
-                const nt = lexer.peek();
-                if (nt && nt.type.label === 'name' && nt.value === 'yield' &&
-                    (isYieldOperandStart(lexer) || lexer.inGenerator > 0)) {
-                  startMode('assign');
-                } else {
-                  startMode('binary');
-                }
-                break;
-              }
-              if (label === ':' && frame.pendingTests > 0) {
-                while (frame.innerFrames.length > 0 &&
-                       frame.innerFrames[frame.innerFrames.length - 1].kind !== 'ternary-test') {
-                  const top = frame.innerFrames.pop();
-                  if (top.kind === 'assign') {
-                    value = mkAssign(top.op, top.lhs, value);
-                  } else if (top.kind === 'ternary-alt') {
-                    value = mkConditional(top.test, top.consequent, value);
-                  }
-                }
-                const testFrame = frame.innerFrames.pop();
-                frame.pendingTests--;
-                frame.innerFrames.push({ kind: 'ternary-alt', test: testFrame.test, consequent: value });
-                lexer.advance();
-                const nt = lexer.peek();
-                if (nt && nt.type.label === 'name' && nt.value === 'yield' &&
-                    (isYieldOperandStart(lexer) || lexer.inGenerator > 0)) {
-                  startMode('assign');
-                } else {
-                  startMode('binary');
-                }
-                break;
-              }
-            }
-            while (frame.innerFrames.length > 0) {
-              const top = frame.innerFrames[frame.innerFrames.length - 1];
-              if (top.kind === 'assign') {
-                frame.innerFrames.pop();
-                value = mkAssign(top.op, top.lhs, value);
-                continue;
-              }
-              if (top.kind === 'ternary-alt') {
-                frame.innerFrames.pop();
-                value = mkConditional(top.test, top.consequent, value);
-                continue;
-              }
-              if (top.kind === 'ternary-test') {
-                throw parseError(lexer, 'ternary conditional missing `:`');
-              }
-              break;
-            }
-            frames.pop();
-            deliver(value);
-            break;
-          }
-          case 'comma': {
-            frame.items.push(curVal);
-            if (lexer.peek() && lexer.peek().type.label === ',') {
-              lexer.advance();
-              startMode('assign');
-            } else {
-              frames.pop();
-              deliver(frame.items.length === 1 ? frame.items[0] : mkSequenceExpression(frame.items));
-            }
-            break;
-          }
-          default:
-            throw parseError(lexer, 'internal: unknown expression frame ' + frame.kind);
-        }
-      }
-    }
-  } finally {
-    noIn = outerNoIn;
-    lexer.inAsync = outerInAsync;
-    lexer.inGenerator = outerInGen;
-  }
+function mkMember(object, property, computed, endRef) {
+  return span({
+    type: 'MemberExpression', object, property, computed: !!computed, optional: false,
+  }, object, endRef);
 }
 
-// toBindingPattern — reinterpret an expression parsed under the
-// parenthesised cover grammar as a binding pattern, so
-// `({a: x = 1, ...rest}) => …` yields real ObjectPattern /
-// AssignmentPattern / RestElement nodes.
-//
-// Rewrites node types in place, driven by an explicit work stack
-// rather than recursion: a pattern can nest arbitrarily deep
-// (`([[[[x]]]]) => 0`), and nothing in this parser is allowed to
-// grow the JavaScript call stack with the input.
-function toBindingPattern(node) {
-  const stack = [node];
-  while (stack.length > 0) {
-    const n = stack.pop();
-    if (!n || typeof n !== 'object') continue;
-    if (n.type === 'ArrayExpression') {
-      n.type = 'ArrayPattern';
-      for (const el of n.elements || []) if (el) stack.push(el);
-      continue;
-    }
-    if (n.type === 'ObjectExpression') {
-      n.type = 'ObjectPattern';
-      for (const pr of n.properties || []) {
-        if (!pr) continue;
-        if (pr.type === 'SpreadElement') { stack.push(pr); continue; }
-        if (pr.value) stack.push(pr.value);
-      }
-      continue;
-    }
-    if (n.type === 'SpreadElement') {
-      n.type = 'RestElement';
-      if (n.argument) stack.push(n.argument);
-      continue;
-    }
-    if (n.type === 'RestElement') {
-      if (n.argument) stack.push(n.argument);
-      continue;
-    }
-    // `(a = 1) => …`: an assignment in parameter position is a
-    // default value. Only the target side is a pattern.
-    if (n.type === 'AssignmentExpression' && n.operator === '=') {
-      n.type = 'AssignmentPattern';
-      if (n.left) stack.push(n.left);
-      continue;
-    }
-    if (n.type === 'AssignmentPattern') {
-      if (n.left) stack.push(n.left);
-      continue;
-    }
-    // Identifier / MemberExpression need no rewriting.
-  }
-  return node;
+function mkCall(callee, args, endRef) {
+  return span({ type: 'CallExpression', callee, arguments: args, optional: false }, callee, endRef);
 }
 
-function mkTemplateLiteral(quasis, expressions, startTok, endTok) {
-  const last = endTok || quasis[quasis.length - 1];
-  return {
-    type: 'TemplateLiteral',
-    quasis,
-    expressions,
-    loc: startTok && startTok.loc
-      ? { start: startTok.loc.start,
-          end: last && last.loc ? last.loc.end : startTok.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   last ? last.end : 0,
-  };
+function mkNew(callee, args, newTok, endRef) {
+  return span({ type: 'NewExpression', callee, arguments: args }, newTok, endRef || callee);
 }
 
-function mkTemplateElement(cooked, tail, tok, raw) {
-  return {
-    type: 'TemplateElement',
-    value: { cooked, raw: raw != null ? raw : cooked },
-    tail: !!tail,
-    loc: tok && tok.loc ? { start: tok.loc.start, end: tok.loc.end } : null,
-    start: tok ? tok.start : 0,
-    end:   tok ? tok.end : 0,
-  };
+function mkAssign(operator, left, right) {
+  return span({ type: 'AssignmentExpression', operator, left, right }, left, right);
 }
 
-// parseClassBody — parses `{ member* }` where each member is:
-//   constructor ( params ) { body }
-//   method_name ( params ) { body }
-//   static method_name ( params ) { body }
-//   get name ( ) { body }            (unimplemented — opaque)
-//   set name ( v ) { body }          (unimplemented — opaque)
-//   fieldName = expr ;               (field init — unimplemented)
-//   #privateName                     (private — unimplemented)
-function parseClassBody(lexer) {
-  const openTok = lexer.peek();
-  expect(lexer, '{');
-  const members = [];
-  while (!lexer.eof() && lexer.peek().type.label !== '}') {
-    // Skip stray semicolons (empty members are legal).
-    if (lexer.peek().type.label === ';') {
-      lexer.advance();
-      continue;
-    }
-    const m = parseClassMember(lexer);
-    if (m) members.push(m);
-  }
-  expect(lexer, '}');
-  return mkClassBody(members, openTok);
+function mkConditional(test, consequent, alternate) {
+  return span({ type: 'ConditionalExpression', test, consequent, alternate }, test, alternate);
 }
 
-function parseClassMethodBody(lexer, isAsync, isGenerator) {
-  const savedAsync = lexer.inAsync;
-  const savedGen = lexer.inGenerator;
-  lexer.inAsync = isAsync ? 1 : 0;
-  lexer.inGenerator = isGenerator ? 1 : 0;
-  try {
-    return parseStatement(lexer);
-  } finally {
-    lexer.inAsync = savedAsync;
-    lexer.inGenerator = savedGen;
-  }
+function mkBinary(type, operator, left, right) {
+  return span({ type, operator, left, right }, left, right);
 }
 
-function parseClassMember(lexer) {
-  const startTok = lexer.peek();
-  if (!startTok || lexer.eof()) return null;
-  let isStatic = false;
-  let isAsync = false;
-  let isGenerator = false;
-
-  // `static` prefix or ES2022 `static { ... }` initialization block.
-  // `static` is a member name (NOT a modifier) when followed by
-  // `(`, `=`, `;`, or `}` (`static() {}`, `static = 1;`, `static;`).
-  if (startTok.type.label === 'name' && startTok.value === 'static') {
-    const next = lexer.peek2();
-    if (next && next.type.label === '{') {
-      lexer.advance(); // consume `static`
-      const block = parseClassMethodBody(lexer, false, false);
-      return mkStaticBlock(block && block.body ? block.body : [], startTok, block);
-    }
-    if (next && next.type.label !== '(' && next.type.label !== '=' &&
-        next.type.label !== ';' && next.type.label !== '}' &&
-        next.type.label !== 'eof') {
-      lexer.advance();
-      isStatic = true;
-    }
-  }
-
-  // `async` modifier: `async m() {}`, `async *m() {}`, `async [k]() {}`.
-  // Per spec `[no LineTerminator here]` after `async`; and if followed
-  // by `(`, `=`, `;`, or `}`, `async` is the member's own name.
-  if (lexer.peek() && lexer.peek().type.label === 'name' &&
-      lexer.peek().value === 'async' && !lexer.hasNewlineBeforePeek2()) {
-    const next = lexer.peek2();
-    if (next && next.type.label !== '(' && next.type.label !== '=' &&
-        next.type.label !== ';' && next.type.label !== '}' &&
-        next.type.label !== 'eof') {
-      lexer.advance();
-      isAsync = true;
-    }
-  }
-
-  // Generator modifier: `*m() {}`, `*[k]() {}`, `async *m() {}`.
-  if (lexer.peek() && lexer.peek().type.label === '*') {
-    lexer.advance();
-    isGenerator = true;
-  }
-
-  // Private member: lex.js tokenises `#name` as a single
-  // `privateId` token with value = the bare name. We prefix
-  // it with `#` and treat it as a normal identifier for all
-  // subsequent stages — GetProp / SetProp on `#foo` are
-  // indistinguishable from other property accesses at the IR
-  // level, which is what we need for taint tracking.
-  const t = lexer.peek();
-  if (!t || lexer.eof()) return null;
-  let privatePrefix = '';
-  if (t.type.label === 'privateId') {
-    // Leave the token for parseClassMember's name-consumption
-    // branch below; the memberName will use the '#' prefix.
-    privatePrefix = '#';
-  }
-  // Getter / setter: `get name() { body }`, `set name(v) { body }`,
-  // including `get #x()`, `get default()`, `get [k]()`, `get "a"()`.
-  // Stored on the instance under a mangled key `__get_<name>__`
-  // or `__set_<name>__` so the method body is walked and accessors
-  // dispatch properly at property read/write time.
-  if (!privatePrefix && !isAsync && !isGenerator &&
-      t.type.label === 'name' && (t.value === 'get' || t.value === 'set') &&
-      !lexer.hasNewlineBeforePeek2()) {
-    const next = lexer.peek2();
-    if (next && next.type.label !== '(' && next.type.label !== '=' &&
-        next.type.label !== ';' && next.type.label !== '}' &&
-        next.type.label !== 'eof') {
-      const accessorKind = t.value;
-      if (next.type.label === '[') {
-        lexer.advance(); // consume `get`/`set`
-        const openTok = lexer.advance(); // consume `[`
-        const keyExpr = withInAllowed(() => parseExpression(lexer));
-        expect(lexer, ']');
-        expect(lexer, '(');
-        const params = parseParamList(lexer);
-        expect(lexer, ')');
-        const body = parseClassMethodBody(lexer, false, false);
-        return mkMethodDefinition(
-          keyExpr,
-          mkFunctionExpression(null, params, body, false, false, openTok),
-          accessorKind, isStatic, openTok, true);
-      }
-      if (next.type.label === 'name' || next.type.label === 'privateId' ||
-          next.type.label === 'string' || next.type.label === 'num' ||
-          next.type.keyword) {
-        lexer.advance();
-        const nameTok = lexer.advance();
-        expect(lexer, '(');
-        const params = parseParamList(lexer);
-        expect(lexer, ')');
-        const body = parseClassMethodBody(lexer, false, false);
-        const rawProp = (nameTok.type.label === 'privateId' ? '#' : '') +
-          String(nameTok.value != null ? nameTok.value : nameTok.type.label);
-        const mangledName = '__' + accessorKind + '_' + rawProp + '__';
-        return mkMethodDefinition(
-          mkIdentifier(mangledName, nameTok),
-          mkFunctionExpression(null, params, body, false, false, nameTok),
-          'method',
-          isStatic, nameTok);
-      }
-    }
-  }
-  // Computed member name: `[Symbol.iterator]() { … }` or computed
-  // field `[k] = 1;` / `[k];`.
-  if (lexer.peek() && lexer.peek().type.label === '[') {
-    const openTok = lexer.advance();
-    const keyExpr = withInAllowed(() => parseExpression(lexer));
-    expect(lexer, ']');
-    if (lexer.peek() && lexer.peek().type.label === '(') {
-      lexer.advance();
-      const params = parseParamList(lexer);
-      expect(lexer, ')');
-      const body = parseClassMethodBody(lexer, isAsync, isGenerator);
-      return mkMethodDefinition(
-        keyExpr,
-        mkFunctionExpression(null, params, body, isAsync, isGenerator, openTok),
-        'method', isStatic, openTok, true);
-    }
-    let init = null;
-    if (lexer.peek() && lexer.peek().type.label === '=') {
-      lexer.advance();
-      init = parseExpression(lexer);
-    }
-    if (lexer.peek() && lexer.peek().type.label === ';') lexer.advance();
-    return mkFieldDefinition(keyExpr, init, isStatic, openTok, true);
-  }
-  const memberTok = lexer.peek();
-  // Reserved words are legal member names — `delete(t) {}`,
-  // `new()`, `class` — and d3 ships exactly that. Skipping the
-  // token desynchronised the class body and lost every member
-  // after it.
-  if (memberTok.type.label !== 'name' &&
-      memberTok.type.label !== 'privateId' &&
-      memberTok.type.label !== 'string' &&
-      memberTok.type.label !== 'num' &&
-      !memberTok.type.keyword) {
-    lexer.advance();
-    return null;
-  }
-  const nameTok = lexer.advance();
-  const memberName = privatePrefix +
-    String(nameTok.value != null ? nameTok.value : nameTok.type.label);
-  const afterName = lexer.peek();
-  // Method: `name ( params ) { body }` (or `#name (...)` for
-  // private methods).
-  if (afterName && afterName.type.label === '(') {
-    lexer.advance();
-    const params = parseParamList(lexer);
-    expect(lexer, ')');
-    const body = parseClassMethodBody(lexer, isAsync, isGenerator);
-    return mkMethodDefinition(
-      mkIdentifier(memberName, nameTok),
-      mkFunctionExpression(null, params, body, isAsync, isGenerator, nameTok),
-      memberName === 'constructor' && !isStatic ? 'constructor' : 'method',
-      isStatic, nameTok);
-  }
-  // Field: `name = expr ;` or `name ;` (or `#name = expr ;`).
-  let init = null;
-  if (afterName && afterName.type.label === '=') {
-    lexer.advance();
-    init = parseExpression(lexer);
-  }
-  if (lexer.peek() && lexer.peek().type.label === ';') lexer.advance();
-  return mkFieldDefinition(
-    mkIdentifier(memberName, nameTok),
-    init, isStatic, nameTok, false);
-}
-
-function skipBalanced(lexer, open, close) {
-  expect(lexer, open);
-  let depth = 1;
-  while (!lexer.eof() && depth > 0) {
-    const t = lexer.advance();
-    if (t.type.label === open) depth++;
-    else if (t.type.label === close) depth--;
-  }
-}
-
-function mkClassDeclaration(id, superClass, body, tok) {
-  return {
-    type: 'ClassDeclaration',
-    id,
-    superClass,
-    body,
-    loc: tok && tok.loc && body && body.loc
-      ? { start: tok.loc.start, end: body.loc.end }
-      : null,
-    start: tok ? tok.start : 0,
-    end:   body ? body.end : 0,
-  };
-}
-
-function mkClassBody(members, tok) {
-  return {
-    type: 'ClassBody',
-    body: members,
-    loc: tok && tok.loc ? { start: tok.loc.start, end: tok.loc.end } : null,
-    start: tok ? tok.start : 0,
-    end:   tok ? tok.end : 0,
-  };
-}
-
-function mkStaticBlock(body, tok, endNode) {
-  return {
-    type: 'StaticBlock',
-    body,
-    loc: tok && tok.loc && endNode && endNode.loc
-      ? { start: tok.loc.start, end: endNode.loc.end }
-      : (tok && tok.loc ? { start: tok.loc.start, end: tok.loc.end } : null),
-    start: tok ? tok.start : 0,
-    end:   endNode ? endNode.end : (tok ? tok.end : 0),
-  };
-}
-
-function mkMethodDefinition(key, value, kind, isStatic, tok, computed) {
-  return {
-    type: 'MethodDefinition',
-    key,
-    value,                         // FunctionExpression
-    kind,                          // 'method' | 'constructor' | 'get' | 'set'
-    static: !!isStatic,
-    computed: !!computed,
-    loc: tok && tok.loc && value && value.loc
-      ? { start: tok.loc.start, end: value.loc.end }
-      : null,
-    start: tok ? tok.start : 0,
-    end:   value ? value.end : 0,
-  };
-}
-
-function mkFieldDefinition(key, value, isStatic, tok, computed) {
-  return {
-    type: 'PropertyDefinition',
-    key,
-    value,                         // Expression or null
-    static: !!isStatic,
-    computed: !!computed,
-    loc: tok && tok.loc ? { start: tok.loc.start, end: (value && value.loc ? value.loc.end : tok.loc.end) } : null,
-    start: tok ? tok.start : 0,
-    end:   value ? value.end : (tok ? tok.end : 0),
-  };
-}
-
-function mkFunctionExpression(id, params, body, isAsync, isGenerator, tok) {
-  return {
-    type: 'FunctionExpression',
-    id,
-    params,
-    body,
-    async: !!isAsync,
-    generator: !!isGenerator,
-    loc: tok && tok.loc && body && body.loc
-      ? { start: tok.loc.start, end: body.loc.end }
-      : null,
-    start: tok ? tok.start : 0,
-    end:   body ? body.end : 0,
-  };
-}
-
-function parseArrowBody(lexer, params, startTok) {
-  const t = lexer.peek();
-  if (t && t.type.label === '{') {
-    // Block-body arrow: parse a BlockStatement. We reuse the
-    // statement parser's block-body machinery by invoking
-    // parseStatement on the `{` token.
-    //
-    // parseStatement drives its own task loop; it returns a
-    // BlockStatement node.
-    const block = parseStatement(lexer);
-    return mkArrowFunctionExpression(params, block, false, startTok);
-  }
-  // Expression-body arrow: parse an AssignmentExpression
-  // (matches the ES grammar for concise arrow bodies).
-  const body = parseExpression(lexer);
-  return mkArrowFunctionExpression(params, body, true, startTok);
-}
-
-// exprToArrowParams — convert an expression parsed inside
-// `(...)` into an arrow-function parameter list. The grammar
-// requires each element to be either an Identifier,
-// AssignmentPattern (for defaults), RestElement, or a
-// destructuring pattern. We support the identifier case
-// precisely; other shapes raise an error. Destructuring and
-// default-params land in later Wave 5 sub-waves.
-//
-// The input is a SequenceExpression (for `(a, b)`), a single
-// Identifier (for `(a)`), or something else (error).
-function exprToArrowParams(expr) {
-  if (!expr) return [];
-  if (expr.type === 'Identifier') return [expr];
-  if (expr.type === 'SequenceExpression') {
-    const out = [];
-    for (const e of expr.expressions) {
-      if (e.type !== 'Identifier') {
-        throw new Error('arrow parameter must be an identifier (got ' + e.type + ')');
-      }
-      out.push(e);
-    }
-    return out;
-  }
-  throw new Error('arrow parameter list must be identifiers (got ' + expr.type + ')');
+function mkSequenceExpression(expressions) {
+  return span({ type: 'SequenceExpression', expressions },
+    expressions[0], expressions[expressions.length - 1]);
 }
 
 function mkSpreadElement(argument, tok) {
-  const endLoc = nodeOuterEndLoc(argument);
-  return {
-    type: 'SpreadElement',
-    argument,
-    loc: tok && tok.loc && endLoc
-      ? { start: tok.loc.start, end: endLoc }
-      : null,
-    start: tok ? tok.start : 0,
-    end:   argument ? nodeOuterEnd(argument) : 0,
-  };
+  return span({ type: 'SpreadElement', argument }, tok, argument);
 }
 
-function mkArrayExpression(elements, startTok, endTok) {
-  return {
-    type: 'ArrayExpression',
-    elements,
-    loc: startTok && startTok.loc && endTok && endTok.loc
-      ? { start: startTok.loc.start, end: endTok.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   endTok ? endTok.end : 0,
-  };
+function mkRestElement(argument, tok) {
+  return span({ type: 'RestElement', argument }, tok, argument);
 }
 
-function mkObjectExpression(properties, startTok, endTok) {
-  return {
-    type: 'ObjectExpression',
-    properties,
-    loc: startTok && startTok.loc && endTok && endTok.loc
-      ? { start: startTok.loc.start, end: endTok.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   endTok ? endTok.end : 0,
-  };
+function mkAssignmentPattern(left, right) {
+  return span({ type: 'AssignmentPattern', left, right }, left, right);
 }
 
-function mkProperty(key, value, kind, shorthand, computed, method, tok) {
-  const endLoc = nodeOuterEndLoc(value);
-  return {
+function mkProperty(key, value, kind, shorthand, computed, method, startRef) {
+  return span({
     type: 'Property',
     key,
     value,
@@ -2167,318 +134,81 @@ function mkProperty(key, value, kind, shorthand, computed, method, tok) {
     shorthand: !!shorthand,
     computed: !!computed,
     method: !!method,
-    loc: tok && tok.loc && endLoc
-      ? { start: tok.loc.start, end: endLoc }
-      : null,
-    start: tok ? tok.start : 0,
-    end:   value ? nodeOuterEnd(value) : 0,
-  };
+  }, startRef, value);
 }
 
-function mkObjectPattern(properties, startTok) {
-  const last = properties[properties.length - 1];
-  return {
-    type: 'ObjectPattern',
-    properties,
-    loc: startTok && startTok.loc
-      ? { start: startTok.loc.start,
-          end: (last && last.loc ? last.loc.end : startTok.loc.end) }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   last ? last.end : (startTok ? startTok.end : 0),
-  };
+function mkFunction(type, id, params, body, isAsync, isGenerator, startRef) {
+  return span({
+    type, id, params, body, async: !!isAsync, generator: !!isGenerator,
+  }, startRef, body);
 }
 
-function mkObjectPatternProperty(key, value, shorthand, tok, computed) {
-  return {
-    type: 'Property',
-    key,
-    value,
-    kind: 'init',
-    shorthand,
-    computed: !!computed,
-    method: false,
-    loc: tok && tok.loc ? { start: tok.loc.start, end: (value.loc || tok.loc).end } : null,
-    start: tok ? tok.start : 0,
-    end:   value ? value.end : 0,
-  };
-}
-
-function mkArrayPattern(elements, startTok) {
-  const last = elements[elements.length - 1];
-  return {
-    type: 'ArrayPattern',
-    elements,
-    loc: startTok && startTok.loc
-      ? { start: startTok.loc.start,
-          end: (last && last.loc ? last.loc.end : startTok.loc.end) }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   last ? last.end : (startTok ? startTok.end : 0),
-  };
-}
-
-function mkRestElement(argument, tok) {
-  return {
-    type: 'RestElement',
-    argument,
-    loc: tok && tok.loc && argument && argument.loc
-      ? { start: tok.loc.start, end: argument.loc.end }
-      : null,
-    start: tok ? tok.start : 0,
-    end:   argument ? argument.end : 0,
-  };
-}
-
-function mkAssignmentPattern(left, right) {
-  const endLoc = nodeOuterEndLoc(right);
-  return {
-    type: 'AssignmentPattern',
-    left,
-    right,
-    loc: left && left.loc && endLoc
-      ? { start: left.loc.start, end: endLoc }
-      : null,
-    start: left ? left.start : 0,
-    end:   right ? nodeOuterEnd(right) : 0,
-  };
+function mkArrowFunctionExpression(params, body, expression, isAsync, startRef) {
+  return span({
+    type: 'ArrowFunctionExpression',
+    params,
+    body,
+    expression,                    // true iff body is a plain expression (not a block)
+    async: !!isAsync,
+    generator: false,
+    id: null,                      // arrows are anonymous
+  }, startRef, body);
 }
 
 // `yield x`. Modelled as an expression that EVALUATES its
 // operand (so the operand's reads and sinks are analysed) but
 // whose own value is supplied by the generator's consumer.
-function mkYieldExpression(argument, tok, delegate) {
-  const endLoc = argument ? nodeOuterEndLoc(argument) : (tok && tok.loc ? tok.loc.end : null);
-  return {
-    type: 'YieldExpression',
-    argument: argument || null,
-    delegate: !!delegate,
-    loc: tok && tok.loc
-      ? { start: tok.loc.start, end: endLoc || tok.loc.end }
-      : null,
-    start: tok ? tok.start : 0,
-    end:   argument ? nodeOuterEnd(argument) : (tok ? tok.end : 0),
-  };
+function mkYieldExpression(argument, tok, delegate, endRef) {
+  return span({
+    type: 'YieldExpression', argument: argument || null, delegate: !!delegate,
+  }, tok, argument || endRef);
 }
 
-// True when `async` here introduces a function rather than
-// being an ordinary identifier named `async`.
-//
-// `async function` is unambiguous. The arrow forms are not:
-// `async (1)` is a CALL to a function named `async`, while
-// `async (a) => …` is an async arrow, and the two only diverge
-// at the `=>` after the closing paren. One token of lookahead
-// cannot see that far, so we run a throwaway tokenizer over the
-// remaining source and skip balanced parens. Tokenizing (rather
-// than scanning characters) is what keeps a `)` inside a string,
-// comment or regex from being miscounted.
-function isAsyncFunctionStart(lexer) {
-  if (lexer.hasNewlineBeforePeek2()) return false;
-  const n = lexer.peek2();
-  if (!n) return false;
-  if (n.type.label === 'function') return true;
-  if (n.type.label !== '(' && n.type.label !== 'name') return false;
-  return arrowFollows(lexer.source, n.start);
+function mkVariableDeclarator(id, init) {
+  return span({ type: 'VariableDeclarator', id, init }, id, init || id);
 }
 
-// Scan from `offset` — positioned at either `(` or a parameter
-// name — and report whether the parameter list is followed by
-// `=>` (with no LineTerminator before `=>`).
-//
-// No error handling here on purpose: a lexical error in the
-// remaining source is a real error the main tokenizer will hit
-// moments later, and swallowing it would turn a broken file
-// into a silently mis-parsed one. It propagates to the
-// parseModule boundary like any other lexical failure.
-function arrowFollows(source, offset) {
-  if (typeof source !== 'string') return false;
-  const iter = createTokenizer(source.slice(offset));
-  let depth = 0;
-  let seen = 0;
-  let prevTok = null;
-  while (true) {
-    const tok = iter.getToken();
-    seen++;
-    const l = tok.type.label;
-    if (l === 'eof') return false;
-    if (l === '(') { depth++; prevTok = tok; continue; }
-    if (l === ')') {
-      depth--;
-      if (depth === 0) {
-        const next = iter.getToken();
-        if (next.type.label !== '=>') return false;
-        if (tok.loc && next.loc && tok.loc.end.line !== next.loc.start.line) return false;
-        return true;
-      }
-      if (depth < 0) return false;
-      prevTok = tok;
-      continue;
-    }
-    // Bare single-parameter form: `async x => …`. Exactly one
-    // identifier may precede the arrow, with no newline before `=>`.
-    if (depth === 0) {
-      if (l === '=>') {
-        if (prevTok && prevTok.loc && tok.loc &&
-            prevTok.loc.end.line !== tok.loc.start.line) {
-          return false;
-        }
-        return true;
-      }
-      if (seen === 1 && l === 'name') { prevTok = tok; continue; }
-      return false;
-    }
-    prevTok = tok;
-  }
+function mkMethodDefinition(key, value, kind, isStatic, startRef, computed) {
+  return span({
+    type: 'MethodDefinition',
+    key,
+    value,                         // FunctionExpression
+    kind,                          // 'method' | 'constructor' | 'get' | 'set'
+    static: !!isStatic,
+    computed: !!computed,
+  }, startRef, value);
 }
 
-// True when the token after `yield` can begin an operand. A
-// bare `yield` (`yield;`, `yield)`, `yield}`, or `yield\n expr`)
-// has none, and a variable actually NAMED `yield` in sloppy-mode
-// code must keep working as an identifier.
-function isYieldOperandStart(lexer) {
-  if (lexer.hasNewlineBeforePeek2()) return false;
-  const n = lexer.peek2();
-  if (!n) return false;
-  const l = n.type.label;
-  if (l === ';' || l === ')' || l === '}' || l === ']' || l === ',' ||
-      l === 'eof' || l === ':') return false;
-  if (l === '=' || l === '.' || l === '++/--' || l === '?') return false;
-  // Inside a generator function, `*` starts `yield* expr`, `/` starts
-  // `yield /re/`, and unary `+`/`-` starts `yield -1`. Outside a
-  // generator, binary operators mean `yield` is a plain identifier.
-  if (lexer.inGenerator === 0) {
-    if (tokenAsBinOp(n)) return false;
-  }
-  return true;
+function mkFieldDefinition(key, value, isStatic, startRef, computed, endRef) {
+  return span({
+    type: 'PropertyDefinition',
+    key,
+    value,                         // Expression or null
+    static: !!isStatic,
+    computed: !!computed,
+  }, startRef, endRef);
 }
 
-// True when `await` starts an AwaitExpression rather than being a
-// regular identifier or function call `await(x)` in non-async code.
-function isAwaitOperandStart(lexer) {
-  const n = lexer.peek2();
-  if (!n) return false;
-  const l = n.type.label;
-  if (l === ';' || l === ')' || l === '}' || l === ']' || l === ',' ||
-      l === 'eof' || l === ':' || l === '=' || l === '.' ||
-      l === '++/--' || l === '?') {
-    return false;
-  }
-  // Inside an async function, `await` is always a keyword — `await(x)`
-  // means `await (x)` and `await /re/` means awaiting a RegExp literal.
-  if (lexer.inAsync > 0) return true;
-  // Outside an async function (script / top-level): `await(x)` is a
-  // function call to an identifier named `await`, and binary ops or
-  // newlines treat `await` as a plain variable. Top-level `await expr`
-  // (e.g. `await fetch(...)`) is still recognised when followed on the
-  // same line by a non-call expression starter.
-  if (l === '(') return false;
-  if (lexer.hasNewlineBeforePeek2()) return false;
-  if (tokenAsBinOp(n)) return false;
-  return true;
+function mkTemplateElement(tok) {
+  return span({
+    type: 'TemplateElement',
+    value: { cooked: tok.value, raw: tok.raw },
+    tail: tok.tail,
+  }, tok, tok);
 }
 
-function mkSequenceExpression(expressions) {
-  const first = expressions[0];
-  const last = expressions[expressions.length - 1];
-  const startLoc = nodeOuterStartLoc(first);
-  const endLoc = nodeOuterEndLoc(last);
-  return {
-    type: 'SequenceExpression',
-    expressions,
-    loc: startLoc && endLoc
-      ? { start: startLoc, end: endLoc }
-      : null,
-    start: first ? nodeOuterStart(first) : 0,
-    end:   last ? nodeOuterEnd(last) : 0,
-  };
-}
+// --- Token classification ---------------------------------------------
 
-function mkArrowFunctionExpression(params, body, expression, startTok) {
-  const endLoc = nodeOuterEndLoc(body);
-  return {
-    type: 'ArrowFunctionExpression',
-    params,
-    body,
-    expression,                    // true iff body is a plain expression (not a block)
-    async: false,
-    generator: false,
-    id: null,                      // arrows are anonymous
-    loc: startTok && startTok.loc && endLoc
-      ? { start: startTok.loc.start, end: endLoc }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   body ? nodeOuterEnd(body) : 0,
-  };
-}
+// Prefix unary operators (by token label, never by token VALUE: the
+// private name `#typeof` has the value `typeof` and is not an operator).
+const UNARY_PREFIX = new Set(['!', '~', '+', '-', 'typeof', 'void', 'delete']);
 
-function parsePrimary(lexer) {
-  return runExprMachine(lexer, 'primary');
-}
-
-function expect(lexer, label) {
-  const t = lexer.peek();
-  if (!t || t.type.label !== label) {
-    throw parseError(lexer, 'expected `' + label + '` but got `' + (t ? t.type.label : 'eof') + '`');
-  }
-  lexer.advance();
-  return t;
-}
-
-function parseError(lexer, msg) {
-  const t = lexer.peek();
-  const prefix = lexer.filename ? lexer.filename + ': ' : '';
-  const locStr = t && t.loc
-    ? ('(' + t.loc.start.line + ':' + t.loc.start.column + ')')
-    : '';
-  return new Error(prefix + 'parse error: ' + msg + ' ' + locStr);
-}
-
-// --- Parse entry points -----------------------------------------------
-//
-// parseModule: full source → Program node. The current implementation
-// handles the subset covered by docs/IR.md; any construct the parser
-// doesn't yet recognise raises a syntax error that the caller
-// handles (wrapping in a partial trace).
-
-function parseModule(source, filename, options) {
-  const opts = options || {};
-  // createLexer() advances once to prime the token stream, so
-  // a tokenizer error on the first character surfaces here. Both
-  // createLexer and parseTopLevel propagate exceptions upward;
-  // the boundary handler in index.js wraps them into a partial
-  // trace warning so the consumer always sees what went wrong.
-  const lexer = createLexer(source, filename);
-  const body = parseTopLevel(lexer);
-  const program = mkProgram(body, opts.sourceType || 'script');
-  program._jsanalyzeFilename = filename;
-  return program;
-}
-
-// Top-level: parse statements until EOF. Each statement is parsed
-// by a dedicated function; none of them recurse into themselves.
-// Block statements and function bodies are handled by explicit
-// work stacks in parseStatement.
-function parseTopLevel(lexer) {
-  const stmts = [];
-  while (!lexer.eof()) {
-    const stmt = parseStatement(lexer);
-    if (stmt) stmts.push(stmt);
-    // Skip stray semicolons between statements.
-    while (!lexer.eof() && lexer.peek().type.label === ';') lexer.advance();
-  }
-  return stmts;
-}
-
-// --- Operator precedence table ---------------------------------------
-//
-// Matches ECMAScript's binary operator precedence levels. Higher
-// number = binds tighter. Logical operators produce LogicalExpression
-// nodes; arithmetic / comparison produce BinaryExpression. The
-// parser dispatches on the `nodeType` field to choose between them.
-//
-// Null-prototype map prevents identifiers like `constructor`,
-// `toString`, or `valueOf` from matching `Object.prototype` keys.
-
+// Operator precedence, matching ECMAScript's binary operator levels.
+// Higher number = binds tighter. Logical operators produce
+// LogicalExpression nodes; arithmetic / comparison produce
+// BinaryExpression. Keyed by token label, so identifiers (`name`) and
+// literals (`string`, `num`) can never be misread as operators, and
+// the null prototype keeps `constructor` / `toString` out.
 const BINOP_PRECEDENCE = Object.freeze(Object.assign(Object.create(null), {
   '||':   { prec: 3, nodeType: 'LogicalExpression' },
   '??':   { prec: 3, nodeType: 'LogicalExpression' },
@@ -2506,36 +236,9 @@ const BINOP_PRECEDENCE = Object.freeze(Object.assign(Object.create(null), {
   '%':    { prec: 12, nodeType: 'BinaryExpression' },
   '**':   { prec: 13, nodeType: 'BinaryExpression' },  // right-associative
 }));
+const RELATIONAL_PREC = 9;
 
-// `**` is the only right-associative binary operator.
-const RIGHT_ASSOC = new Set(['**']);
-
-// Map lexer token labels to operator strings. The lexer exposes most
-// operators via the `value` field, but keywords like `in` /
-// `instanceof` have distinct labels. Rejects identifiers and
-// literals immediately so `"+"`, `"="`, `constructor`, or `toString`
-// are never misread as binary operators.
-function tokenAsBinOp(t) {
-  if (!t) return null;
-  const label = t.type.label;
-  if (label === 'name' || label === 'string' || label === 'num' ||
-      label === 'regexp' || label === 'template' || label === 'privateId' ||
-      label === 'eof') {
-    return null;
-  }
-  // `for (c in a)`: inside the init slot `in` is not an operator,
-  // it is the loop keyword. Swallowing it here parsed the header
-  // as `for (<c in a>` and then demanded a `;`.
-  if (label === 'in') return noIn ? null : 'in';
-  if (label === 'instanceof') return 'instanceof';
-  // Binary operators use the symbol itself as the label (or `value` as fallback).
-  if (BINOP_PRECEDENCE[label]) return label;
-  if (typeof t.value === 'string' && BINOP_PRECEDENCE[t.value]) return t.value;
-  return null;
-}
-
-// Assignment operators recognised at the outermost layer of an
-// expression. These are right-associative with respect to each
+// Assignment operators. Right-associative with respect to each
 // other, so `a = b = c` parses as `a = (b = c)`.
 const ASSIGN_OPS = new Set([
   '=', '+=', '-=', '*=', '/=', '%=', '**=',
@@ -2543,1424 +246,2802 @@ const ASSIGN_OPS = new Set([
   '&&=', '||=', '??=',
 ]);
 
-// parseExpression — AssignmentExpression. Commas are NOT
-// consumed here, because in most positions a comma is a
-// separator (call arguments, array elements, declarator lists)
-// rather than the comma operator.
-function parseExpression(lexer) {
-  return runExprMachine(lexer, 'assign');
-}
-
-// parseCommaExpression — the grammar's `Expression`: one or more
-// assignment expressions joined by the comma OPERATOR. This is
-// what belongs inside `if (…)`, `while (…)`, a `for` header's
-// slots, and after `return` / `throw`.
-function parseCommaExpression(lexer) {
-  return runExprMachine(lexer, 'comma');
-}
-
-// The `for` header's init slot forbids the `in` operator, so
-// that `for (c in a)` reads as a for-in loop rather than as a
-// C-style loop whose init is the relational expression `c in a`.
-// The flag is scoped to the init slot and cleared inside any
-// bracketing, matching the grammar's [In] parameter.
-let noIn = false;
-
-function withNoIn(fn) {
-  const saved = noIn;
-  noIn = true;
-  try { return fn(); } finally { noIn = saved; }
-}
-
-function withInAllowed(fn) {
-  const saved = noIn;
-  noIn = false;
-  try { return fn(); } finally { noIn = saved; }
-}
-
-function parseAssignment(lexer) {
-  return runExprMachine(lexer, 'assign');
-}
-
-function parseConditional(lexer) {
-  return runExprMachine(lexer, 'assign');
-}
-
-function parseBinary(lexer) {
-  return runExprMachine(lexer, 'binary');
-}
-
-// parseStatement — iterative statement parser.
-//
-// Two stacks:
-//   tasks[]   — pending work items driving the parse
-//   outputs[] — completed AST nodes waiting to be assembled
-//
-// Each task is a small record like `{ kind, ...context }`. The
-// loop pops a task, runs the corresponding stepper, and may push
-// follow-up tasks. Nested blocks, if-bodies, and function bodies
-// produce more tasks rather than more call-stack frames.
-//
-// The entry point pushes a single `parse_stmt` task and drains
-// the loop. When the loop terminates the outputs stack holds
-// exactly one node — the parsed statement.
-// `let` is a contextual keyword: at statement-start position it
-// introduces a VariableDeclaration when followed by an Identifier,
-// `[`, or `{`. Any other follow-up (`let + 1`, `let.foo`, `let[0]`
-// in an expression context, `let()`, etc.) means `let` is a
-// plain identifier reference. We peek two tokens to decide.
-//
-// This conservative rule matches ES6 grammar exactly: the only
-// ambiguity is at the first token of a statement, and only when
-// the second token is an Identifier or a destructuring opener.
-// The `[` case for destructuring is what makes `let [a,b] = x`
-// a declaration rather than a computed member access. We handle
-// it the same way the spec does — treat `let [`as a declaration.
-// (The engine's destructuring lowering is not yet implemented;
-// it raises an unimplemented assumption at IR-build time.)
-function isLetDeclarationStart(lexer) {
-  const next = lexer.peek2();
-  if (!next) return false;
-  const lbl = next.type.label;
-  if (lbl === 'name') return true;     // `let foo = ...`
-  if (lbl === '[')    return true;     // `let [a, b] = ...`
-  if (lbl === '{')    return true;     // `let {a, b} = ...`
-  return false;
-}
-
-// ES2026 Explicit Resource Management: `using x = ...` (no LineTerminator
-// between `using` and binding identifier; excludes `using = ...`, `using(...)`,
-// `using.foo`, `using of ...`, `using in ...`).
-function isUsingDeclarationStart(lexer) {
-  if (lexer.hasNewlineBeforePeek2()) return false;
-  const next = lexer.peek2();
-  if (!next || next.type.label !== 'name') return false;
-  if (next.value === 'in' || next.value === 'of') return false;
-  return true;
-}
-
-function parseStatement(lexer) {
-  const tasks = [{ kind: 'parse_stmt' }];
-  const outputs = [];
-  // The `for` header's no-in restriction covers the header
-  // EXPRESSION only. A function body written inside that header
-  // — `for (var f = function () { if ("x" in o) …; }; …)`, and
-  // minified code does this — is ordinary statement context
-  // where `in` is an operator again. Without this reset the
-  // restriction leaked into the body and rejected the operator.
-  const savedNoIn = noIn;
-  const savedInAsync = lexer.inAsync;
-  const savedInGen = lexer.inGenerator;
-  noIn = false;
-  try {
-
-  while (tasks.length > 0) {
-    const task = tasks.pop();
-    switch (task.kind) {
-      case 'parse_stmt':
-        beginStatement(lexer, tasks, outputs);
-        break;
-      case 'finish_if':
-        finishIf(lexer, task, tasks, outputs);
-        break;
-      case 'finish_if_else':
-        finishIfElse(task, outputs);
-        break;
-      case 'finish_while':
-        finishWhile(task, outputs);
-        break;
-      case 'finish_do_while':
-        finishDoWhile(lexer, task, tasks, outputs);
-        break;
-      case 'finish_do_while_test':
-        finishDoWhileTest(task, outputs);
-        break;
-      case 'finish_for':
-        finishFor(task, outputs);
-        break;
-      case 'finish_for_in_of':
-        finishForInOf(task, outputs);
-        break;
-      case 'finish_try_body':
-        finishTryBody(lexer, task, tasks, outputs);
-        break;
-      case 'finish_try_catch':
-        finishTryCatch(lexer, task, tasks, outputs);
-        break;
-      case 'finish_try_finally':
-        finishTryFinally(task, outputs);
-        break;
-      case 'finish_with':
-        finishWith(task, outputs);
-        break;
-      case 'finish_labeled':
-        outputs.push(mkLabeledStatement(task.label, outputs.pop(), task.startTok));
-        break;
-      case 'switch_cases':
-        switchCasesStep(lexer, task, tasks, outputs);
-        break;
-      case 'switch_case_body':
-        switchCaseBodyStep(lexer, task, tasks, outputs);
-        break;
-      case 'collect_switch_stmt':
-        collectSwitchStmt(task, tasks, outputs);
-        break;
-      case 'finish_switch_case':
-        task.sw.cases.push(mkSwitchCase(task.test, task.consequent, task.startTok, task.colonTok));
-        break;
-      case 'block_body':
-        blockBodyStep(lexer, task, tasks, outputs);
-        break;
-      case 'collect_block_stmt':
-        collectBlockStmt(task, tasks, outputs);
-        break;
-      case 'finish_block':
-        finishBlock(task, outputs);
-        break;
-      case 'restore_fn_flags':
-        lexer.inAsync = task.savedInAsync;
-        lexer.inGenerator = task.savedInGen;
-        break;
-      case 'finish_func_decl':
-        finishFuncDecl(task, outputs);
-        break;
-      case 'finish_export_named': {
-        const decl = outputs.pop();
-        outputs.push(mkExportNamedDeclaration(decl, [], null, task.startTok, decl));
-        break;
-      }
-      case 'finish_export_default': {
-        const decl = outputs.pop();
-        outputs.push(mkExportDefaultDeclaration(decl, task.startTok, decl));
-        break;
-      }
-      default:
-        throw new Error('parse: unknown task kind ' + task.kind);
-    }
-  }
-
-  if (outputs.length !== 1) {
-    throw parseError(lexer, 'internal: statement parser left ' + outputs.length + ' outputs');
-  }
-  return outputs[0];
-  } finally {
-    noIn = savedNoIn;
-    lexer.inAsync = savedInAsync;
-    lexer.inGenerator = savedInGen;
-  }
-}
-
-// --- Statement dispatch ----------------------------------------------
-
-function beginStatement(lexer, tasks, outputs) {
-  if (lexer.eof()) {
-    throw parseError(lexer, 'unexpected end of input in statement');
-  }
-  const t = lexer.peek();
-  const label = t.type.label;
-
-  if (label === ';') {
-    lexer.advance();
-    outputs.push(mkEmptyStatement(t));
-    return;
-  }
-  if (label === '{') {
-    lexer.advance();
-    // Finish task reads the accumulated body and builds the node.
-    // block_body loops over statements until `}`.
-    tasks.push({ kind: 'finish_block', startTok: t, body: [] });
-    tasks.push({ kind: 'block_body' });
-    return;
-  }
-  if (label === 'var' || label === 'const' ||
-      (label === 'name' && t.value === 'let' && isLetDeclarationStart(lexer)) ||
-      (label === 'name' && t.value === 'using' && isUsingDeclarationStart(lexer))) {
-    const kind = label === 'var' ? 'var'
-      : label === 'const' ? 'const'
-      : t.value === 'using' ? 'using'
-      : 'let';
-    lexer.advance();
-    parseVarDeclarations(lexer, kind, t, outputs);
-    return;
-  }
-  if (label === 'name' && t.value === 'await' &&
-      !lexer.hasNewlineBeforePeek2() &&
-      lexer.peek2() && lexer.peek2().type.label === 'name' &&
-      lexer.peek2().value === 'using') {
-    lexer.advance(); // consume `await`
-    if (isUsingDeclarationStart(lexer)) {
-      lexer.advance(); // consume `using`
-      parseVarDeclarations(lexer, 'await using', t, outputs);
-      return;
-    }
-    // Fallback: expression statement `await using(...)` / `await using;`
-    const argExpr = parseCommaExpression(lexer);
-    const semiTok = (lexer.peek() && lexer.peek().type.label === ';') ? lexer.advance() : null;
-    outputs.push(mkExpressionStatement({
-      type: 'AwaitExpression',
-      argument: argExpr,
-      loc: t.loc && argExpr && argExpr.loc ? { start: t.loc.start, end: argExpr.loc.end } : null,
-      start: t.start,
-      end: argExpr ? argExpr.end : t.end,
-    }, semiTok));
-    return;
-  }
-  if (label === 'if') {
-    lexer.advance();
-    expect(lexer, '(');
-    const test = parseCommaExpression(lexer);
-    expect(lexer, ')');
-    tasks.push({ kind: 'finish_if', startTok: t, test });
-    tasks.push({ kind: 'parse_stmt' });
-    return;
-  }
-  if (label === 'return') {
-    lexer.advance();
-    const n = lexer.peek();
-    // Per spec `[no LineTerminator here]` after `return`.
-    if (!n || lexer.eof() || lexer.hasNewlineBefore() ||
-        n.type.label === ';' || n.type.label === '}') {
-      if (n && n.type.label === ';') lexer.advance();
-      outputs.push(mkReturnStatement(null, t, n));
-      return;
-    }
-    const arg = parseCommaExpression(lexer);
-    if (lexer.peek() && lexer.peek().type.label === ';') lexer.advance();
-    outputs.push(mkReturnStatement(arg, t, null));
-    return;
-  }
-  if (label === 'name' && t.value === 'async' &&
-      !lexer.hasNewlineBeforePeek2() &&
-      lexer.peek2() && lexer.peek2().type.label === 'function') {
-    // `async function f() { … }` in statement position. The
-    // async marker is kept on the node: an async function's
-    // return value is its promise's RESOLUTION value, which is
-    // what `.then(cb)` hands the callback.
-    lexer.advance();
-    const fnTok = lexer.advance(); // consume `function`
-    let isGenerator = false;
-    if (lexer.peek() && lexer.peek().type.label === '*') {
-      lexer.advance();
-      isGenerator = true;
-    }
-    const nameTok = lexer.peek();
-    let id = null;
-    if (nameTok && nameTok.type.label === 'name') {
-      lexer.advance();
-      id = mkIdentifier(nameTok.value, nameTok);
-    }
-    expect(lexer, '(');
-    const params = parseParamList(lexer);
-    expect(lexer, ')');
-    tasks.push({ kind: 'finish_func_decl', startTok: t, id, params, isAsync: true, isGenerator });
-    tasks.push({ kind: 'restore_fn_flags', savedInAsync: lexer.inAsync, savedInGen: lexer.inGenerator });
-    lexer.inAsync = 1;
-    lexer.inGenerator = isGenerator ? 1 : 0;
-    tasks.push({ kind: 'parse_stmt' });
-    return;
-  }
-  if (label === 'function') {
-    lexer.advance();
-    // `function*` — a generator. The `*` was an unconditional
-    // parse error, which failed the ENTIRE file: one generator
-    // anywhere and every sink in that file disappeared. We parse
-    // it as an ordinary function so the body is walked; `yield`
-    // is handled below.
-    let isGenerator = false;
-    if (lexer.peek() && lexer.peek().type.label === '*') {
-      lexer.advance();
-      isGenerator = true;
-    }
-    const nameTok = lexer.peek();
-    let id = null;
-    if (nameTok && nameTok.type.label === 'name') {
-      lexer.advance();
-      id = mkIdentifier(nameTok.value, nameTok);
-    }
-    expect(lexer, '(');
-    const params = parseParamList(lexer);
-    expect(lexer, ')');
-    tasks.push({ kind: 'finish_func_decl', startTok: t, id, params, isAsync: false, isGenerator });
-    tasks.push({ kind: 'restore_fn_flags', savedInAsync: lexer.inAsync, savedInGen: lexer.inGenerator });
-    lexer.inAsync = 0;
-    lexer.inGenerator = isGenerator ? 1 : 0;
-    tasks.push({ kind: 'parse_stmt' });
-    return;
-  }
-
-  // --- while loop ---
-  if (label === 'while') {
-    lexer.advance();
-    expect(lexer, '(');
-    const test = parseCommaExpression(lexer);
-    expect(lexer, ')');
-    tasks.push({ kind: 'finish_while', startTok: t, test });
-    tasks.push({ kind: 'parse_stmt' });
-    return;
-  }
-  // --- do-while loop ---
-  if (label === 'do') {
-    lexer.advance();
-    tasks.push({ kind: 'finish_do_while', startTok: t });
-    tasks.push({ kind: 'parse_stmt' });
-    return;
-  }
-  // --- for / for-in / for-of loop ---
-  if (label === 'for') {
-    lexer.advance();
-    // `for await (… of …)` — async iteration. Preserve `await: true` on
-    // the ForOfStatement so IR lowering and transfer unwrap awaited items
-    // and consult `Symbol.asyncIterator` first.
-    let isForAwait = false;
-    if (lexer.peek() && lexer.peek().type.label === 'name' &&
-        lexer.peek().value === 'await') {
-      lexer.advance();
-      isForAwait = true;
-    }
-    expect(lexer, '(');
-    // Parse the init slot. It may be:
-    //   * empty (just `;`)
-    //   * a VariableDeclaration (`var/let/const i = 0`)
-    //   * an Expression
-    let init = null;
-    const initTok = lexer.peek();
-    if (initTok && initTok.type.label === ';') {
-      // empty init
-    } else if (initTok && (initTok.type.label === 'var' ||
-               initTok.type.label === 'const' ||
-               (initTok.type.label === 'name' && initTok.value === 'let' &&
-                isLetDeclarationStart(lexer)))) {
-      const kind = initTok.type.label === 'var' ? 'var'
-        : initTok.type.label === 'const' ? 'const'
-        : 'let';
-      lexer.advance();
-      // Parse a single declarator list (no trailing ';' — we'll
-      // consume it below ourselves).
-      const declBuf = [];
-      parseVarDeclarationsInFor(lexer, kind, initTok, declBuf);
-      init = declBuf[0] || null;
-    } else {
-      // No-in restriction: `for (c in a)` must leave `in` for
-      // the header to consume. Without it the expression parser
-      // ate `c in a` as a relational expression and the header
-      // then demanded a `;`, so every bare-identifier for-in —
-      // `for (c in obj)`, the shape minifiers emit — failed.
-      init = withNoIn(() => parseCommaExpression(lexer));
-    }
-    // for-in / for-of. Either keyword follows the loop's binding
-    // target rather than a `;`, so we branch here on what the
-    // lexer actually produced.
-    //
-    // `init` is currently either a VariableDeclaration (whose
-    // single declarator IS the binding target) or an expression
-    // (an assignment target, `for (x of xs)`). Both shapes go
-    // straight into the ESTree node; the IR builder handles them.
-    const afterInit = lexer.peek();
-    if (afterInit && (afterInit.type.label === 'in' ||
-        (afterInit.type.label === 'name' && afterInit.value === 'of'))) {
-      const isOf = afterInit.type.label !== 'in';
-      lexer.advance();
-      // The iterated expression is comma-level: minifiers write
-      // `for (d in b = b || {}, a)` to fold a preceding statement
-      // into the header.
-      const right = parseCommaExpression(lexer);
-      expect(lexer, ')');
-      tasks.push({ kind: 'finish_for_in_of', startTok: t, left: init, right, isOf, isAwait: isForAwait });
-      tasks.push({ kind: 'parse_stmt' });
-      return;
-    }
-    expect(lexer, ';');
-    let test = null;
-    if (lexer.peek() && lexer.peek().type.label !== ';') {
-      test = parseCommaExpression(lexer);
-    }
-    expect(lexer, ';');
-    let update = null;
-    if (lexer.peek() && lexer.peek().type.label !== ')') {
-      update = parseCommaExpression(lexer);
-    }
-    expect(lexer, ')');
-    tasks.push({ kind: 'finish_for', startTok: t, init, test, update });
-    tasks.push({ kind: 'parse_stmt' });
-    return;
-  }
-  // --- class declaration ---
-  if (label === 'class') {
-    lexer.advance();
-    const nameTok = lexer.peek();
-    let id = null;
-    if (nameTok && nameTok.type.label === 'name') {
-      lexer.advance();
-      id = mkIdentifier(nameTok.value, nameTok);
-    }
-    let superClass = null;
-    if (lexer.peek() && lexer.peek().type.label === 'extends') {
-      lexer.advance();
-      superClass = runExprMachine(lexer, 'operand');
-    }
-    const body = parseClassBody(lexer);
-    outputs.push(mkClassDeclaration(id, superClass, body, t));
-    return;
-  }
-  // --- switch statement (iterative via task stack) ---
-  if (label === 'switch') {
-    lexer.advance();
-    expect(lexer, '(');
-    const disc = parseCommaExpression(lexer);
-    expect(lexer, ')');
-    expect(lexer, '{');
-    tasks.push({ kind: 'switch_cases', sw: { startTok: t, disc, cases: [] } });
-    return;
-  }
-  // --- with statement ---
-  if (label === 'with') {
-    lexer.advance();
-    expect(lexer, '(');
-    const obj = parseExpression(lexer);
-    expect(lexer, ')');
-    tasks.push({ kind: 'finish_with', startTok: t, obj });
-    tasks.push({ kind: 'parse_stmt' });
-    return;
-  }
-  // --- try / catch / finally ---
-  if (label === 'try') {
-    lexer.advance();
-    tasks.push({ kind: 'finish_try_body', startTok: t });
-    tasks.push({ kind: 'parse_stmt' });
-    return;
-  }
-  // --- throw ---
-  if (label === 'throw') {
-    lexer.advance();
-    const arg = parseCommaExpression(lexer);
-    if (lexer.peek() && lexer.peek().type.label === ';') lexer.advance();
-    outputs.push(mkThrowStatement(arg, t));
-    return;
-  }
-  // --- break / continue ---
-  if (label === 'break' || label === 'continue') {
-    lexer.advance();
-    const next = lexer.peek();
-    let labelName = null;
-    // Per spec `[no LineTerminator here]` before optional label.
-    if (next && next.type.label === 'name' && !lexer.hasNewlineBefore()) {
-      labelName = next.value;
-      lexer.advance();
-    }
-    if (lexer.peek() && lexer.peek().type.label === ';') lexer.advance();
-    outputs.push(label === 'break'
-      ? mkBreakStatement(labelName, t)
-      : mkContinueStatement(labelName, t));
-    return;
-  }
-
-  // --- labeled statement (`label: stmt`) ---
-  if (label === 'name' && lexer.peek2() && lexer.peek2().type.label === ':') {
-    lexer.advance(); // consume label name
-    lexer.advance(); // consume `:`
-    tasks.push({ kind: 'finish_labeled', label: mkIdentifier(t.value, t), startTok: t });
-    tasks.push({ kind: 'parse_stmt' });
-    return;
-  }
-
-  // --- ES module export declarations ---
-  if (label === 'export') {
-    const startTok = t;
-    const n2 = lexer.peek2();
-    if (n2) {
-      const nl = n2.type.label;
-      if (nl === 'function' || nl === 'class' || nl === 'var' || nl === 'const' ||
-          (nl === 'name' && (n2.value === 'let' || n2.value === 'async'))) {
-        lexer.advance(); // consume `export`
-        tasks.push({ kind: 'finish_export_named', startTok });
-        tasks.push({ kind: 'parse_stmt' });
-        return;
-      }
-      if (nl === 'default') {
-        lexer.advance(); // consume `export`
-        lexer.advance(); // consume `default`
-        const after = lexer.peek();
-        if (after && after.type.label === 'function') {
-          const p2 = lexer.peek2();
-          if (p2 && p2.type.label === 'name') {
-            tasks.push({ kind: 'finish_export_default', startTok });
-            tasks.push({ kind: 'parse_stmt' });
-            return;
-          }
-        } else if (after && after.type.label === 'class') {
-          const p2 = lexer.peek2();
-          if (p2 && p2.type.label === 'name') {
-            tasks.push({ kind: 'finish_export_default', startTok });
-            tasks.push({ kind: 'parse_stmt' });
-            return;
-          }
-        }
-        const expr = parseExpression(lexer);
-        if (lexer.peek() && lexer.peek().type.label === ';') lexer.advance();
-        outputs.push(mkExportDefaultDeclaration(expr, startTok, expr));
-        return;
-      }
-      if (nl === '*') {
-        const node = parseExportAllDeclaration(lexer, startTok);
-        if (node) { outputs.push(node); return; }
-      }
-      if (nl === '{') {
-        const node = parseExportSpecifierList(lexer, startTok);
-        if (node) { outputs.push(node); return; }
-      }
-    }
-  }
-
-  // Dynamic `import(url)` or `import.meta` at statement start: parse
-  // as an ExpressionStatement rather than an ImportDeclaration.
-  if (label === 'import' && lexer.peek2() &&
-      (lexer.peek2().type.label === '(' || lexer.peek2().type.label === '.')) {
-    const expr = parseCommaExpression(lexer);
-    const semiTok = (lexer.peek() && lexer.peek().type.label === ';') ? lexer.advance() : null;
-    outputs.push(mkExpressionStatement(expr, semiTok));
-    return;
-  }
-
-  // --- ES module import declarations ---
-  if (label === 'import') {
-    const node = parseImportDeclaration(lexer, t);
-    if (node) {
-      outputs.push(node);
-      return;
-    }
-  }
-
-  // Keywords not yet implemented: skip to the next `;`, newline
-  // statement boundary, or enclosing `}`, then emit a marker node.
-  if (isUnhandledStatementKeyword(label)) {
-    const startTok = t;
-    const endTok = skipToNextStatementBoundary(lexer);
-    outputs.push(mkUnimplementedStatement(label, startTok, endTok));
-    return;
-  }
-
-  // Expression statement — fall-through. The expression parser
-  // propagates errors; unknown primaries become
-  // UnimplementedExpression markers inside parsePrimary rather
-  // than via exception-and-recover here.
-  // Comma-level: a minifier folds a run of statements into one
-  // `a(), b(), c();`. Stopping at the first comma left the rest
-  // of the line unconsumed and the parse derailed — this is what
-  // `do t%2&&(r+=n), t=f(t/2); while (t)` tripped over.
-  const expr = parseCommaExpression(lexer);
-  const semiTok = (lexer.peek() && lexer.peek().type.label === ';') ? lexer.advance() : null;
-  outputs.push(mkExpressionStatement(expr, semiTok));
-}
-
-// Keywords that introduce statement constructs we haven't
-// implemented yet. Each becomes an UnimplementedStatement marker
-// until the corresponding transfer function is written.
-const UNHANDLED_STATEMENT_KEYWORDS = new Set([
-  'import', 'export',
+// Tokens that can begin an expression. `/` and `/=` count: where an
+// operand is expected they open a RegExp literal.
+const STARTS_EXPR = new Set([
+  'name', 'num', 'string', 'privateId', '(', '[', '{', '`', '/', '/=',
+  '!', '~', '+', '-', '++/--',
+  'this', 'super', 'null', 'true', 'false', 'new', 'function', 'class',
+  'typeof', 'void', 'delete', 'import',
 ]);
 
-function isUnhandledStatementKeyword(label) {
-  return UNHANDLED_STATEMENT_KEYWORDS.has(label);
-}
+// What a statement position admits besides plain statements.
+const DECL_ALL = 2;   // StatementListItem: every declaration
+const DECL_FN = 1;    // `if` / label body: Annex B plain function declaration
+const DECL_NONE = 0;  // loop / `with` body: statements only
 
-const IMPORT_EXPORT_CONTINUATION_PREV = new Set([
-  'import', 'export', 'default', 'from', 'as', ',', '*',
-]);
-const IMPORT_EXPORT_CONTINUATION_NEXT = new Set([
-  'from', 'as', ',', 'with', 'assert',
-]);
+// Start requests for the machine (see `parse`).
+const M_NONE = 0;
+const M_STMT = 1;     // Statement / StatementListItem (per `modeArg`)
+const M_EXPR = 2;     // Expression (comma-separated)
+const M_ASSIGN = 3;   // AssignmentExpression
+const M_PATTERN = 4;  // BindingIdentifier | BindingPattern
+const M_LHS = 5;      // LeftHandSideExpression (class heritage)
+const M_BLOCK = 6;    // `{ StatementList }`
 
-// Advance past tokens until we reach a semicolon, a newline
-// statement boundary, or a balanced `}` that closes the enclosing
-// scope. This keeps the parser's cursor at a resumable position
-// after an unimplemented construct without swallowing subsequent
-// statements in the file.
-function skipToNextStatementBoundary(lexer) {
-  let depth = 0;
-  let last = lexer.peek();
-  let consumed = 0;
-  while (!lexer.eof()) {
-    const t = lexer.peek();
-    const label = t.type.label;
-    if (depth === 0 && consumed > 0 && lexer.hasNewlineBefore()) {
-      const prevKey = last && (last.type.label === 'name' ? last.value : last.type.label);
-      const curKey = label === 'name' ? t.value : label;
-      if (!IMPORT_EXPORT_CONTINUATION_PREV.has(prevKey) &&
-          !IMPORT_EXPORT_CONTINUATION_NEXT.has(curKey)) {
-        return last;
-      }
-    }
-    if (label === '(' || label === '[' || label === '{') {
-      depth++;
-      last = lexer.advance();
-      consumed++;
-      continue;
-    }
-    if (label === ')' || label === ']' || label === '}') {
-      if (depth === 0) return last;
-      depth--;
-      last = lexer.advance();
-      consumed++;
-      continue;
-    }
-    if (depth === 0 && label === ';') {
-      last = lexer.advance();
-      return last;
-    }
-    last = lexer.advance();
-    consumed++;
+// --- The parser --------------------------------------------------------
+//
+// One loop, one stack. A FRAME is a suspended construct waiting for a
+// sub-result: `{ h: handler, …state }`. Each step either issues a start
+// request (`mode`), which dispatches on the current token and usually
+// pushes a frame, or holds a finished node in `val`, which is handed to
+// the handler of the top frame. Handlers never call the machine back,
+// so nesting depth lives on `frames`, never on the JavaScript stack.
+//
+// Division vs RegExp and block-`}` vs template-`}` are decided here,
+// by grammar position, and requested from the lexer explicitly:
+// `rescanRegExp` only where a primary expression starts, and
+// `readTemplateSpan` only inside a template literal.
+//
+// Syntax errors are values too. `fail` records the FIRST error and
+// freezes the token stream on an inert token; the step that was running
+// finishes on well-formed (if meaningless) data and the machine stops
+// before the next one. `parse` therefore does not throw on bad input — it
+// returns `{ program, error, tokens }` — which is what lets the module
+// pre-scan (`createTokenStream`), which runs outside the engine's
+// boundary handlers, use the real grammar. `parseModule` raises the
+// recorded error at the API boundary. (The one exception is a RegExp
+// pattern the host engine cannot compile, which the lexer raises
+// directly; the pre-scan does not compile patterns.)
+//
+// Rule for code in here: after a call that may fail (`fail`,
+// `unexpected`, `expect`, `semicolon`, the target checks …) either
+// return straight away, or touch only values that are valid tokens /
+// nodes regardless; and every loop in a step starts with `if (error)`.
+const DEAD_TYPE = Object.freeze({ label: '(error)', keyword: undefined });
+const EOF_TYPE = Object.freeze({ label: 'eof', keyword: undefined });
+
+function parse(source, filename, options) {
+  const opts = options || {};
+  const sourceType = opts.sourceType || 'script';
+  const isModule = sourceType === 'module';
+  const src = String(source == null ? '' : source);
+  const tz = createTokenizer(src, filename, {
+    module: isModule,
+    compileRegExp: opts.compileRegExp !== false,
+  });
+  // When set, every token is appended as the grammar consumes it.
+  const sink = opts.tokens ? [] : null;
+
+  let error = null;
+
+  // ---- token stream: current token + up to two tokens of lookahead ----
+  //
+  // Lookahead is only ever requested while the current token is an
+  // identifier or keyword, so the tokens it reads are read in the same
+  // lexical mode the parser would have asked for anyway.
+  let cur = null;
+  let la1 = null;
+  let la2 = null;
+  let last = null;   // most recently consumed token
+
+  function fail(msg, at) {
+    if (error !== null) return;
+    const p = at == null ? cur.start : (typeof at === 'number' ? at : sPos(at));
+    error = tz.errorAt(msg, p);
+    const loc = { line: error.loc.line, column: error.loc.column };
+    cur = la1 = la2 = {
+      type: DEAD_TYPE, value: undefined, start: p, end: p, loc: { start: loc, end: loc }, nl: false,
+    };
+    if (last === null) last = cur;
   }
-  return last;
-}
-
-function mkModuleSpanLoc(startTok, endObj) {
-  if (!startTok || !startTok.loc) return null;
-  const endLoc = (endObj && endObj.loc && endObj.loc.end) ? endObj.loc.end : startTok.loc.end;
-  return { start: startTok.loc.start, end: endLoc };
-}
-
-function mkImportDeclaration(specifiers, source, startTok, endObj) {
-  return {
-    type: 'ImportDeclaration',
-    specifiers,
-    source,
-    loc: mkModuleSpanLoc(startTok, endObj),
-    start: startTok ? startTok.start : 0,
-    end: (endObj && endObj.end != null) ? endObj.end : (startTok ? startTok.end : 0),
-  };
-}
-
-function mkExportNamedDeclaration(declaration, specifiers, source, startTok, endObj) {
-  return {
-    type: 'ExportNamedDeclaration',
-    declaration: declaration || null,
-    specifiers: specifiers || [],
-    source: source || null,
-    loc: mkModuleSpanLoc(startTok, endObj),
-    start: startTok ? startTok.start : 0,
-    end: (endObj && endObj.end != null) ? endObj.end : (startTok ? startTok.end : 0),
-  };
-}
-
-function mkExportDefaultDeclaration(declaration, startTok, endObj) {
-  return {
-    type: 'ExportDefaultDeclaration',
-    declaration,
-    loc: mkModuleSpanLoc(startTok, endObj),
-    start: startTok ? startTok.start : 0,
-    end: (endObj && endObj.end != null) ? endObj.end : (startTok ? startTok.end : 0),
-  };
-}
-
-function mkExportAllDeclaration(source, exported, startTok, endObj) {
-  return {
-    type: 'ExportAllDeclaration',
-    source,
-    exported: exported || null,
-    loc: mkModuleSpanLoc(startTok, endObj),
-    start: startTok ? startTok.start : 0,
-    end: (endObj && endObj.end != null) ? endObj.end : (startTok ? startTok.end : 0),
-  };
-}
-
-function readModuleExportName(lexer) {
-  const t = lexer.peek();
-  if (!t) return null;
-  if (t.type.label === 'string') {
-    lexer.advance();
-    return { name: String(t.value), tok: t };
+  // A token straight from the lexer; a malformed one becomes the error.
+  function lexed(t) {
+    if (t.type.label !== 'invalid') return t;
+    if (cur === null) cur = t;
+    fail(t.value.msg, t.value.pos);
+    return cur;
   }
-  if (t.type.label === 'name' || t.type.keyword) {
-    lexer.advance();
-    return { name: t.value != null ? String(t.value) : String(t.type.label), tok: t };
-  }
-  return null;
-}
+  cur = lexed(tz.next());
+  last = cur;
 
-function skipOptionalImportAttributes(lexer) {
-  const t = lexer.peek();
-  if (!t) return null;
-  const isAttrKw = (t.type.label === 'with') || (t.type.label === 'name' && t.value === 'assert');
-  if (!isAttrKw) return null;
-  const n2 = lexer.peek2();
-  if (!n2 || n2.type.label !== '{') return null;
-  lexer.advance(); // consume `with` / `assert`
-  let depth = 0;
-  let last = null;
-  while (!lexer.eof()) {
-    const cur = lexer.advance();
+  function next() {
     last = cur;
-    if (cur.type.label === '{') depth++;
-    else if (cur.type.label === '}') {
-      depth--;
-      if (depth === 0) break;
-    }
-  }
-  return last;
-}
-
-function parseImportDeclaration(lexer, startTok) {
-  lexer.advance(); // consume `import`
-  const specifiers = [];
-  const next = lexer.peek();
-  if (!next) return null;
-
-  // Side-effect import: `import './poly.js';`
-  if (next.type.label === 'string') {
-    const srcTok = lexer.advance();
-    let endObj = srcTok;
-    const attrEnd = skipOptionalImportAttributes(lexer);
-    if (attrEnd) endObj = attrEnd;
-    if (lexer.peek() && lexer.peek().type.label === ';') endObj = lexer.advance();
-    return mkImportDeclaration(specifiers, mkLiteral(srcTok.value, srcTok), startTok, endObj);
-  }
-
-  // Optional default binding: `import def ...`
-  if (next.type.label === 'name') {
-    const defTok = lexer.advance();
-    specifiers.push({
-      type: 'ImportDefaultSpecifier',
-      local: mkIdentifier(defTok.value, defTok),
-    });
-    if (lexer.peek() && lexer.peek().type.label === ',') {
-      lexer.advance();
-    }
-  }
-
-  // Optional namespace or named bindings.
-  const cur = lexer.peek();
-  if (cur && cur.type.label === '*') {
-    lexer.advance(); // `*`
-    const asTok = lexer.peek();
-    if (asTok && asTok.type.label === 'name' && asTok.value === 'as') {
-      lexer.advance();
-    }
-    const local = readModuleExportName(lexer);
-    if (local) {
-      specifiers.push({
-        type: 'ImportNamespaceSpecifier',
-        local: mkIdentifier(local.name, local.tok),
-      });
-    }
-  } else if (cur && cur.type.label === '{') {
-    lexer.advance(); // `{`
-    while (!lexer.eof()) {
-      const p = lexer.peek();
-      if (!p || p.type.label === '}') {
-        if (p) lexer.advance();
-        break;
-      }
-      const imp = readModuleExportName(lexer);
-      if (!imp) break;
-      let loc = imp;
-      const maybeAs = lexer.peek();
-      if (maybeAs && maybeAs.type.label === 'name' && maybeAs.value === 'as') {
-        lexer.advance();
-        const aliased = readModuleExportName(lexer);
-        if (aliased) loc = aliased;
-      }
-      specifiers.push({
-        type: 'ImportSpecifier',
-        imported: mkIdentifier(imp.name, imp.tok),
-        local: mkIdentifier(loc.name, loc.tok),
-      });
-      if (lexer.peek() && lexer.peek().type.label === ',') {
-        lexer.advance();
-      }
-    }
-  }
-
-  const fromTok = lexer.peek();
-  if (fromTok && fromTok.type.label === 'name' && fromTok.value === 'from') {
-    lexer.advance();
-  }
-  const srcTok = lexer.peek();
-  if (!srcTok || srcTok.type.label !== 'string') {
-    const endTok = skipToNextStatementBoundary(lexer);
-    return mkUnimplementedStatement('import', startTok, endTok);
-  }
-  lexer.advance();
-  let endObj = srcTok;
-  const attrEnd = skipOptionalImportAttributes(lexer);
-  if (attrEnd) endObj = attrEnd;
-  if (lexer.peek() && lexer.peek().type.label === ';') endObj = lexer.advance();
-  return mkImportDeclaration(specifiers, mkLiteral(srcTok.value, srcTok), startTok, endObj);
-}
-
-function parseExportAllDeclaration(lexer, startTok) {
-  lexer.advance(); // `export`
-  lexer.advance(); // `*`
-  let exported = null;
-  const maybeAs = lexer.peek();
-  if (maybeAs && maybeAs.type.label === 'name' && maybeAs.value === 'as') {
-    lexer.advance();
-    const nm = readModuleExportName(lexer);
-    if (nm) exported = mkIdentifier(nm.name, nm.tok);
-  }
-  const fromTok = lexer.peek();
-  if (fromTok && fromTok.type.label === 'name' && fromTok.value === 'from') {
-    lexer.advance();
-  }
-  const srcTok = lexer.peek();
-  if (!srcTok || srcTok.type.label !== 'string') {
-    const endTok = skipToNextStatementBoundary(lexer);
-    return mkUnimplementedStatement('export', startTok, endTok);
-  }
-  lexer.advance();
-  let endObj = srcTok;
-  const attrEnd = skipOptionalImportAttributes(lexer);
-  if (attrEnd) endObj = attrEnd;
-  if (lexer.peek() && lexer.peek().type.label === ';') endObj = lexer.advance();
-  return mkExportAllDeclaration(mkLiteral(srcTok.value, srcTok), exported, startTok, endObj);
-}
-
-function parseExportSpecifierList(lexer, startTok) {
-  lexer.advance(); // `export`
-  lexer.advance(); // `{`
-  const specifiers = [];
-  let endObj = startTok;
-  while (!lexer.eof()) {
-    const p = lexer.peek();
-    if (!p || p.type.label === '}') {
-      if (p) endObj = lexer.advance();
-      break;
-    }
-    const loc = readModuleExportName(lexer);
-    if (!loc) break;
-    let exp = loc;
-    const maybeAs = lexer.peek();
-    if (maybeAs && maybeAs.type.label === 'name' && maybeAs.value === 'as') {
-      lexer.advance();
-      const aliased = readModuleExportName(lexer);
-      if (aliased) exp = aliased;
-    }
-    specifiers.push({
-      type: 'ExportSpecifier',
-      local: mkIdentifier(loc.name, loc.tok),
-      exported: mkIdentifier(exp.name, exp.tok),
-    });
-    if (lexer.peek() && lexer.peek().type.label === ',') {
-      lexer.advance();
-    }
-  }
-  let source = null;
-  const fromTok = lexer.peek();
-  if (fromTok && fromTok.type.label === 'name' && fromTok.value === 'from') {
-    lexer.advance();
-    const srcTok = lexer.peek();
-    if (srcTok && srcTok.type.label === 'string') {
-      lexer.advance();
-      source = mkLiteral(srcTok.value, srcTok);
-      endObj = srcTok;
-      const attrEnd = skipOptionalImportAttributes(lexer);
-      if (attrEnd) endObj = attrEnd;
-    }
-  }
-  if (lexer.peek() && lexer.peek().type.label === ';') endObj = lexer.advance();
-  return mkExportNamedDeclaration(null, specifiers, source, startTok, endObj);
-}
-
-function parseVarDeclarations(lexer, kind, startTok, outputs) {
-  const decls = [];
-  while (true) {
-    const target = parseBindingTarget(lexer);
-    let init = null;
-    const next = lexer.peek();
-    if (next && next.type.label === '=') {
-      lexer.advance();
-      init = parseExpression(lexer);
-    }
-    decls.push(mkVariableDeclarator(target, init));
-    if (lexer.peek() && lexer.peek().type.label === ',') {
-      lexer.advance();
-      continue;
-    }
-    break;
-  }
-  const semiTok = (lexer.peek() && lexer.peek().type.label === ';') ? lexer.advance() : null;
-  outputs.push(mkVariableDeclaration(kind, decls, startTok, semiTok));
-}
-
-function parseParamList(lexer) {
-  const params = [];
-  if (lexer.peek() && lexer.peek().type.label === ')') return params;
-  while (!lexer.eof()) {
-    // `...rest`
-    if (lexer.peek() && lexer.peek().type.label === '...') {
-      const restTok = lexer.advance();
-      const target = parseBindingTarget(lexer);
-      params.push(mkRestElement(target, restTok));
-      // Rest must be the last param.
-      break;
-    }
-    const target = parseBindingTarget(lexer);
-    // Default value: `x = 1`
-    if (lexer.peek() && lexer.peek().type.label === '=') {
-      lexer.advance();
-      const def = parseExpression(lexer);
-      params.push(mkAssignmentPattern(target, def));
+    if (error !== null) return last;
+    if (sink !== null) sink.push(last);
+    if (la1 !== null) {
+      cur = la1;
+      la1 = la2;
+      la2 = null;
     } else {
-      params.push(target);
+      cur = lexed(tz.next());
     }
-    if (lexer.peek() && lexer.peek().type.label === ',') {
-      lexer.advance();
-      // Trailing comma in a parameter list: `function f(a, b,)`.
-      if (lexer.peek() && lexer.peek().type.label === ')') break;
-      continue;
-    }
-    break;
+    return last;
   }
-  return params;
-}
+  function peek2() {
+    if (la1 === null) {
+      const t = lexed(tz.next());
+      if (error !== null) return cur;
+      la1 = t;
+    }
+    return la1;
+  }
+  function peek3() {
+    peek2();
+    if (la2 === null) {
+      const t = lexed(tz.next());
+      if (error !== null) return cur;
+      la2 = t;
+    }
+    return la2;
+  }
+  function is(label) { return cur.type.label === label; }
+  function isName(value) { return cur.type.label === 'name' && cur.value === value; }
+  function eat(label) { return cur.type.label === label ? next() : null; }
 
-// parseBindingTarget — iterative parser for Identifier, ObjectPattern,
-// and ArrayPattern (supports arbitrary nesting depth, computed keys
-// `{ [k]: v = def }`, rest elements, holes, and EOF guards).
-function parseBindingTarget(lexer) {
+  function describe(t) {
+    const l = t.type.label;
+    if (l === 'eof') return 'end of input';
+    if (l === 'name') return 'identifier `' + t.value + '`';
+    if (l === 'privateId') return '`#' + t.value + '`';
+    if (l === 'string') return 'string';
+    if (l === 'num') return 'number';
+    return '`' + (typeof t.value === 'string' ? t.value : l) + '`';
+  }
+  function unexpected(t) {
+    const tok = t || cur;
+    fail(tok.type.label === 'eof' ? 'Unexpected end of input' : 'Unexpected token ' + describe(tok), tok.start);
+  }
+  // Always returns a token (the inert one after a failure).
+  function expect(label) {
+    if (cur.type.label !== label) {
+      fail('Expected `' + label + '` but found ' + describe(cur));
+    }
+    return next();
+  }
+  function expectName(value) {
+    if (!isName(value)) fail('Expected `' + value + '` but found ' + describe(cur));
+    return next();
+  }
+  // End of a statement: an explicit `;`, or automatic semicolon
+  // insertion — which applies only before `}`, at the end of the input,
+  // or when a line break precedes the offending token. Returns the `;`
+  // token or null.
+  function semicolon() {
+    if (cur.type.label === ';') return next();
+    if (cur.nl || cur.type.label === '}' || cur.type.label === 'eof') return null;
+    unexpected();
+    return null;
+  }
+
+  // ---- machine registers ----
+  const NOVAL = {};
   const frames = [];
-  let needTarget = true;
-  let val = null;
+  let mode = M_NONE;
+  let modeArg = 0;
+  let val = NOVAL;
 
-  function stepFrame(frame) {
-    if (frame.kind === 'obj_pat') {
-      while (!lexer.eof() && lexer.peek().type.label !== '}') {
-        const cur = lexer.peek();
-        if (cur.type.label === '...') {
-          frame.waiting = { kind: 'rest', tok: lexer.advance() };
-          needTarget = true;
-          return;
+  // ---- grammar context ----
+  let noIn = false;         // the [~In] parameter: `in` is not an operator (for-init)
+  let inAsync = false;      // [+Await]
+  let inGenerator = false;  // [+Yield]
+  let inFunction = false;   // inside any function / class element body
+  let noReturn = false;     // directly inside a class static block
+  let classDepth = 0;       // enclosing class bodies (private names need one)
+
+  // Shorthand-with-initialiser properties (`{ a = 1 }`) are only legal
+  // if the object literal turns out to be a pattern. Each one is
+  // recorded here and removed when a pattern claims it; anything left
+  // at the end of the parse is a syntax error.
+  const coverInits = new Set();
+  // Array literals written with a comma after a final spread element
+  // (`[...a,]`): fine as an array, never as a pattern.
+  const restCommas = new Set();
+
+  // `break` / `continue` targets of the function being parsed.
+  let labels = [];       // { name, loop, fresh } — `fresh` until its statement starts
+  let breakDepth = 0;    // enclosing loops and switches
+  let loopDepth = 0;     // enclosing loops
+
+  function top() { return frames[frames.length - 1]; }
+
+  // ====================================================================
+  // Assignment targets and parameter lists (cover grammars)
+  // ====================================================================
+
+  function inOptionalChain(node) {
+    let n = node;
+    while (n && (n.type === 'MemberExpression' || n.type === 'CallExpression')) {
+      if (n.optional) return true;
+      const inner = n.type === 'MemberExpression' ? n.object : n.callee;
+      if (!inner || inner._paren) return false;
+      n = inner;
+    }
+    return false;
+  }
+
+  function isTaggedTemplateCall(node) {
+    const a0 = node.arguments[0];
+    return !!(a0 && a0._templateRaw);
+  }
+
+  // Simple assignment target. A plain call is admitted because engines
+  // accept `f() = 1` in sloppy code and fail only when it runs.
+  function isSimpleTarget(node, allowCall) {
+    if (node.type === 'Identifier') return true;
+    if (node.type === 'MemberExpression') return !inOptionalChain(node);
+    if (allowCall && node.type === 'CallExpression') {
+      return !inOptionalChain(node) && !isTaggedTemplateCall(node) &&
+        node.callee.type !== 'Super' &&
+        !(node.callee.type === 'Identifier' && node.callee.name === 'import' && !node.callee._paren);
+    }
+    return false;
+  }
+
+  function checkSimpleTarget(node, what) {
+    if (!isSimpleTarget(node, true)) fail('Invalid ' + what, node);
+  }
+
+  // Validate `root` — an unparenthesised array / object literal — as a
+  // destructuring assignment pattern. The tree is left as parsed.
+  function checkAssignmentPattern(root) {
+    const stack = [root];
+    while (stack.length > 0) {
+      const n = stack.pop();
+      const isArray = n.type === 'ArrayExpression';
+      const items = isArray ? n.elements : n.properties;
+      for (let i = 0; i < items.length; i++) {
+        let el = items[i];
+        if (el === null) continue;
+        if (el.type === 'SpreadElement') {
+          if (i !== items.length - 1 || restCommas.has(n)) return fail('Rest element must be last', el);
+          el = el.argument;
+          if (!isArray && !isSimpleTarget(el, false)) return fail('Invalid rest target', el);
+        } else if (!isArray) {
+          if (el.method || el.kind !== 'init') return fail('Invalid destructuring target', el);
+          el = el.value;
+          if (el.type === 'AssignmentPattern') {       // `{ a = 1 }`
+            coverInits.delete(items[i]);
+            continue;
+          }
         }
-        // Computed property key in destructuring: `const { [k]: v = d } = o`.
-        if (cur.type.label === '[') {
-          const openTok = lexer.advance();
-          const keyExpr = withInAllowed(() => parseExpression(lexer));
-          expect(lexer, ']');
-          expect(lexer, ':');
-          frame.waiting = { kind: 'prop', key: keyExpr, shorthand: false, computed: true, tok: openTok };
-          needTarget = true;
-          return;
+        // `target = default`: the target was validated when the
+        // assignment itself was parsed.
+        if (el.type === 'AssignmentExpression' && el.operator === '=' && !el._paren) continue;
+        if (isSimpleTarget(el, false)) continue;
+        if (!el._paren && (el.type === 'ArrayExpression' || el.type === 'ObjectExpression')) {
+          stack.push(el);
+          continue;
         }
-        if (cur.type.label !== 'name' && cur.type.label !== 'string' &&
-            cur.type.label !== 'num' && !cur.type.keyword) {
-          throw parseError(lexer, 'expected property name in destructuring pattern');
-        }
-        lexer.advance();
-        const keyName = String(cur.value != null ? cur.value : cur.type.label);
-        const key = mkIdentifier(keyName, cur);
-        if (lexer.peek() && lexer.peek().type.label === ':') {
-          lexer.advance();
-          frame.waiting = { kind: 'prop', key, shorthand: false, computed: false, tok: cur };
-          needTarget = true;
-          return;
-        }
-        let propVal = mkIdentifier(keyName, cur);
-        if (lexer.peek() && lexer.peek().type.label === '=') {
-          lexer.advance();
-          const def = parseExpression(lexer);
-          propVal = mkAssignmentPattern(propVal, def);
-        }
-        frame.properties.push(mkObjectPatternProperty(key, propVal, true, cur, false));
-        if (lexer.peek() && lexer.peek().type.label === ',') lexer.advance();
+        return fail('Invalid destructuring target', el);
       }
-      expect(lexer, '}');
-      frames.pop();
-      val = mkObjectPattern(frame.properties, frame.startTok);
-      needTarget = false;
+    }
+  }
+
+  function checkAssignTarget(node, op) {
+    // The sloppy-mode tolerance for call targets predates the logical
+    // assignment operators and does not extend to them.
+    if (isSimpleTarget(node, op !== '&&=' && op !== '||=' && op !== '??=')) return;
+    if (op === '=' && !node._paren &&
+        (node.type === 'ArrayExpression' || node.type === 'ObjectExpression')) {
+      checkAssignmentPattern(node);
       return;
     }
-    // arr_pat
-    while (!lexer.eof() && lexer.peek().type.label !== ']') {
-      const cur = lexer.peek();
-      if (cur.type.label === ',') {
-        frame.elements.push(null);
-        lexer.advance();
-        continue;
+    fail('Invalid assignment target', node);
+  }
+
+  // toParams — reinterpret expressions parsed under the parenthesised
+  // cover grammar as formal parameters, so `({a: x = 1, ...rest}) => …`
+  // yields real ObjectPattern / AssignmentPattern / RestElement nodes.
+  //
+  // Rewrites node types in place, driven by an explicit work stack
+  // rather than recursion: a pattern can nest arbitrarily deep
+  // (`([[[[x]]]]) => 0`).
+  function toParams(items) {
+    const stack = [];
+    for (let i = items.length - 1; i >= 0; i--) stack.push(items[i]);
+    while (stack.length > 0) {
+      const n = stack.pop();
+      if (n._paren) {
+        fail('Invalid parenthesised parameter', n);
+        return items;
       }
-      if (cur.type.label === '...') {
-        frame.waiting = { kind: 'rest', tok: lexer.advance() };
-        needTarget = true;
+      switch (n.type) {
+        case 'Identifier':
+        case 'ObjectPattern':
+        case 'ArrayPattern':
+          break;
+        case 'ArrayExpression':
+          n.type = 'ArrayPattern';
+          for (let i = n.elements.length - 1; i >= 0; i--) {
+            const el = n.elements[i];
+            if (el === null) continue;
+            if (el.type === 'SpreadElement' && (i !== n.elements.length - 1 || restCommas.has(n))) {
+              fail('Rest element must be last', el);
+              return items;
+            }
+            stack.push(el);
+          }
+          break;
+        case 'ObjectExpression':
+          n.type = 'ObjectPattern';
+          for (let i = n.properties.length - 1; i >= 0; i--) {
+            const pr = n.properties[i];
+            if (pr.type === 'SpreadElement') {
+              if (i !== n.properties.length - 1) {
+                fail('Rest element must be last', pr);
+                return items;
+              }
+              stack.push(pr);
+              continue;
+            }
+            if (pr.method || pr.kind !== 'init') {
+              fail('Invalid parameter', pr);
+              return items;
+            }
+            coverInits.delete(pr);
+            stack.push(pr.value);
+          }
+          break;
+        case 'SpreadElement':
+          n.type = 'RestElement';
+          stack.push(n.argument);
+          break;
+        case 'RestElement':
+          stack.push(n.argument);
+          break;
+        // `(a = 1) => …`: an assignment in parameter position is a
+        // default value. Only the target side is a pattern.
+        case 'AssignmentExpression':
+          if (n.operator !== '=') {
+            fail('Invalid parameter', n);
+            return items;
+          }
+          n.type = 'AssignmentPattern';
+          stack.push(n.left);
+          break;
+        case 'AssignmentPattern':
+          stack.push(n.left);
+          break;
+        default:
+          fail('Invalid parameter', n);
+          return items;
+      }
+    }
+    return items;
+  }
+
+  // ====================================================================
+  // Contextual keywords
+  // ====================================================================
+
+  // `let` at the start of a StatementListItem (or `for` init) introduces
+  // a declaration when followed by a binding: an identifier, `[` or `{`.
+  // Anything else (`let = 1`, `let.x`, `let(…)`, `let in o`) is the
+  // identifier `let`.
+  function isLetDeclarationStart() {
+    const l = peek2().type.label;
+    return l === 'name' || l === '[' || l === '{';
+  }
+
+  // ES2026 Explicit Resource Management: `using x = …` (no
+  // LineTerminator between `using` and the binding identifier;
+  // `using of` is left to the `for (using of …)` reading).
+  function isUsingBinding(n) {
+    return n.type.label === 'name' && !n.nl && n.value !== 'of';
+  }
+
+  // Whether `await` (the current token) is the unary operator.
+  //
+  // Inside an async function and at the top level of a module it always
+  // is. Inside any other function it never is. That leaves the top
+  // level of a script — where this analyser is routinely handed ES
+  // modules without being told — so there `await` is read as the
+  // operator when an operand follows on the same line and the reading
+  // as an identifier (`await(x)`, `await + 1`) is not also plausible.
+  function awaitIsOperator() {
+    if (inAsync) return true;
+    if (inFunction) return false;
+    if (isModule) return true;
+    const n = peek2();
+    if (n.nl) return false;
+    const l = n.type.label;
+    if (l === '(' || l === '+' || l === '-' || l === '/' || l === '/=' || l === '++/--' || l === '`') {
+      return false;
+    }
+    if (l === 'name' && n.value === 'of') return false;   // `for (await of xs)`
+    return STARTS_EXPR.has(l);
+  }
+
+  function isKeyStart(t, allowPrivate) {
+    const l = t.type.label;
+    return l === 'name' || l === 'string' || l === 'num' || l === '[' ||
+      (allowPrivate && l === 'privateId') || !!t.type.keyword;
+  }
+
+  // ====================================================================
+  // Expressions
+  // ====================================================================
+
+  // An arrow function is an AssignmentExpression: it may only begin
+  // where one begins — the first operand of an expression, with no
+  // unary operator or `new` in front — and nothing can be applied to
+  // it afterwards. In frame terms: [assign, binary, operand] are on top
+  // and all still empty.
+  function arrowPositionOk(at) {
+    const n = frames.length;
+    const op = n >= 3 ? frames[n - 1] : null;
+    if (op === null || op.h !== onOperand || op.prefixes !== null || op.news !== null ||
+        frames[n - 2].h !== onBinary || frames[n - 2].out !== null ||
+        frames[n - 3].h !== onAssign) {
+      fail('Unexpected `=>`: an arrow function is not allowed here', at);
+      return false;
+    }
+    return true;
+  }
+
+  // Function boundaries: `await` / `yield` status and the set of
+  // `break` / `continue` targets start afresh inside, and are restored
+  // from the frame afterwards.
+  function enterFunction(f, isAsync, isGenerator) {
+    f.sAsync = inAsync;
+    f.sGen = inGenerator;
+    f.sFn = inFunction;
+    f.sLabels = labels;
+    f.sBreak = breakDepth;
+    f.sLoop = loopDepth;
+    f.sNoReturn = noReturn;
+    noReturn = false;
+    inAsync = isAsync;
+    inGenerator = isGenerator;
+    inFunction = true;
+    labels = [];
+    breakDepth = 0;
+    loopDepth = 0;
+  }
+  function leaveFunction(f) {
+    inAsync = f.sAsync;
+    inGenerator = f.sGen;
+    inFunction = f.sFn;
+    labels = f.sLabels;
+    breakDepth = f.sBreak;
+    loopDepth = f.sLoop;
+    noReturn = f.sNoReturn;
+  }
+
+  // The `=>` has been consumed. Replaces the (empty) expression frames
+  // with the arrow, so its result goes straight to whoever asked for
+  // the AssignmentExpression: `() => {}` followed by `(`, `.`, `+`,
+  // `?` or `=` is not a continuation of the arrow.
+  function startArrowBody(params, startRef, isAsync) {
+    frames.length -= 3;
+    const f = {
+      h: onArrow, params, startRef, isAsync, sNoIn: noIn, block: false,
+      sAsync: false, sGen: false, sFn: false, sLabels: null, sBreak: 0, sLoop: 0, sNoReturn: false,
+    };
+    frames.push(f);
+    enterFunction(f, isAsync, false);
+    if (cur.type.label === '{') {
+      f.block = true;
+      noIn = false;
+      mode = M_BLOCK;
+    } else {
+      mode = M_ASSIGN;   // ConciseBody inherits the [In] parameter
+    }
+  }
+  function onArrow(f, body) {
+    frames.pop();
+    leaveFunction(f);
+    noIn = f.sNoIn;
+    val = mkArrowFunctionExpression(f.params, body, !f.block, f.isAsync, f.startRef);
+  }
+
+  function startExpression() {
+    frames.push({ h: onComma, items: null });
+    startAssign();
+  }
+  function onComma(f, v) {
+    if (cur.type.label === ',') {
+      if (f.items === null) f.items = [v];
+      else f.items.push(v);
+      next();
+      mode = M_ASSIGN;
+      return;
+    }
+    frames.pop();
+    if (f.items === null) {
+      val = v;
+    } else {
+      f.items.push(v);
+      val = mkSequenceExpression(f.items);
+    }
+  }
+
+  function startAssign() {
+    if (inGenerator && cur.type.label === 'name' && cur.value === 'yield') {
+      const tok = next();
+      // `yield` takes an operand only if one starts on the same line.
+      if (cur.nl || (cur.type.label !== '*' && !STARTS_EXPR.has(cur.type.label))) {
+        val = mkYieldExpression(null, tok, false, tok);
         return;
       }
-      frame.waiting = { kind: 'elem' };
-      needTarget = true;
+      const delegate = eat('*') !== null;
+      frames.push({ h: onYield, tok, delegate });
+      mode = M_ASSIGN;
       return;
     }
-    expect(lexer, ']');
+    frames.push({ h: onAssign, st: 0, left: null, op: null, cons: null, sNoIn: false });
+    frames.push({ h: onBinary, out: null, ops: null });
+    startOperand(false);
+  }
+  function onYield(f, v) {
     frames.pop();
-    val = mkArrayPattern(frame.elements, frame.startTok);
-    needTarget = false;
+    val = mkYieldExpression(v, f.tok, f.delegate, null);
   }
-
-  while (true) {
-    if (needTarget) {
-      needTarget = false;
-      const t = lexer.peek();
-      if (!t || lexer.eof()) throw parseError(lexer, 'expected binding target');
-      if (t.type.label === 'name') {
-        lexer.advance();
-        val = mkIdentifier(t.value, t);
-      } else if (t.type.label === '{') {
-        const f = { kind: 'obj_pat', startTok: lexer.advance(), properties: [], waiting: null };
-        frames.push(f);
-        stepFrame(f);
-        continue;
-      } else if (t.type.label === '[') {
-        const f = { kind: 'arr_pat', startTok: lexer.advance(), elements: [], waiting: null };
-        frames.push(f);
-        stepFrame(f);
-        continue;
-      } else {
-        throw parseError(lexer, 'expected binding target, got `' + t.type.label + '`');
-      }
-    }
-
-    if (frames.length === 0) return val;
-    const frame = frames[frames.length - 1];
-    const w = frame.waiting;
-    frame.waiting = null;
-    if (frame.kind === 'obj_pat') {
-      if (w.kind === 'rest') {
-        frame.properties.push(mkRestElement(val, w.tok));
-        if (lexer.peek() && lexer.peek().type.label === ',') lexer.advance();
-      } else if (w.kind === 'prop') {
-        let propVal = val;
-        if (lexer.peek() && lexer.peek().type.label === '=') {
-          lexer.advance();
-          const def = parseExpression(lexer);
-          propVal = mkAssignmentPattern(propVal, def);
+  function onAssign(f, v) {
+    switch (f.st) {
+      case 0: {
+        const l = cur.type.label;
+        if (ASSIGN_OPS.has(l)) {
+          checkAssignTarget(v, l);
+          f.left = v;
+          f.op = l;
+          f.st = 1;
+          next();
+          mode = M_ASSIGN;
+          return;
         }
-        frame.properties.push(mkObjectPatternProperty(w.key, propVal, w.shorthand, w.tok, w.computed));
-        if (lexer.peek() && lexer.peek().type.label === ',') lexer.advance();
-      }
-      stepFrame(frame);
-    } else {
-      if (w.kind === 'rest') {
-        frame.elements.push(mkRestElement(val, w.tok));
-        expect(lexer, ']');
+        if (l === '?') {
+          f.left = v;
+          f.st = 2;
+          // The consequent of `?:` is always parsed [+In].
+          f.sNoIn = noIn;
+          noIn = false;
+          next();
+          mode = M_ASSIGN;
+          return;
+        }
         frames.pop();
-        val = mkArrayPattern(frame.elements, frame.startTok);
-      } else {
-        let elem = val;
-        if (lexer.peek() && lexer.peek().type.label === '=') {
-          lexer.advance();
-          const def = parseExpression(lexer);
-          elem = mkAssignmentPattern(elem, def);
-        }
-        frame.elements.push(elem);
-        if (lexer.peek() && lexer.peek().type.label === ',') lexer.advance();
-        stepFrame(frame);
+        val = v;
+        return;
       }
+      case 1:
+        frames.pop();
+        val = mkAssign(f.op, f.left, v);
+        return;
+      case 2:
+        if (cur.type.label !== ':') {
+          return fail('Expected `:` in conditional expression but found ' + describe(cur));
+        }
+        next();
+        noIn = f.sNoIn;
+        f.cons = v;
+        f.st = 3;
+        mode = M_ASSIGN;
+        return;
+      default:
+        frames.pop();
+        val = mkConditional(f.left, f.cons, v);
     }
   }
-}
 
-// block_body re-runs itself after each inner statement until `}`.
-// The finish_block task (already on the stack, below every
-// block_body we push) collects statements into its body array via
-// collect_block_stmt — a little shim task that moves the most
-// recent output into the finish_block's pending body.
-function blockBodyStep(lexer, task, tasks, outputs) {
-  // Skip stray semicolons between statements.
-  while (lexer.peek() && lexer.peek().type.label === ';') lexer.advance();
-  if (lexer.eof() || lexer.peek().type.label === '}') {
-    if (lexer.peek() && lexer.peek().type.label === '}') {
-      const endTok = lexer.advance();
-      for (let i = tasks.length - 1; i >= 0; i--) {
-        if (tasks[i].kind === 'finish_block') {
-          tasks[i].endTok = endTok;
+  // `??` cannot be combined with `||` / `&&` without parentheses.
+  function isUnparenLogical(node, coalesce) {
+    return node.type === 'LogicalExpression' && !node._paren &&
+      (node.operator === '??') === coalesce;
+  }
+  function reduceBinary(f) {
+    const o = f.ops.pop();
+    const right = f.out.pop();
+    const left = f.out.pop();
+    if (o.info.nodeType === 'LogicalExpression') {
+      const mixed = o.op === '??'
+        ? (isUnparenLogical(left, false) || isUnparenLogical(right, false))
+        : (isUnparenLogical(left, true) || isUnparenLogical(right, true));
+      if (mixed) fail('`??` cannot be mixed with `||` or `&&` without parentheses', o.tok);
+    }
+    f.out.push(mkBinary(o.info.nodeType, o.op, left, right));
+  }
+  function onBinary(f, v) {
+    const t = cur;
+    const l = t.type.label;
+    const info = (l === 'in' && noIn) ? undefined : BINOP_PRECEDENCE[l];
+    if (v.type === 'PrivateIdentifier') {
+      // `#x in obj`: only as the left operand of a relational `in`.
+      const topOp = f.ops !== null && f.ops.length > 0 ? f.ops[f.ops.length - 1] : null;
+      if (l !== 'in' || info === undefined || (topOp !== null && topOp.info.prec >= RELATIONAL_PREC)) {
+        return fail('Unexpected private name `' + v.name + '`', v);
+      }
+    }
+    if (info === undefined) {
+      if (f.out === null) {
+        frames.pop();
+        val = v;
+        return;
+      }
+      f.out.push(v);
+      while (f.ops.length > 0) reduceBinary(f);
+      frames.pop();
+      val = f.out[0];
+      return;
+    }
+    if (l === '**' && !v._paren &&
+        (v.type === 'UnaryExpression' || v.type === 'AwaitExpression')) {
+      return fail('Unary operator used immediately before `**`; parenthesise the operand', t);
+    }
+    if (f.out === null) {
+      f.out = [v];
+      f.ops = [];
+    } else {
+      f.out.push(v);
+      const prec = info.prec;
+      const rightAssoc = l === '**';
+      while (f.ops.length > 0) {
+        const topPrec = f.ops[f.ops.length - 1].info.prec;
+        if (rightAssoc ? topPrec <= prec : topPrec < prec) break;
+        reduceBinary(f);
+      }
+    }
+    f.ops.push({ op: l, info, tok: t });
+    next();
+    startOperand(false);
+  }
+
+  // Unary / update / `new` / `await` prefixes, then a primary, then the
+  // postfix chain. Prefixes are collected in a list and applied
+  // innermost-first once the operand is complete, so `!!x`, `-+x`,
+  // `typeof !x` and `new new X` nest without recursion.
+  //
+  // `lhsOnly` restricts this to a LeftHandSideExpression (class
+  // heritage): no unary prefix, no postfix update.
+  function startOperand(lhsOnly) {
+    let prefixes = null;
+    let news = null;
+    let meta = null;
+    for (;;) {
+      if (error !== null) return;
+      const t = cur;
+      const l = t.type.label;
+      if (l === 'new') {
+        next();
+        if (cur.type.label === '.') {
+          next();
+          if (!isName('target')) return fail('The only valid meta property for `new` is `new.target`');
+          const propTok = next();
+          meta = span({
+            type: 'MetaProperty',
+            meta: mkIdentifier('new', t),
+            property: mkIdentifier('target', propTok),
+          }, t, propTok);
           break;
         }
+        if (news === null) news = [];
+        news.push(t);
+        continue;
+      }
+      // After `new` only another `new` or a primary may follow.
+      if (news !== null || lhsOnly) break;
+      if (UNARY_PREFIX.has(l)) {
+        if (prefixes === null) prefixes = [];
+        prefixes.push({ kind: 'unary', op: l, tok: t });
+        next();
+        continue;
+      }
+      if (l === '++/--') {
+        if (prefixes === null) prefixes = [];
+        prefixes.push({ kind: 'update', op: t.value, tok: t });
+        next();
+        continue;
+      }
+      if (l === 'name' && t.value === 'await' && awaitIsOperator()) {
+        if (prefixes === null) prefixes = [];
+        prefixes.push({ kind: 'await', op: 'await', tok: t });
+        next();
+        continue;
+      }
+      break;
+    }
+    frames.push({
+      h: onOperand, prefixes, news, base: null, chain: false, lhsOnly,
+      asyncIdent: null, asyncTok: null,
+    });
+    if (meta !== null) val = meta;
+    else startPrimary();
+  }
+  function onOperand(f, v) {
+    f.base = v;
+    postfix(f);
+  }
+
+  function finishCall(f, callee, args, closeTok, optional) {
+    if (optional) {
+      const call = mkCall(callee, args, closeTok);
+      call.optional = true;
+      return call;
+    }
+    if (f.news !== null && f.news.length > 0) {
+      return mkNew(callee, args, f.news.pop(), closeTok);
+    }
+    return mkCall(callee, args, closeTok);
+  }
+
+  function memberName(t) {
+    const l = t.type.label;
+    if (l !== 'name' && l !== 'privateId' && !t.type.keyword) {
+      fail('Expected a property name but found ' + describe(t), t.start);
+    } else if (l === 'privateId' && classDepth === 0) {
+      fail('Private name `#' + t.value + '` is not valid outside a class body', t.start);
+    }
+    next();
+    return mkIdentifier(l === 'privateId' ? '#' + t.value : String(t.value), t);
+  }
+
+  function pushArgs(f, optional, asyncTok) {
+    const af = {
+      h: onArg, args: [], spread: null, optional, sNoIn: noIn,
+      asyncTok, restComma: null,
+    };
+    frames.push(af);
+    noIn = false;
+    if (cur.type.label === '...') af.spread = next();
+    mode = M_ASSIGN;
+  }
+
+  function postfix(f) {
+    let base = f.base;
+    for (;;) {
+      if (error !== null) return;
+      const t = cur;
+      const l = t.type.label;
+      if (l === '.') {
+        next();
+        const prop = memberName(cur);
+        base = mkMember(base, prop, false, prop);
+        continue;
+      }
+      if (l === '(') {
+        // `async (…)` may still turn out to be an arrow's parameter list.
+        const asyncTok = (f.asyncIdent !== null && base === f.asyncIdent && !t.nl)
+          ? f.asyncTok : null;
+        next();
+        if (cur.type.label === ')') {
+          const closeTok = next();
+          if (asyncTok !== null && cur.type.label === '=>' && !cur.nl) {
+            if (!arrowPositionOk(cur)) return;
+            next();
+            startArrowBody([], asyncTok, true);
+            return;
+          }
+          base = finishCall(f, base, [], closeTok, false);
+          continue;
+        }
+        f.base = base;
+        pushArgs(f, false, asyncTok);
+        return;
+      }
+      if (l === '[') {
+        next();
+        f.base = base;
+        frames.push({ h: onIndex, optional: false, sNoIn: noIn });
+        noIn = false;
+        mode = M_EXPR;
+        return;
+      }
+      if (l === '`') {
+        if (f.chain) return fail('A tagged template cannot be used in an optional chain');
+        f.base = base;
+        frames.push({ h: onTagged });
+        startTemplate(true);
+        return;
+      }
+      if (l === '?.') {
+        if (f.news !== null && f.news.length > 0) {
+          return fail('Optional chaining cannot appear in the callee of `new`');
+        }
+        next();
+        f.chain = true;
+        const al = cur.type.label;
+        if (al === '(') {
+          next();
+          if (cur.type.label === ')') {
+            base = finishCall(f, base, [], next(), true);
+            continue;
+          }
+          f.base = base;
+          pushArgs(f, true, null);
+          return;
+        }
+        if (al === '[') {
+          next();
+          f.base = base;
+          frames.push({ h: onIndex, optional: true, sNoIn: noIn });
+          noIn = false;
+          mode = M_EXPR;
+          return;
+        }
+        if (al === '`') return fail('A tagged template cannot be used in an optional chain');
+        const prop = memberName(cur);
+        base = mkMember(base, prop, false, prop);
+        base.optional = true;
+        continue;
+      }
+      // Postfix `++` / `--`: per spec `[no LineTerminator here]`, and
+      // nothing further can be applied to the result.
+      if (l === '++/--' && !t.nl && !f.lhsOnly) {
+        if (f.news !== null) {
+          while (f.news.length > 0) base = mkNew(base, [], f.news.pop(), null);
+        }
+        checkSimpleTarget(base, 'operand of postfix `' + t.value + '`');
+        base = mkUpdate(t.value, base, false, t);
+        next();
+      }
+      break;
+    }
+
+    // Argument-less `new Date` forms.
+    if (f.news !== null) {
+      while (f.news.length > 0) base = mkNew(base, [], f.news.pop(), null);
+    }
+    // Apply prefix unary/update/await operators innermost-first.
+    if (f.prefixes !== null) {
+      while (f.prefixes.length > 0) {
+        const p = f.prefixes.pop();
+        if (p.kind === 'unary') {
+          base = mkUnary(p.op, base, p.tok);
+        } else if (p.kind === 'update') {
+          checkSimpleTarget(base, 'operand of prefix `' + p.op + '`');
+          base = mkUpdate(p.op, base, true, p.tok);
+        } else {
+          base = span({ type: 'AwaitExpression', argument: base }, p.tok, base);
+        }
       }
     }
-    return;
+    frames.pop();
+    val = base;
   }
-  // Schedule: parse_stmt → collect_block_stmt → block_body (loops).
-  tasks.push({ kind: 'block_body' });
-  tasks.push({ kind: 'collect_block_stmt' });
-  tasks.push({ kind: 'parse_stmt' });
-}
 
-function collectBlockStmt(task, tasks, outputs) {
-  const stmt = outputs.pop();
-  for (let i = tasks.length - 1; i >= 0; i--) {
-    if (tasks[i].kind === 'finish_block') {
-      tasks[i].body.push(stmt);
+  function onIndex(f, v) {
+    const closeTok = expect(']');
+    noIn = f.sNoIn;
+    frames.pop();
+    const op = top();
+    const mem = mkMember(op.base, v, true, closeTok);
+    if (f.optional) mem.optional = true;
+    op.base = mem;
+    postfix(op);
+  }
+
+  function onArg(f, v) {
+    f.args.push(f.spread !== null ? mkSpreadElement(v, f.spread) : v);
+    const wasSpread = f.spread !== null;
+    f.spread = null;
+    if (cur.type.label === ',') {
+      const commaTok = next();
+      if (cur.type.label !== ')') {
+        if (cur.type.label === '...') f.spread = next();
+        mode = M_ASSIGN;
+        return;
+      }
+      if (wasSpread) f.restComma = commaTok;
+    } else if (cur.type.label !== ')') {
+      return fail('Expected `,` or `)` in argument list but found ' + describe(cur));
+    }
+    const closeTok = next();
+    noIn = f.sNoIn;
+    frames.pop();
+    const op = top();
+    if (f.asyncTok !== null && cur.type.label === '=>' && !cur.nl) {
+      if (!arrowPositionOk(cur)) return;
+      if (f.restComma !== null) return fail('A rest parameter must be last', f.restComma);
+      next();
+      const params = toParams(f.args);
+      if (error !== null) return;
+      startArrowBody(params, f.asyncTok, true);
       return;
     }
+    op.base = finishCall(op, op.base, f.args, closeTok, f.optional);
+    postfix(op);
   }
-  throw new Error('parse: collect_block_stmt with no finish_block on stack');
-}
 
-function finishBlock(task, outputs) {
-  outputs.push(mkBlockStatement(task.body, task.startTok, task.endTok || task.startTok));
-}
-
-function finishIf(lexer, task, tasks, outputs) {
-  const consequent = outputs.pop();
-  if (lexer.peek() && lexer.peek().type.label === 'else') {
-    lexer.advance();
-    tasks.push({ kind: 'finish_if_else', startTok: task.startTok, test: task.test, consequent });
-    tasks.push({ kind: 'parse_stmt' });
-    return;
+  // A tagged template is lowered to a call: `` tag`a${x}b` `` becomes
+  // tag(["a", "b"], x), the strings array carrying the raw strings.
+  function onTagged(f, tpl) {
+    frames.pop();
+    const op = top();
+    const strings = span({
+      type: 'ArrayExpression',
+      elements: tpl.quasis.map(q => {
+        const cooked = q.value.cooked === null ? undefined : q.value.cooked;
+        return mkLiteral(cooked, cooked === undefined ? 'undefined' : JSON.stringify(cooked), q);
+      }),
+    }, tpl, tpl);
+    strings._templateRaw = tpl.quasis.map(q => q.value.raw);
+    op.base = mkCall(op.base, [strings].concat(tpl.expressions), tpl);
+    postfix(op);
   }
-  outputs.push(mkIfStatement(task.test, consequent, null, task.startTok));
-}
 
-function finishIfElse(task, outputs) {
-  const alternate = outputs.pop();
-  outputs.push(mkIfStatement(task.test, task.consequent, alternate, task.startTok));
-}
+  // The current token is the opening `` ` ``.
+  function startTemplate(tagged) {
+    const f = {
+      h: onTemplate, openTok: cur, quasis: [], expressions: [], tagged, sNoIn: noIn,
+    };
+    frames.push(f);
+    noIn = false;
+    readQuasi(f);
+  }
+  // Reads the template characters after the current token (the opening
+  // `` ` `` or the `}` closing a substitution).
+  function readQuasi(f) {
+    if (error !== null) return;
+    const q = lexed(tz.readTemplateSpan(cur));
+    if (error !== null) return;
+    // An invalid escape is only legal in a tagged template (ES2018).
+    if (q.invalidEscape !== null && !f.tagged) return fail(q.invalidEscape.msg, q.invalidEscape.pos);
+    if (sink !== null) {
+      // Recorded the way a standalone token stream would spell it:
+      // delimiter, characters, then `${` or the closing backtick.
+      const closeType = PUNCT_TYPES[q.tail ? '`' : '${'];
+      sink.push(cur, q, {
+        type: closeType, value: closeType.label, start: q.end, end: q.closeEnd,
+        loc: { start: q.loc.end, end: q.closeEndLoc }, nl: false,
+      });
+    }
+    la1 = null;
+    la2 = null;
+    last = cur;
+    cur = lexed(tz.next());
+    f.quasis.push(mkTemplateElement(q));
+    if (!q.tail) {
+      mode = M_EXPR;
+      return;
+    }
+    frames.pop();
+    noIn = f.sNoIn;
+    val = {
+      type: 'TemplateLiteral',
+      quasis: f.quasis,
+      expressions: f.expressions,
+      loc: { start: f.openTok.loc.start, end: q.closeEndLoc },
+      start: f.openTok.start,
+      end: q.closeEnd,
+    };
+  }
+  function onTemplate(f, v) {
+    f.expressions.push(v);
+    if (cur.type.label !== '}') {
+      return fail('Expected `}` to close the template substitution but found ' + describe(cur));
+    }
+    readQuasi(f);
+  }
 
-function finishWhile(task, outputs) {
-  const body = outputs.pop();
-  outputs.push(mkWhileStatement(task.test, body, task.startTok));
-}
-
-function finishDoWhile(lexer, task, tasks, outputs) {
-  // The body has just been parsed — it's at the top of outputs.
-  const body = outputs.pop();
-  // Now expect `while (test);`.
-  expect(lexer, 'while');
-  expect(lexer, '(');
-  const test = parseCommaExpression(lexer);
-  const closeParen = expect(lexer, ')');
-  const semiTok = (lexer.peek() && lexer.peek().type.label === ';') ? lexer.advance() : null;
-  outputs.push(mkDoWhileStatement(body, test, task.startTok, semiTok || closeParen));
-}
-
-function finishDoWhileTest(task, outputs) {
-  // Unused hook placeholder kept for symmetry with tasks added in
-  // the parser dispatch; the actual do-while parsing completes in
-  // finishDoWhile above.
-  outputs;
-}
-
-function finishFor(task, outputs) {
-  const body = outputs.pop();
-  outputs.push(mkForStatement(task.init, task.test, task.update, body, task.startTok));
-}
-
-// --- try / catch / finally parsing -------------------------------------
-//
-// Grammar:
-//   TryStatement:
-//     try Block Catch
-//     try Block Finally
-//     try Block Catch Finally
-//   Catch:
-//     catch/CatchParameter/ Block
-//     catch Block                    // ES2019 optional-catch-binding
-//
-// We use three tasks that run sequentially over the outputs
-// stack so the parser stays iterative: finish_try_body,
-// finish_try_catch, finish_try_finally.
-
-function finishTryBody(lexer, task, tasks, outputs) {
-  // Body block is at outputs top.
-  const block = outputs.pop();
-  const next = lexer.peek();
-  let hasCatch = false;
-  let hasFinally = false;
-  let catchStartTok = null;
-  let catchParam = null;
-  if (next && next.type.label === 'catch') {
-    hasCatch = true;
-    catchStartTok = next;
-    lexer.advance();
-    // Optional catch-binding: `catch /e/`, `catch /{a, b}/`,
-    // `catch /[x, y]/`, or bare `catch` (ES2019 optional-
-    // catch-binding). The param accepts any BindingTarget
-    // (identifier or destructuring pattern).
-    if (lexer.peek() && lexer.peek().type.label === '(') {
-      lexer.advance();
-      catchParam = parseBindingTarget(lexer);
-      expect(lexer, ')');
+  function startPrimary() {
+    let t = cur;
+    let l = t.type.label;
+    // An operand is expected, so `/` opens a RegExp literal.
+    if (l === '/' || l === '/=') {
+      la1 = null;
+      la2 = null;
+      const re = lexed(tz.rescanRegExp(t));
+      if (error !== null) return;
+      t = cur = re;
+      l = 'regexp';
+    }
+    switch (l) {
+      case 'name': {
+        const op = top();
+        if (t.value === 'async') {
+          const n = peek2();
+          if (!n.nl) {
+            const nl = n.type.label;
+            if (nl === 'function') {
+              next();
+              startFunction('FunctionExpression', t, true, false);
+              return;
+            }
+            if (nl === 'name') {            // `async x => …`
+              if (!arrowPositionOk(t)) return;
+              next();
+              const paramTok = next();
+              if (cur.type.label !== '=>' || cur.nl) return unexpected();
+              next();
+              startArrowBody([mkIdentifier(paramTok.value, paramTok)], t, true);
+              return;
+            }
+            if (nl === '(') {               // `async (…)`: call or arrow, decided at `)`
+              next();
+              op.asyncIdent = mkIdentifier(t.value, t);
+              op.asyncTok = t;
+              val = op.asyncIdent;
+              return;
+            }
+          }
+        }
+        const n = peek2();
+        if (n.type.label === '=>' && !n.nl) {
+          if (!arrowPositionOk(n)) return;
+          next();
+          next();
+          startArrowBody([mkIdentifier(t.value, t)], t, false);
+          return;
+        }
+        if (inGenerator && t.value === 'yield') return fail('`yield` is not allowed here');
+        next();
+        val = mkIdentifier(t.value, t);
+        return;
+      }
+      case 'num': {
+        next();
+        const node = mkLiteral(t.value, src.slice(t.start, t.end), t);
+        if (typeof t.value === 'bigint') node.bigint = String(t.value);
+        val = node;
+        return;
+      }
+      case 'string':
+        next();
+        val = mkLiteral(t.value, src.slice(t.start, t.end), t);
+        return;
+      case 'regexp': {
+        next();
+        const node = mkLiteral(t.value, src.slice(t.start, t.end), t);
+        node.regex = { pattern: t.value.pattern, flags: t.value.flags };
+        val = node;
+        return;
+      }
+      case 'true': next(); val = mkLiteral(true, 'true', t); return;
+      case 'false': next(); val = mkLiteral(false, 'false', t); return;
+      case 'null': next(); val = mkLiteral(null, 'null', t); return;
+      case 'this': next(); val = span({ type: 'ThisExpression' }, t, t); return;
+      case 'super': {
+        next();
+        const nl = cur.type.label;
+        if (nl !== '(' && nl !== '.' && nl !== '[') return fail('`super` must be followed by `(`, `.` or `[`');
+        val = span({ type: 'Super' }, t, t);
+        return;
+      }
+      case 'import': {
+        // Dynamic `import(url)` or `import.meta`.
+        next();
+        if (cur.type.label === '.') {
+          next();
+          if (!isName('meta')) return fail('The only valid meta property for `import` is `import.meta`');
+          const propTok = next();
+          val = span({
+            type: 'MetaProperty',
+            meta: mkIdentifier('import', t),
+            property: mkIdentifier('meta', propTok),
+          }, t, propTok);
+          return;
+        }
+        if (cur.type.label !== '(') return unexpected();
+        val = mkIdentifier('import', t);
+        return;
+      }
+      // ES2022 private brand check `#field in obj`.
+      case 'privateId': {
+        const op = top();
+        if (op.prefixes !== null || op.news !== null || classDepth === 0) return unexpected();
+        next();
+        val = span({ type: 'PrivateIdentifier', name: '#' + t.value }, t, t);
+        return;
+      }
+      case 'function':
+        startFunction('FunctionExpression', null, true, false);
+        return;
+      case 'class':
+        startClass(true, false);
+        return;
+      case '(': {
+        const openTok = next();
+        if (cur.type.label === ')') {
+          next();
+          if (cur.type.label !== '=>' || cur.nl) {
+            return fail('`()` is only valid as an arrow function parameter list', openTok);
+          }
+          if (!arrowPositionOk(cur)) return;
+          next();
+          startArrowBody([], openTok, false);
+          return;
+        }
+        const f = { h: onParen, openTok, items: [], sNoIn: noIn, trailingComma: null, rest: null };
+        frames.push(f);
+        noIn = false;
+        parenNext(f);
+        return;
+      }
+      case '[': {
+        const f = { h: onArray, openTok: next(), elements: [], spread: null, restComma: false, sNoIn: noIn };
+        frames.push(f);
+        noIn = false;
+        arrayNext(f);
+        return;
+      }
+      case '{': {
+        const f = {
+          h: onObject, openTok: next(), properties: [], st: 0, pm: null, sNoIn: noIn,
+        };
+        frames.push(f);
+        noIn = false;
+        objectNext(f);
+        return;
+      }
+      case '`':
+        startTemplate(false);
+        return;
+      default:
+        unexpected();
     }
   }
-  const afterCatch = hasCatch ? lexer.peek() : next;
-  if (afterCatch && afterCatch.type.label === 'finally') {
-    hasFinally = true;
-  }
-  if (hasCatch) {
-    // Parse the catch body, then return via finish_try_catch.
-    tasks.push({
-      kind: 'finish_try_catch',
-      startTok: task.startTok,
-      block,
-      catchStartTok,
-      catchParam,
-    });
-    tasks.push({ kind: 'parse_stmt' });
-    return;
-  }
-  // No catch — must have finally.
-  if (hasFinally) {
-    lexer.advance();  // consume 'finally'
-    tasks.push({
-      kind: 'finish_try_finally',
-      startTok: task.startTok,
-      block,
-      handler: null,
-    });
-    tasks.push({ kind: 'parse_stmt' });
-    return;
-  }
-  // Neither catch nor finally — parse error.
-  throw parseError(lexer, 'expected `catch` or `finally` after `try` block');
-}
 
-function finishTryCatch(lexer, task, tasks, outputs) {
-  const catchBody = outputs.pop();
-  const handler = mkCatchClause(task.catchParam, catchBody, task.catchStartTok);
-  // Check for finally.
-  if (lexer.peek() && lexer.peek().type.label === 'finally') {
-    lexer.advance();
-    tasks.push({
-      kind: 'finish_try_finally',
-      startTok: task.startTok,
-      block: task.block,
-      handler,
-    });
-    tasks.push({ kind: 'parse_stmt' });
-    return;
+  // ---- parenthesised expression / arrow parameter list ----
+  function parenNext(f) {
+    if (cur.type.label === '...') {
+      // Only an arrow parameter list can contain a rest element.
+      f.rest = next();
+      mode = M_PATTERN;
+      return;
+    }
+    mode = M_ASSIGN;
   }
-  // catch only, no finally.
-  outputs.push(mkTryStatement(task.block, handler, null, task.startTok));
-}
-
-function finishTryFinally(task, outputs) {
-  const finalizer = outputs.pop();
-  outputs.push(mkTryStatement(task.block, task.handler, finalizer, task.startTok));
-}
-
-function finishWith(task, outputs) {
-  const body = outputs.pop();
-  outputs.push(mkWithStatement(task.obj, body, task.startTok));
-}
-
-// Iterative switch-case tasks (handles arbitrarily deep nested switches
-// without growing the JS call stack and guards against EOF).
-function switchCasesStep(lexer, task, tasks, outputs) {
-  while (!lexer.eof() && lexer.peek().type.label !== '}') {
-    const startTok = lexer.peek();
-    let test = null;
-    if (startTok.type.label === 'case') {
-      lexer.advance();
-      test = parseCommaExpression(lexer);
-    } else if (startTok.type.label === 'default') {
-      lexer.advance();
+  function onParen(f, v) {
+    if (f.rest !== null) {
+      f.items.push(mkRestElement(v, f.rest));
+      if (cur.type.label !== ')') return fail('A rest parameter must be last');
     } else {
-      throw parseError(lexer, 'expected `case`, `default`, or `}` in switch');
+      f.items.push(v);
+      if (cur.type.label === ',') {
+        const commaTok = next();
+        if (cur.type.label !== ')') {
+          parenNext(f);
+          return;
+        }
+        f.trailingComma = commaTok;
+      } else if (cur.type.label !== ')') {
+        return fail('Expected `,` or `)` but found ' + describe(cur));
+      }
     }
-    const colonTok = expect(lexer, ':');
-    tasks.push({ kind: 'switch_cases', sw: task.sw });
-    tasks.push({ kind: 'finish_switch_case', sw: task.sw, test, startTok, colonTok, consequent: [] });
-    tasks.push({ kind: 'switch_case_body' });
-    return;
+    const closeTok = next();
+    noIn = f.sNoIn;
+    frames.pop();
+    if (cur.type.label === '=>' && !cur.nl) {
+      if (!arrowPositionOk(cur)) return;
+      next();
+      const params = toParams(f.items);
+      if (error !== null) return;
+      startArrowBody(params, f.openTok, false);
+      return;
+    }
+    if (f.rest !== null) return fail('Unexpected rest element outside a parameter list', f.rest);
+    if (f.trailingComma !== null) {
+      return fail('Unexpected trailing comma in parenthesised expression', f.trailingComma);
+    }
+    const inner = f.items.length === 1 ? f.items[0] : mkSequenceExpression(f.items);
+    setParen(inner, f.openTok, closeTok);
+    val = inner;
   }
-  const closeTok = expect(lexer, '}');
-  outputs.push(mkSwitchStatement(task.sw.disc, task.sw.cases, task.sw.startTok, closeTok));
-}
 
-function switchCaseBodyStep(lexer, task, tasks, outputs) {
-  if (lexer.eof()) return;
-  const lbl = lexer.peek().type.label;
-  if (lbl === 'case' || lbl === 'default' || lbl === '}') return;
-  tasks.push({ kind: 'switch_case_body' });
-  tasks.push({ kind: 'collect_switch_stmt' });
-  tasks.push({ kind: 'parse_stmt' });
-}
-
-function collectSwitchStmt(task, tasks, outputs) {
-  const stmt = outputs.pop();
-  for (let i = tasks.length - 1; i >= 0; i--) {
-    if (tasks[i].kind === 'finish_switch_case') {
-      tasks[i].consequent.push(stmt);
+  // ---- array literal ----
+  function arrayNext(f) {
+    for (;;) {
+      if (error !== null) return;
+      const l = cur.type.label;
+      if (l === ']') {
+        const closeTok = next();
+        noIn = f.sNoIn;
+        frames.pop();
+        const node = span({ type: 'ArrayExpression', elements: f.elements }, f.openTok, closeTok);
+        if (f.restComma) restCommas.add(node);
+        val = node;
+        return;
+      }
+      if (l === ',') {          // elision
+        f.elements.push(null);
+        next();
+        continue;
+      }
+      if (l === '...') f.spread = next();
+      mode = M_ASSIGN;
       return;
     }
   }
-  throw new Error('parse: collect_switch_stmt with no finish_switch_case on stack');
-}
-
-function mkSwitchStatement(disc, cases, startTok, endTok) {
-  const endNode = endTok || startTok;
-  return {
-    type: 'SwitchStatement',
-    discriminant: disc,
-    cases,
-    loc: startTok && startTok.loc && endNode && endNode.loc
-      ? { start: startTok.loc.start, end: endNode.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   endNode ? endNode.end : 0,
-  };
-}
-
-function mkSwitchCase(test, consequent, startTok, colonTok) {
-  const last = consequent && consequent.length > 0 ? consequent[consequent.length - 1] : (colonTok || startTok);
-  return {
-    type: 'SwitchCase',
-    test,
-    consequent,
-    loc: startTok && startTok.loc && last && last.loc
-      ? { start: startTok.loc.start, end: last.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   last ? last.end : 0,
-  };
-}
-
-function mkWithStatement(object, body, startTok) {
-  return {
-    type: 'WithStatement',
-    object,
-    body,
-    loc: startTok && startTok.loc && body && body.loc
-      ? { start: startTok.loc.start, end: body.loc.end }
-      : null,
-    start: startTok ? startTok.start : 0,
-    end:   body ? body.end : 0,
-  };
-}
-
-// parseVarDeclarationsInFor — like parseVarDeclarations but does
-// NOT consume a trailing `;` because the for-loop header handles
-// it explicitly.
-function parseVarDeclarationsInFor(lexer, kind, kindTok, outputs) {
-  const decls = [];
-  while (true) {
-    const target = parseBindingTarget(lexer);
-    let init = null;
-    const next = lexer.peek();
-    if (next && next.type.label === '=') {
-      lexer.advance();
-      // Declarator initialisers in a `for` header carry the same
-      // no-in restriction as the bare-expression form.
-      init = withNoIn(() => parseExpression(lexer));
+  function onArray(f, v) {
+    const wasSpread = f.spread !== null;
+    f.elements.push(wasSpread ? mkSpreadElement(v, f.spread) : v);
+    f.spread = null;
+    if (cur.type.label === ',') {
+      next();
+      f.restComma = wasSpread && cur.type.label === ']';
+    } else if (cur.type.label !== ']') {
+      return fail('Expected `,` or `]` in array literal but found ' + describe(cur));
     }
-    decls.push(mkVariableDeclarator(target, init));
-    if (lexer.peek() && lexer.peek().type.label === ',') {
-      lexer.advance();
+    arrayNext(f);
+  }
+
+  // ---- object literal ----
+  function objectSeparator() {
+    if (cur.type.label === ',') next();
+    else if (cur.type.label !== '}') fail('Expected `,` or `}` in object literal but found ' + describe(cur));
+  }
+  function objectNext(f) {
+    for (;;) {
+      if (error !== null) return;
+      if (cur.type.label === '}') {
+        const closeTok = next();
+        noIn = f.sNoIn;
+        frames.pop();
+        val = span({ type: 'ObjectExpression', properties: f.properties }, f.openTok, closeTok);
+        return;
+      }
+      // Spread: `...expr`
+      if (cur.type.label === '...') {
+        f.pm = { tok: next() };
+        f.st = 1;
+        mode = M_ASSIGN;
+        return;
+      }
+      // Optional `async` / `*` / `get` / `set` method modifiers. Each
+      // word is a modifier only when a property name follows it;
+      // otherwise it is the property's own name (`{ get: 1, async }`).
+      const modStartTok = cur;
+      let isAsync = false;
+      let isGenerator = false;
+      let kindName = null;
+      if (isName('async')) {
+        const n = peek2();
+        if (!n.nl && (isKeyStart(n, false) || n.type.label === '*')) {
+          next();
+          isAsync = true;
+        }
+      }
+      if (cur.type.label === '*') {
+        next();
+        isGenerator = true;
+      }
+      // Getter / setter: `get foo() {}`, `get [k]() {}`, `get default() {}`, `get "a"() {}`.
+      // No line-break restriction applies after `get` / `set`.
+      if (!isAsync && !isGenerator && (isName('get') || isName('set')) &&
+          isKeyStart(peek2(), false)) {
+        kindName = next().value;
+      }
+      const pm = { tok: modStartTok, isAsync, isGenerator, kindName, key: null, keyTok: null, computed: false };
+      // Computed key: `[expr]: value`, `[expr]() {}`, `*[expr]() {}`, `get [expr]() {}`.
+      if (cur.type.label === '[') {
+        pm.keyTok = next();
+        pm.computed = true;
+        f.pm = pm;
+        f.st = 2;
+        mode = M_ASSIGN;
+        return;
+      }
+      const keyTok = cur;
+      const kl = keyTok.type.label;
+      if (kl === 'string' || kl === 'num') {
+        next();
+        pm.key = mkLiteral(keyTok.value, src.slice(keyTok.start, keyTok.end), keyTok);
+      } else if (kl === 'name' || keyTok.type.keyword) {
+        next();
+        pm.key = mkIdentifier(keyTok.value, keyTok);
+      } else {
+        return unexpected();
+      }
+      pm.keyTok = keyTok;
+      if (!objectAfterKey(f, pm)) return;
+    }
+  }
+  // The property key has been read. Returns true when the property was
+  // completed inline and the caller should go on to the next one.
+  function objectAfterKey(f, pm) {
+    f.pm = pm;
+    if (pm.kindName !== null || pm.isAsync || pm.isGenerator || cur.type.label === '(') {
+      if (cur.type.label !== '(') {
+        unexpected();
+        return false;
+      }
+      f.st = 3;
+      pushFunction('FunctionExpression', null, cur, pm.isAsync, pm.isGenerator);
+      return false;
+    }
+    if (cur.type.label === ':') {
+      next();
+      f.st = 4;
+      mode = M_ASSIGN;
+      return false;
+    }
+    // Shorthand `{ name }` / cover-initialised `{ name = 1 }`: the name
+    // must be an identifier, not a reserved word or a literal.
+    if (pm.computed || pm.keyTok.type.label !== 'name') {
+      unexpected();
+      return false;
+    }
+    if (cur.type.label === '=') {
+      next();
+      f.st = 5;
+      mode = M_ASSIGN;
+      return false;
+    }
+    f.properties.push(mkProperty(pm.key, pm.key, 'init', true, false, false, pm.keyTok));
+    objectSeparator();
+    return true;
+  }
+  function onObject(f, v) {
+    const pm = f.pm;
+    switch (f.st) {
+      case 1:   // spread argument
+        f.properties.push(mkSpreadElement(v, pm.tok));
+        break;
+      case 2:   // computed key
+        expect(']');
+        pm.key = v;
+        if (!objectAfterKey(f, pm)) return;
+        objectNext(f);
+        return;
+      case 3: { // method / accessor function
+        if (pm.kindName !== null) {
+          const kindName = pm.kindName;
+          const nParams = v.params.length;
+          if (kindName === 'get' ? nParams !== 0 : (nParams !== 1 || v.params[0].type === 'RestElement')) {
+            return fail(kindName === 'get' ? 'A getter must have no parameters'
+              : 'A setter must have exactly one parameter', v);
+          }
+          // Plain ESTree: the accessor keeps its own key and carries
+          // `kind: 'get' | 'set'`; the IR decides how accessors are stored.
+          // A statically named accessor is keyed by an Identifier carrying
+          // the name, whatever its spelling (`get "a b"() {}`).
+          const key = pm.computed ? pm.key : mkIdentifier(String(pm.keyTok.value), pm.keyTok);
+          f.properties.push(mkProperty(key, v, kindName, false, pm.computed, false, pm.tok));
+        } else {
+          f.properties.push(mkProperty(pm.key, v, 'init', false, pm.computed, true, pm.tok));
+        }
+        break;
+      }
+      case 4:   // `key: value`
+        f.properties.push(mkProperty(pm.key, v, 'init', false, pm.computed, false, pm.tok));
+        break;
+      default: { // cover-initialised shorthand: `({ a = 1 }) => a`, `({ a = 1 } = o)`
+        const prop = mkProperty(pm.key, mkAssignmentPattern(pm.key, v), 'init', true, false, false, pm.keyTok);
+        coverInits.add(prop);
+        f.properties.push(prop);
+      }
+    }
+    f.pm = null;
+    objectSeparator();
+    objectNext(f);
+  }
+
+  // ====================================================================
+  // Functions
+  // ====================================================================
+
+  // The current token is `function`. `asyncTok` is the already
+  // consumed `async`, if any.
+  function startFunction(type, asyncTok, isExpression, nameOptional) {
+    const fnTok = next();
+    const isGenerator = eat('*') !== null;
+    let id = null;
+    if (cur.type.label === 'name') {
+      const idTok = next();
+      id = mkIdentifier(idTok.value, idTok);
+    } else if (!isExpression && !nameOptional) {
+      return fail('Expected a function name but found ' + describe(cur));
+    }
+    pushFunction(type, id, asyncTok || fnTok, asyncTok !== null, isGenerator);
+  }
+
+  // The current token must be the `(` opening the parameter list.
+  // Parameters and body are parsed on the shared frame stack; the
+  // finished function node is delivered to the frame below.
+  function pushFunction(type, id, startRef, isAsync, isGenerator) {
+    const f = {
+      h: onFunction, st: 0, type, id, startRef, isAsync, isGenerator,
+      params: [], rest: null, target: null, sNoIn: noIn,
+      sAsync: false, sGen: false, sFn: false, sLabels: null, sBreak: 0, sLoop: 0, sNoReturn: false,
+    };
+    expect('(');
+    frames.push(f);
+    enterFunction(f, isAsync, isGenerator);
+    noIn = false;
+    functionParamNext(f);
+  }
+  function functionParamNext(f) {
+    if (cur.type.label === ')') {
+      next();
+      f.st = 2;
+      mode = M_BLOCK;
+      return;
+    }
+    if (cur.type.label === '...') f.rest = next();
+    f.st = 0;
+    mode = M_PATTERN;
+  }
+  function onFunction(f, v) {
+    if (f.st === 2) {
+      frames.pop();
+      leaveFunction(f);
+      noIn = f.sNoIn;
+      val = mkFunction(f.type, f.id, f.params, v, f.isAsync, f.isGenerator, f.startRef);
+      return;
+    }
+    if (f.st === 0) {
+      if (f.rest !== null) {
+        f.params.push(mkRestElement(v, f.rest));
+        if (cur.type.label !== ')') return fail('A rest parameter must be last');
+      } else if (cur.type.label === '=') {   // default value: `x = 1`
+        next();
+        f.target = v;
+        f.st = 1;
+        mode = M_ASSIGN;
+        return;
+      } else {
+        f.params.push(v);
+      }
+    } else {
+      f.params.push(mkAssignmentPattern(f.target, v));
+    }
+    if (cur.type.label === ',') {
+      next();     // also covers a trailing comma: `function f(a, b,)`
+    } else if (cur.type.label !== ')') {
+      return fail('Expected `,` or `)` in parameter list but found ' + describe(cur));
+    }
+    functionParamNext(f);
+  }
+
+  // ====================================================================
+  // Classes
+  // ====================================================================
+
+  // The current token is `class`.
+  function startClass(isExpression, nameOptional) {
+    const classTok = next();
+    let id = null;
+    if (cur.type.label === 'name') {
+      const idTok = next();
+      id = mkIdentifier(idTok.value, idTok);
+    } else if (!isExpression && !nameOptional) {
+      return fail('Expected a class name but found ' + describe(cur));
+    }
+    const f = {
+      h: onClass, st: 0, classTok, id, superClass: null,
+      type: (isExpression || id === null) ? 'ClassExpression' : 'ClassDeclaration',
+      openTok: null, members: [], m: null, sNoIn: noIn,
+      sAsync: false, sGen: false, sFn: false, sLabels: null, sBreak: 0, sLoop: 0, sNoReturn: false,
+    };
+    frames.push(f);
+    if (cur.type.label === 'extends') {
+      next();
+      f.st = 1;
+      mode = M_LHS;
+      return;
+    }
+    classOpen(f);
+  }
+  function classOpen(f) {
+    f.openTok = expect('{');
+    noIn = false;
+    classDepth++;
+    classNext(f);
+  }
+  // Class element bodies other than methods (field initialisers, static
+  // blocks) are function-like boundaries too.
+  function classEnterInit(f) {
+    enterFunction(f, false, false);
+  }
+  function classLeaveInit(f) {
+    leaveFunction(f);
+  }
+  function classNext(f) {
+    for (;;) {
+      if (error !== null) return;
+      if (cur.type.label === ';') {   // empty members are legal
+        next();
+        continue;
+      }
+      if (cur.type.label === '}') {
+        const closeTok = next();
+        noIn = f.sNoIn;
+        classDepth--;
+        frames.pop();
+        const body = span({ type: 'ClassBody', body: f.members }, f.openTok, closeTok);
+        val = span({
+          type: f.type, id: f.id, superClass: f.superClass, body,
+        }, f.classTok, closeTok);
+        return;
+      }
+      const startTok = cur;
+      const m = {
+        startTok, isStatic: false, isAsync: false, isGenerator: false,
+        accessorKind: null, computed: false, key: null, nameTok: null,
+      };
+      // `static`, `async`, `get` and `set` are modifiers only when a
+      // member name follows; otherwise the word is the member's own
+      // name (`static() {}`, `get = 1;`, `async;`).
+      if (isName('static')) {
+        const n = peek2();
+        // ES2022 `static { ... }` initialization block.
+        if (n.type.label === '{') {
+          next();
+          f.m = m;
+          f.st = 5;
+          classEnterInit(f);
+          noReturn = true;
+          mode = M_BLOCK;
+          return;
+        }
+        if (isKeyStart(n, true) || n.type.label === '*') {
+          next();
+          m.isStatic = true;
+        }
+      }
+      // Per spec `[no LineTerminator here]` after `async`.
+      if (isName('async')) {
+        const n = peek2();
+        if (!n.nl && (isKeyStart(n, true) || n.type.label === '*')) {
+          next();
+          m.isAsync = true;
+        }
+      }
+      if (cur.type.label === '*') {
+        next();
+        m.isGenerator = true;
+      }
+      // Getter / setter: `get name() { body }`, `set name(v) { body }`,
+      // including `get #x()`, `get default()`, `get [k]()`, `get "a"()`.
+      // A line break after `get` / `set` does not end the member.
+      if (!m.isAsync && !m.isGenerator && (isName('get') || isName('set')) &&
+          isKeyStart(peek2(), true)) {
+        m.accessorKind = next().value;
+      }
+      // Computed member name: `[Symbol.iterator]() { … }` or computed
+      // field `[k] = 1;` / `[k];`.
+      if (cur.type.label === '[') {
+        m.nameTok = next();
+        m.computed = true;
+        f.m = m;
+        f.st = 2;
+        mode = M_ASSIGN;
+        return;
+      }
+      // Reserved words are legal member names — `delete(t) {}`,
+      // `new()`, `class` — and d3 ships exactly that.
+      const nameTok = cur;
+      const nl = nameTok.type.label;
+      if (nl !== 'name' && nl !== 'privateId' && nl !== 'string' && nl !== 'num' &&
+          !nameTok.type.keyword) {
+        return unexpected();
+      }
+      next();
+      m.nameTok = nameTok;
+      if (!classAfterKey(f, m)) return;
+    }
+  }
+  // The member name has been read. Returns true when the member was
+  // completed inline (a field without initialiser).
+  function classAfterKey(f, m) {
+    f.m = m;
+    if (cur.type.label === '(') {
+      f.st = 3;
+      pushFunction('FunctionExpression', null, cur, m.isAsync, m.isGenerator);
+      return false;
+    }
+    if (m.isAsync || m.isGenerator || m.accessorKind !== null) {
+      unexpected();
+      return false;
+    }
+    // Field: `name = expr ;` or `name ;` (or `#name = expr ;`).
+    if (cur.type.label === '=') {
+      next();
+      f.st = 4;
+      classEnterInit(f);
+      mode = M_ASSIGN;
+      return false;
+    }
+    classField(f, m, null);
+    return true;
+  }
+  // Private members: lex.js tokenises `#name` as a single `privateId`
+  // token with value = the bare name. We prefix it with `#` and treat
+  // it as a normal identifier for all subsequent stages.
+  function classMemberName(nameTok) {
+    return (nameTok.type.label === 'privateId' ? '#' : '') + String(nameTok.value);
+  }
+  function classField(f, m, init) {
+    const endRef = semicolon() || init || last;
+    const key = m.computed ? m.key : mkIdentifier(classMemberName(m.nameTok), m.nameTok);
+    f.members.push(mkFieldDefinition(key, init, m.isStatic, m.startTok, m.computed, endRef));
+  }
+  function onClass(f, v) {
+    const m = f.m;
+    switch (f.st) {
+      case 1:   // heritage
+        f.superClass = v;
+        classOpen(f);
+        return;
+      case 2:   // computed key
+        expect(']');
+        m.key = v;
+        if (!classAfterKey(f, m)) return;
+        break;
+      case 3: { // method / accessor function
+        const accessorKind = m.accessorKind;
+        if (accessorKind !== null) {
+          const nParams = v.params.length;
+          if (accessorKind === 'get' ? nParams !== 0 : (nParams !== 1 || v.params[0].type === 'RestElement')) {
+            return fail(accessorKind === 'get' ? 'A getter must have no parameters'
+              : 'A setter must have exactly one parameter', v);
+          }
+        }
+        if (m.computed) {
+          f.members.push(mkMethodDefinition(
+            m.key, v, accessorKind !== null ? accessorKind : 'method', m.isStatic, m.startTok, true));
+        } else if (accessorKind !== null) {
+          // Produced as a MethodDefinition of kind 'get' / 'set' under the
+          // property's own name (ESTree); the IR decides how accessors
+          // are stored.
+          f.members.push(mkMethodDefinition(
+            mkIdentifier(classMemberName(m.nameTok), m.nameTok), v, accessorKind, m.isStatic, m.startTok));
+        } else {
+          const name = classMemberName(m.nameTok);
+          f.members.push(mkMethodDefinition(
+            mkIdentifier(name, m.nameTok), v,
+            name === 'constructor' && !m.isStatic ? 'constructor' : 'method',
+            m.isStatic, m.startTok));
+        }
+        break;
+      }
+      case 4:   // field initialiser
+        classLeaveInit(f);
+        classField(f, m, v);
+        break;
+      default:  // static block
+        classLeaveInit(f);
+        f.members.push(span({ type: 'StaticBlock', body: v.body }, m.startTok, v));
+    }
+    f.m = null;
+    classNext(f);
+  }
+
+  // ====================================================================
+  // Binding patterns
+  // ====================================================================
+
+  // Identifier, ObjectPattern or ArrayPattern (arbitrary nesting,
+  // computed keys `{ [k]: v = def }`, rest elements, holes).
+  function startPattern() {
+    const t = cur;
+    const l = t.type.label;
+    if (l === 'name') {
+      next();
+      val = mkIdentifier(t.value, t);
+      return;
+    }
+    if (l === '{') {
+      const f = {
+        h: onObjectPattern, openTok: next(), properties: [], st: 0,
+        key: null, keyTok: null, computed: false, target: null, sNoIn: noIn,
+      };
+      frames.push(f);
+      noIn = false;
+      objectPatternNext(f);
+      return;
+    }
+    if (l === '[') {
+      const f = {
+        h: onArrayPattern, openTok: next(), elements: [], st: 0, target: null, rest: null, sNoIn: noIn,
+      };
+      frames.push(f);
+      noIn = false;
+      arrayPatternNext(f);
+      return;
+    }
+    fail('Expected a binding name or pattern but found ' + describe(t));
+  }
+
+  function patternProperty(f, value, shorthand) {
+    f.properties.push(span({
+      type: 'Property',
+      key: f.key,
+      value,
+      kind: 'init',
+      shorthand,
+      computed: f.computed,
+      method: false,
+    }, f.keyTok, value));
+    if (cur.type.label === ',') next();
+    else if (cur.type.label !== '}') fail('Expected `,` or `}` in object pattern but found ' + describe(cur));
+  }
+  function objectPatternNext(f) {
+    for (;;) {
+      if (error !== null) return;
+      const t = cur;
+      const l = t.type.label;
+      if (l === '}') {
+        const closeTok = next();
+        noIn = f.sNoIn;
+        frames.pop();
+        val = span({ type: 'ObjectPattern', properties: f.properties }, f.openTok, closeTok);
+        return;
+      }
+      if (l === '...') {
+        f.keyTok = next();
+        f.st = 1;
+        mode = M_PATTERN;
+        return;
+      }
+      // Computed property key in destructuring: `const { [k]: v = d } = o`.
+      if (l === '[') {
+        f.keyTok = next();
+        f.computed = true;
+        f.st = 2;
+        mode = M_ASSIGN;
+        return;
+      }
+      if (l !== 'name' && l !== 'string' && l !== 'num' && !t.type.keyword) {
+        return fail('Expected a property name in object pattern but found ' + describe(t));
+      }
+      next();
+      f.keyTok = t;
+      f.computed = false;
+      f.key = mkIdentifier(String(t.value), t);
+      if (cur.type.label === ':') {
+        next();
+        f.st = 3;
+        mode = M_PATTERN;
+        return;
+      }
+      // Shorthand `{ a }` / `{ a = 1 }` binds the name itself.
+      if (l !== 'name') return unexpected();
+      const target = mkIdentifier(t.value, t);
+      if (cur.type.label === '=') {
+        next();
+        f.target = target;
+        f.st = 4;
+        mode = M_ASSIGN;
+        return;
+      }
+      patternProperty(f, target, true);
+    }
+  }
+  function onObjectPattern(f, v) {
+    switch (f.st) {
+      case 1:   // rest
+        f.properties.push(mkRestElement(v, f.keyTok));
+        if (cur.type.label !== '}') return fail('A rest element must be last in an object pattern');
+        break;
+      case 2:   // computed key
+        expect(']');
+        expect(':');
+        f.key = v;
+        f.st = 3;
+        mode = M_PATTERN;
+        return;
+      case 3:   // `key: target`
+        if (cur.type.label === '=') {
+          next();
+          f.target = v;
+          f.st = 5;
+          mode = M_ASSIGN;
+          return;
+        }
+        patternProperty(f, v, false);
+        break;
+      case 4:   // `a = default`
+        patternProperty(f, mkAssignmentPattern(f.target, v), true);
+        break;
+      default:  // `key: target = default`
+        patternProperty(f, mkAssignmentPattern(f.target, v), false);
+    }
+    objectPatternNext(f);
+  }
+
+  function arrayPatternNext(f) {
+    for (;;) {
+      if (error !== null) return;
+      const l = cur.type.label;
+      if (l === ']') {
+        const closeTok = next();
+        noIn = f.sNoIn;
+        frames.pop();
+        val = span({ type: 'ArrayPattern', elements: f.elements }, f.openTok, closeTok);
+        return;
+      }
+      if (l === ',') {
+        f.elements.push(null);
+        next();
+        continue;
+      }
+      if (l === '...') f.rest = next();
+      f.st = 0;
+      mode = M_PATTERN;
+      return;
+    }
+  }
+  function onArrayPattern(f, v) {
+    if (f.st === 0) {
+      if (f.rest !== null) {
+        f.elements.push(mkRestElement(v, f.rest));
+        f.rest = null;
+        if (cur.type.label !== ']') return fail('A rest element must be last in an array pattern');
+        arrayPatternNext(f);
+        return;
+      }
+      if (cur.type.label === '=') {
+        next();
+        f.target = v;
+        f.st = 1;
+        mode = M_ASSIGN;
+        return;
+      }
+      f.elements.push(v);
+    } else {
+      f.elements.push(mkAssignmentPattern(f.target, v));
+    }
+    if (cur.type.label === ',') next();
+    else if (cur.type.label !== ']') return fail('Expected `,` or `]` in array pattern but found ' + describe(cur));
+    arrayPatternNext(f);
+  }
+
+  // ====================================================================
+  // Statements
+  // ====================================================================
+
+  function startBlock() {
+    if (cur.type.label !== '{') return fail('Expected `{` but found ' + describe(cur));
+    const f = { h: onBlock, openTok: next(), body: [] };
+    frames.push(f);
+    blockNext(f);
+  }
+  function blockNext(f) {
+    if (cur.type.label === '}') {
+      const closeTok = next();
+      frames.pop();
+      val = span({ type: 'BlockStatement', body: f.body }, f.openTok, closeTok);
+      return;
+    }
+    mode = M_STMT;
+    modeArg = DECL_ALL;
+  }
+  function onBlock(f, v) {
+    f.body.push(v);
+    blockNext(f);
+  }
+
+  function startStatement(declCtx) {
+    const t = cur;
+    const l = t.type.label;
+    // A label names a loop only if the statement it (transitively)
+    // labels is one. Decided here, when that statement starts.
+    if (labels.length > 0 && labels[labels.length - 1].fresh &&
+        !(l === 'name' && peek2().type.label === ':')) {
+      const isLoop = l === 'for' || l === 'while' || l === 'do';
+      for (let i = labels.length - 1; i >= 0 && labels[i].fresh; i--) {
+        labels[i].fresh = false;
+        labels[i].loop = isLoop;
+      }
+    }
+    switch (l) {
+      case ';':
+        next();
+        val = span({ type: 'EmptyStatement' }, t, t);
+        return;
+      case '{':
+        startBlock();
+        return;
+      case 'var':
+        next();
+        startVarDeclaration('var', t, false);
+        return;
+      case 'const':
+        if (declCtx !== DECL_ALL) {
+          return fail('A lexical declaration is not allowed in a single-statement context');
+        }
+        next();
+        startVarDeclaration('const', t, false);
+        return;
+      case 'name': {
+        const v = t.value;
+        if (v === 'let') {
+          if (declCtx === DECL_ALL) {
+            if (isLetDeclarationStart()) {
+              next();
+              startVarDeclaration('let', t, false);
+              return;
+            }
+          } else if (peek2().type.label === '[') {
+            return fail('A lexical declaration is not allowed in a single-statement context');
+          }
+        } else if (v === 'using') {
+          if (declCtx === DECL_ALL && isUsingBinding(peek2())) {
+            next();
+            startVarDeclaration('using', t, false);
+            return;
+          }
+        } else if (v === 'await') {
+          if (declCtx === DECL_ALL && (inAsync || !inFunction)) {
+            const n = peek2();
+            if (n.type.label === 'name' && n.value === 'using' && !n.nl && isUsingBinding(peek3())) {
+              next();
+              next();
+              startVarDeclaration('await using', t, false);
+              return;
+            }
+          }
+        } else if (v === 'async') {
+          // `async function f() { … }` in statement position.
+          const n = peek2();
+          if (n.type.label === 'function' && !n.nl) {
+            if (declCtx !== DECL_ALL) {
+              return fail('An async function declaration is not allowed in a single-statement context');
+            }
+            next();
+            startFunction('FunctionDeclaration', t, false, false);
+            return;
+          }
+        }
+        // Labeled statement (`label: stmt`).
+        if (peek2().type.label === ':') {
+          for (let i = 0; i < labels.length; i++) {
+            if (labels[i].name === v) return fail('Label `' + v + '` is already declared');
+          }
+          next();
+          next();
+          labels.push({ name: v, loop: false, fresh: true });
+          frames.push({ h: onLabeled, label: mkIdentifier(v, t) });
+          mode = M_STMT;
+          modeArg = DECL_FN;
+          return;
+        }
+        break;
+      }
+      case 'function': {
+        if (declCtx === DECL_NONE) {
+          return fail('A function declaration is not allowed in a single-statement context');
+        }
+        if (declCtx === DECL_FN && peek2().type.label === '*') {
+          return fail('A generator declaration is not allowed in a single-statement context');
+        }
+        startFunction('FunctionDeclaration', null, false, false);
+        return;
+      }
+      case 'class':
+        if (declCtx !== DECL_ALL) {
+          return fail('A class declaration is not allowed in a single-statement context');
+        }
+        startClass(false, false);
+        return;
+      case 'if':
+        next();
+        expect('(');
+        frames.push({ h: onIf, st: 0, startTok: t, test: null, consequent: null });
+        mode = M_EXPR;
+        return;
+      case 'for':
+        startFor(t);
+        return;
+      case 'while':
+        next();
+        expect('(');
+        frames.push({ h: onWhile, st: 0, startTok: t, test: null });
+        mode = M_EXPR;
+        return;
+      case 'do':
+        next();
+        frames.push({ h: onDoWhile, st: 0, startTok: t, body: null });
+        loopDepth++;
+        breakDepth++;
+        mode = M_STMT;
+        modeArg = DECL_NONE;
+        return;
+      case 'return': {
+        if (noReturn) return fail('`return` is not allowed in a class static block');
+        next();
+        // Per spec `[no LineTerminator here]` after `return`.
+        const nl = cur.type.label;
+        if (nl === ';' || nl === '}' || nl === 'eof' || cur.nl) {
+          const semiTok = eat(';');
+          val = span({ type: 'ReturnStatement', argument: null }, t, semiTok || t);
+          return;
+        }
+        frames.push({ h: onReturnOrThrow, type: 'ReturnStatement', startTok: t });
+        mode = M_EXPR;
+        return;
+      }
+      case 'throw':
+        next();
+        if (cur.nl) return fail('A line break is not allowed between `throw` and its operand');
+        frames.push({ h: onReturnOrThrow, type: 'ThrowStatement', startTok: t });
+        mode = M_EXPR;
+        return;
+      case 'break':
+      case 'continue': {
+        next();
+        let label = null;
+        // Per spec `[no LineTerminator here]` before optional label.
+        if (cur.type.label === 'name' && !cur.nl) {
+          const labelTok = next();
+          label = mkIdentifier(labelTok.value, labelTok);
+          let target = null;
+          for (let i = labels.length - 1; i >= 0 && target === null; i--) {
+            if (labels[i].name === label.name) target = labels[i];
+          }
+          if (target === null) return fail('Undefined label `' + label.name + '`', label);
+          if (l === 'continue' && !target.loop && !target.fresh) {
+            return fail('`continue` must target a loop label', label);
+          }
+        } else if (l === 'break' ? breakDepth === 0 : loopDepth === 0) {
+          return fail('Illegal `' + l + '` statement: not inside a ' +
+            (l === 'break' ? 'loop or switch' : 'loop'), t);
+        }
+        const semiTok = semicolon();
+        val = span({
+          type: l === 'break' ? 'BreakStatement' : 'ContinueStatement', label,
+        }, t, semiTok || label || t);
+        return;
+      }
+      case 'try':
+        next();
+        frames.push({ h: onTry, st: 0, startTok: t, block: null, catchTok: null, param: null, handler: null });
+        mode = M_BLOCK;
+        return;
+      case 'switch':
+        next();
+        expect('(');
+        frames.push({ h: onSwitch, st: 0, startTok: t, discriminant: null, cases: [], current: null, sawDefault: false });
+        mode = M_EXPR;
+        return;
+      case 'with':
+        next();
+        expect('(');
+        frames.push({ h: onWith, st: 0, startTok: t, object: null });
+        mode = M_EXPR;
+        return;
+      case 'debugger': {
+        next();
+        const semiTok = semicolon();
+        val = span({ type: 'DebuggerStatement' }, t, semiTok || t);
+        return;
+      }
+      case 'import': {
+        // Dynamic `import(url)` or `import.meta` at statement start is an
+        // expression statement, not an ImportDeclaration.
+        const nl = peek2().type.label;
+        if (nl === '(' || nl === '.') break;
+        next();
+        val = parseImportDeclaration(t);
+        return;
+      }
+      case 'export':
+        startExport(next());
+        return;
+      default:
+        break;
+    }
+    // Expression statement — comma-level: a minifier folds a run of
+    // statements into one `a(), b(), c();`.
+    frames.push({ h: onExpressionStatement });
+    startExpression();
+  }
+
+  function onExpressionStatement(f, v) {
+    const semiTok = semicolon();
+    frames.pop();
+    val = span({ type: 'ExpressionStatement', expression: v }, v, semiTok || v);
+  }
+  function onLabeled(f, body) {
+    frames.pop();
+    labels.pop();
+    val = span({ type: 'LabeledStatement', label: f.label, body }, f.label, body);
+  }
+  function onReturnOrThrow(f, argument) {
+    const semiTok = semicolon();
+    frames.pop();
+    val = span({ type: f.type, argument }, f.startTok, semiTok || argument);
+  }
+  function onIf(f, v) {
+    if (f.st === 0) {
+      expect(')');
+      f.test = v;
+      f.st = 1;
+      mode = M_STMT;
+      modeArg = DECL_FN;
+      return;
+    }
+    if (f.st === 1) {
+      if (cur.type.label === 'else') {
+        next();
+        f.consequent = v;
+        f.st = 2;
+        mode = M_STMT;
+        modeArg = DECL_FN;
+        return;
+      }
+      frames.pop();
+      val = span({ type: 'IfStatement', test: f.test, consequent: v, alternate: null }, f.startTok, v);
+      return;
+    }
+    frames.pop();
+    val = span({
+      type: 'IfStatement', test: f.test, consequent: f.consequent, alternate: v,
+    }, f.startTok, v);
+  }
+  function onWhile(f, v) {
+    if (f.st === 0) {
+      expect(')');
+      f.test = v;
+      f.st = 1;
+      loopDepth++;
+      breakDepth++;
+      mode = M_STMT;
+      modeArg = DECL_NONE;
+      return;
+    }
+    loopDepth--;
+    breakDepth--;
+    frames.pop();
+    val = span({ type: 'WhileStatement', test: f.test, body: v }, f.startTok, v);
+  }
+  function onDoWhile(f, v) {
+    if (f.st === 0) {
+      loopDepth--;
+      breakDepth--;
+      f.body = v;
+      expect('while');
+      expect('(');
+      f.st = 1;
+      mode = M_EXPR;
+      return;
+    }
+    const closeTok = expect(')');
+    // The `;` after `do … while (…)` is always optional.
+    const semiTok = eat(';');
+    frames.pop();
+    val = span({ type: 'DoWhileStatement', body: f.body, test: v }, f.startTok, semiTok || closeTok);
+  }
+  function onWith(f, v) {
+    if (f.st === 0) {
+      expect(')');
+      f.object = v;
+      f.st = 1;
+      mode = M_STMT;
+      modeArg = DECL_NONE;
+      return;
+    }
+    frames.pop();
+    val = span({ type: 'WithStatement', object: f.object, body: v }, f.startTok, v);
+  }
+
+  // --- try / catch / finally -------------------------------------------
+  //
+  //   try Block Catch | try Block Finally | try Block Catch Finally
+  //   Catch: `catch` [ `(` CatchParameter `)` ] Block   (binding optional, ES2019)
+  function onTry(f, v) {
+    switch (f.st) {
+      case 0:
+        f.block = v;
+        if (cur.type.label === 'catch') {
+          f.catchTok = next();
+          if (cur.type.label === '(') {
+            next();
+            f.st = 1;
+            mode = M_PATTERN;
+            return;
+          }
+          f.st = 2;
+          mode = M_BLOCK;
+          return;
+        }
+        if (cur.type.label !== 'finally') {
+          return fail('Expected `catch` or `finally` after `try` block but found ' + describe(cur));
+        }
+        next();
+        f.st = 3;
+        mode = M_BLOCK;
+        return;
+      case 1:
+        expect(')');
+        f.param = v;
+        f.st = 2;
+        mode = M_BLOCK;
+        return;
+      case 2:
+        f.handler = span({ type: 'CatchClause', param: f.param, body: v }, f.catchTok, v);
+        if (cur.type.label === 'finally') {
+          next();
+          f.st = 3;
+          mode = M_BLOCK;
+          return;
+        }
+        frames.pop();
+        val = span({
+          type: 'TryStatement', block: f.block, handler: f.handler, finalizer: null,
+        }, f.startTok, f.handler);
+        return;
+      default:
+        frames.pop();
+        val = span({
+          type: 'TryStatement', block: f.block, handler: f.handler, finalizer: v,
+        }, f.startTok, v);
+    }
+  }
+
+  // --- switch -----------------------------------------------------------
+  function switchCloseCase(f) {
+    const c = f.current;
+    if (c === null) return;
+    f.current = null;
+    const n = c.consequent.length;
+    f.cases.push(span({
+      type: 'SwitchCase', test: c.test, consequent: c.consequent,
+    }, c.startTok, n > 0 ? c.consequent[n - 1] : c.colonTok));
+  }
+  function switchNext(f) {
+    for (;;) {
+      if (error !== null) return;
+      const t = cur;
+      const l = t.type.label;
+      if (l === '}') {
+        switchCloseCase(f);
+        const closeTok = next();
+        breakDepth--;
+        frames.pop();
+        val = span({
+          type: 'SwitchStatement', discriminant: f.discriminant, cases: f.cases,
+        }, f.startTok, closeTok);
+        return;
+      }
+      if (l === 'case') {
+        switchCloseCase(f);
+        next();
+        f.current = { startTok: t, test: null, colonTok: null, consequent: [] };
+        f.st = 1;
+        mode = M_EXPR;
+        return;
+      }
+      if (l === 'default') {
+        switchCloseCase(f);
+        if (f.sawDefault) return fail('More than one `default` clause in switch statement');
+        f.sawDefault = true;
+        next();
+        f.current = { startTok: t, test: null, colonTok: expect(':'), consequent: [] };
+        continue;
+      }
+      if (f.current === null) {
+        return fail('Expected `case`, `default` or `}` in switch but found ' + describe(t));
+      }
+      f.st = 2;
+      mode = M_STMT;
+      modeArg = DECL_ALL;
+      return;
+    }
+  }
+  function onSwitch(f, v) {
+    if (f.st === 0) {
+      expect(')');
+      expect('{');
+      f.discriminant = v;
+      breakDepth++;
+    } else if (f.st === 1) {
+      f.current.test = v;
+      f.current.colonTok = expect(':');
+    } else {
+      f.current.consequent.push(v);
+    }
+    switchNext(f);
+  }
+
+  // --- variable declarations --------------------------------------------
+  //
+  // The keyword(s) have been consumed. In a `for` head (`inFor`) the
+  // declaration is delivered without its terminator and unvalidated:
+  // the loop knows whether initialisers are required.
+  function startVarDeclaration(kind, startTok, inFor) {
+    frames.push({ h: onVar, st: 0, kind, startTok, inFor, declarations: [], id: null });
+    mode = M_PATTERN;
+  }
+  function checkDeclarators(kind, declarations) {
+    for (const d of declarations) {
+      if (d.init !== null) continue;
+      if (kind !== 'var' && kind !== 'let') return fail('Missing initializer in `' + kind + '` declaration', d);
+      if (d.id.type !== 'Identifier') return fail('Missing initializer in destructuring declaration', d);
+    }
+  }
+  function onVar(f, v) {
+    let init = null;
+    if (f.st === 0) {
+      f.id = v;
+      if (cur.type.label === '=') {
+        next();
+        f.st = 1;
+        mode = M_ASSIGN;
+        return;
+      }
+    } else {
+      init = v;
+    }
+    f.declarations.push(mkVariableDeclarator(f.id, init));
+    if (cur.type.label === ',') {
+      next();
+      f.st = 0;
+      mode = M_PATTERN;
+      return;
+    }
+    frames.pop();
+    const node = { type: 'VariableDeclaration', kind: f.kind, declarations: f.declarations };
+    const lastDeclarator = f.declarations[f.declarations.length - 1];
+    if (f.inFor) {
+      val = span(node, f.startTok, lastDeclarator);
+      return;
+    }
+    checkDeclarators(f.kind, f.declarations);
+    val = span(node, f.startTok, semicolon() || lastDeclarator);
+  }
+
+  // --- for / for-in / for-of ----------------------------------------------
+  function startFor(startTok) {
+    next();
+    // `for await (… of …)` — async iteration. `await: true` is kept on
+    // the ForOfStatement.
+    const isAwait = isName('await');
+    if (isAwait) {
+      if (inFunction && !inAsync) return fail('`for await` is only valid in an async function');
+      next();
+    }
+    expect('(');
+    const f = {
+      h: onFor, st: 0, startTok, isAwait, init: null, test: null, update: null,
+      left: null, right: null, isOf: false,
+    };
+    frames.push(f);
+    const t = cur;
+    const l = t.type.label;
+    if (l === ';') {
+      if (isAwait) return unexpected();
+      next();
+      forTest(f);
+      return;
+    }
+    // The init slot forbids the `in` operator, so that `for (c in a)`
+    // reads as a for-in loop. The flag is cleared again inside any
+    // bracketing construct, matching the grammar's [In] parameter.
+    noIn = true;
+    if (l === 'var' || l === 'const') {
+      next();
+      startVarDeclaration(l, t, true);
+      return;
+    }
+    if (l === 'name') {
+      if (t.value === 'let' && isLetDeclarationStart()) {
+        next();
+        startVarDeclaration('let', t, true);
+        return;
+      }
+      if (t.value === 'using' && isUsingBinding(peek2())) {
+        next();
+        startVarDeclaration('using', t, true);
+        return;
+      }
+      if (t.value === 'await' && (inAsync || !inFunction)) {
+        const n = peek2();
+        if (n.type.label === 'name' && n.value === 'using' && !n.nl && isUsingBinding(peek3())) {
+          next();
+          next();
+          startVarDeclaration('await using', t, true);
+          return;
+        }
+      }
+    }
+    f.st = 1;
+    mode = M_EXPR;
+  }
+  function forTest(f) {
+    if (cur.type.label === ';') {
+      next();
+      forUpdate(f);
+      return;
+    }
+    f.st = 3;
+    mode = M_EXPR;
+  }
+  function forUpdate(f) {
+    if (cur.type.label === ')') {
+      next();
+      f.st = 5;
+      loopDepth++;
+      breakDepth++;
+      mode = M_STMT;
+      modeArg = DECL_NONE;
+      return;
+    }
+    f.st = 4;
+    mode = M_EXPR;
+  }
+  function onFor(f, v) {
+    switch (f.st) {
+      case 0:     // init: declaration
+      case 1: {   // init: expression
+        noIn = false;
+        const isDecl = f.st === 0;
+        const isOf = isName('of');
+        if (isOf || cur.type.label === 'in') {
+          if (isDecl) {
+            if (v.declarations.length !== 1) {
+              return fail('A for-' + (isOf ? 'of' : 'in') + ' loop takes exactly one binding', v);
+            }
+            const d = v.declarations[0];
+            // Annex B: `for (var x = 1 in o)` is legal in sloppy code.
+            if (d.init !== null && (isOf || v.kind !== 'var' || d.id.type !== 'Identifier')) {
+              return fail('A for-' + (isOf ? 'of' : 'in') + ' loop binding cannot have an initializer', d);
+            }
+          } else {
+            checkAssignTarget(v, '=');
+          }
+          if (f.isAwait && !isOf) return fail('`for await` requires `of`');
+          next();
+          f.left = v;
+          f.isOf = isOf;
+          f.st = 2;
+          // The iterated expression of for-in is comma-level: minifiers
+          // write `for (d in b = b || {}, a)`. For-of takes a single
+          // AssignmentExpression.
+          mode = isOf ? M_ASSIGN : M_EXPR;
+          return;
+        }
+        if (f.isAwait) return fail('`for await` requires `of`');
+        if (isDecl) checkDeclarators(v.kind, v.declarations);
+        f.init = v;
+        expect(';');
+        forTest(f);
+        return;
+      }
+      case 2:
+        expect(')');
+        f.right = v;
+        f.st = 6;
+        loopDepth++;
+        breakDepth++;
+        mode = M_STMT;
+        modeArg = DECL_NONE;
+        return;
+      case 3:
+        f.test = v;
+        expect(';');
+        forUpdate(f);
+        return;
+      case 4:
+        f.update = v;
+        expect(')');
+        f.st = 5;
+        loopDepth++;
+        breakDepth++;
+        mode = M_STMT;
+        modeArg = DECL_NONE;
+        return;
+      case 5:
+        loopDepth--;
+        breakDepth--;
+        frames.pop();
+        val = span({
+          type: 'ForStatement', init: f.init, test: f.test, update: f.update, body: v,
+        }, f.startTok, v);
+        return;
+      default:
+        loopDepth--;
+        breakDepth--;
+        frames.pop();
+        // `for (LEFT of RIGHT) BODY` / `for (LEFT in RIGHT) BODY`.
+        // `left` is a VariableDeclaration (the declaring form) or an
+        // arbitrary assignment target (the bare form).
+        val = span({
+          type: f.isOf ? 'ForOfStatement' : 'ForInStatement',
+          left: f.left,
+          right: f.right,
+          body: v,
+          await: f.isOf && f.isAwait,
+        }, f.startTok, v);
+    }
+  }
+
+  // --- ES module import / export declarations ----------------------------
+
+  function stringLiteral() {
+    if (cur.type.label !== 'string') fail('Expected a string literal but found ' + describe(cur));
+    const t = next();
+    return mkLiteral(t.value, src.slice(t.start, t.end), t);
+  }
+
+  // ModuleExportName: an identifier name (reserved words included) or a
+  // string literal. Kept as an Identifier node either way.
+  function moduleExportName() {
+    const t = cur;
+    const l = t.type.label;
+    if (l !== 'name' && l !== 'string' && !t.type.keyword) {
+      fail('Expected an import/export name but found ' + describe(t));
+    }
+    next();
+    return mkIdentifier(String(t.value), t);
+  }
+  function bindingName() {
+    if (cur.type.label !== 'name') fail('Expected a binding name but found ' + describe(cur));
+    const t = next();
+    return mkIdentifier(t.value, t);
+  }
+
+  // Import attributes: `with { type: "json" }` (and the older `assert`).
+  function importAttributes() {
+    const attributes = [];
+    const isWith = cur.type.label === 'with';
+    if (!isWith && !(isName('assert') && !cur.nl && peek2().type.label === '{')) return attributes;
+    next();
+    expect('{');
+    while (cur.type.label !== '}') {
+      if (error !== null) return attributes;
+      const kt = cur;
+      const kl = kt.type.label;
+      let key;
+      if (kl === 'string') {
+        key = stringLiteral();
+      } else if (kl === 'name' || kt.type.keyword) {
+        key = mkIdentifier(next().value, kt);
+      } else {
+        unexpected();
+        return attributes;
+      }
+      expect(':');
+      const value = stringLiteral();
+      attributes.push(span({ type: 'ImportAttribute', key, value }, key, value));
+      if (cur.type.label !== ',') break;
+      next();
+    }
+    expect('}');
+    return attributes;
+  }
+
+  // The `import` keyword (`startTok`) has been consumed.
+  function parseImportDeclaration(startTok) {
+    const specifiers = [];
+    if (cur.type.label !== 'string') {
+      let needMore = true;
+      // Optional default binding: `import def ...`
+      if (cur.type.label === 'name') {
+        const local = bindingName();
+        specifiers.push(span({ type: 'ImportDefaultSpecifier', local }, local, local));
+        needMore = eat(',') !== null;
+      }
+      if (needMore) {
+        if (cur.type.label === '*') {
+          const starTok = next();
+          expectName('as');
+          const local = bindingName();
+          specifiers.push(span({ type: 'ImportNamespaceSpecifier', local }, starTok, local));
+        } else if (cur.type.label === '{') {
+          next();
+          while (cur.type.label !== '}') {
+            if (error !== null) break;
+            const importedTok = cur;
+            const imported = moduleExportName();
+            let local;
+            if (isName('as')) {
+              next();
+              local = bindingName();
+            } else {
+              if (importedTok.type.label !== 'name') {
+                fail('Expected `as` after import name but found ' + describe(cur));
+              }
+              local = mkIdentifier(importedTok.value, importedTok);
+            }
+            specifiers.push(span({ type: 'ImportSpecifier', imported, local }, imported, local));
+            if (cur.type.label !== ',') break;
+            next();
+          }
+          expect('}');
+        } else {
+          unexpected();
+        }
+      }
+      expectName('from');
+    }
+    const source = stringLiteral();
+    const attributes = importAttributes();
+    const endRef = last;
+    return span({
+      type: 'ImportDeclaration', specifiers, source, attributes,
+    }, startTok, semicolon() || endRef);
+  }
+
+  // The `export` keyword (`startTok`) has been consumed.
+  function startExport(startTok) {
+    const t = cur;
+    const l = t.type.label;
+    if (l === 'default') {
+      next();
+      const f = { h: onExportDefault, startTok, isExpression: false };
+      frames.push(f);
+      // `export default function …` / `class …` is a declaration (its
+      // name, when present, is bound in the module) and takes no `;`.
+      if (cur.type.label === 'function') {
+        const named = peek2().type.label === 'name' ||
+          (la1.type.label === '*' && peek3().type.label === 'name');
+        startFunction(named ? 'FunctionDeclaration' : 'FunctionExpression', null, false, true);
+        return;
+      }
+      if (isName('async') && peek2().type.label === 'function' && !la1.nl) {
+        const asyncTok = next();
+        const n = peek2().type.label;
+        const named = n === 'name' || (n === '*' && peek3().type.label === 'name');
+        startFunction(named ? 'FunctionDeclaration' : 'FunctionExpression', asyncTok, false, true);
+        return;
+      }
+      if (cur.type.label === 'class') {
+        startClass(false, true);
+        return;
+      }
+      f.isExpression = true;
+      mode = M_ASSIGN;
+      return;
+    }
+    if (l === '*') {
+      next();
+      let exported = null;
+      if (isName('as')) {
+        next();
+        exported = moduleExportName();
+      }
+      expectName('from');
+      const source = stringLiteral();
+      const attributes = importAttributes();
+      const endRef = last;
+      val = span({
+        type: 'ExportAllDeclaration', source, exported, attributes,
+      }, startTok, semicolon() || endRef);
+      return;
+    }
+    if (l === '{') {
+      next();
+      const specifiers = [];
+      while (cur.type.label !== '}') {
+        if (error !== null) return;
+        const local = moduleExportName();
+        let exported = local;
+        if (isName('as')) {
+          next();
+          exported = moduleExportName();
+        } else {
+          exported = mkIdentifier(local.name, local);
+        }
+        specifiers.push(span({ type: 'ExportSpecifier', local, exported }, local, exported));
+        if (cur.type.label !== ',') break;
+        next();
+      }
+      expect('}');
+      let source = null;
+      let attributes = [];
+      if (isName('from')) {
+        next();
+        source = stringLiteral();
+        attributes = importAttributes();
+      }
+      const endRef = last;
+      val = span({
+        type: 'ExportNamedDeclaration', declaration: null, specifiers, source, attributes,
+      }, startTok, semicolon() || endRef);
+      return;
+    }
+    const isDeclaration = l === 'var' || l === 'const' || l === 'function' || l === 'class' ||
+      (l === 'name' && (t.value === 'let' || t.value === 'async' || t.value === 'using' || t.value === 'await'));
+    if (!isDeclaration) return unexpected();
+    frames.push({ h: onExportNamed, startTok });
+    mode = M_STMT;
+    modeArg = DECL_ALL;
+  }
+  function onExportDefault(f, v) {
+    frames.pop();
+    const endRef = f.isExpression ? (semicolon() || v) : v;
+    val = span({ type: 'ExportDefaultDeclaration', declaration: v }, f.startTok, endRef);
+  }
+  function onExportNamed(f, v) {
+    if (v.type !== 'VariableDeclaration' && v.type !== 'FunctionDeclaration' &&
+        v.type !== 'ClassDeclaration') {
+      return fail('Expected a declaration after `export`', v);
+    }
+    frames.pop();
+    val = span({
+      type: 'ExportNamedDeclaration', declaration: v, specifiers: [], source: null, attributes: [],
+    }, f.startTok, v);
+  }
+
+  // ====================================================================
+  // Program & the machine
+  // ====================================================================
+
+  const body = [];
+  function onProgram(f, v) {
+    body.push(v);
+  }
+  frames.push({ h: onProgram });
+
+  for (;;) {
+    if (error !== null) break;
+    if (mode !== M_NONE) {
+      const m = mode;
+      mode = M_NONE;
+      switch (m) {
+        case M_STMT: startStatement(modeArg); break;
+        case M_EXPR: startExpression(); break;
+        case M_ASSIGN: startAssign(); break;
+        case M_PATTERN: startPattern(); break;
+        case M_LHS: startOperand(true); break;
+        default: startBlock();
+      }
       continue;
     }
-    break;
+    if (val !== NOVAL) {
+      const v = val;
+      val = NOVAL;
+      const f = frames[frames.length - 1];
+      f.h(f, v);
+      if (frames.length > 1 || mode !== M_NONE || val !== NOVAL) continue;
+    }
+    // Between top-level statements.
+    if (frames.length !== 1) {
+      fail('internal: parser stalled in `' + top().h.name + '`');
+      break;
+    }
+    if (cur.type.label === 'eof') break;
+    mode = M_STMT;
+    modeArg = DECL_ALL;
   }
-  outputs.push(mkVariableDeclaration(kind, decls, kindTok));
+
+  if (error === null && coverInits.size > 0) {
+    let first = null;
+    for (const p of coverInits) {
+      if (first === null || p.start < first.start) first = p;
+    }
+    fail('Shorthand property with an initializer is only valid in a destructuring pattern', first);
+  }
+
+  if (error !== null) return { program: null, error, tokens: sink };
+  if (sink !== null) sink.push(cur);
+  const program = {
+    type: 'Program',
+    body,
+    sourceType,
+    loc: { start: { line: 1, column: 0 }, end: cur.loc.end },
+    start: 0,
+    end: src.length,
+  };
+  program._jsanalyzeFilename = filename;
+  return { program, error: null, tokens: sink };
 }
 
-function finishForInOf(task, outputs) {
-  const body = outputs.pop();
-  outputs.push(mkForInOfStatement(
-    task.isOf, task.left, task.right, body, task.startTok, !!task.isAwait));
+// --- Parse entry points -----------------------------------------------
+
+// parseModule: full source → Program node. A source that is not a
+// valid program raises a SyntaxError (`file: message (line:col)`, with
+// `pos` / `loc` / `file` properties) that the caller handles.
+function parseModule(source, filename, options) {
+  const result = parse(source, filename, options);
+  if (result.error !== null) throw result.error;
+  return result.program;
 }
 
-function finishFuncDecl(task, outputs) {
-  const body = outputs.pop();
-  if (!body || body.type !== 'BlockStatement') {
-    throw new Error('parse: function body must be a block statement');
-  }
-  outputs.push(mkFunctionDeclaration(task.id, task.params, body,
-    !!task.isAsync, !!task.isGenerator, task.startTok));
+// createTokenStream: the tokens of `source` exactly as the grammar
+// reads them — RegExp literals and template spans included — for
+// consumers that scan a file without building a tree. Never throws: if
+// the source does not parse, the stream simply ends where the parser
+// stopped, and `error` holds the reason.
+function createTokenStream(source, filename, options) {
+  const result = parse(source, filename, Object.assign({}, options, {
+    tokens: true,
+    compileRegExp: false,
+  }));
+  const tokens = result.tokens;
+  const end = String(source == null ? '' : source).length;
+  const eofLoc = tokens.length > 0 ? tokens[tokens.length - 1].loc.end : { line: 1, column: 0 };
+  const eof = tokens.length > 0 && tokens[tokens.length - 1].type.label === 'eof'
+    ? tokens[tokens.length - 1]
+    : { type: EOF_TYPE, value: undefined, start: end, end, loc: { start: eofLoc, end: eofLoc }, nl: false };
+  let i = 0;
+  return {
+    error: result.error,
+    getToken() { return i < tokens.length ? tokens[i++] : eof; },
+  };
 }
 
 // --- Location helper (public) -----------------------------------------
@@ -3984,14 +3065,5 @@ module.exports = {
   parseModule,
   parseAuto,
   locFromNode,
-  // Internals exposed for tests in later phases.
-  _internals: {
-    createLexer,
-    mkProgram,
-    mkLiteral,
-    mkIdentifier,
-    mkBinary,
-    parsePrimary,
-    parseExpression,
-  },
+  createTokenStream,
 };

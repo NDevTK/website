@@ -126,8 +126,10 @@ const tests = [
       });
       assert(out1['a.js'] && !out1['a.js'].includes('insertAdjacentHTML'),
         'concat insertAdjacentHTML should be rewritten: ' + out1['a.js']);
-      assert(out1['a.js'].includes('createDocumentFragment') && out1['a.js'].includes('createTextNode(name)'),
-        'should emit safe DocumentFragment + createTextNode');
+      // `name` is not known to be plain text: it is still parsed as markup,
+      // by the sanitizing run-time fragment helper.
+      assert(out1['a.js'].includes('createDocumentFragment') && /__jsaHtml\(__n0, "" \+ name\)/.test(out1['a.js']),
+        'should emit DocumentFragment + sanitized run-time fragment: ' + out1['a.js']);
       assert(!out1['a.js'].includes(';;'), 'no duplicate semicolons: ' + out1['a.js']);
       parse(out1['a.js']);
 
@@ -136,8 +138,8 @@ const tests = [
       });
       assert(out2['b.js'] && !out2['b.js'].includes('insertAdjacentHTML'),
         'template-literal insertAdjacentHTML should be rewritten');
-      assert(out2['b.js'].includes('__safeNav(url)') && out2['b.js'].includes('createTextNode(label)'),
-        'dynamic href inside insertAdjacentHTML template must be guarded with __safeNav');
+      assert(out2['b.js'].includes('__safeUrl(__jsaAttr(url))') && /__jsaHtml\(__n0, `\$\{label\}`\)/.test(out2['b.js']),
+        'dynamic href inside insertAdjacentHTML template must be guarded against script schemes: ' + out2['b.js']);
       parse(out2['b.js']);
     },
   },

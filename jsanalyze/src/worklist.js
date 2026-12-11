@@ -112,6 +112,9 @@ const D = require('./domain.js');
 const TDB = require('./typedb.js');
 const { applyInstruction } = require('./transfer.js');
 const SMT = require('./smt.js');
+const RX = require('./regex.js');
+const TF = require('./taint-facts.js');
+const GEN = require('./generations.js');
 const { REASONS } = require('./assumptions.js');
 
 // Build (or reuse) the function's def map: register → instruction
@@ -184,6 +187,7 @@ function computeBlockLiveIn(fn, defs) {
     use.add('__pendingThrown__');
     use.add('__definiteThrow__');
     use.add('__mayThrow__');
+    use.add(MUTATION_EPOCH_REG);
 
     for (const instr of block.instructions) {
       if (instr.op === OP.PHI) {
@@ -877,6 +881,28 @@ function joinVariantList(list) {
   return s;
 }
 
+// Pseudo-register stamped with the last instruction at which a source or
+// an opaque object may have been mutated on this path. It keeps states
+// before and after such an event distinct (so a loop body is re-walked
+// with post-mutation symbol versions) and is always live.
+const MUTATION_EPOCH_REG = '__mutationEpoch__';
+
+// Drop every value-level refinement of opaque-object fields
+// (`refinedProps`) from the registers of `state`.
+function stripRefinedProps(state) {
+  const hits = [];
+  for (const [reg, value] of D.overlayEntries(state.regs)) {
+    if (value && value.refinedProps) hits.push([reg, value]);
+  }
+  let next = state;
+  for (let i = 0; i < hits.length; i++) {
+    const base = Object.assign({}, hits[i][1]);
+    delete base.refinedProps;
+    next = D.setReg(next, hits[i][0], Object.freeze(base));
+  }
+  return next;
+}
+
 async function analyseFunction(module, fn, initialState, ctx) {
   const cfg = fn.cfg;
   // Track the currently-walking function so transfer.js can
@@ -885,9 +911,34 @@ async function analyseFunction(module, fn, initialState, ctx) {
   // restore the outer function's id on return.
   const _savedFnId = ctx._currentFnId;
   ctx._currentFnId = fn.id;
+  // A walk that starts while no other function is being walked is a JOB:
+  // the module top level, or one invocation of a registered callback.
+  // Callback jobs see the values earlier invocations stored as distinct
+  // "previous" instances of per-invocation symbols (src/generations.js).
+  const depth = ctx._walkDepth || 0;
+  const isCallbackJob = depth === 0 && !!module && fn !== module.top;
+  ctx._walkDepth = depth + 1;
+  if (!ctx._fnStack) ctx._fnStack = [];
+  ctx._fnStack.push(fn);
+  const savedJobKey = ctx._jobKey || null;
+  const savedInvalidated = ctx._jobInvalidated || null;
+  if (depth === 0) GEN.beginJob(ctx, isCallbackJob ? 'cb:' + fn.id : null);
   try {
-    return await _analyseFunctionBody(module, fn, cfg, initialState, ctx);
+    if (!isCallbackJob) {
+      return await _analyseFunctionBody(module, fn, cfg, initialState, ctx);
+    }
+    const entryState = GEN.enterJob(ctx, initialState);
+    const result = await _analyseFunctionBody(module, fn, cfg, entryState, ctx);
+    const exitState = GEN.leaveJob(ctx, entryState, result.exitState);
+    if (exitState === result.exitState) return result;
+    return Object.create(result, { exitState: { value: exitState, enumerable: true } });
   } finally {
+    ctx._fnStack.pop();
+    if (depth === 0) {
+      ctx._jobKey = savedJobKey;
+      ctx._jobInvalidated = savedInvalidated;
+    }
+    ctx._walkDepth = depth;
     ctx._currentFnId = _savedFnId;
   }
 }
@@ -905,6 +956,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   // per-variant exit states for RETURN terminators.
   const variantOutStates = new Map();    // BlockId → Array<State>
   const defs = buildDefs(fn);
+  defs._ctx = ctx;
   const liveAfterPhis = computeBlockLiveIn(fn, defs);
   const { ctrlAfterPhis, ctrlProps } = computeControlRelevant(fn, defs);
   let noMergeRegs = null;
@@ -1309,6 +1361,11 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   // Uncaught definite throws that stopped a block mid-execution
   // outside any enclosing `try/catch` or `try/finally`.
   const uncaughtThrowStates = [];
+  // Every state in which the function ends by an uncaught throw: the
+  // ones above plus (filled in at exit collection) those that reached
+  // a THROW terminator. Exposed as `thrownStates` so the driver can
+  // keep what a job did before it threw.
+  const thrownStates = [];
 
   // Entry block is reachable under whatever `path` the caller
   // passed in — null for the top-level (outermost) function, a
@@ -1368,7 +1425,52 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         if (instr.op === OP.PHI) continue;
         if (isTopFn) ctx._liveTopState = state;
         ctx._instrThrew = false;
+        ctx._curInstrId = instr._id;
+        const mutSeqBefore = ctx._mutSeq || 0;
+        const mutCountBefore = ctx._mutCount || 0;
+        let dropRefinements = false;
+        if (instr.op === OP.CALL || instr.op === OP.NEW) {
+          const calleeVal = D.getReg(state, instr.op === OP.CALL ? instr.callee : instr.ctor);
+          const opaqueCallee = !calleeVal || calleeVal.kind === D.V.TOP ||
+            (calleeVal.kind === D.V.OPAQUE && !calleeVal.typeName && !calleeVal.boundCall);
+          if (opaqueCallee) {
+            // A call whose target the engine cannot resolve may have
+            // rewritten the sources the TypeDB lists
+            // (`sourceInvalidation.byOpaqueCall`) and any opaque object
+            // it was handed (receiver or argument).
+            const inv = ctx.typeDB && ctx.typeDB.sourceInvalidation;
+            if (inv && Array.isArray(inv.byOpaqueCall)) {
+              for (let oi = 0; oi < inv.byOpaqueCall.length; oi++) GEN.invalidateSource(ctx, inv.byOpaqueCall[oi]);
+            }
+            if (instr.thisArg != null) GEN.markOpaqueMutated(ctx, D.getReg(state, instr.thisArg));
+            if (instr.args) for (let ai = 0; ai < instr.args.length; ai++) GEN.markOpaqueMutated(ctx, D.getReg(state, instr.args[ai]));
+          }
+          // Whatever the callee is, an opaque object passed to it may come
+          // back changed: refinements on its fields do not survive the call.
+          if (ctx._hasRefinements && instr.args) {
+            for (let ai = 0; ai < instr.args.length; ai++) {
+              const av = D.getReg(state, instr.args[ai]);
+              if (av && av.refinedProps) { dropRefinements = true; break; }
+            }
+            const tv = instr.thisArg != null ? D.getReg(state, instr.thisArg) : null;
+            if (tv && tv.refinedProps) dropRefinements = true;
+          }
+        } else if (instr.op === OP.SET_PROP || instr.op === OP.SET_INDEX ||
+                   instr.op === OP.DELETE_PROP || instr.op === OP.DELETE_INDEX) {
+          if (instr.op === OP.SET_PROP) noteMethodTamper(ctx, state, defs, instr);
+          // A write through an opaque object: the engine cannot track it.
+          const recvVal = D.getReg(state, instr.object);
+          GEN.markOpaqueMutated(ctx, recvVal);
+          if (recvVal && recvVal.refinedProps) dropRefinements = true;
+        }
         state = await applyInstruction(ctx, state, instr);
+        if (dropRefinements && (ctx._mutCount || 0) === mutCountBefore) ctx._mutCount = mutCountBefore + 1;
+        if ((ctx._mutSeq || 0) !== mutSeqBefore || (ctx._mutCount || 0) !== mutCountBefore) {
+          if (ctx._hasRefinements) state = stripRefinedProps(state);
+          if ((ctx._mutSeq || 0) !== mutSeqBefore) {
+            state = D.setReg(state, MUTATION_EPOCH_REG, D.concrete(String(instr._id), 'string', null));
+          }
+        }
         if (ctx._instrThrew) {
           ctx._instrThrew = false;
           instrThrew = true;
@@ -1393,6 +1495,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
 
     if (instrThrew && !threwRoutedToCheck) {
       uncaughtThrowStates.push(state);
+      thrownStates.push(state);
       continue;
     }
 
@@ -1453,8 +1556,19 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         // propagation): refineEq/refineNeq on the branch
         // operand when one side is a literal. Collapses
         // contradictory sides to Bottom.
-        const trueState = refineForBranch(state, term.cond, defs, true, ctx.typeDB, inState.fromBlock, cfg.blocks, blockId);
-        const falseState = refineForBranch(state, term.cond, defs, false, ctx.typeDB, inState.fromBlock, cfg.blocks, blockId);
+        const trueState = refineForBranch(state, term.cond, defs, true, ctx.typeDB, inState.fromBlock, cfg.blocks, blockId, ctx);
+        const falseState = refineForBranch(state, term.cond, defs, false, ctx.typeDB, inState.fromBlock, cfg.blocks, blockId, ctx);
+        // A refinement may have strengthened the edge's path with a
+        // constraint the condition value itself carries no formula for
+        // (membership in a concrete allowlist).
+        if (trueState.path && trueState.path !== varPath) {
+          trueEdge = condForm ? SMT.mkAnd(trueState.path, condForm) : trueState.path;
+          if (isFormulaTrue(trueEdge)) trueEdge = null;
+        }
+        if (falseState.path && falseState.path !== varPath) {
+          falseEdge = condForm ? SMT.mkAnd(falseState.path, SMT.mkNot(condForm)) : falseState.path;
+          if (isFormulaTrue(falseEdge)) falseEdge = null;
+        }
         let trueDead = isFormulaFalse(trueEdge) || refinementContradicts(state, trueState);
         let falseDead = isFormulaFalse(falseEdge) || refinementContradicts(state, falseState);
 
@@ -1617,6 +1731,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           thrownValue = thrownValue ? D.join(thrownValue, tv) : tv;
           mergeThrownHeap(s.heap);
         }
+        thrownStates.push(s);
       }
     }
   }
@@ -1694,6 +1809,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     returnValue,
     thrownValue,
     thrownHeap,
+    thrownStates,
     alwaysThrows,
     mayThrow,
   };
@@ -1718,9 +1834,49 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
 //
 // Returns a fresh State (the input is untouched) so the caller
 // can pass refined states to each successor independently.
-function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, curBlockId, depth) {
-  depth = depth || 0;
-  if (depth > 8) return state;
+//
+// Short-circuit conditions (`a && b || c`) are refined operand by
+// operand. The decomposition is driven by an explicit stack — no
+// recursion and no nesting cap, so a chain of any length is refined in
+// full: `refineStep` either returns the refined state or a split request
+// (refine lhs then rhs sequentially, or refine both and join), and this
+// driver schedules the pieces.
+function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, curBlockId, ctx) {
+  const operands = [state];
+  const ops = [{ k: 'eval', reg: condReg, taken, from: fromBlock, cur: curBlockId }];
+  while (ops.length > 0) {
+    const op = ops.pop();
+    if (op.k === 'eval') {
+      const s = operands.pop();
+      const r = refineStep(s, op.reg, defs, op.taken, db, op.from, blocks, op.cur, ctx);
+      if (!r || r.__refineSplit !== true) { operands.push(r); continue; }
+      if (r.mode === 'seq') {
+        operands.push(r.state);
+        ops.push({ k: 'eval', reg: r.rhsReg, taken: r.taken, from: null, cur: r.rhsBlock });
+        ops.push({ k: 'eval', reg: r.lhsReg, taken: r.taken, from: null, cur: r.lhsBlock });
+      } else {
+        operands.push(r.state);
+        ops.push({ k: 'join', base: r.state });
+        ops.push({ k: 'evalWith', base: r.state, reg: r.rhsReg, taken: r.taken, cur: r.rhsBlock });
+        ops.push({ k: 'eval', reg: r.lhsReg, taken: r.taken, from: null, cur: r.lhsBlock });
+      }
+    } else if (op.k === 'evalWith') {
+      operands.push(op.base);
+      ops.push({ k: 'eval', reg: op.reg, taken: op.taken, from: null, cur: op.cur });
+    } else {
+      const s1 = operands.pop();
+      const s0 = operands.pop();
+      operands.push((s0 === op.base && s1 === op.base) ? op.base : D.joinStates(s0, s1));
+    }
+  }
+  return operands.pop();
+}
+
+function refineSplit(mode, state, taken, lhsReg, lhsBlock, rhsReg, rhsBlock) {
+  return { __refineSplit: true, mode, state, taken, lhsReg, lhsBlock, rhsReg, rhsBlock };
+}
+
+function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlockId, ctx) {
   let curReg = condReg;
   let curTaken = taken;
   // Narrow Bool-typed Opaque condition register AND filter Disjunct variants
@@ -1778,26 +1934,14 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
           const isAnd = predBlock.terminator.falseTarget === curBlockId &&
             (shortInc.value === lhsReg || (shortVal && shortVal.kind === D.V.CONCRETE && Boolean(shortVal.value) === false));
           if (isOr) {
-            if (curTaken) {
-              const s0 = refineForBranch(state, lhsReg, defs, true, db, null, blocks, shortInc.pred, depth + 1);
-              const s1 = refineForBranch(state, rhsInc.value, defs, true, db, null, blocks, rhsInc.pred, depth + 1);
-              if (s0 === state && s1 === state) return state;
-              return D.joinStates(s0, s1);
-            }
-            let st = refineForBranch(state, lhsReg, defs, false, db, null, blocks, shortInc.pred, depth + 1);
-            st = refineForBranch(st, rhsInc.value, defs, false, db, null, blocks, rhsInc.pred, depth + 1);
-            return st;
+            // `a || b` true: either operand holds (join); false: both fail.
+            return refineSplit(curTaken ? 'join' : 'seq', state, curTaken,
+              lhsReg, shortInc.pred, rhsInc.value, rhsInc.pred);
           }
           if (isAnd) {
-            if (curTaken) {
-              let st = refineForBranch(state, lhsReg, defs, true, db, null, blocks, shortInc.pred, depth + 1);
-              st = refineForBranch(st, rhsInc.value, defs, true, db, null, blocks, rhsInc.pred, depth + 1);
-              return st;
-            }
-            const s0 = refineForBranch(state, lhsReg, defs, false, db, null, blocks, shortInc.pred, depth + 1);
-            const s1 = refineForBranch(state, rhsInc.value, defs, false, db, null, blocks, rhsInc.pred, depth + 1);
-            if (s0 === state && s1 === state) return state;
-            return D.joinStates(s0, s1);
+            // `a && b` true: both hold; false: either fails (join).
+            return refineSplit(curTaken ? 'seq' : 'join', state, curTaken,
+              lhsReg, shortInc.pred, rhsInc.value, rhsInc.pred);
           }
         }
       }
@@ -1896,42 +2040,44 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
     return state;
   }
 
-  // --- Anchored validation regex refinement (`re.test(s)` / `s.match(re)`),
-  //     safe URL prefix (`s.startsWith('https://')`),
-  //     Object.hasOwn / hasOwnProperty allowlists,
-  //     and collection allowlist refinement (`arr.includes(x)` / `set.has(x)` / `map.has(x)`) ---
-  if (def.op === OP.CALL && curTaken === true) {
-    // 1. Anchored regex validation (`re.test(s)` / `re.exec(s)` / `s.match(re)`):
+  // --- Guards expressed as method calls -------------------------------
+  //
+  // Every refinement below first establishes WHAT is being called from
+  // the abstract values — a concrete RegExp, a string receiver, an exact
+  // Array / Set / Map heap cell — and that the callee is not a function
+  // defined by the analysed program (a user object with a method that
+  // merely shares the name proves nothing). Unknown receiver → no
+  // refinement.
+  if (def.op === OP.CALL && curTaken === true && !calleeIsUserFunction(state, def) &&
+      !builtinMethodTampered(ctx, state, def)) {
+    // 1. Regex validation (`re.test(s)` / `re.exec(s)` / `s.match(re)`):
     let reVal = null;
     let targetReg = null;
     if ((def.methodName === 'test' || def.methodName === 'exec') &&
         def.thisArg != null && def.args && def.args.length >= 1) {
       reVal = D.getReg(state, def.thisArg);
       targetReg = def.args[0];
-    } else if (def.methodName === 'match' && def.thisArg != null && def.args && def.args.length >= 1) {
+    } else if (def.methodName === 'match' && def.thisArg != null && def.args && def.args.length >= 1 &&
+               isStringReceiver(D.getReg(state, def.thisArg))) {
       reVal = D.getReg(state, def.args[0]);
       targetReg = def.thisArg;
     }
-    if (reVal && targetReg != null) {
+    if (reVal && targetReg != null && parsedRegexOf(reVal)) {
       const tDef = defs.get(targetReg);
       if (tDef && tDef.op === OP.GET_PROP && tDef.propName === 'protocol' &&
           isSafeUrlProtocolRegex(reVal)) {
-        const uState = refineUrlObjectSafeProtocol(state, defs, tDef.object, null);
+        const uState = refineUrlObjectSafeProtocol(state, defs, tDef.object, null, false);
         if (uState !== state) return uState;
       }
-      const sanClasses = sanitizesForAnchoredRegex(reVal);
-      if (sanClasses && sanClasses.length > 0) {
-        const targetVal = D.getReg(state, targetReg);
-        if (targetVal && targetVal.labels && targetVal.labels.size > 0) {
-          const merged = new Set(targetVal.sanitizedFor || []);
-          for (let i = 0; i < sanClasses.length; i++) merged.add(sanClasses[i]);
-          const sanVal = D.withSanitizedFor(targetVal, merged);
-          state = D.setReg(state, targetReg, sanVal);
-          return refineClosureCellIfRead(state, defs, targetReg, sanVal);
-        }
+      const guardFacts = sanitizesForAnchoredRegex(reVal);
+      if (guardFacts && guardFacts.length > 0) {
+        const next = addGuardFacts(state, defs, targetReg, guardFacts);
+        if (next !== state) return next;
       }
     }
-    // 2. Safe URL prefix check (`s.startsWith('https://')` / `'http://'` / `'/'` / `'#'`):
+    // 2. Prefix check (`s.startsWith(prefix)`): the facts are whatever
+    //    the URL-prefix automaton decides for a string beginning with
+    //    `prefix` and continuing arbitrarily.
     if (def.methodName === 'startsWith' && def.thisArg != null && def.args && def.args.length >= 1) {
       const posArg = def.args.length >= 2 ? D.getReg(state, def.args[1]) : null;
       const posZero = !posArg ||
@@ -1939,20 +2085,12 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
       if (posZero) {
         const prefVal = D.getReg(state, def.args[0]);
         if (prefVal && prefVal.kind === D.V.CONCRETE && typeof prefVal.value === 'string' &&
-            (/^https?:\/\//i.test(prefVal.value) || prefVal.value.startsWith('/') || prefVal.value.startsWith('#'))) {
-          const targetVal = D.getReg(state, def.thisArg);
-          const isStringReceiver = !!(targetVal && (
-            (targetVal.kind === D.V.CONCRETE && typeof targetVal.value === 'string') ||
-            targetVal.kind === D.V.STR_PATTERN ||
-            (targetVal.kind === D.V.OPAQUE && (targetVal.typeName === 'String' || (targetVal.formula && targetVal.formula.stringResult)))
-          ));
-          if (isStringReceiver && targetVal.labels && targetVal.labels.size > 0) {
-            const merged = new Set(targetVal.sanitizedFor || []);
-            merged.add('url');
-            merged.add('navigation');
-            const sanVal = D.withSanitizedFor(targetVal, merged);
-            state = D.setReg(state, def.thisArg, sanVal);
-            return refineClosureCellIfRead(state, defs, def.thisArg, sanVal);
+            (!prefVal.labels || prefVal.labels.size === 0) &&
+            isStringReceiver(D.getReg(state, def.thisArg))) {
+          const prefixFacts = TF.factsFromUrlPrefixStates(new Set([TF.urlRun('0', prefVal.value)]));
+          if (prefixFacts) {
+            const next = addGuardFacts(state, defs, def.thisArg, prefixFacts);
+            if (next !== state) return next;
           }
         }
       }
@@ -1972,7 +2110,9 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
       hasOwnKeyReg = def.args[0];
     } else if (def.methodName === 'call' && def.thisArg != null && def.args && def.args.length >= 2) {
       const fnDef = defs.get(def.thisArg);
-      if (fnDef && fnDef.op === OP.GET_PROP && fnDef.propName === 'hasOwnProperty') {
+      const fnVal = D.getReg(state, def.thisArg);
+      if (fnDef && fnDef.op === OP.GET_PROP && fnDef.propName === 'hasOwnProperty' &&
+          !(fnVal && D.disjunctVariants(fnVal).some(v => v && v.kind === D.V.CLOSURE))) {
         hasOwnObjReg = def.args[0];
         hasOwnKeyReg = def.args[1];
       }
@@ -1989,7 +2129,7 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
     if ((def.methodName === 'includes' || def.methodName === 'has') &&
         def.thisArg != null && def.args && def.args.length >= 1) {
       const recvVal = D.getReg(state, def.thisArg);
-      const allowed = extractExactConcreteCollectionValues(state, recvVal);
+      const allowed = extractExactConcreteCollectionValues(state, recvVal, def.methodName);
       if (allowed !== null) {
         return refineByConcreteAllowlist(state, defs, def.args[0], allowed);
       }
@@ -2013,11 +2153,18 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
 
   // --- instanceof refinement ---
   if (op === 'instanceof') {
-    const ctorName = resolveCtorName(state, defs, def.right);
+    const ctorName = resolveCtorName(state, defs, def.right, db);
     if (!ctorName) return state;
     const varReg = def.left;
     const varValue = D.getReg(state, varReg);
     if (!varValue) return state;
+    // A value typed as String / Number / Boolean / Symbol / BigInt may be
+    // the PRIMITIVE, which is never `instanceof` its wrapper constructor:
+    // "not an instance" stays possible, so the false edge is not refuted.
+    if (!taken && PRIMITIVE_WRAPPER_CTORS.has(ctorName) &&
+        D.disjunctVariants(varValue).some(v => v && v.kind === D.V.OPAQUE && v.typeName === ctorName)) {
+      return state;
+    }
     const refined = taken
       ? D.refineInstanceof(varValue, ctorName, db)
       : D.refineNotInstanceof(varValue, ctorName, db);
@@ -2077,7 +2224,9 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
     if (indexInAllowlist && idxDef && idxDef.op === OP.CALL &&
         idxDef.methodName === 'indexOf' && idxDef.thisArg != null &&
         idxDef.args && idxDef.args.length >= 1) {
-      const allowed = extractExactConcreteCollectionValues(state, D.getReg(state, idxDef.thisArg));
+      const allowed = calleeIsUserFunction(state, idxDef)
+        ? null
+        : extractExactConcreteCollectionValues(state, D.getReg(state, idxDef.thisArg), 'indexOf');
       if (allowed !== null) {
         state = refineByConcreteAllowlist(state, defs, idxDef.args[0], allowed);
       }
@@ -2094,10 +2243,11 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
 
   const lv = D.getReg(state, def.left);
   const rv = D.getReg(state, def.right);
-  // Same-origin checks:
-  //   1. `u.origin === location.origin` / `window.origin` -> safe URL protocol.
-  //   2. `ev.origin === location.origin` / `window.origin` -> same-origin postMessage
-  //      (browser SOP prevents cross-origin attackers from forging `location.origin`).
+  // Same-origin check on a parsed URL: `u.origin === location.origin` /
+  // `window.origin`. (A message event's `ev.origin` needs no refinement
+  // here: the comparison's SMT formula lands in the path condition, and
+  // the sink asks whether the path ENTAILS a trusted origin — see
+  // sinks.isFromTrustedOrigin.)
   if ((isEq && taken) || (isNeq && !taken)) {
     const lDef = defs.get(def.left);
     const rDef = defs.get(def.right);
@@ -2115,40 +2265,7 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
       if (!isSelfOriginDef(locSideDef)) return null;
       const oVal = D.getReg(state, uSideDef.object);
       if (oVal && oVal.typeName === 'URL') {
-        return refineUrlObjectSafeProtocol(state, defs, uSideDef.object, null);
-      }
-      if (oVal && oVal.typeName === 'MessageEvent') {
-        let next = D.setReg(
-          state,
-          uSideDef.object,
-          Object.freeze(Object.assign({}, oVal, { sameOriginTrusted: true }))
-        );
-        // Also neutralize registers already loaded from `ev.data` (or `JSON.parse(ev.data)`)
-        // before the `if (ev.origin !== location.origin) return;` guard.
-        const trustedDataRegs = new Set();
-        for (const [regId, d] of defs) {
-          if (d && d.op === OP.GET_PROP && d.propName === 'data' && d.object === uSideDef.object) {
-            trustedDataRegs.add(regId);
-          }
-        }
-        for (const [regId, d] of defs) {
-          if (d && d.op === OP.CALL && d.methodName === 'parse' &&
-              d.thisArg != null && d.args && d.args.length >= 1 && trustedDataRegs.has(d.args[0])) {
-            const recvV = D.getReg(next, d.thisArg);
-            if (TDB.builtinNameOf(db, recvV) === 'JSON') {
-              trustedDataRegs.add(regId);
-            }
-          }
-        }
-        for (const regId of trustedDataRegs) {
-          const dv = D.getReg(next, regId);
-          if (dv && dv.labels && dv.labels.size === 1 && dv.labels.has('postMessage')) {
-            const cleared = Object.assign({}, dv, { labels: D.EMPTY_LABELS });
-            delete cleared.sanitizedFor;
-            next = D.setReg(next, regId, Object.freeze(cleared));
-          }
-        }
-        return next;
+        return refineUrlObjectSafeProtocol(state, defs, uSideDef.object, null, true);
       }
       return null;
     };
@@ -2179,7 +2296,9 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
   if (varDef && varDef.op === OP.CALL && varDef.methodName === 'indexOf' &&
       varDef.thisArg != null && varDef.args && varDef.args.length >= 1 &&
       lit === -1 && ((isNeq && taken) || (isEq && !taken))) {
-    const allowed = extractExactConcreteCollectionValues(state, D.getReg(state, varDef.thisArg));
+    const allowed = calleeIsUserFunction(state, varDef)
+      ? null
+      : extractExactConcreteCollectionValues(state, D.getReg(state, varDef.thisArg), 'indexOf');
     if (allowed !== null) {
       state = refineByConcreteAllowlist(state, defs, varDef.args[0], allowed);
     }
@@ -2208,9 +2327,9 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
   if (varDef && varDef.op === OP.GET_PROP &&
       typeof lit === 'string' && ((isEq && taken) || (isNeq && !taken))) {
     if (varDef.propName === 'protocol' && (lit === 'https:' || lit === 'http:')) {
-      state = refineUrlObjectSafeProtocol(state, defs, varDef.object, lit);
+      state = refineUrlObjectSafeProtocol(state, defs, varDef.object, lit, false);
     } else if (varDef.propName === 'origin' && /^https?:\/\/[^/?#]+$/i.test(lit)) {
-      state = refineUrlObjectSafeProtocol(state, defs, varDef.object, null);
+      state = refineUrlObjectSafeProtocol(state, defs, varDef.object, null, true);
     }
   }
 
@@ -2325,39 +2444,158 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
   }
   if (recvVal.kind === D.V.OPAQUE &&
       !(d.propName.startsWith('__') && d.propName.endsWith('__'))) {
-    const nextMap = Object.assign(Object.create(null), recvVal.refinedProps || null);
-    nextMap[d.propName] = refinedVal;
-    const nextRecv = Object.freeze(Object.assign({}, recvVal, { refinedProps: Object.freeze(nextMap) }));
+    const rctx = defs._ctx || null;
+    const prevMap = GEN.refinementLive(rctx, recvVal.refinedProps) ? recvVal.refinedProps : null;
+    const nextMap = Object.freeze(Object.assign(Object.create(null), prevMap, { [d.propName]: refinedVal }));
+    GEN.noteRefinement(rctx, recvVal, nextMap);
+    const nextRecv = Object.freeze(Object.assign({}, recvVal, { refinedProps: nextMap }));
     return D.setReg(state, d.object, nextRecv);
   }
   return state;
 }
 
-function resolveCtorName(state, defs, ctorReg) {
+// ECMAScript primitive wrapper constructors.
+const PRIMITIVE_WRAPPER_CTORS = new Set(['String', 'Number', 'Boolean', 'Symbol', 'BigInt']);
+
+// The TypeDB type name a constructor expression denotes, resolved from
+// the constructor VALUE — never from the spelling of the expression:
+//
+//   * a function / class / object defined by the analysed program
+//     (`UI.Element`, a local `function Element(){}`, a class with a
+//     static `[Symbol.hasInstance]`) is not a platform type: null, and
+//     no refinement is drawn from the test;
+//   * a value the TypeDB identifies as a builtin constructor;
+//   * an unshadowed global binding read directly (`Element`) or off the
+//     global object (`window.Element`).
+function resolveCtorName(state, defs, ctorReg, db) {
+  const ctorVal = D.getReg(state, ctorReg);
+  if (!ctorVal) return null;
+  const variants = D.disjunctVariants(ctorVal);
+  if (variants.length !== 1) return null;
+  const cv = variants[0];
+  if (!cv || cv.kind === D.V.CLOSURE || cv.kind === D.V.OBJECT || cv.kind === D.V.BOUND_METHOD ||
+      cv.kind === D.V.CONCRETE || cv.kind === D.V.BOTTOM) {
+    return null;
+  }
+  const builtin = TDB.builtinNameOf(db, cv);
+  if (builtin) return builtin;
   const ctorDef = defs.get(ctorReg);
   if (!ctorDef) return null;
   if (ctorDef.op === OP.GET_GLOBAL) return ctorDef.name;
-  if (ctorDef.op === OP.GET_PROP)   return ctorDef.propName;
+  if (ctorDef.op === OP.GET_PROP && typeof ctorDef.propName === 'string') {
+    const recv = D.getReg(state, ctorDef.object);
+    if (recv && recv.kind === D.V.OPAQUE && recv.typeName === 'Window') return ctorDef.propName;
+  }
   return null;
 }
 
-// Mark a `URL` object's `href` and its constructor's raw input argument (plus
-// any `String(...)` wrapper) as sanitized for `url` and `navigation` sinks.
-function refineUrlObjectSafeProtocol(state, defs, uReg, litProtocol) {
+// The analysed program replaced a builtin method the guard refinements
+// rely on — by assigning to the builtin prototype
+// (`RegExp.prototype.test = …`) or to the receiver object itself
+// (`re.test = …`). The worklist records such writes (it cannot model
+// them); a guard call through a tampered method proves nothing.
+function builtinMethodTampered(ctx, state, callDef) {
+  if (!ctx || !callDef || typeof callDef.methodName !== 'string') return false;
+  if (ctx._tamperedMethodNames && ctx._tamperedMethodNames.has(callDef.methodName)) return true;
+  if (ctx._tamperedReceivers) {
+    const regs = [callDef.thisArg];
+    if (callDef.args && callDef.args.length > 0) regs.push(callDef.args[0]);
+    for (let i = 0; i < regs.length; i++) {
+      const v = regs[i] != null ? D.getReg(state, regs[i]) : null;
+      if (v && v.kind === D.V.CONCRETE && v.value && typeof v.value === 'object' &&
+          ctx._tamperedReceivers.has(v.value)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Record a property write the engine cannot model that replaces a
+// builtin method: on a concrete regex value, or on `X.prototype`.
+function noteMethodTamper(ctx, state, defs, instr) {
+  if (typeof instr.propName !== 'string') return;
+  const recv = D.getReg(state, instr.object);
+  if (!recv) return;
+  if (recv.kind === D.V.CONCRETE && recv.value && typeof recv.value === 'object') {
+    if (!ctx._tamperedReceivers) ctx._tamperedReceivers = new WeakSet();
+    ctx._tamperedReceivers.add(recv.value);
+    return;
+  }
+  const rDef = defs.get(instr.object);
+  const isProtoObject =
+    (recv.kind === D.V.OBJECT && typeof recv.objId === 'string' && recv.objId.startsWith('builtin:')) ||
+    (rDef && rDef.op === OP.GET_PROP && rDef.propName === 'prototype' && recv.kind !== D.V.CLOSURE);
+  if (isProtoObject) {
+    if (!ctx._tamperedMethodNames) ctx._tamperedMethodNames = new Set();
+    ctx._tamperedMethodNames.add(instr.propName);
+  }
+}
+
+// True iff a call instruction's callee value is (or may be) a function
+// defined by the analysed program. Guard refinements keyed on a builtin
+// method's semantics must not fire for such callees.
+function calleeIsUserFunction(state, callDef) {
+  if (!callDef || callDef.callee == null) return false;
+  const cv = D.getReg(state, callDef.callee);
+  if (!cv) return false;
+  const variants = D.disjunctVariants(cv);
+  for (let i = 0; i < variants.length; i++) {
+    if (variants[i] && variants[i].kind === D.V.CLOSURE) return true;
+  }
+  return false;
+}
+
+// True iff `v` is known to be a primitive string (so `v.startsWith` /
+// `v.match` are String.prototype methods).
+function isStringReceiver(v) {
+  return !!(v && (
+    (v.kind === D.V.CONCRETE && typeof v.value === 'string') ||
+    (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
+      v.values.every(x => typeof x === 'string')) ||
+    v.kind === D.V.STR_PATTERN ||
+    (v.kind === D.V.OPAQUE && (v.typeName === 'String' || (v.formula && v.formula.stringResult)))
+  ));
+}
+
+// Add guard-established fact tokens to the tainted value in `reg` (and
+// to the property it was read from, so re-reads inside the guarded
+// branch see them).
+function addGuardFacts(state, defs, reg, tokens) {
+  const v = D.getReg(state, reg);
+  if (!v || !v.labels || v.labels.size === 0) return state;
+  const add = tokens instanceof Set ? tokens : new Set(tokens);
+  if (add.size === 0) return state;
+  const merged = TF.unionFacts(add, v.sanitizedFor);
+  const next = D.withSanitizedFor(v, merged);
+  state = D.setReg(state, reg, next);
+  return refineClosureCellIfRead(state, defs, reg, next);
+}
+
+// A `URL` object passed a scheme check (`u.protocol === 'https:'`) or an
+// origin check (`u.origin === location.origin`, `originProven`).
+//
+//   * `u.href` is the serialised absolute URL, so it BEGINS with the
+//     proven scheme (and origin): a prefix fact that survives appending.
+//   * The constructor's raw input (and any `String(...)` wrapper) is only
+//     known to RESOLVE to such a URL as a whole — `"x"` resolves to
+//     https but `"x" + ":…"` need not — so it gets the whole-value fact.
+//
+// A scheme check never establishes an origin fact.
+function refineUrlObjectSafeProtocol(state, defs, uReg, litProtocol, originProven) {
   const uVal = D.getReg(state, uReg);
   if (!uVal || uVal.typeName !== 'URL') return state;
-  const addUrlSan = (val) => {
+  const hrefFacts = TF.closeAtom([TF.U_PREFIX + (originProven ? 'O' : 'S')]);
+  const rawFacts = TF.closeAtom([TF.U_PREFIX + (originProven ? 'Wo' : 'W')]);
+  const addFacts = (val, facts) => {
     if (!val || !val.labels || val.labels.size === 0) return val;
-    const merged = new Set(val.sanitizedFor || []);
-    merged.add('url');
-    merged.add('navigation');
-    return D.withSanitizedFor(val, merged);
+    return D.withSanitizedFor(val, TF.unionFacts(facts, val.sanitizedFor));
   };
   if (uVal.kind === D.V.OBJECT && uVal.objId && state.heap) {
     const cell = D.overlayGet(state.heap, uVal.objId);
     if (cell && cell.fields) {
       const nf = Object.assign(Object.create(null), cell.fields);
-      if (nf.href) nf.href = addUrlSan(nf.href);
+      if (nf.href) nf.href = addFacts(nf.href, hrefFacts);
       if (litProtocol) nf.protocol = D.concrete(litProtocol, 'string', cell.origin);
       const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
       state = D.withHeap(state, D.overlaySet(state.heap, uVal.objId, nextCell));
@@ -2370,7 +2608,7 @@ function refineUrlObjectSafeProtocol(state, defs, uReg, litProtocol) {
     while (curRawReg != null && !rawSeen.has(curRawReg)) {
       rawSeen.add(curRawReg);
       const rvNow = D.getReg(state, curRawReg);
-      const rvSan = addUrlSan(rvNow);
+      const rvSan = addFacts(rvNow, rawFacts);
       if (rvSan !== rvNow) state = D.setReg(state, curRawReg, rvSan);
       const rDef = defs.get(curRawReg);
       if (rDef && rDef.op === OP.CALL && rDef.calleeName === 'String' &&
@@ -2387,38 +2625,49 @@ function refineUrlObjectSafeProtocol(state, defs, uReg, litProtocol) {
   return state;
 }
 
-// True iff `reVal` is a single-line anchored regex matching only `http:` and/or `https:`.
+// The parsed regex (src/regex.js) denoted by a concrete regex Value, or
+// null when the value is not a regex or the pattern is outside what the
+// front end understands (then NO fact may be drawn from it).
+function parsedRegexOf(reVal) {
+  if (!reVal || reVal.kind !== D.V.CONCRETE || !reVal.value || typeof reVal.value !== 'object') return null;
+  const parsed = RX.parseValue(reVal.value);
+  return parsed && parsed.ok ? parsed : null;
+}
+
+// True iff a successful match of `reVal` proves the WHOLE subject is
+// exactly `http:` or `https:` (any ASCII case).
 function isSafeUrlProtocolRegex(reVal) {
-  if (!reVal || reVal.kind !== D.V.CONCRETE || !reVal.value) return false;
-  let pattern = null;
-  let flags = '';
-  if (reVal.value instanceof RegExp) {
-    pattern = reVal.value.source;
-    flags = reVal.value.flags;
-  } else if (typeof reVal.value.pattern === 'string') {
-    pattern = reVal.value.pattern;
-    flags = typeof reVal.value.flags === 'string' ? reVal.value.flags : '';
-  } else if (reVal.value.value instanceof RegExp) {
-    pattern = reVal.value.value.source;
-    flags = reVal.value.value.flags;
+  const parsed = parsedRegexOf(reVal);
+  if (!parsed) return false;
+  const g = RX.guardSummary(parsed);
+  if (!g.wholeString) return false;
+  const lang = RX.enumerateLanguage(g.body, RX.REGEX_FINITE_LANGUAGE_LIMIT);
+  if (!lang || lang.length === 0) return false;
+  for (let i = 0; i < lang.length; i++) {
+    const l = lang[i].toLowerCase();
+    if (l !== 'http:' && l !== 'https:') return false;
   }
-  if (!pattern || flags.indexOf('m') !== -1) return false;
-  const norm = pattern.replace(/^\^/, '^').replace(/\$$/, '$');
-  return norm === '^https?:$' || norm === '^https:$' || norm === '^http:$' ||
-    norm === '^(?:http|https):$' || norm === '^(?:https|http):$' ||
-    norm === '^(http|https):$' || norm === '^(https|http):$' ||
-    norm === '^(?:http:|https:)$' || norm === '^(?:https:|http:)$' ||
-    norm === '^(http:|https:)$' || norm === '^(https:|http:)$';
+  return true;
 }
 
 // Extract the exact finite list of concrete untainted primitive values from an
 // exact Array, Set, or Map (keys) heap cell. Returns null if the collection is
 // widened, imprecise, or contains any non-concrete or tainted entry.
-function extractExactConcreteCollectionValues(state, recvVal) {
+//
+// `methodName` is the membership method being called: it must be the
+// builtin of that collection kind (`includes` / `indexOf` on an Array,
+// `has` on a Set or Map) and must not be shadowed by an own property of
+// the object (`list.includes = () => true`).
+function extractExactConcreteCollectionValues(state, recvVal, methodName) {
   if (!recvVal || recvVal.kind !== D.V.OBJECT || !recvVal.objId || !state.heap) return null;
   const cell = D.overlayGet(state.heap, recvVal.objId);
   if (!cell || !cell.fields) return null;
   const fields = cell.fields;
+  if (Object.prototype.hasOwnProperty.call(fields, methodName)) return null;
+  const isArrayCell = cell.kind === 'Array' || recvVal.typeName === 'Array';
+  const isSetCell = !isArrayCell && (cell.kind === 'Set' || recvVal.typeName === 'Set');
+  const isMapCell = !isArrayCell && !isSetCell && (cell.kind === 'Map' || recvVal.typeName === 'Map');
+  if (methodName === 'has' ? !(isSetCell || isMapCell) : !isArrayCell) return null;
   const isCleanPrim = (v) =>
     v && v.kind === D.V.CONCRETE &&
     (!v.labels || v.labels.size === 0) &&
@@ -2468,30 +2717,6 @@ function extractExactConcreteCollectionValues(state, recvVal) {
     return out;
   }
   return null;
-}
-
-function sanitizesForConcreteAllowlist(allowedVals) {
-  if (!Array.isArray(allowedVals) || allowedVals.length === 0) return [];
-  let safeHtml = true;
-  let safeUrl = true;
-  let safeCode = true;
-  for (let i = 0; i < allowedVals.length; i++) {
-    const v = allowedVals[i];
-    const s = String(v);
-    if (/[<>"']/.test(s)) safeHtml = false;
-    const isHttpUrl = /^https?:\/\/[^\t\n\r]+$/i.test(s);
-    if (!isHttpUrl && /[:/\\\t\n\r]/.test(s)) safeUrl = false;
-    if (!(typeof v === 'number' && Number.isFinite(v)) &&
-        typeof v !== 'boolean' &&
-        !/^\d+$/.test(s)) {
-      safeCode = false;
-    }
-  }
-  const out = [];
-  if (safeHtml) out.push('html');
-  if (safeUrl) { out.push('url'); out.push('navigation'); }
-  if (safeCode) out.push('code');
-  return out;
 }
 
 const WORKLIST_OBJECT_PROTO_KEYS = [
@@ -2550,14 +2775,14 @@ function refineByConcreteAllowlist(state, defs, targetReg, allowedVals) {
     const allSafeProto = colonVals.length > 0 && colonVals.every(v => v === 'http:' || v === 'https:');
     if (allSafeProto) {
       state = refineUrlObjectSafeProtocol(
-        state, defs, tDef.object, colonVals.length === 1 ? colonVals[0] : null
+        state, defs, tDef.object, colonVals.length === 1 ? colonVals[0] : null, false
       );
     }
   } else if (tDef && tDef.op === OP.GET_PROP && tDef.propName === 'origin') {
     const origVals = allowedVals.filter(v => typeof v === 'string' && v.indexOf('://') !== -1);
     const allSafeOrigin = origVals.length > 0 && origVals.every(v => /^https?:\/\/[^/?#]+$/i.test(v));
     if (allSafeOrigin) {
-      state = refineUrlObjectSafeProtocol(state, defs, tDef.object, null);
+      state = refineUrlObjectSafeProtocol(state, defs, tDef.object, null, true);
     }
   }
   if (targetVal.kind === D.V.CONCRETE) {
@@ -2582,189 +2807,44 @@ function refineByConcreteAllowlist(state, defs, targetReg, allowedVals) {
     state = D.setReg(state, targetReg, narrowed);
     state = refineClosureCellIfRead(state, defs, targetReg, narrowed);
   }
-  const latestVal = D.getReg(state, targetReg);
-  if (latestVal && latestVal.labels && latestVal.labels.size > 0) {
-    const sanClasses = sanitizesForConcreteAllowlist(allowedVals);
-    if (sanClasses.length > 0) {
-      const merged = new Set(latestVal.sanitizedFor || []);
-      for (let i = 0; i < sanClasses.length; i++) merged.add(sanClasses[i]);
-      const sanVal = D.withSanitizedFor(latestVal, merged);
-      state = D.setReg(state, targetReg, sanVal);
-      state = refineClosureCellIfRead(state, defs, targetReg, sanVal);
+  // The value is one of a finite set of developer-written literals: its
+  // facts are whatever all of those literals satisfy.
+  const literalFacts = TF.factsFromLiterals(allowedVals);
+  if (literalFacts) state = addGuardFacts(state, defs, targetReg, literalFacts);
+  // Record the membership in the path condition too, so it is visible to
+  // the solver and to path-entailment checks (message-origin trust).
+  const tv = D.getReg(state, targetReg);
+  const tf = tv && tv.formula;
+  if (tf && tf.stringResult && !tf.incompatible && allowedVals.every(v => typeof v === 'string')) {
+    let member = null;
+    for (let i = 0; i < allowedVals.length; i++) {
+      const eq = SMT.mkCmp('===', tf, SMT.mkConst(allowedVals[i]));
+      if (!eq || eq.incompatible) { member = null; break; }
+      member = member ? SMT.mkOr(member, eq) : eq;
     }
+    if (member) state = D.withPath(state, state.path ? SMT.mkAnd(state.path, member) : member);
   }
   return state;
 }
 
-// Parse a fully anchored regex body (between `^` and `$`) that consists solely
-// of plain literal alternatives such as `go|run`, `(?:go|run)`, `(home|about)`,
-// or a single literal `ok`. Returns the literal strings, or null if any regex
-// metacharacter or character-class escape is present.
-function extractAnchoredLiteralAlts(body) {
-  if (typeof body !== 'string' || body.length === 0) return null;
-  let inner = body;
-  if (inner.startsWith('(?:') && inner.endsWith(')')) {
-    let depth = 0;
-    let spansAll = true;
-    for (let i = 0; i < inner.length; i++) {
-      if (inner[i] === '\\') { i++; continue; }
-      if (inner[i] === '(') depth++;
-      else if (inner[i] === ')') {
-        depth--;
-        if (depth === 0 && i < inner.length - 1) { spansAll = false; break; }
-      }
-    }
-    if (spansAll && depth === 0) inner = inner.slice(3, -1);
-  } else if (inner.startsWith('(') && inner.endsWith(')') && !inner.startsWith('(?')) {
-    let depth = 0;
-    let spansAll = true;
-    for (let i = 0; i < inner.length; i++) {
-      if (inner[i] === '\\') { i++; continue; }
-      if (inner[i] === '(') depth++;
-      else if (inner[i] === ')') {
-        depth--;
-        if (depth === 0 && i < inner.length - 1) { spansAll = false; break; }
-      }
-    }
-    if (spansAll && depth === 0) inner = inner.slice(1, -1);
-  }
-  const alts = [];
-  let cur = '';
-  for (let i = 0; i < inner.length; i++) {
-    const ch = inner[i];
-    if (ch === '\\') {
-      if (i + 1 >= inner.length) return null;
-      const nx = inner[++i];
-      if ('dDwWsSbBpPk0123456789cux'.indexOf(nx) !== -1) return null;
-      cur += nx;
-    } else if (ch === '|') {
-      alts.push(cur);
-      cur = '';
-    } else if ('^$*+?()[]{}.'.indexOf(ch) !== -1) {
-      return null;
-    } else {
-      cur += ch;
-    }
-  }
-  alts.push(cur);
-  return alts.length > 0 ? alts : null;
-}
-
-// Inspect a regex literal value for single-line fully anchored (`^...$`, no `m`)
-// character-class validation (e.g. `/^[a-z0-9_-]+$/i`, `/^\d+$/`, `/^[a-f0-9]{8,64}$/`,
-// `/^[^<>"']+$/`). Returns the sink classes provably neutralized, or null.
+// What a successful `re.test(s)` / `re.exec(s)` / `s.match(re)` proves
+// about the whole subject string, as fact tokens (src/taint-facts.js).
+//
+// The regex is parsed by the engine's regex front end and the facts are
+// derived from its AST: only when EVERY top-level alternative is anchored
+// at both ends (and the regex is not multiline) does a match constrain
+// the whole string — `/^a|b$/` is `(^a)|(b$)` and proves nothing. A
+// pattern the front end cannot classify yields no fact.
+//
+// A global / sticky regex resumes at `lastIndex`. Facts are only drawn
+// from start-anchored patterns, and `^` (non-multiline) can only match
+// at index 0, so a successful match implies the scan covered the whole
+// string even when `lastIndex` was not 0.
 function sanitizesForAnchoredRegex(reVal) {
-  if (!reVal || reVal.kind !== D.V.CONCRETE || !reVal.value) return null;
-  let pattern = null;
-  let flags = '';
-  if (reVal.value instanceof RegExp) {
-    pattern = reVal.value.source;
-    flags = reVal.value.flags;
-  } else if (typeof reVal.value.pattern === 'string') {
-    pattern = reVal.value.pattern;
-    flags = typeof reVal.value.flags === 'string' ? reVal.value.flags : '';
-  } else if (reVal.value.value instanceof RegExp) {
-    pattern = reVal.value.value.source;
-    flags = reVal.value.value.flags;
-  }
-  if (!pattern || flags.indexOf('m') !== -1) return null;
-  if (pattern.length < 3 || pattern[0] !== '^' || pattern[pattern.length - 1] !== '$') return null;
-  const rawBody = pattern.slice(1, -1);
-
-  // Finite anchored literal / literal alternation: e.g. `/^(?:go|run)$/`,
-  // `/^(home|about)$/`, `/^ok$/i`. Every matched string is in the finite
-  // literal set (up to ASCII case when `i` is set, which preserves the
-  // absence of HTML/URL/code metacharacters).
-  const literalAlts = extractAnchoredLiteralAlts(rawBody);
-  if (literalAlts && literalAlts.length > 0) {
-    const altSan = sanitizesForConcreteAllowlist(literalAlts);
-    if (altSan.length > 0) return altSan;
-  }
-
-  // Strip single trailing quantifier: `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}` (optional lazy `?`).
-  let body = rawBody.replace(/(?:[*+?]|(?:\{\d+(?:,\d*)?\}))\??$/, '');
-  if (!body) return null;
-
-  const HTML_META = ['<', '>', '"', "'"];
-  const URL_META = [':', '/', '\\', '\t', '\n', '\r'];
-
-  // Shorthand `\d` (digits only) or `\w` (ASCII word chars [A-Za-z0-9_]).
-  if (body === '\\d') return ['html', 'url', 'navigation', 'code'];
-  if (body === '\\w') return ['html', 'url', 'navigation'];
-
-  if (body[0] !== '[' || body[body.length - 1] !== ']') return null;
-  const inner = body.slice(1, -1);
-  if (!inner) return null;
-
-  // Negated character class `[^...]`: safe for HTML iff all 4 HTML metachars are excluded.
-  if (inner[0] === '^') {
-    const excluded = new Set();
-    for (let i = 1; i < inner.length; i++) {
-      let ch = inner[i];
-      if (ch === '\\') {
-        if (i + 1 >= inner.length) return null;
-        const nx = inner[++i];
-        if ('dDwWsSbBpPk0123456789cu'.indexOf(nx) !== -1) return null;
-        ch = nx;
-      } else if (ch === '[' || ch === ']') {
-        return null;
-      } else if (ch === '-' && i > 1 && i < inner.length - 1) {
-        return null;
-      }
-      excluded.add(ch);
-    }
-    const out = [];
-    if (HTML_META.every(mc => excluded.has(mc))) out.push('html');
-    return out.length > 0 ? out : null;
-  }
-
-  // Positive character class `[...]`: collect exact allowed ASCII character set.
-  let hasHtmlMeta = false;
-  let hasUrlMeta = false;
-  let nonDigit = false;
-  const markChar = (ch) => {
-    if (HTML_META.indexOf(ch) !== -1) hasHtmlMeta = true;
-    if (URL_META.indexOf(ch) !== -1) hasUrlMeta = true;
-    if (ch < '0' || ch > '9') nonDigit = true;
-  };
-  let i = 0;
-  while (i < inner.length) {
-    let ch = inner[i];
-    if (ch === '\\') {
-      if (i + 1 >= inner.length) return null;
-      const nx = inner[++i];
-      if (nx === 'd') { i++; continue; }
-      if (nx === 'w') { nonDigit = true; i++; continue; }
-      if (nx === 's') { hasUrlMeta = true; nonDigit = true; i++; continue; }
-      if ('DWSbBpPk0123456789cu'.indexOf(nx) !== -1) return null;
-      ch = nx;
-    } else if (ch === '[' || ch === ']') {
-      return null;
-    }
-    // Check character range `a-z`, `A-Z`, `0-9`.
-    if (i + 2 < inner.length && inner[i + 1] === '-') {
-      let endCh = inner[i + 2];
-      let step = 3;
-      if (endCh === '\\') {
-        if (i + 3 >= inner.length) return null;
-        endCh = inner[i + 3];
-        step = 4;
-      }
-      const lo = ch.charCodeAt(0);
-      const hi = endCh.charCodeAt(0);
-      if (hi < lo || hi > 127) return null;
-      for (let c = lo; c <= hi; c++) markChar(String.fromCharCode(c));
-      i += step;
-      continue;
-    }
-    markChar(ch);
-    i++;
-  }
-  const out = [];
-  if (!hasHtmlMeta) out.push('html');
-  if (!hasUrlMeta) { out.push('url'); out.push('navigation'); }
-  if (!nonDigit) out.push('code');
-  return out.length > 0 ? out : null;
+  const parsed = parsedRegexOf(reVal);
+  if (!parsed) return null;
+  const facts = TF.factsFromRegexGuard(parsed);
+  return facts ? Array.from(facts) : null;
 }
 
 function isPrimitive(v) {

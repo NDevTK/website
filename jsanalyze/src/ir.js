@@ -15,6 +15,8 @@
 const { parseModule, locFromNode } = require('./parse.js');
 const { REASONS } = require('./assumptions.js');
 const { isHttpUrl, resolveExternalUrl } = require('./external.js');
+const { aliasGlobalObjectVars } = require('./global-alias.js');   // [engine-model E8]
+const { inlineLiteralCode } = require('./inline-code.js');        // [engine-model E11]
 
 // --- Instruction kinds (opcodes) -----------------------------------------
 //
@@ -55,6 +57,36 @@ const OP = Object.freeze({
   SWITCH:       'Switch',
   UNREACHABLE:  'Unreachable',
 });
+
+// --- Accessor properties ---------------------------------------------------
+//
+// `get name() {}` / `set name(v) {}` reach the IR as what they are — a
+// Property / MethodDefinition of kind 'get' / 'set' under the property's
+// own name. In the object model the accessor closure shares the object's
+// field table with data properties, under the reserved key built by
+// `accessorFieldKey`. The ':' keeps that key out of the reach of every
+// identifier-named property (`o.__get_x__`, `{ __set_x__: f }`), so an
+// ordinary property can never be mistaken for an accessor. This is the
+// single definition of the scheme: the lowering below and the transfer
+// functions (which import ACCESSOR_KEYS) both use it.
+const ACCESSOR_KEYS = Object.freeze({
+  GETTER_PREFIX: '__get:',
+  SETTER_PREFIX: '__set:',
+  ACCESSOR_SUFFIX: '__',
+});
+function accessorFieldKey(kind, name) {
+  return (kind === 'set' ? ACCESSOR_KEYS.SETTER_PREFIX : ACCESSOR_KEYS.GETTER_PREFIX) +
+    name + ACCESSOR_KEYS.ACCESSOR_SUFFIX;
+}
+// A property name the source spells out that falls inside the reserved
+// accessor namespace (only possible as a quoted key).
+function isReservedAccessorKey(name) {
+  return typeof name === 'string' &&
+    (name.startsWith(ACCESSOR_KEYS.GETTER_PREFIX) || name.startsWith(ACCESSOR_KEYS.SETTER_PREFIX));
+}
+function isAccessorKind(kind) {
+  return kind === 'get' || kind === 'set';
+}
 
 const TERMINATOR_KINDS = new Set([
   OP.JUMP, OP.BRANCH, OP.RETURN, OP.THROW, OP.SWITCH, OP.UNREACHABLE,
@@ -164,9 +196,23 @@ function instrMayThrowAtRuntime(instr) {
   }
 }
 
+// [engine-model E19] Instructions that can run user code without call
+// syntax — a getter or setter, a Proxy trap, `toString` / `valueOf` /
+// `Symbol.toPrimitive` during coercion, an iterator step, a getter read
+// by object spread. They are recorded like `Call` / `New` so that
+// `attachLiveBindings` gives them the same `liveBindings` map, and the
+// closure they invoke sees the current value of its captured variables
+// rather than the creation-time snapshot.
+const IMPLICIT_CALL_OPS = new Set([
+  OP.GET_PROP, OP.GET_INDEX, OP.SET_PROP, OP.SET_INDEX,
+  OP.DELETE_PROP, OP.DELETE_INDEX, OP.BIN_OP, OP.UN_OP,
+  OP.CAST, OP.ALLOC, OP.YIELD,
+]);
+
 function emit(module, block, instr, loc) {
   instr._id = module.nextInstrId++;
   if (loc) module.sourceMap.set(instr._id, loc);
+  if (module._implicitCallSink && IMPLICIT_CALL_OPS.has(instr.op)) module._implicitCallSink(instr);
   if (TERMINATOR_KINDS.has(instr.op)) {
     if (block.terminator) {
       throw new Error(
@@ -189,22 +235,30 @@ function emit(module, block, instr, loc) {
 
 // Wire a CFG edge from src to dst. Both directions are stored so
 // transfer functions can look up predecessors for phi resolution.
+//
+// An edge is recorded on both ends together, so its presence in
+// `src.succs` (a block has a handful of successors at most) already
+// tells us it is in `dst.preds` — which, for a merge point such as a
+// big switch's exit, can be very long and must not be scanned per edge.
 function addEdge(src, dst) {
-  if (!src.succs.includes(dst.id)) src.succs.push(dst.id);
-  if (!dst.preds.includes(src.id)) dst.preds.push(src.id);
+  if (src.succs.includes(dst.id)) return;
+  src.succs.push(dst.id);
+  dst.preds.push(src.id);
 }
 
 // --- Scope map: source names → current SSA register --------------------
 //
-// Each scope frame is tagged with its lexical kind and unique id:
+// A scope is a stack of frames, innermost last:
 //
-//   { id, kind: 'function', bindings: { name → binding } }
-//   { id, kind: 'block',    bindings: { name → binding } }
+//   scope = { frames: Frame[] }
+//   Frame = { id, kind: 'function' | 'block', scopeNode, names, bindings,
+//             disposables }
 //
 // A binding records the current SSA register, declaration kind,
 // and owning frame id:
 //
-//   { reg, kind: 'var' | 'let' | 'const' | 'function' | 'param', frameId }
+//   { reg, kind: 'var' | 'let' | 'const' | 'function' | 'param', frameId,
+//     boxed?, tdz?, implicitGlobal?, selfName? }
 //
 // Declaration kind drives several JS semantics:
 //
@@ -221,6 +275,17 @@ function addEdge(src, dst) {
 //     placeholder (`tdz: true`) at block entry so closures declared
 //     before the initializer capture the lexical slot instead of
 //     falling through to GetGlobal.
+//
+// Frames and binding records are IMMUTABLE. A write installs a new
+// Frame value in `scope.frames`; the frame's bindings are a persistent
+// vector (below), so the new value shares everything it did not touch
+// with the old one. That is what keeps the builder linear:
+//
+//   * a snapshot (taken at every branch, call, closure creation, break,
+//     may-throw point, …) copies frame POINTERS, never bindings;
+//   * a control-flow merge compares its predecessors frame by frame,
+//     skips frames that are the same value, and inside a frame visits
+//     only the bindings that actually differ.
 
 const BIND = Object.freeze({
   VAR:      'var',
@@ -230,23 +295,194 @@ const BIND = Object.freeze({
   PARAM:    'param',
 });
 
+// --- Persistent binding vector ------------------------------------------
+//
+// `{ root, shift }`: an immutable radix trie indexed by a frame's dense
+// name index (`frame.names`). Setting one slot copies only the path to
+// its leaf. Height is the logarithm of the number of names declared in
+// ONE frame, so the loops here are bounded by that — never by how deeply
+// the program nests.
+const PV_BITS = 5;
+const PV_FANOUT_MASK = (1 << PV_BITS) - 1;
+const PV_EMPTY = Object.freeze({ root: null, shift: 0 });
+
+function pvGet(pv, index) {
+  let node = pv.root;
+  if (node === null || (index >>> pv.shift) > PV_FANOUT_MASK) return undefined;
+  for (let s = pv.shift; s > 0; s -= PV_BITS) {
+    node = node[(index >>> s) & PV_FANOUT_MASK];
+    if (node === undefined) return undefined;
+  }
+  return node[index & PV_FANOUT_MASK];
+}
+
+function pvSet(pv, index, value) {
+  let root = pv.root === null ? [] : pv.root;
+  let shift = pv.shift;
+  while ((index >>> shift) > PV_FANOUT_MASK) {
+    root = [root];
+    shift += PV_BITS;
+  }
+  const newRoot = root.slice();
+  let node = newRoot;
+  for (let s = shift; s > 0; s -= PV_BITS) {
+    const slot = (index >>> s) & PV_FANOUT_MASK;
+    const child = node[slot];
+    const copy = child === undefined ? [] : child.slice();
+    node[slot] = copy;
+    node = copy;
+  }
+  node[index & PV_FANOUT_MASK] = value;
+  return { root: newRoot, shift };
+}
+
+// Add to `out` (a Set) every index whose value differs between `a` and
+// `b`. Shared subtrees are skipped by reference, so the cost follows the
+// number of differing slots rather than the size of either vector.
+function pvDiffInto(a, b, out) {
+  if (a.root === b.root) return;
+  let ra = a.root;
+  let rb = b.root;
+  let shift = a.shift;
+  // Bring both tries to the same height: the old root of a vector that
+  // grew is child 0 of its new root.
+  for (let s = a.shift; s < b.shift && ra !== null; s += PV_BITS) ra = [ra];
+  for (let s = b.shift; s < a.shift && rb !== null; s += PV_BITS) rb = [rb];
+  if (b.shift > shift) shift = b.shift;
+  const stack = [{ na: ra, nb: rb, shift, base: 0 }];
+  while (stack.length > 0) {
+    const { na, nb, shift: s, base } = stack.pop();
+    const la = na ? na.length : 0;
+    const lb = nb ? nb.length : 0;
+    const n = la > lb ? la : lb;
+    for (let k = 0; k < n; k++) {
+      const ca = k < la ? na[k] : undefined;
+      const cb = k < lb ? nb[k] : undefined;
+      if (ca === cb) continue;
+      if (s === 0) out.add(base + k);
+      else stack.push({ na: ca || null, nb: cb || null, shift: s - PV_BITS, base: base + (k << s) });
+    }
+  }
+}
+
 let _fallbackFrameId = 1;
 function nextScopeFrameId(module) {
   return module ? (module.nextFrameId++) : (_fallbackFrameId++);
 }
 
-function createScopeMap(module, scopeNode) {
+// `names` is the frame's name table: `index` maps a name to its slot in
+// `bindings`, `list` is the inverse. It is the one piece of a frame that
+// is shared, append-only, by every version of that frame — a slot index
+// must mean the same name in all of them for versions to be diffable.
+function createFrame(module, kind, scopeNode) {
   return {
-    frames: [{ id: nextScopeFrameId(module), kind: 'function', scopeNode: scopeNode || null, bindings: Object.create(null) }],
+    id: nextScopeFrameId(module),
+    kind,
+    scopeNode: scopeNode || null,
+    names: { index: new Map(), list: [] },
+    bindings: PV_EMPTY,
+    disposables: null,
   };
 }
+
+// _shared is set while rames (the array itself) is also held by a
+// snapshot; the next change to the stack copies it first (copy-on-write),
+// so taking or restoring a snapshot never copies anything.
+//
+// `declared` is every name that was ever bound in any frame of this
+// scope. It only grows, so it stays valid across snapshot restores, and
+// it lets a lookup of a name the function does not bind (a global, a
+// name captured later, a declaration not reached yet) answer without
+// walking the frame stack.
+function createScopeMap(module, scopeNode) {
+  return {
+    frames: [createFrame(module, 'function', scopeNode)],
+    declared: new Set(),
+    _shared: false,
+    _snap: null,
+  };
+}
+function ownScopeFrames(scope) {
+  if (scope._shared) {
+    scope.frames = scope.frames.slice();
+    scope._shared = false;
+    scope._snap = null;
+  }
+}
 function pushFunctionFrame(scope, module, scopeNode) {
-  scope.frames.push({ id: nextScopeFrameId(module), kind: 'function', scopeNode: scopeNode || null, bindings: Object.create(null) });
+  ownScopeFrames(scope);
+  scope.frames.push(createFrame(module, 'function', scopeNode));
 }
 function pushBlockFrame(scope, module, scopeNode) {
-  scope.frames.push({ id: nextScopeFrameId(module), kind: 'block', scopeNode: scopeNode || null, bindings: Object.create(null) });
+  ownScopeFrames(scope);
+  scope.frames.push(createFrame(module, 'block', scopeNode));
 }
-function popFrame(scope) { scope.frames.pop(); }
+function popFrame(scope) {
+  ownScopeFrames(scope);
+  scope.frames.pop();
+}
+
+// The binding `name` has in this version of `frame`, or undefined.
+function frameBinding(frame, name) {
+  const index = frame.names.index.get(name);
+  return index === undefined ? undefined : pvGet(frame.bindings, index);
+}
+
+// Install `binding` for `name` in frame `frameIdx` of `scope`.
+function setFrameBinding(scope, frameIdx, name, binding) {
+  const frame = scope.frames[frameIdx];
+  let index = frame.names.index.get(name);
+  if (index === undefined) {
+    index = frame.names.list.length;
+    frame.names.index.set(name, index);
+    frame.names.list.push(name);
+  }
+  scope.declared.add(name);
+  ownScopeFrames(scope);
+  scope.frames[frameIdx] = {
+    id: frame.id,
+    kind: frame.kind,
+    scopeNode: frame.scopeNode,
+    names: frame.names,
+    bindings: pvSet(frame.bindings, index, binding),
+    disposables: frame.disposables,
+  };
+}
+
+// Visit every binding present in this version of `frame`.
+function forEachFrameBinding(frame, fn) {
+  const list = frame.names.list;
+  for (let i = 0; i < list.length; i++) {
+    const b = pvGet(frame.bindings, i);
+    if (b !== undefined) fn(list[i], b);
+  }
+}
+
+// Record a `using` / `await using` resource on the innermost frame.
+function addFrameDisposable(scope, disposable) {
+  const frameIdx = scope.frames.length - 1;
+  const frame = scope.frames[frameIdx];
+  ownScopeFrames(scope);
+  scope.frames[frameIdx] = {
+    id: frame.id,
+    kind: frame.kind,
+    scopeNode: frame.scopeNode,
+    names: frame.names,
+    bindings: frame.bindings,
+    disposables: frame.disposables ? frame.disposables.concat([disposable]) : [disposable],
+  };
+}
+
+// `boxed`: the binding's value lives in a heap cell and `reg` holds the
+// cell. `boxKey` names the field — 'v' (omitted) for a ClosureCell, or
+// an index into the function's `arguments` object for a formal parameter
+// the arguments object aliases (see enterFunctionStep).
+function makeBinding(reg, kind, frameId, boxed, boxKey) {
+  if (!boxed) return { reg, kind, frameId };
+  return boxKey != null
+    ? { reg, kind, frameId, boxed: true, boxKey }
+    : { reg, kind, frameId, boxed: true };
+}
 
 // Find the nearest enclosing 'function' frame index (or 0 if none).
 function nearestFunctionFrame(scope) {
@@ -257,20 +493,14 @@ function nearestFunctionFrame(scope) {
 }
 
 // var / function / param binding: define in the nearest function frame.
-function defineHoisted(scope, name, reg, kind, boxed) {
+function defineHoisted(scope, name, reg, kind, boxed, boxKey) {
   const i = nearestFunctionFrame(scope);
-  const frame = scope.frames[i];
-  frame.bindings[name] = boxed
-    ? { reg, kind, frameId: frame.id, boxed: true }
-    : { reg, kind, frameId: frame.id };
+  setFrameBinding(scope, i, name, makeBinding(reg, kind, scope.frames[i].id, boxed, boxKey));
 }
 // let / const binding: define in the innermost (block or function) frame.
 function defineLexical(scope, name, reg, kind, boxed) {
   const i = scope.frames.length - 1;
-  const frame = scope.frames[i];
-  frame.bindings[name] = boxed
-    ? { reg, kind, frameId: frame.id, boxed: true }
-    : { reg, kind, frameId: frame.id };
+  setFrameBinding(scope, i, name, makeBinding(reg, kind, scope.frames[i].id, boxed));
 }
 // Pre-bind a lexical declaration in the innermost frame as a TDZ
 // placeholder (without emitting any instruction) so inner closures
@@ -278,11 +508,10 @@ function defineLexical(scope, name, reg, kind, boxed) {
 function defineLexicalTDZ(scope, name, reg, kind, boxed) {
   const i = scope.frames.length - 1;
   const frame = scope.frames[i];
-  if (!frame.bindings[name]) {
-    frame.bindings[name] = boxed
-      ? { reg, kind, frameId: frame.id, tdz: true, boxed: true }
-      : { reg, kind, frameId: frame.id, tdz: true };
-  }
+  if (frameBinding(frame, name)) return;
+  setFrameBinding(scope, i, name, boxed
+    ? { reg, kind, frameId: frame.id, tdz: true, boxed: true }
+    : { reg, kind, frameId: frame.id, tdz: true });
 }
 
 // Selective mutable closure cell boxing helpers:
@@ -304,39 +533,75 @@ function emitAllocBox(ctx, initReg, loc) {
   }, loc);
   return boxReg;
 }
-function emitReadBox(ctx, boxReg, loc) {
+// Read / write the value of a boxed binding through its cell.
+function emitReadBox(ctx, binding, loc) {
   const dest = newRegister(ctx.module);
   emit(ctx.module, ctx.currentBlock, {
-    op: OP.GET_PROP, dest, object: boxReg, propName: 'v',
+    op: OP.GET_PROP, dest, object: binding.reg, propName: binding.boxKey != null ? binding.boxKey : 'v',
   }, loc);
   return dest;
 }
-function emitWriteBox(ctx, boxReg, valReg, loc) {
+function emitWriteBox(ctx, binding, valReg, loc) {
   emit(ctx.module, ctx.currentBlock, {
-    op: OP.SET_PROP, object: boxReg, propName: 'v', value: valReg,
+    op: OP.SET_PROP, object: binding.reg, propName: binding.boxKey != null ? binding.boxKey : 'v', value: valReg,
   }, loc);
 }
 function bindOrWriteBox(ctx, frameIdx, name, reg, kind, loc) {
   const frame = ctx.scope.frames[frameIdx];
-  const existing = frame.bindings[name];
+  const existing = frameBinding(frame, name);
   if (existing && existing.boxed) {
-    emitWriteBox(ctx, existing.reg, reg, loc);
-    frame.bindings[name] = { reg: existing.reg, kind, frameId: frame.id, boxed: true };
+    emitWriteBox(ctx, existing, reg, loc);
+    setFrameBinding(ctx.scope, frameIdx, name, makeBinding(existing.reg, kind, frame.id, true, existing.boxKey));
     return existing.reg;
   }
   if (isBoxedSlot(ctx, frame, name)) {
     const boxReg = emitAllocBox(ctx, reg, loc);
-    frame.bindings[name] = { reg: boxReg, kind, frameId: frame.id, boxed: true };
+    setFrameBinding(ctx.scope, frameIdx, name, makeBinding(boxReg, kind, frame.id, true));
     return boxReg;
   }
-  frame.bindings[name] = { reg, kind, frameId: frame.id };
+  setFrameBinding(ctx.scope, frameIdx, name, makeBinding(reg, kind, frame.id, false));
   return reg;
 }
 
-// Compute which (scopeNode, varName) declarations are mutated inside a
-// nested function. Strictly iterative (explicit DFS stack, no recursion).
-function computeMutatedCaptures(roots, topScopeKey, isEsModuleGroup) {
+// `Array.prototype` methods that only read their receiver:
+// `[].slice.call(arguments)` cannot store into the arguments object.
+const NON_MUTATING_ARRAY_METHODS = new Set([
+  'slice', 'concat', 'join', 'indexOf', 'lastIndexOf', 'includes', 'forEach', 'map',
+  'filter', 'some', 'every', 'reduce', 'reduceRight', 'find', 'findIndex', 'findLast',
+  'findLastIndex', 'keys', 'values', 'entries', 'flat', 'flatMap', 'at', 'toString',
+]);
+
+// Scope pre-pass over the whole program, run before lowering. Strictly
+// iterative (explicit DFS stack, no recursion). Computes
+//
+//   boxedByScope   — which (scopeNode, varName) declarations are
+//                    assigned inside a nested function, and so must live
+//                    in a ClosureCell;
+//   argumentsInfo  — for each non-arrow function whose `arguments`
+//                    object is referenced (by itself or by an arrow
+//                    function inside it): `{ elementRead, nonPure,
+//                    paramAssigned }`. `nonPure` is set when some
+//                    reference may store into the object or lets it
+//                    escape; `elementRead` when one reads more than
+//                    `.length`; `paramAssigned` when a formal parameter
+//                    is assigned. enterFunctionStep uses these to decide
+//                    whether the sloppy-mode aliasing between
+//                    `arguments[i]` and the i-th parameter is observable.
+function analyzeScopes(roots, topScopeKey, isEsModuleGroup) {
   const boxedByScope = new Map();
+  const argumentsInfo = new Map();
+  const argumentsInfoOf = (fnNode) => {
+    let info = argumentsInfo.get(fnNode);
+    if (!info) {
+      info = { elementRead: false, nonPure: false, paramAssigned: false, referenced: false };
+      argumentsInfo.set(fnNode, info);
+    }
+    return info;
+  };
+  // `arguments` identifiers whose use has already been classified by
+  // the construct that contains them.
+  const classifiedArguments = new WeakSet();
+  const isArgumentsRef = (n) => !!(n && n.type === 'Identifier' && n.name === 'arguments');
   const markBoxed = (ownerNode, name) => {
     if (!ownerNode || !name) return;
     let s = boxedByScope.get(ownerNode);
@@ -346,13 +611,15 @@ function computeMutatedCaptures(roots, topScopeKey, isEsModuleGroup) {
 
   // Iterative helper: collect Identifier names written by an assignment/for-lhs target.
   // Does NOT treat MemberExpression bases (`obj.x = 1`) as binding writes.
-  const collectWriteTargetNames = (target, out) => {
+  // `memberTargets` (optional) receives the MemberExpression targets.
+  const collectWriteTargetNames = (target, out, memberTargets) => {
     if (!target) return;
     const st = [target];
     while (st.length > 0) {
       const p = st.pop();
       if (!p) continue;
       if (p.type === 'Identifier') { out.add(p.name); continue; }
+      if (p.type === 'MemberExpression') { if (memberTargets) memberTargets.push(p); continue; }
       if (p.type === 'AssignmentPattern') { st.push(p.left); continue; }
       if (p.type === 'RestElement' || p.type === 'SpreadElement') { st.push(p.argument); continue; }
       if (p.type === 'ObjectPattern' || p.type === 'ObjectExpression') {
@@ -375,12 +642,18 @@ function computeMutatedCaptures(roots, topScopeKey, isEsModuleGroup) {
     }
   };
 
+  // Every frame records whether its code is strict (inherited lexically;
+  // switched on by a directive prologue, a class body or module code).
+  // Annex B function hoisting — which decides the frame a block-level
+  // function's name resolves to — only exists in sloppy code.
   const scopeStack = [{
     node: topScopeKey,
     isFn: true,
     fnDepth: 0,
     bindings: new Map(),
+    strict: !!isEsModuleGroup,
   }];
+  const curStrict = () => scopeStack[scopeStack.length - 1].strict;
 
   const nearestFnFrame = () => {
     for (let i = scopeStack.length - 1; i >= 0; i--) {
@@ -389,29 +662,47 @@ function computeMutatedCaptures(roots, topScopeKey, isEsModuleGroup) {
     return scopeStack[0];
   };
 
-  const declareInFrame = (frame, name, kind) => {
+  // First declaration wins, except that a named function expression's
+  // own name (`selfName`) is replaced by any declaration in its body.
+  const declareInFrame = (frame, name, kind, selfName) => {
     if (!frame || !name) return;
-    if (!frame.bindings.has(name)) {
-      frame.bindings.set(name, { ownerNode: frame.node, fnDepth: frame.fnDepth, kind });
+    const existing = frame.bindings.get(name);
+    if (!existing || existing.selfName) {
+      frame.bindings.set(name, { ownerNode: frame.node, fnDepth: frame.fnDepth, kind, selfName: !!selfName });
     }
   };
 
-  const hoistBodyIntoCurrent = (bodyNodes) => {
+  // The function declarations that are direct members of a block-level
+  // statement list are bindings of that block.
+  const declareBlockFunctions = (frame, stmts) => {
+    const fns = [];
+    collectDirectFunctionDecls(stmts, fns);
+    for (const fnNode of fns) {
+      if (fnNode.id && fnNode.id.name) declareInFrame(frame, fnNode.id.name, BIND.FUNCTION);
+    }
+  };
+
+  // Mirrors hoistDeclarationsStep: the declarations a function / script /
+  // module body introduces at entry.
+  const hoistBodyIntoCurrent = (bodyNodes, strict) => {
     if (!bodyNodes || bodyNodes.length === 0) return;
     const fnF = nearestFnFrame();
     const curF = scopeStack[scopeStack.length - 1];
     const vars = new Set();
     collectHoistedVarNames(bodyNodes, vars);
     for (const nm of vars) declareInFrame(fnF, nm, BIND.VAR);
+    if (!strict) {
+      const annexB = [];
+      collectAnnexBFunctionDecls(bodyNodes, annexB);
+      for (const fnNode of annexB) declareInFrame(fnF, fnNode.id.name, BIND.VAR);
+    }
     const lex = [];
     collectDirectLexicalNames(bodyNodes, lex);
     for (const d of lex) declareInFrame(curF, d.name, d.kind);
     const fns = [];
-    collectHoistedFunctionDecls(bodyNodes, fns);
+    collectDirectFunctionDecls(bodyNodes, fns);
     for (const fnNode of fns) {
-      if (fnNode && fnNode.id && fnNode.id.name) {
-        declareInFrame(fnF, fnNode.id.name, BIND.FUNCTION);
-      }
+      if (fnNode.id && fnNode.id.name) declareInFrame(fnF, fnNode.id.name, BIND.FUNCTION);
     }
   };
 
@@ -421,6 +712,7 @@ function computeMutatedCaptures(roots, topScopeKey, isEsModuleGroup) {
     for (let i = scopeStack.length - 1; i >= 0; i--) {
       const b = scopeStack[i].bindings.get(name);
       if (b) {
+        if (b.kind === BIND.PARAM) argumentsInfoOf(b.ownerNode).paramAssigned = true;
         if (b.fnDepth < curDepth && b.kind !== BIND.CONST) {
           markBoxed(b.ownerNode, name);
         }
@@ -429,10 +721,47 @@ function computeMutatedCaptures(roots, topScopeKey, isEsModuleGroup) {
     }
   };
 
+  // The function whose `arguments` object an `arguments` reference at
+  // the current position denotes: the nearest enclosing non-arrow
+  // function, unless a binding named `arguments` is in scope before it.
+  const argumentsOwner = () => {
+    for (let i = scopeStack.length - 1; i >= 0; i--) {
+      const fr = scopeStack[i];
+      if (fr.bindings.has('arguments')) return null;
+      if (!fr.isFn) continue;
+      const t = fr.node && fr.node.type;
+      if (t === 'ArrowFunctionExpression') continue;
+      return (t === 'FunctionDeclaration' || t === 'FunctionExpression') ? fr.node : null;
+    }
+    return null;
+  };
+  // kind: 'length' (reads only `.length`), 'read' (reads elements),
+  // 'write' (may store into the object, or lets it escape).
+  const noteArgumentsUse = (identNode, kind) => {
+    classifiedArguments.add(identNode);
+    const owner = argumentsOwner();
+    if (!owner) return;
+    const info = argumentsInfoOf(owner);
+    info.referenced = true;
+    if (kind !== 'length') info.elementRead = true;
+    if (kind === 'write') info.nonPure = true;
+  };
+  const noteWriteTargets = (target) => {
+    const written = new Set();
+    const members = [];
+    collectWriteTargetNames(target, written, members);
+    for (const nm of written) recordWrite(nm);
+    for (const m of members) {
+      if (isArgumentsRef(m.object)) noteArgumentsUse(m.object, 'write');
+    }
+  };
+
   // Pre-hoist all top-level scripts into the shared root frame when classic scripts.
   if (!isEsModuleGroup) {
     for (const ast of roots) {
-      if (ast && Array.isArray(ast.body)) hoistBodyIntoCurrent(ast.body);
+      if (ast && Array.isArray(ast.body)) {
+        hoistBodyIntoCurrent(ast.body, isStrictProgram(ast.body));
+      }
     }
   }
 
@@ -452,6 +781,7 @@ function computeMutatedCaptures(roots, topScopeKey, isEsModuleGroup) {
       for (let j = ast.body.length - 1; j >= 0; j--) {
         stack.push({ kind: 'node', node: ast.body[j] });
       }
+      stack.push({ kind: 'set_strict', strict: isStrictProgram(ast.body) });
     }
   }
 
@@ -463,18 +793,31 @@ function computeMutatedCaptures(roots, topScopeKey, isEsModuleGroup) {
       scopeStack.pop();
       continue;
     }
+    if (item.kind === 'set_strict') {
+      scopeStack[scopeStack.length - 1].strict = item.strict;
+      continue;
+    }
+    if (item.kind === 'push_strict_region') {
+      // A class: no bindings of its own here, but everything inside is strict.
+      scopeStack.push({
+        node: item.node, isFn: false, fnDepth: scopeStack[scopeStack.length - 1].fnDepth,
+        bindings: new Map(), strict: true,
+      });
+      continue;
+    }
     if (item.kind === 'push_module') {
       const ast = item.node;
       const curDepth = scopeStack[scopeStack.length - 1].fnDepth;
-      scopeStack.push({ node: ast, isFn: true, fnDepth: curDepth, bindings: new Map() });
-      if (Array.isArray(ast.body)) hoistBodyIntoCurrent(ast.body);
+      scopeStack.push({ node: ast, isFn: true, fnDepth: curDepth, bindings: new Map(), strict: true });
+      if (Array.isArray(ast.body)) hoistBodyIntoCurrent(ast.body, true);
       continue;
     }
     if (item.kind === 'push_block_custom') {
-      const bf = { node: item.node, isFn: false, fnDepth: item.curDepth, bindings: new Map() };
+      const bf = { node: item.node, isFn: false, fnDepth: item.curDepth, bindings: new Map(), strict: curStrict() };
       const lex = [];
       collectDirectLexicalNames(item.lexBody || [], lex);
       for (const d of lex) declareInFrame(bf, d.name, d.kind);
+      declareBlockFunctions(bf, item.lexBody || []);
       scopeStack.push(bf);
       continue;
     }
@@ -490,17 +833,17 @@ function computeMutatedCaptures(roots, topScopeKey, isEsModuleGroup) {
       case 'FunctionExpression':
       case 'ArrowFunctionExpression': {
         const nextDepth = scopeStack[scopeStack.length - 1].fnDepth + 1;
-        const fnFrame = { node: n, isFn: true, fnDepth: nextDepth, bindings: new Map() };
+        const hasBlockBody = !!(n.body && n.body.type === 'BlockStatement' && Array.isArray(n.body.body));
+        const strict = curStrict() || (hasBlockBody && hasUseStrictDirective(n.body.body));
+        const fnFrame = { node: n, isFn: true, fnDepth: nextDepth, bindings: new Map(), strict };
         if (n.type === 'FunctionExpression' && n.id && n.id.name) {
-          declareInFrame(fnFrame, n.id.name, BIND.CONST);
+          declareInFrame(fnFrame, n.id.name, BIND.CONST, true);
         }
         const pNames = new Set();
         for (const p of (n.params || [])) collectPatternIdentifiers(p, pNames);
         for (const nm of pNames) declareInFrame(fnFrame, nm, BIND.PARAM);
         scopeStack.push(fnFrame);
-        if (n.body && n.body.type === 'BlockStatement' && Array.isArray(n.body.body)) {
-          hoistBodyIntoCurrent(n.body.body);
-        }
+        if (hasBlockBody) hoistBodyIntoCurrent(n.body.body, strict);
         stack.push({ kind: 'pop_scope' });
         if (n.body) {
           if (n.body.type === 'BlockStatement' && Array.isArray(n.body.body)) {
@@ -519,8 +862,8 @@ function computeMutatedCaptures(roots, topScopeKey, isEsModuleGroup) {
       }
       case 'StaticBlock': {
         const nextDepth = scopeStack[scopeStack.length - 1].fnDepth + 1;
-        scopeStack.push({ node: n, isFn: true, fnDepth: nextDepth, bindings: new Map() });
-        if (Array.isArray(n.body)) hoistBodyIntoCurrent(n.body);
+        scopeStack.push({ node: n, isFn: true, fnDepth: nextDepth, bindings: new Map(), strict: true });
+        if (Array.isArray(n.body)) hoistBodyIntoCurrent(n.body, true);
         stack.push({ kind: 'pop_scope' });
         for (let i = (n.body || []).length - 1; i >= 0; i--) {
           stack.push({ kind: 'node', node: n.body[i] });
@@ -529,11 +872,12 @@ function computeMutatedCaptures(roots, topScopeKey, isEsModuleGroup) {
       }
       case 'BlockStatement': {
         const curDepth = scopeStack[scopeStack.length - 1].fnDepth;
-        const bf = { node: n, isFn: false, fnDepth: curDepth, bindings: new Map() };
+        const bf = { node: n, isFn: false, fnDepth: curDepth, bindings: new Map(), strict: curStrict() };
         scopeStack.push(bf);
         const lex = [];
         collectDirectLexicalNames(n.body || [], lex);
         for (const d of lex) declareInFrame(bf, d.name, d.kind);
+        declareBlockFunctions(bf, n.body || []);
         stack.push({ kind: 'pop_scope' });
         for (let i = (n.body || []).length - 1; i >= 0; i--) {
           stack.push({ kind: 'node', node: n.body[i] });
@@ -565,7 +909,7 @@ function computeMutatedCaptures(roots, topScopeKey, isEsModuleGroup) {
           (n.init.kind === 'let' || n.init.kind === 'const'));
         if (isLex) {
           const curDepth = scopeStack[scopeStack.length - 1].fnDepth;
-          const bf = { node: n, isFn: false, fnDepth: curDepth, bindings: new Map() };
+          const bf = { node: n, isFn: false, fnDepth: curDepth, bindings: new Map(), strict: curStrict() };
           const bindKind = n.init.kind === 'const' ? BIND.CONST : BIND.LET;
           const names = new Set();
           for (const d of (n.init.declarations || [])) {
@@ -583,16 +927,12 @@ function computeMutatedCaptures(roots, topScopeKey, isEsModuleGroup) {
       }
       case 'ForInStatement':
       case 'ForOfStatement': {
-        if (n.left && n.left.type !== 'VariableDeclaration') {
-          const written = new Set();
-          collectWriteTargetNames(n.left, written);
-          for (const nm of written) recordWrite(nm);
-        }
+        if (n.left && n.left.type !== 'VariableDeclaration') noteWriteTargets(n.left);
         const isLex = !!(n.left && n.left.type === 'VariableDeclaration' &&
           (n.left.kind === 'let' || n.left.kind === 'const'));
         if (isLex) {
           const curDepth = scopeStack[scopeStack.length - 1].fnDepth;
-          const bf = { node: n, isFn: false, fnDepth: curDepth, bindings: new Map() };
+          const bf = { node: n, isFn: false, fnDepth: curDepth, bindings: new Map(), strict: curStrict() };
           const bindKind = n.left.kind === 'const' ? BIND.CONST : BIND.LET;
           const names = new Set();
           for (const d of (n.left.declarations || [])) {
@@ -613,7 +953,7 @@ function computeMutatedCaptures(roots, topScopeKey, isEsModuleGroup) {
       }
       case 'CatchClause': {
         const curDepth = scopeStack[scopeStack.length - 1].fnDepth;
-        const bf = { node: n, isFn: false, fnDepth: curDepth, bindings: new Map() };
+        const bf = { node: n, isFn: false, fnDepth: curDepth, bindings: new Map(), strict: curStrict() };
         if (n.param) {
           const names = new Set();
           collectPatternIdentifiers(n.param, names);
@@ -625,21 +965,95 @@ function computeMutatedCaptures(roots, topScopeKey, isEsModuleGroup) {
         if (n.param) stack.push({ kind: 'node', node: n.param });
         continue;
       }
+      case 'IfStatement': {
+        // A bare function declaration as a branch sits in an implicit block.
+        if (n.alternate) stack.push({ kind: 'node', node: asBranchStatement(n.alternate) });
+        if (n.consequent) stack.push({ kind: 'node', node: asBranchStatement(n.consequent) });
+        if (n.test) stack.push({ kind: 'node', node: n.test });
+        continue;
+      }
+      case 'ClassDeclaration':
+      case 'ClassExpression': {
+        stack.push({ kind: 'pop_scope' });
+        if (n.body) stack.push({ kind: 'node', node: n.body });
+        if (n.superClass) stack.push({ kind: 'node', node: n.superClass });
+        stack.push({ kind: 'push_strict_region', node: n });
+        continue;
+      }
       case 'AssignmentExpression': {
-        const written = new Set();
-        collectWriteTargetNames(n.left, written);
-        for (const nm of written) recordWrite(nm);
+        noteWriteTargets(n.left);
         if (n.right) stack.push({ kind: 'node', node: n.right });
         if (n.left) stack.push({ kind: 'node', node: n.left });
         continue;
       }
       case 'UpdateExpression': {
-        if (n.argument && n.argument.type === 'Identifier') {
-          recordWrite(n.argument.name);
-        }
+        if (n.argument) noteWriteTargets(n.argument);
         if (n.argument) stack.push({ kind: 'node', node: n.argument });
         continue;
       }
+      case 'UnaryExpression': {
+        if (n.operator === 'delete' && n.argument && n.argument.type === 'MemberExpression' &&
+            isArgumentsRef(n.argument.object)) {
+          noteArgumentsUse(n.argument.object, 'write');
+        }
+        break;
+      }
+      case 'Identifier': {
+        // A bare reference nothing above classified: the object escapes.
+        if (n.name === 'arguments' && !classifiedArguments.has(n)) noteArgumentsUse(n, 'write');
+        continue;
+      }
+      case 'MemberExpression': {
+        if (isArgumentsRef(n.object) && !classifiedArguments.has(n.object)) {
+          const lengthOnly = !n.computed && n.property && n.property.name === 'length';
+          noteArgumentsUse(n.object, lengthOnly ? 'length' : 'read');
+        }
+        // A non-computed property name is not a reference.
+        if (n.computed && n.property) stack.push({ kind: 'node', node: n.property });
+        if (n.object) stack.push({ kind: 'node', node: n.object });
+        continue;
+      }
+      case 'SpreadElement': {
+        if (isArgumentsRef(n.argument)) noteArgumentsUse(n.argument, 'read');
+        break;
+      }
+      case 'CallExpression': {
+        // The forwarding idioms that only READ the arguments object:
+        // `f.apply(thisArg, arguments)`, `[].slice.call(arguments, …)`
+        // (any non-mutating Array method) and `Array.from(arguments)`.
+        const callee = n.callee;
+        const args = n.arguments || [];
+        if (callee && callee.type === 'MemberExpression' && !callee.computed && callee.property) {
+          const method = callee.property.name;
+          const recv = callee.object;
+          if (method === 'apply' && isArgumentsRef(args[1])) {
+            noteArgumentsUse(args[1], 'read');
+          } else if ((method === 'call' || method === 'apply') && isArgumentsRef(args[0]) &&
+                     recv && recv.type === 'MemberExpression' && !recv.computed && recv.property &&
+                     NON_MUTATING_ARRAY_METHODS.has(recv.property.name)) {
+            noteArgumentsUse(args[0], 'read');
+          } else if (method === 'from' && recv && recv.type === 'Identifier' && recv.name === 'Array' &&
+                     isArgumentsRef(args[0])) {
+            noteArgumentsUse(args[0], 'read');
+          }
+        }
+        break;
+      }
+      case 'Property':
+      case 'MethodDefinition':
+      case 'PropertyDefinition': {
+        // A non-computed key is a name, not a reference.
+        if (n.value) stack.push({ kind: 'node', node: n.value });
+        if (n.computed && n.key) stack.push({ kind: 'node', node: n.key });
+        continue;
+      }
+      case 'LabeledStatement': {
+        if (n.body) stack.push({ kind: 'node', node: n.body });
+        continue;
+      }
+      case 'BreakStatement':
+      case 'ContinueStatement':
+        continue;
       default:
         break;
     }
@@ -663,30 +1077,33 @@ function computeMutatedCaptures(roots, topScopeKey, isEsModuleGroup) {
     }
   }
 
-  return boxedByScope;
-}
-
-// Legacy catch-all. Defaults to var-style (function-scoped).
-function defineName(scope, name, reg) {
-  defineHoisted(scope, name, reg, BIND.VAR);
+  return { boxedByScope, argumentsInfo };
 }
 
 // Walk frames innermost-outward; return the register only.
 function lookupName(scope, name) {
-  for (let i = scope.frames.length - 1; i >= 0; i--) {
-    const b = scope.frames[i].bindings[name];
-    if (b) return b.reg;
-  }
-  return null;
+  const b = lookupBinding(scope, name);
+  return b ? b.reg : null;
 }
 
 // Full lookup: returns the binding record ({reg, kind, frameId}) or null.
 function lookupBinding(scope, name) {
+  // (A snapshot has no `declared` set and is searched directly.)
+  if (scope.declared && !scope.declared.has(name)) return null;
   for (let i = scope.frames.length - 1; i >= 0; i--) {
-    const b = scope.frames[i].bindings[name];
+    const b = frameBinding(scope.frames[i], name);
     if (b) return b;
   }
   return null;
+}
+
+// Index of the innermost frame binding `name`, or -1 when unbound.
+function bindingFrameDepth(scope, name) {
+  if (scope.declared && !scope.declared.has(name)) return -1;
+  for (let i = scope.frames.length - 1; i >= 0; i--) {
+    if (frameBinding(scope.frames[i], name)) return i;
+  }
+  return -1;
 }
 
 // Look up a specific (frameId, name) slot inside a scope or snapshot.
@@ -695,17 +1112,15 @@ function lookupSlotInScope(scope, frameId, name) {
   for (let i = scope.frames.length - 1; i >= 0; i--) {
     const f = scope.frames[i];
     if (f.id === frameId) {
-      return f.bindings[name] || null;
+      return frameBinding(f, name) || null;
     }
   }
   return null;
 }
 
 // Update (reassignment) — finds the nearest existing binding and
-// replaces it with a fresh record. We do NOT mutate the existing
-// binding object because scope snapshots hold shallow references
-// to the same binding objects; mutating in place would retroactively
-// change the captured then/else scopes used to emit phis.
+// replaces it with a fresh record (binding records are immutable:
+// snapshots taken earlier keep seeing the old one).
 //
 // const reassignment is tolerated at the IR level (the transfer
 // still tracks the new value), but the caller may want to raise an
@@ -714,19 +1129,19 @@ function lookupSlotInScope(scope, frameId, name) {
 function updateName(scope, name, reg) {
   for (let i = scope.frames.length - 1; i >= 0; i--) {
     const f = scope.frames[i];
-    const b = f.bindings[name];
+    const b = frameBinding(f, name);
     if (b) {
-      f.bindings[name] = b.implicitGlobal
+      const next = b.implicitGlobal
         ? { reg, kind: b.kind, frameId: f.id, implicitGlobal: true }
-        : (b.boxed
-          ? { reg, kind: b.kind, frameId: f.id, boxed: true }
-          : { reg, kind: b.kind, frameId: f.id });
+        : makeBinding(reg, b.kind, f.id, !!b.boxed, b.boxKey);
+      if (b.capturedFrom) next.capturedFrom = b.capturedFrom;
+      setFrameBinding(scope, i, name, next);
       return { frameIndex: i, kind: b.kind, frameId: f.id };
     }
   }
   const fi = nearestFunctionFrame(scope);
   const ff = scope.frames[fi];
-  ff.bindings[name] = { reg, kind: BIND.VAR, frameId: ff.id, implicitGlobal: true };
+  setFrameBinding(scope, fi, name, { reg, kind: BIND.VAR, frameId: ff.id, implicitGlobal: true });
   return { frameIndex: fi, kind: BIND.VAR, frameId: ff.id };
 }
 
@@ -747,13 +1162,17 @@ function updateName(scope, name, reg) {
 function buildModule(source, filename) {
   const ast = parseModule(source, filename, { sourceType: 'script' });
   const module = createModule(filename || '<anon>');
+  // [engine-model E11] `eval("…")` / `setTimeout("…")` / `Function("…")` of a string literal is code.
+  module._inlinedCodeSites = inlineLiteralCode([ast]);
+  // [engine-model E8] `window.g` ≡ `g` for top-level `var` / function declarations.
+  module._globalVarNames = aliasGlobalObjectVars([ast]);
 
   // Top-level program = an implicit function with no params.
   const topFn = createFunction(module, '<top>', []);
   module.top = topFn;
 
   const topScopeKey = { _topScope: true };
-  const boxedByScope = computeMutatedCaptures([ast], topScopeKey, false);
+  const scopeFacts = analyzeScopes([ast], topScopeKey, false);
 
   const scope = createScopeMap(module, topScopeKey);
   const entry = createBlock(module);
@@ -777,8 +1196,11 @@ function buildModule(source, filename) {
     _hoistedFnNodes: new Map(),
     _callInstrs: [],
     _nextSuperId: 1,
-    _boxedByScope: boxedByScope,
+    _boxedByScope: scopeFacts.boxedByScope,
+    _argumentsInfo: scopeFacts.argumentsInfo,
+    _strict: isStrictProgram(ast.body),
   };
+  module._implicitCallSink = (instr) => recordCallInstr(ctx, instr);   // [engine-model E19]
 
   lowerProgram(ctx, ast);
   return finalizeModule(module, ctx, entry);
@@ -841,7 +1263,10 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
     _moduleExportBoxed: new Map(),
     _projectFileSet: new Set(orderedNames),
     _boxedByScope: null,
+    _argumentsInfo: null,
+    _strict: false,
   };
+  module._implicitCallSink = (instr) => recordCallInstr(ctx, instr);   // [engine-model E19]
 
   // Parse all files first so cross-file top-level declarations
   // (var, let, const, class, function) share a single hoisted
@@ -854,9 +1279,17 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
     const ast = parseModule(src, fname, { sourceType: 'script' });
     parsedFiles.push({ fname, ast });
   }
-  ctx._boxedByScope = computeMutatedCaptures(
+  // [engine-model E11] `eval("…")` / `setTimeout("…")` / `Function("…")` of a string literal is code.
+  module._inlinedCodeSites = inlineLiteralCode(parsedFiles.map(pf => pf.ast));
+  // [engine-model E8] `window.g` ≡ `g` for top-level `var` / function declarations.
+  if (!opts.isEsModuleGroup) {
+    module._globalVarNames = aliasGlobalObjectVars(parsedFiles.map(pf => pf.ast));
+  }
+  const scopeFacts = analyzeScopes(
     parsedFiles.map(pf => pf.ast), topScopeKey, !!opts.isEsModuleGroup
   );
+  ctx._boxedByScope = scopeFacts.boxedByScope;
+  ctx._argumentsInfo = scopeFacts.argumentsInfo;
 
   ctx._work = [];
   if (opts.isEsModuleGroup) {
@@ -872,11 +1305,7 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
   } else {
     for (let fi = parsedFiles.length - 1; fi >= 0; fi--) {
       const { fname, ast } = parsedFiles[fi];
-      for (let i = ast.body.length - 1; i >= 0; i--) {
-        ctx._work.push({ kind: 'prog_after_stmt' });
-        ctx._work.push({ kind: 'lower_stmt', node: ast.body[i] });
-      }
-      ctx._work.push({ kind: 'set_filename', filename: fname });
+      ctx._work.push({ kind: 'script_enter', filename: fname, bodyNodes: ast.body });
     }
     ctx._work.push({ kind: 'hoist_project_decls', parsedFiles });
   }
@@ -945,6 +1374,7 @@ function finalizeModule(module, ctx, entry) {
   }
 
   // Fixup closure captures and call-site live-slot maps.
+  delete module._implicitCallSink;   // [engine-model E19] recording is over
   runCaptureFixup(module, ctx);
 
   validateModule(module);
@@ -956,12 +1386,11 @@ function finalizeModule(module, ctx, entry) {
 function recordDyingFrameSlots(fn, frame) {
   if (!fn || !frame) return;
   if (!fn._finalSlotRegs) fn._finalSlotRegs = Object.create(null);
-  for (const k in frame.bindings) {
-    const b = frame.bindings[k];
-    if (b && !b.tdz && b.reg != null) {
-      fn._finalSlotRegs[fn.id + ':' + frame.id + ':' + k] = b.reg;
-    }
-  }
+  const slots = fn._finalSlotRegs;
+  const prefix = fn.id + ':' + frame.id + ':';
+  forEachFrameBinding(frame, (name, b) => {
+    if (!b.tdz && b.reg != null) slots[prefix + name] = b.reg;
+  });
 }
 
 // Record all non-TDZ slot registers across every remaining frame
@@ -982,14 +1411,6 @@ function recordFinalSlotRegs(fn, scope) {
 // enclosing function are observed at call time without clobbering
 // escaped or pre-mutation snapshots.
 function runCaptureFixup(module, ctx) {
-  const capturedSlots = new Set();
-  for (const fn of module.functions) {
-    if (!fn.captures || fn.captures.length === 0) continue;
-    for (const c of fn.captures) {
-      if (c.slotKey) capturedSlots.add(c.slotKey);
-    }
-  }
-
   for (const fn of module.functions) {
     const funcInstrs = fn._funcInstrs || (fn._funcInstr ? [fn._funcInstr] : []);
     if (fn.captures && fn.captures.length > 0) {
@@ -1039,29 +1460,128 @@ function runCaptureFixup(module, ctx) {
     }
   }
 
-  // Prune and attach `liveBindings` onto every recorded OP.CALL /
-  // OP.NEW instruction for slots that are actually captured.
-  const callInstrs = (ctx && ctx._callInstrs) || [];
-  for (const entry of callInstrs) {
-    const instr = entry.instr;
-    if (capturedSlots.size > 0 && entry.scope && entry.fn) {
-      let liveBindings = null;
-      const fnId = entry.fn.id;
-      for (const frame of entry.scope.frames) {
-        for (const name in frame.bindings) {
-          const b = frame.bindings[name];
-          if (!b || b.tdz || b.reg == null) continue;
-          const slotKey = fnId + ':' + frame.id + ':' + name;
-          if (capturedSlots.has(slotKey)) {
-            if (!liveBindings) liveBindings = Object.create(null);
-            liveBindings[slotKey] = b.reg;
-          }
-        }
-      }
-      if (liveBindings) {
-        instr.liveBindings = liveBindings;
-      }
+  // Attach `liveBindings` — the register of every captured slot of the
+  // frames in scope — onto every recorded OP.CALL / OP.NEW instruction.
+  attachLiveBindings(module, (ctx && ctx._callInstrs) || []);
+}
+
+// liveBindings maps are read-only and SHARED. Consecutive calls usually
+// see the same captured registers, and when one captured slot is rebound
+// the next call's map differs from the previous one in that slot only.
+// So each map is an object that holds just its own changes and inherits
+// everything else from an older map through its prototype; consumers
+// read it with `map[slotKey]` and `for (key in map)`, both of which see
+// inherited entries.
+//
+// Per frame we keep the last version seen and a stack of such layers,
+// each at least twice the size of the one above it (adjacent layers are
+// folded together when that stops holding), so a map's prototype chain
+// is logarithmic in the number of captured slots and the total work is
+// O(changes · log slots) instead of O(calls · slots).
+function attachLiveBindings(module, callInstrs) {
+  const capturedNamesByFrame = new Map();   // frameId → Set<name>
+  for (const fn of module.functions) {
+    for (const c of fn.captures || []) {
+      if (!c.slotKey || c.frameId == null) continue;
+      let names = capturedNamesByFrame.get(c.frameId);
+      if (!names) { names = new Set(); capturedNamesByFrame.set(c.frameId, names); }
+      names.add(c.name);
     }
+  }
+  if (capturedNamesByFrame.size === 0) return;
+
+  const liveReg = (b) => (!b || b.tdz || b.reg == null) ? null : b.reg;
+  const pushLayer = (layers, own, size) => {
+    const top = layers.length > 0 ? layers[layers.length - 1].map : null;
+    layers.push({ map: Object.assign(Object.create(top), own), own, size });
+    // Fold while the new layer is more than half the one beneath it.
+    while (layers.length >= 2 &&
+           layers[layers.length - 1].size * 2 > layers[layers.length - 2].size) {
+      const upper = layers.pop();
+      const lower = layers.pop();
+      const merged = Object.assign(Object.create(null), lower.own, upper.own);
+      let mergedSize = 0;
+      for (const _ in merged) mergedSize++;
+      const below = layers.length > 0 ? layers[layers.length - 1].map : null;
+      layers.push({ map: Object.assign(Object.create(below), merged), own: merged, size: mergedSize });
+    }
+  };
+  const rebuild = (state, prefix, names, frame) => {
+    const own = Object.create(null);
+    let size = 0;
+    for (const name of names) {
+      const reg = liveReg(frameBinding(frame, name));
+      if (reg == null) continue;
+      own[prefix + name] = reg;
+      size++;
+    }
+    state.layers = [];
+    if (size > 0) pushLayer(state.layers, own, size);
+  };
+
+  const stateByFrame = new Map();           // frameId → { frame, layers }
+  const liveSlotsOfFrame = (fnId, frame) => {
+    const names = capturedNamesByFrame.get(frame.id);
+    if (!names) return null;
+    const prefix = fnId + ':' + frame.id + ':';
+    let state = stateByFrame.get(frame.id);
+    if (!state) {
+      state = { frame, layers: [] };
+      stateByFrame.set(frame.id, state);
+      rebuild(state, prefix, names, frame);
+    } else if (state.frame !== frame) {
+      const differing = new Set();
+      pvDiffInto(state.frame.bindings, frame.bindings, differing);
+      const own = Object.create(null);
+      let size = 0;
+      let slotLost = false;
+      for (const index of differing) {
+        const name = frame.names.list[index];
+        if (!names.has(name)) continue;
+        const now = liveReg(pvGet(frame.bindings, index));
+        if (now === liveReg(pvGet(state.frame.bindings, index))) continue;
+        // A slot that is live in the older version but not here (this
+        // version is on another branch, before its initialisation)
+        // cannot be expressed as an override of the older map.
+        if (now == null) { slotLost = true; break; }
+        own[prefix + name] = now;
+        size++;
+      }
+      state.frame = frame;
+      if (slotLost) rebuild(state, prefix, names, frame);
+      else if (size > 0) pushLayer(state.layers, own, size);
+    }
+    return state.layers.length > 0 ? state.layers[state.layers.length - 1].map : null;
+  };
+
+  // When several frames in scope carry captured slots, the outermost
+  // frame's map is extended with the (few) slots of the inner frames;
+  // the combination is reused while its parts are unchanged.
+  const lastCombined = new Map();           // fnId → { parts, live }
+  for (const entry of callInstrs) {
+    if (!entry.scope || !entry.fn) continue;
+    const fnId = entry.fn.id;
+    const parts = [];
+    for (const frame of entry.scope.frames) {
+      const live = liveSlotsOfFrame(fnId, frame);
+      if (live) parts.push(live);
+    }
+    if (parts.length === 0) continue;
+    if (parts.length === 1) {
+      entry.instr.liveBindings = parts[0];
+      continue;
+    }
+    const prev = lastCombined.get(fnId);
+    if (prev && prev.parts.length === parts.length && prev.parts.every((p, i) => p === parts[i])) {
+      entry.instr.liveBindings = prev.live;
+      continue;
+    }
+    const combined = Object.create(parts[0]);
+    for (let i = 1; i < parts.length; i++) {
+      for (const slotKey in parts[i]) combined[slotKey] = parts[i][slotKey];
+    }
+    lastCombined.set(fnId, { parts, live: combined });
+    entry.instr.liveBindings = combined;
   }
 }
 
@@ -1121,7 +1641,10 @@ function stepStmtTask(ctx, task) {
     case 'lower_stmt':           return lowerStatement(ctx, task.node);
     case 'block_enter': {
       pushBlockFrame(ctx.scope, ctx.module, task.scopeNode || null);
-      if (task.bodyNodes) prebindDirectLexicals(ctx, task.bodyNodes);
+      if (task.bodyNodes) {
+        prebindDirectLexicals(ctx, task.bodyNodes);
+        hoistFunctionDecls(ctx, task.bodyNodes, ctx.scope.frames.length - 1, true);
+      }
       return;
     }
     case 'block_exit': {
@@ -1133,9 +1656,18 @@ function stepStmtTask(ctx, task) {
       popFrame(ctx.scope);
       return;
     }
-    case 'set_filename':         ctx.filename = task.filename; return;
+    case 'script_enter': {
+      // A classic script starts: its own function declarations are
+      // instantiated now (their names were bound by hoist_project_decls).
+      ctx.filename = task.filename;
+      ctx._strict = isStrictProgram(task.bodyNodes);
+      hoistFunctionDecls(ctx, task.bodyNodes, nearestFunctionFrame(ctx.scope), false);
+      beginScriptRegion(ctx, task.bodyNodes);
+      return;
+    }
     case 'module_enter': {
       ctx.filename = task.fname;
+      ctx._strict = true;   // module code is always strict
       pushFunctionFrame(ctx.scope, ctx.module, task.astNode || null);
       if (ctx._moduleExports && !ctx._moduleExports.has(task.fname)) {
         ctx._moduleExports.set(task.fname, Object.create(null));
@@ -1224,93 +1756,303 @@ function stepStmtTask(ctx, task) {
 
 // --- Hoisting ----------------------------------------------------------
 //
-// `hoist_decls` pre-scans a list of statement AST nodes for:
+// Declarations are instantiated when their scope is ENTERED, never when
+// control reaches the declaration statement:
 //
-//   1. VariableDeclarations with kind === 'var': pre-binds each
-//      name (including destructuring pattern identifiers) to an
-//      `undefined` concrete in the enclosing function frame.
+//   Function / script / module entry (`hoist_decls`):
+//     1. every `var` name (including destructuring pattern identifiers
+//        and the Annex B var bindings of step 2) is bound to `undefined`
+//        in the function frame unless a parameter, an earlier `var` or a
+//        function of that name is already there;
+//     2. direct lexical declarations (`let`, `const`, `class`) are bound
+//        as TDZ placeholders so closures created before the initialiser
+//        capture the lexical slot instead of falling through to GetGlobal;
+//     3. every FunctionDeclaration directly in the body gets its function
+//        record and an OP.FUNC in the entry block, and its name is bound
+//        to that closure — replacing a parameter or `var` of the same
+//        name; of several declarations of one name the LAST wins.
 //
-//   2. Direct lexical declarations (`let`, `const`, `class`) in
-//      this statement list: pre-binds each name as a TDZ
-//      placeholder in the current frame so closures declared
-//      earlier in the same block capture the lexical slot instead
-//      of emitting GetGlobal.
+//   Block entry (`block_enter`, and a `switch` body): steps 2 and 3 for
+//     the block's own statement list. A function declared in a block is
+//     a block-scoped binding initialised at block entry.
 //
-//   3. FunctionDeclarations at this level (not inside inner
-//      functions): creates each function shell, emits its hoisted
-//      OP.FUNC in the entry block so earlier reads (e.g.
-//      `addEventListener('click', fn); function fn(){}`) receive
-//      a real Closure, and binds the name in the enclosing
-//      function frame. The function's BODY is lowered when
-//      lowerStatement reaches the FunctionDeclaration at its
-//      source-order position (so enclosing block-scoped let/const
-//      frames are active on _funcStack).
+// Reaching a FunctionDeclaration STATEMENT therefore creates no function
+// and assigns nothing: `var f = g; function f() {}` leaves `f === g`.
+// The one exception is Annex B.3.3 (sloppy mode only): evaluating a
+// block-level function declaration copies the current value of the
+// block-scoped binding to the var-scoped binding of the same name that
+// step 1 created.
+//
+// The function BODY is still lowered when lowerStatement reaches the
+// declaration, so the enclosing block frames are on `_funcStack` for
+// capture resolution.
+
+// A statement's declaration once `export` wrappers and labels are
+// peeled off (`export function f(){}`, `a: function f(){}`).
+function unwrapDeclaration(node) {
+  let n = node;
+  while (n) {
+    if ((n.type === 'ExportNamedDeclaration' || n.type === 'ExportDefaultDeclaration') && n.declaration) {
+      n = n.declaration;
+    } else if (n.type === 'LabeledStatement') {
+      n = n.body;
+    } else {
+      break;
+    }
+  }
+  return n;
+}
+
+// FunctionDeclarations that are direct members of a statement list, in
+// source order. They are instantiated when that list's scope is entered.
+function collectDirectFunctionDecls(nodes, out) {
+  for (const raw of nodes) {
+    const n = unwrapDeclaration(raw);
+    if (n && n.type === 'FunctionDeclaration') out.push(n);
+  }
+}
+
+// `if (c) function f() {}` (Annex B.3.4) behaves as if the declaration
+// were wrapped in a block. The wrapper is created once per declaration
+// so every pass that keys scopes by AST node sees the same block.
+const _implicitFunctionBlocks = new WeakMap();
+function asBranchStatement(stmt) {
+  if (!stmt || stmt.type !== 'FunctionDeclaration') return stmt;
+  let block = _implicitFunctionBlocks.get(stmt);
+  if (!block) {
+    block = { type: 'BlockStatement', body: [stmt], loc: stmt.loc, start: stmt.start, end: stmt.end };
+    _implicitFunctionBlocks.set(stmt, block);
+  }
+  return block;
+}
+
+// A directive prologue containing `"use strict"`.
+function hasUseStrictDirective(bodyNodes) {
+  if (!bodyNodes) return false;
+  for (const n of bodyNodes) {
+    if (!n || n.type !== 'ExpressionStatement') return false;
+    const e = n.expression;
+    if (!e || e.type !== 'Literal' || typeof e.value !== 'string' || e._paren) return false;
+    if (e.value === 'use strict') return true;
+  }
+  return false;
+}
+
+// Whether a program body is strict mode code: a `"use strict"` prologue,
+// or module syntax (a file with `import` / `export` is a module, and
+// module code is always strict).
+function isStrictProgram(bodyNodes) {
+  if (hasUseStrictDirective(bodyNodes)) return true;
+  for (const n of bodyNodes || []) {
+    if (n && (n.type === 'ImportDeclaration' || n.type === 'ExportNamedDeclaration' ||
+        n.type === 'ExportDefaultDeclaration' || n.type === 'ExportAllDeclaration')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Annex B.3.3: the block-level FunctionDeclarations of a (sloppy)
+// function body that ALSO get a var-scoped binding — those for which
+// `var <name>` in place of the declaration would not clash with a
+// `let` / `const` / `class` / loop-head / pattern-catch-parameter binding
+// of an enclosing block or of the body's own top level. (A function of
+// the same name in an enclosing block does not prevent it, and neither
+// does a simple catch parameter; that is what V8 implements.)
+//
+// Walks statements only — never into nested functions — with an
+// explicit stack. `shadow` is the chain of lexical name sets enclosing
+// the statement being visited.
+function collectAnnexBFunctionDecls(bodyNodes, out) {
+  const lexicalNamesOf = (stmts) => {
+    const decls = [];
+    collectDirectLexicalNames(stmts, decls);
+    const names = new Set();
+    for (const d of decls) names.add(d.name);
+    return names;
+  };
+  const isShadowed = (name, shadow) => {
+    for (let s = shadow; s; s = s.parent) {
+      if (s.names.has(name)) return true;
+    }
+    return false;
+  };
+  const top = { names: lexicalNamesOf(bodyNodes), parent: null };
+  const stack = [];
+  // `inList`: the statement is a direct member of a block-level
+  // statement list, so a function declaration there is block-scoped.
+  const pushList = (stmts, shadow, inList) => {
+    for (let i = stmts.length - 1; i >= 0; i--) stack.push({ node: stmts[i], shadow, inList });
+  };
+  pushList(bodyNodes, top, false);
+  while (stack.length > 0) {
+    const { node: raw, shadow, inList } = stack.pop();
+    const n = unwrapDeclaration(raw);
+    if (!n) continue;
+    switch (n.type) {
+      case 'FunctionDeclaration':
+        if (inList && n.id && n.id.name && !isShadowed(n.id.name, shadow)) out.push(n);
+        break;
+      case 'BlockStatement':
+        pushList(n.body, { names: lexicalNamesOf(n.body), parent: shadow }, true);
+        break;
+      case 'IfStatement':
+        if (n.alternate) stack.push({ node: asBranchStatement(n.alternate), shadow, inList: false });
+        if (n.consequent) stack.push({ node: asBranchStatement(n.consequent), shadow, inList: false });
+        break;
+      case 'WithStatement':
+      case 'WhileStatement':
+      case 'DoWhileStatement':
+        if (n.body) stack.push({ node: n.body, shadow, inList: false });
+        break;
+      case 'ForStatement':
+      case 'ForInStatement':
+      case 'ForOfStatement': {
+        const head = n.type === 'ForStatement' ? n.init : n.left;
+        let inner = shadow;
+        if (head && head.type === 'VariableDeclaration' && head.kind !== 'var') {
+          inner = { names: lexicalNamesOf([head]), parent: shadow };
+        }
+        if (n.body) stack.push({ node: n.body, shadow: inner, inList: false });
+        break;
+      }
+      case 'SwitchStatement': {
+        const stmts = [];
+        for (const c of n.cases) {
+          for (const s of c.consequent) stmts.push(s);
+        }
+        pushList(stmts, { names: lexicalNamesOf(stmts), parent: shadow }, true);
+        break;
+      }
+      case 'TryStatement': {
+        if (n.finalizer) stack.push({ node: n.finalizer, shadow, inList: false });
+        if (n.handler && n.handler.body) {
+          let inner = shadow;
+          const param = n.handler.param;
+          if (param && param.type !== 'Identifier') {
+            const names = new Set();
+            collectPatternIdentifiers(param, names);
+            inner = { names, parent: shadow };
+          }
+          stack.push({ node: n.handler.body, shadow: inner, inList: false });
+        }
+        if (n.block) stack.push({ node: n.block, shadow, inList: false });
+        break;
+      }
+      default:
+        break;
+    }
+  }
+}
+
 function hoistDeclarationsStep(ctx, task) {
   const bodyNodes = task.bodyNodes || [];
-  // Step 1: pre-scan for var names and hoist them as undefined.
+  // Step 1: var names, then the Annex B var bindings of block-level
+  // function declarations.
   const varNames = new Set();
   collectHoistedVarNames(bodyNodes, varNames);
-  for (const name of varNames) {
-    // Skip names that are already bound (e.g. parameter names).
-    if (lookupBinding(ctx.scope, name)) continue;
-    const reg = newRegister(ctx.module);
-    emit(ctx.module, ctx.currentBlock, {
-      op: OP.CONST, dest: reg, value: undefined,
-    }, null);
-    bindOrWriteBox(ctx, nearestFunctionFrame(ctx.scope), name, reg, BIND.VAR, null);
-  }
+  for (const name of varNames) hoistVarName(ctx, name);
+  hoistAnnexBFunctionNames(ctx, bodyNodes);
   // Step 2: pre-bind direct lexical (let/const/class) names in the
   // current frame so earlier closures capture the lexical slot.
   prebindDirectLexicals(ctx, bodyNodes);
+  // Step 3: instantiate the body's own FunctionDeclarations.
+  hoistFunctionDecls(ctx, bodyNodes, nearestFunctionFrame(ctx.scope), false);
+}
 
-  // Step 3: pre-scan for FunctionDeclarations, create shells, and
-  // emit hoisted OP.FUNC instructions at block entry.
-  const fnDecls = [];
-  collectHoistedFunctionDecls(bodyNodes, fnDecls);
-  for (const fnNode of fnDecls) {
-    hoistSingleFunctionDecl(ctx, fnNode, locFromNode(fnNode, ctx.filename));
+// Bind `name` to `undefined` in the function frame unless a parameter,
+// `var` or function already holds it. A named function expression's own
+// name is NOT such a binding — `var` shadows it.
+function hoistVarName(ctx, name) {
+  const fnIdx = nearestFunctionFrame(ctx.scope);
+  const existing = frameBinding(ctx.scope.frames[fnIdx], name);
+  if (existing && !existing.selfName) return;
+  const reg = newRegister(ctx.module);
+  emit(ctx.module, ctx.currentBlock, {
+    op: OP.CONST, dest: reg, value: undefined,
+  }, null);
+  bindOrWriteBox(ctx, fnIdx, name, reg, BIND.VAR, null);
+}
+
+// Annex B.3.3 step at function entry: give each eligible block-level
+// function declaration its var-scoped binding and remember the
+// declaration so that evaluating it performs the copy.
+function hoistAnnexBFunctionNames(ctx, bodyNodes) {
+  if (ctx._strict) return;
+  const decls = [];
+  collectAnnexBFunctionDecls(bodyNodes, decls);
+  if (decls.length === 0) return;
+  if (!ctx._annexBFnNodes) ctx._annexBFnNodes = new WeakSet();
+  const fnIdx = nearestFunctionFrame(ctx.scope);
+  for (const fnNode of decls) {
+    const name = fnNode.id.name;
+    const existing = frameBinding(ctx.scope.frames[fnIdx], name);
+    // Not applied when the name is a parameter, or is lexically
+    // declared at the top level by an earlier script of the project.
+    if (existing && !existing.selfName &&
+        existing.kind !== BIND.VAR && existing.kind !== BIND.FUNCTION) {
+      continue;
+    }
+    ctx._annexBFnNodes.add(fnNode);
+    hoistVarName(ctx, name);
   }
 }
 
+// Instantiate the FunctionDeclarations that are direct members of
+// `bodyNodes` into frame `frameIdx` (the function frame for a function
+// body, the block's own frame for a block).
+function hoistFunctionDecls(ctx, bodyNodes, frameIdx, blockLevel) {
+  const fnDecls = [];
+  collectDirectFunctionDecls(bodyNodes, fnDecls);
+  for (const fnNode of fnDecls) {
+    hoistSingleFunctionDecl(ctx, fnNode, locFromNode(fnNode, ctx.filename), frameIdx, blockLevel);
+  }
+}
+
+// Project (multi-script) entry. Scripts of one page share the global
+// scope but are evaluated one after another, so:
+//
+//   * names — every script's `var`s, function names and top-level
+//     lexical declarations — are bound up front. A function in an
+//     earlier script may close over a binding a later script declares,
+//     and capture resolution needs the slot to exist when that
+//     function's body is lowered;
+//   * each script's FunctionDeclarations are instantiated when THAT
+//     script starts (see `script_enter`), not before: while script 1
+//     runs, a function declared by script 2 does not exist yet, and a
+//     same-named function in script 1 is the one that gets called.
 function hoistProjectDeclarationsStep(ctx, task) {
   const parsedFiles = task.parsedFiles || [];
-  const savedFile = ctx.filename;
-  // Step 1: hoist all var declarations across all project files.
+  const savedStrict = ctx._strict;
   const varNames = new Set();
   for (const pf of parsedFiles) {
     collectHoistedVarNames(pf.ast.body, varNames);
+    const fnDecls = [];
+    collectDirectFunctionDecls(pf.ast.body, fnDecls);
+    for (const fnNode of fnDecls) {
+      if (fnNode.id && fnNode.id.name) varNames.add(fnNode.id.name);
+    }
   }
-  for (const name of varNames) {
-    if (lookupBinding(ctx.scope, name)) continue;
-    const reg = newRegister(ctx.module);
-    emit(ctx.module, ctx.currentBlock, {
-      op: OP.CONST, dest: reg, value: undefined,
-    }, null);
-    bindOrWriteBox(ctx, nearestFunctionFrame(ctx.scope), name, reg, BIND.VAR, null);
+  for (const name of varNames) hoistVarName(ctx, name);
+  for (const pf of parsedFiles) {
+    ctx._strict = isStrictProgram(pf.ast.body);
+    hoistAnnexBFunctionNames(ctx, pf.ast.body);
   }
-  // Step 2: pre-bind direct top-level lexical declarations across all files.
+  ctx._strict = savedStrict;
   for (const pf of parsedFiles) {
     prebindDirectLexicals(ctx, pf.ast.body);
   }
-  // Step 3: hoist all FunctionDeclarations with per-file locations.
-  for (const pf of parsedFiles) {
-    ctx.filename = pf.fname;
-    const fnDecls = [];
-    collectHoistedFunctionDecls(pf.ast.body, fnDecls);
-    for (const fnNode of fnDecls) {
-      hoistSingleFunctionDecl(ctx, fnNode, locFromNode(fnNode, pf.fname));
-    }
-  }
-  ctx.filename = savedFile;
 }
 
-function hoistSingleFunctionDecl(ctx, fnNode, loc) {
+function hoistSingleFunctionDecl(ctx, fnNode, loc, frameIdx, blockLevel) {
   if (!ctx._hoistedFnNodes) ctx._hoistedFnNodes = new Map();
   const shell = createHoistedFunctionShell(ctx, fnNode, loc);
+  shell.frameId = ctx.scope.frames[frameIdx].id;
+  shell.blockLevel = !!blockLevel;
   ctx._hoistedFnNodes.set(fnNode, shell);
-  // Emit hoisted OP.FUNC at entry so forward references (including
-  // callback registrations like `addEventListener('click', fn)`)
-  // receive a valid Closure immediately.
+  // The closure exists from scope entry, so forward references
+  // (including callback registrations like
+  // `addEventListener('click', fn)`) receive it.
   const funcInstr = {
     op: OP.FUNC,
     dest: shell.dest,
@@ -1322,7 +2064,7 @@ function hoistSingleFunctionDecl(ctx, fnNode, loc) {
   shell.fn._funcInstr = funcInstr;
   shell.fn._funcInstrs.push(funcInstr);
   if (fnNode.id) {
-    bindOrWriteBox(ctx, nearestFunctionFrame(ctx.scope), fnNode.id.name, shell.dest, BIND.FUNCTION, loc);
+    bindOrWriteBox(ctx, frameIdx, fnNode.id.name, shell.dest, BIND.FUNCTION, loc);
   }
 }
 
@@ -1486,57 +2228,6 @@ function collectHoistedVarNames(nodes, out) {
     // into the function's body separately when we hoist it.
     // Other statement kinds (Expression, Return, Break, etc.)
     // don't contain `var` bindings we care about.
-  }
-}
-
-// Collect FunctionDeclaration nodes at the current function's
-// top level (not inside nested functions). Walks the same shape
-// tree as collectHoistedVarNames but matches FunctionDeclaration
-// instead. Order is preserved so hoisted functions appear in
-// source-order in the IR.
-function collectHoistedFunctionDecls(nodes, out) {
-  // BFS to preserve source order at each level; DFS into blocks.
-  const stack = nodes.slice().reverse();
-  while (stack.length > 0) {
-    const n = stack.pop();
-    if (!n) continue;
-    if ((n.type === 'ExportNamedDeclaration' || n.type === 'ExportDefaultDeclaration') && n.declaration) {
-      stack.push(n.declaration);
-      continue;
-    }
-    if (n.type === 'FunctionDeclaration') {
-      out.push(n);
-      continue;
-    }
-    if (n.type === 'BlockStatement') {
-      for (let i = n.body.length - 1; i >= 0; i--) stack.push(n.body[i]);
-      continue;
-    }
-    if (n.type === 'IfStatement') {
-      if (n.alternate) stack.push(n.alternate);
-      if (n.consequent) stack.push(n.consequent);
-      continue;
-    }
-    if (n.type === 'LabeledStatement') { stack.push(n.body); continue; }
-    if (n.type === 'WithStatement') { if (n.body) stack.push(n.body); continue; }
-    if (n.type === 'ForStatement' || n.type === 'ForInStatement' ||
-        n.type === 'ForOfStatement' || n.type === 'WhileStatement' ||
-        n.type === 'DoWhileStatement') {
-      if (n.body) stack.push(n.body);
-      continue;
-    }
-    if (n.type === 'SwitchStatement') {
-      for (const c of n.cases) {
-        for (let i = c.consequent.length - 1; i >= 0; i--) stack.push(c.consequent[i]);
-      }
-      continue;
-    }
-    if (n.type === 'TryStatement') {
-      if (n.block) stack.push(n.block);
-      if (n.handler && n.handler.body) stack.push(n.handler.body);
-      if (n.finalizer) stack.push(n.finalizer);
-      continue;
-    }
   }
 }
 
@@ -1909,13 +2600,13 @@ function beginIf(ctx, node, loc) {
   if (elseBlock) {
     ctx._work.push({ kind: 'if_after_else', ifCtx });
     ctx._work.push({ kind: 'after_stmt' });
-    ctx._work.push({ kind: 'lower_stmt', node: node.alternate });
+    ctx._work.push({ kind: 'lower_stmt', node: asBranchStatement(node.alternate) });
     ctx._work.push({ kind: 'if_after_then', ifCtx, hasElse: true });
   } else {
     ctx._work.push({ kind: 'if_after_then', ifCtx, hasElse: false });
   }
   ctx._work.push({ kind: 'after_stmt' });
-  ctx._work.push({ kind: 'lower_stmt', node: node.consequent });
+  ctx._work.push({ kind: 'lower_stmt', node: asBranchStatement(node.consequent) });
   ctx.currentBlock = thenBlock;
 }
 
@@ -1967,29 +2658,7 @@ function ifMergeStep(ctx, task) {
     return;
   }
 
-  const allNames = new Set();
-  for (const [, s] of phiBlocks) {
-    for (const k of allNamesInSnapshot(s)) allNames.add(k);
-  }
-  for (const name of allNames) {
-    const incoming = [];
-    for (const [exitBlock, exitScope] of phiBlocks) {
-      const reg = lookupInSnapshot(exitScope, name);
-      if (reg != null) incoming.push({ pred: exitBlock.id, value: reg });
-    }
-    if (incoming.length === 0) continue;
-    const first = incoming[0].value;
-    const allSame = incoming.every(i => i.value === first);
-    if (allSame) {
-      updateName(ctx.scope, name, first);
-      continue;
-    }
-    const dest = newRegister(ctx.module);
-    emit(ctx.module, c.mergeBlock, {
-      op: OP.PHI, dest, incoming,
-    }, loc);
-    updateName(ctx.scope, name, dest);
-  }
+  emitScopePhis(ctx, c.mergeBlock, phiBlocks.map(([block, scope]) => ({ block, scope })), loc);
 }
 
 // --- Class lowering -----------------------------------------------------
@@ -2050,30 +2719,39 @@ function findSuperCallInfo(stmts) {
 }
 
 function manglePrivateKey(ctx, propName) {
-  if (typeof propName !== 'string') return propName;
-  let prefix = '';
-  let suffix = '';
-  let raw = propName;
-  if (propName.startsWith('__get_#') && propName.endsWith('__')) {
-    prefix = '__get_';
-    suffix = '__';
-    raw = propName.slice(6, -2);
-  } else if (propName.startsWith('__set_#') && propName.endsWith('__')) {
-    prefix = '__set_';
-    suffix = '__';
-    raw = propName.slice(6, -2);
-  } else if (!propName.startsWith('#')) {
-    return propName;
-  }
+  if (typeof propName !== 'string' || !propName.startsWith('#')) return propName;
   const stack = ctx._privateScopeStack;
   if (stack) {
     for (let i = stack.length - 1; i >= 0; i--) {
-      if (stack[i] && stack[i].names && stack[i].names.has(raw)) {
-        return prefix + '__priv_' + stack[i].id + '_' + raw + suffix;
+      if (stack[i] && stack[i].names && stack[i].names.has(propName)) {
+        return '__priv_' + stack[i].id + '_' + propName;
       }
     }
   }
   return propName;
+}
+
+// The field a class member with a static name is stored under: the
+// (private-mangled) name for a method or field, the reserved accessor
+// key for a getter / setter.
+function classMemberFieldKey(ctx, m, keyName, loc) {
+  const name = manglePrivateKey(ctx, keyName);
+  if (m.type === 'MethodDefinition' && isAccessorKind(m.kind)) return accessorFieldKey(m.kind, name);
+  noteReservedAccessorKey(ctx, name, loc);
+  return name;
+}
+
+// A quoted property name inside the reserved accessor namespace would be
+// read back as an accessor. It cannot be told apart in the field table,
+// so the collision is surfaced instead of being analysed silently.
+function noteReservedAccessorKey(ctx, name, loc) {
+  if (!isReservedAccessorKey(name)) return;
+  ctx.assumptions.raise(
+    REASONS.UNIMPLEMENTED,
+    'property name ' + JSON.stringify(name) + ' lies in the namespace reserved for accessor ' +
+      'properties; reads and writes of the matching property may be treated as accessor calls',
+    loc
+  );
 }
 
 function staticKeyNameOf(m) {
@@ -2108,12 +2786,7 @@ function emitClassFromParent(ctx, node, parentReg, loc) {
   for (const m of members) {
     if (!m) continue;
     const rawKey = staticKeyNameOf(m);
-    if (rawKey) {
-      if (rawKey.startsWith('#')) privateNames.add(rawKey);
-      else if ((rawKey.startsWith('__get_#') || rawKey.startsWith('__set_#')) && rawKey.endsWith('__')) {
-        privateNames.add(rawKey.slice(6, -2));
-      }
-    }
+    if (rawKey && rawKey.startsWith('#')) privateNames.add(rawKey);
     if (m.type === 'MethodDefinition' && m.kind === 'constructor') {
       ctorDef = m;
       continue;
@@ -2151,19 +2824,47 @@ function emitClassFromParent(ctx, node, parentReg, loc) {
   const classPrivStack = privateScope ? outerPrivStack.concat([privateScope]) : outerPrivStack;
   const savedPrivStack = ctx._privateScopeStack;
   ctx._privateScopeStack = classPrivStack;
+  // All parts of a class are strict mode code.
+  const savedStrict = ctx._strict;
+  ctx._strict = true;
 
   // Build synthetic instance field assignments (`this.field = init`
   // or `this[computedKey] = init`). Instance methods live on
   // `classObjReg` as `__proto_<key>` and are installed onto
   // instances root-to-leaf by `applyNew` before constructors run.
+  //
+  // ClassDefinitionEvaluation evaluates every computed member key ONCE,
+  // in source order, while the class is being defined — before any
+  // static field initialiser or static block runs and long before a
+  // constructor does. Each key is therefore lowered here into a
+  // register; an instance field's key is additionally bound to a hidden
+  // lexical so the constructor reads the definition-time value instead
+  // of re-evaluating the key expression per instance.
+  const computedKeyRegs = new Map();
+  const instanceFieldKeyNames = new Map();
+  for (const m of members) {
+    if (!m || !m.computed || !m.key) continue;
+    if (m.type !== 'MethodDefinition' && m.type !== 'PropertyDefinition') continue;
+    const keyReg = lowerExpression(ctx, m.key);
+    computedKeyRegs.set(m, keyReg);
+    if (m.type === 'PropertyDefinition' && !m.static) {
+      const hiddenKeyName = '<class_field_key_' + (ctx._nextSuperId++) + '>';
+      defineLexical(ctx.scope, hiddenKeyName, keyReg, BIND.CONST);
+      instanceFieldKeyNames.set(m, hiddenKeyName);
+    }
+  }
+
   const instanceFieldAssigns = [];
   for (const m of instanceFields) {
     const valueNode = m.value || { type: 'Literal', value: undefined };
     const keyName = staticKeyNameOf(m);
     if (keyName != null) {
       instanceFieldAssigns.push(mkExprStmt(mkAssignThis(manglePrivateKey(ctx, keyName), valueNode, loc)));
-    } else if (m.computed && m.key) {
-      instanceFieldAssigns.push(mkExprStmt(mkAssignThisComputed(m.key, valueNode)));
+    } else if (instanceFieldKeyNames.has(m)) {
+      const keyRef = {
+        type: 'Identifier', name: instanceFieldKeyNames.get(m), loc: null, start: 0, end: 0,
+      };
+      instanceFieldAssigns.push(mkExprStmt(mkAssignThisComputed(keyRef, valueNode)));
     }
   }
 
@@ -2267,7 +2968,7 @@ function emitClassFromParent(ctx, node, parentReg, loc) {
     const methodLoc = locFromNode(m, ctx.filename);
     const keyName = staticKeyNameOf(m);
     if (keyName != null) {
-      const mangledKey = manglePrivateKey(ctx, keyName);
+      const fieldKey = classMemberFieldKey(ctx, m, keyName, methodLoc);
       const methodReg = lowerFunctionExprNode(ctx, m.value, methodLoc, {
         superBindingName,
         classExprSelf,
@@ -2276,11 +2977,10 @@ function emitClassFromParent(ctx, node, parentReg, loc) {
       emit(ctx.module, ctx.currentBlock, {
         op: OP.SET_PROP,
         object: classObjReg,
-        propName: '__proto_' + mangledKey,
+        propName: '__proto_' + fieldKey,
         value: methodReg,
       }, methodLoc);
-    } else if (m.computed && m.key) {
-      const keyReg = lowerExpression(ctx, m.key);
+    } else if (computedKeyRegs.has(m)) {
       const methodReg = lowerFunctionExprNode(ctx, m.value, methodLoc, {
         superBindingName,
         classExprSelf,
@@ -2289,17 +2989,52 @@ function emitClassFromParent(ctx, node, parentReg, loc) {
       emit(ctx.module, ctx.currentBlock, {
         op: OP.SET_INDEX,
         object: classObjReg,
-        key: keyReg,
+        key: computedKeyRegs.get(m),
         value: methodReg,
         isProtoMethod: true,
-        accessorKind: (m.kind === 'get' || m.kind === 'set') ? m.kind : null,
+        accessorKind: isAccessorKind(m.kind) ? m.kind : null,
       }, methodLoc);
     }
   }
 
-  // Emit static members and `static { ... }` blocks in source order.
+  // Static methods and accessors are defined together with the instance
+  // methods, before any static field initialiser or static block runs,
+  // so `static a = A.later(); static later() {}` sees `later`.
+  const emitStaticMember = (m, valueReg, itemLoc) => {
+    const keyName = staticKeyNameOf(m);
+    if (keyName != null) {
+      emit(ctx.module, ctx.currentBlock, {
+        op: OP.SET_PROP,
+        object: classObjReg,
+        propName: classMemberFieldKey(ctx, m, keyName, itemLoc),
+        value: valueReg,
+      }, itemLoc);
+    } else if (computedKeyRegs.has(m)) {
+      emit(ctx.module, ctx.currentBlock, {
+        op: OP.SET_INDEX,
+        object: classObjReg,
+        key: computedKeyRegs.get(m),
+        value: valueReg,
+        accessorKind: isAccessorKind(m.kind) ? m.kind : null,
+      }, itemLoc);
+    }
+  };
   for (const item of staticItems) {
     const m = item.m;
+    if (item.kind !== 'member' || m.type !== 'MethodDefinition') continue;
+    const itemLoc = locFromNode(m, ctx.filename);
+    const valueReg = lowerFunctionExprNode(ctx, m.value, itemLoc, {
+      superBindingName,
+      classExprSelf,
+      privateScopeStack: classPrivStack,
+    });
+    emitStaticMember(m, valueReg, itemLoc);
+  }
+
+  // Then static fields and `static { ... }` blocks run in source order.
+  for (const item of staticItems) {
+    const m = item.m;
+    if (item.kind === 'member' && m.type === 'MethodDefinition') continue;
     const itemLoc = locFromNode(m, ctx.filename);
     if (item.kind === 'block') {
       const staticBlockDecl = {
@@ -2342,38 +3077,12 @@ function emitClassFromParent(ctx, node, parentReg, loc) {
       continue;
     }
 
-    let valueReg;
-    if (m.type === 'MethodDefinition') {
-      valueReg = lowerFunctionExprNode(ctx, m.value, itemLoc, {
-        superBindingName,
-        classExprSelf,
-        privateScopeStack: classPrivStack,
-      });
-    } else {
-      valueReg = m.value ? lowerExpression(ctx, m.value) : emitUndefinedConst(ctx, itemLoc);
-    }
-
-    const keyName = staticKeyNameOf(m);
-    if (keyName != null) {
-      emit(ctx.module, ctx.currentBlock, {
-        op: OP.SET_PROP,
-        object: classObjReg,
-        propName: manglePrivateKey(ctx, keyName),
-        value: valueReg,
-      }, itemLoc);
-    } else if (m.computed && m.key) {
-      const keyReg = lowerExpression(ctx, m.key);
-      emit(ctx.module, ctx.currentBlock, {
-        op: OP.SET_INDEX,
-        object: classObjReg,
-        key: keyReg,
-        value: valueReg,
-        accessorKind: (m.kind === 'get' || m.kind === 'set') ? m.kind : null,
-      }, itemLoc);
-    }
+    const valueReg = m.value ? lowerExpression(ctx, m.value) : emitUndefinedConst(ctx, itemLoc);
+    emitStaticMember(m, valueReg, itemLoc);
   }
 
   ctx._privateScopeStack = savedPrivStack;
+  ctx._strict = savedStrict;
   return classObjReg;
 }
 
@@ -2878,7 +3587,7 @@ function bindForTarget(ctx, left, valueReg, loc) {
       existing = lookupBinding(ctx.scope, left.name);
     }
     if (existing && existing.boxed) {
-      emitWriteBox(ctx, existing.reg, valueReg, loc);
+      emitWriteBox(ctx, existing, valueReg, loc);
     } else {
       updateName(ctx.scope, left.name, valueReg);
     }
@@ -3513,11 +4222,16 @@ function finishAbruptContinueStep(ctx, task) {
   emitContinueJump(ctx, task.target, task.loc);
 }
 
-// emitScopePhis — merges a set of predecessor scopes at a merge
-// block and emits phi nodes for any name whose value differs
-// between predecessors. Updates ctx.scope to bind each name to
-// either the single common register (if all preds agree) or the
-// newly-emitted phi dest.
+// emitScopePhis — merge the scopes of `mergeBlock`'s predecessors into
+// ctx.scope (which the caller has already restored to the frame stack
+// live at the merge point) and emit a phi for every binding whose
+// register differs between predecessors.
+//
+// The merge works frame by frame on the immutable frame values the
+// predecessors carry. A frame that is the same value on every edge is
+// adopted as is; otherwise only the slots that differ between the
+// versions are visited (shared subtrees of the binding vectors are
+// skipped), so the cost follows what the merged branches changed.
 function emitScopePhis(ctx, mergeBlock, preds, loc) {
   // Filter to predecessors that actually have an edge to mergeBlock
   // (avoiding dead/unreachable branches leaking into Phis).
@@ -3531,31 +4245,84 @@ function emitScopePhis(ctx, mergeBlock, preds, loc) {
   for (let i = activePreds.length - 1; i >= 0; i--) {
     if (seenPreds.has(activePreds[i].block.id)) continue;
     seenPreds.add(activePreds[i].block.id);
-    deduped.unshift(activePreds[i]);
+    deduped.push(activePreds[i]);
   }
-  const allNames = new Set();
-  for (const p of deduped) {
-    for (const k of allNamesInSnapshot(p.scope)) allNames.add(k);
+  deduped.reverse();
+
+  const scope = ctx.scope;
+  const depth = scope.frames.length;
+  for (let i = 0; i < depth; i++) {
+    const base = scope.frames[i];
+    let allSame = true;
+    for (let k = 0; k < deduped.length; k++) {
+      const f = deduped[k].scope.frames[i];
+      if (!f || f.id !== base.id) {
+        throw new Error(
+          'ir: scope merge at ' + mergeBlock.id + ' — predecessor ' + deduped[k].block.id +
+          ' does not carry frame ' + base.id + ' at depth ' + i
+        );
+      }
+      if (f !== deduped[0].scope.frames[i]) allSame = false;
+    }
+    const merged = allSame
+      ? deduped[0].scope.frames[i]
+      : mergeFrameVersions(ctx, mergeBlock, deduped, i, loc);
+    if (merged !== base) {
+      ownScopeFrames(scope);
+      scope.frames[i] = merged;
+    }
   }
-  for (const name of allNames) {
+}
+
+// Merge the versions of the frame at depth `frameIdx` that reach
+// `mergeBlock` through `preds`, emitting phis into `mergeBlock`.
+function mergeFrameVersions(ctx, mergeBlock, preds, frameIdx, loc) {
+  const first = preds[0].scope.frames[frameIdx];
+  const differing = new Set();
+  let disposables = first.disposables;
+  for (let k = 1; k < preds.length; k++) {
+    const f = preds[k].scope.frames[frameIdx];
+    pvDiffInto(first.bindings, f.bindings, differing);
+    // `using` resources are declared in statement order, so the versions'
+    // lists are prefixes of one another; the longest covers every edge.
+    if (f.disposables && (!disposables || f.disposables.length > disposables.length)) {
+      disposables = f.disposables;
+    }
+  }
+  let bindings = first.bindings;
+  const indices = Array.from(differing).sort((a, b) => a - b);
+  for (const index of indices) {
     const incoming = [];
-    for (const p of deduped) {
-      const reg = lookupInSnapshot(p.scope, name);
-      if (reg != null) incoming.push({ pred: p.block.id, value: reg });
+    let proto = null;
+    let sameReg = true;
+    for (let k = 0; k < preds.length; k++) {
+      const b = pvGet(preds[k].scope.frames[frameIdx].bindings, index);
+      if (!b || b.reg == null) continue;
+      if (incoming.length > 0 && b.reg !== incoming[0].value) sameReg = false;
+      incoming.push({ pred: preds[k].block.id, value: b.reg });
+      // The merged binding keeps the flags (kind, boxed, implicitGlobal)
+      // of an edge that carries it; an initialised binding wins over a
+      // TDZ placeholder.
+      if (!proto || (proto.tdz && !b.tdz)) proto = b;
     }
     if (incoming.length === 0) continue;
-    const first = incoming[0].value;
-    const allSame = incoming.every(i => i.value === first);
-    if (allSame) {
-      updateName(ctx.scope, name, first);
-      continue;
+    let merged = proto;
+    if (!sameReg) {
+      const dest = newRegister(ctx.module);
+      emit(ctx.module, mergeBlock, { op: OP.PHI, dest, incoming }, loc);
+      merged = Object.assign({}, proto, { reg: dest });
     }
-    const dest = newRegister(ctx.module);
-    emit(ctx.module, mergeBlock, {
-      op: OP.PHI, dest, incoming,
-    }, loc);
-    updateName(ctx.scope, name, dest);
+    if (pvGet(bindings, index) !== merged) bindings = pvSet(bindings, index, merged);
   }
+  if (bindings === first.bindings && disposables === first.disposables) return first;
+  return {
+    id: first.id,
+    kind: first.kind,
+    scopeNode: first.scopeNode,
+    names: first.names,
+    bindings,
+    disposables,
+  };
 }
 
 // --- try / catch / finally lowering -------------------------------------
@@ -3583,6 +4350,40 @@ function tryStartsWithPureThrow(blockNode) {
 }
 
 function beginTry(ctx, node, loc) {
+  beginTryRegion(ctx, node.handler, node.finalizer, loc, () => {
+    ctx._work.push({ kind: 'after_stmt' });
+    ctx._work.push({ kind: 'lower_stmt', node: node.block });
+  });
+}
+
+// A classic script is its own job: an exception that escapes its top
+// level ends THAT script, and the page carries on with the next one
+// (and with every callback registered so far). Each script of a project
+// is therefore lowered as the protected region of a handler that does
+// nothing — exactly `try { <script> } catch {}` without the block scope,
+// so the script's declarations stay in the shared top-level frame. The
+// state reaching the next script is the join of normal completion and
+// every point the script can throw from.
+const SCRIPT_BOUNDARY_HANDLER = Object.freeze({
+  type: 'CatchClause',
+  param: null,
+  body: Object.freeze({ type: 'BlockStatement', body: Object.freeze([]), loc: null, start: 0, end: 0 }),
+  loc: null, start: 0, end: 0,
+});
+
+function beginScriptRegion(ctx, bodyNodes) {
+  beginTryRegion(ctx, SCRIPT_BOUNDARY_HANDLER, null, null, () => {
+    for (let i = bodyNodes.length - 1; i >= 0; i--) {
+      ctx._work.push({ kind: 'prog_after_stmt' });
+      ctx._work.push({ kind: 'lower_stmt', node: bodyNodes[i] });
+    }
+  });
+}
+
+// Shared by `try` statements and script boundaries. `pushBodyTasks`
+// queues the lowering of the protected region; it runs after the
+// `finish_try_body` task has been queued beneath it.
+function beginTryRegion(ctx, handler, finalizer, loc, pushBodyTasks) {
   const predBlock = ctx.currentBlock;
   const outerScopeDepth = ctx.scope.frames.length;
   const entryScope = snapshotScope(ctx.scope);
@@ -3590,10 +4391,10 @@ function beginTry(ctx, node, loc) {
   const tryBlock = createBlock(ctx.module);
   ctx.blocks.set(tryBlock.id, tryBlock);
 
-  const catchBlock = node.handler ? createBlock(ctx.module) : null;
+  const catchBlock = handler ? createBlock(ctx.module) : null;
   if (catchBlock) ctx.blocks.set(catchBlock.id, catchBlock);
 
-  const finallyBlock = node.finalizer ? createBlock(ctx.module) : null;
+  const finallyBlock = finalizer ? createBlock(ctx.module) : null;
   if (finallyBlock) ctx.blocks.set(finallyBlock.id, finallyBlock);
 
   const mergeBlock = createBlock(ctx.module);
@@ -3626,9 +4427,9 @@ function beginTry(ctx, node, loc) {
   // records that throws caught by THIS `catch` do NOT leave this
   // `try`'s `finally` (the `finally` runs after `catch` instead).
   if (!ctx._finallyStack) ctx._finallyStack = [];
-  if (node.finalizer) {
+  if (finalizer) {
     ctx._finallyStack.push({
-      finalizer: node.finalizer,
+      finalizer,
       finallyBlock,
       throwExitPreds: [],
       loc,
@@ -3674,11 +4475,10 @@ function beginTry(ctx, node, loc) {
     mergeBlock,
     entryScope,
     outerScopeDepth,
-    handler: node.handler,
-    finalizer: node.finalizer,
+    handler,
+    finalizer,
   });
-  ctx._work.push({ kind: 'after_stmt' });
-  ctx._work.push({ kind: 'lower_stmt', node: node.block });
+  pushBodyTasks();
 }
 
 function finishTryBodyStep(ctx, task) {
@@ -4146,7 +4946,9 @@ function beginSwitch(ctx, node, loc) {
     }
   }
   prebindDirectLexicals(ctx, switchBodyStmts);
+  hoistFunctionDecls(ctx, switchBodyStmts, ctx.scope.frames.length - 1, true);
   const switchScopeDepth = ctx.scope.frames.length;
+  const switchEntryScope = snapshotScope(ctx.scope);
 
   const testBlocks = new Array(node.cases.length).fill(null);
   const testScopes = new Array(node.cases.length).fill(null);
@@ -4232,6 +5034,7 @@ function beginSwitch(ctx, node, loc) {
     bodyBlocks,
     cases: node.cases,
     preSwitchScope,
+    switchEntryScope,
     outerScopeDepth,
     switchScopeDepth,
     testBlocks,
@@ -4276,7 +5079,7 @@ function beginSwitchCaseStep(ctx, task) {
   const i = task.caseIdx;
   const bodyBlock = sc.bodyBlocks[i];
   const directBlock = sc.testBlocks[i];
-  const directScope = sc.testScopes[i] || sc.preSwitchScope;
+  const directScope = sc.testScopes[i] || sc.switchEntryScope;
 
   ctx.currentBlock = bodyBlock;
   restoreScope(ctx.scope, directScope);
@@ -4370,12 +5173,104 @@ function lowerWith(ctx, node, loc) {
   if (node.body) {
     if (!ctx._withStack) ctx._withStack = [];
     if (withObjReg != null) {
-      ctx._withStack.push({ objReg: withObjReg, scopeDepth: ctx.scope.frames.length });
+      // The scope object is also a (hidden) lexical binding, so functions
+      // created inside the `with` body can capture it: their free
+      // identifiers are resolved against it too.
+      const id = ctx._nextSuperId++;
+      const hiddenName = '<with:' + id + '>';
+      defineLexical(ctx.scope, hiddenName, withObjReg, BIND.CONST);
+      // The scope CHAIN seen from inside this statement: the object
+      // itself, or — nested in another `with` — one object that answers
+      // for this scope object and then for the enclosing chain.
+      const chainReg = emitWithChain(ctx, withObjReg, loc);
+      const chainHiddenName = chainReg === withObjReg ? hiddenName : '<withchain:' + id + '>';
+      if (chainReg !== withObjReg) defineLexical(ctx.scope, chainHiddenName, chainReg, BIND.CONST);
+      ctx._withStack.push({
+        objReg: withObjReg, chainReg, scopeDepth: ctx.scope.frames.length, hiddenName, chainHiddenName,
+      });
       ctx._work.push({ kind: 'leave_with' });
     }
     ctx._work.push({ kind: 'after_stmt' });
     ctx._work.push({ kind: 'lower_stmt', node: node.body });
   }
+}
+
+// --- with scope chains ---------------------------------------------------
+//
+// Inside N nested `with` statements an identifier must be looked up in N
+// scope objects. Testing them one by one at every reference makes the IR
+// grow with (references × nesting depth). Instead each nested `with`
+// builds, once, a CHAIN object: a Proxy over `{ inner, outer }` whose
+// has / get / set traps answer for `inner` (this statement's scope
+// object) and then defer to `outer` (the enclosing chain, itself a
+// scope object or another such Proxy). A reference then needs a single
+// `name in chain` test however deep the nesting is, and the engine's
+// ordinary Proxy semantics walk the chain.
+//
+// The traps are lowered from this source. `in` inside them is a
+// with-lookup test (`isWithCheck`), so a scope object the analysis
+// cannot see is skipped exactly as it is for an un-nested `with`.
+const WITH_CHAIN_HANDLER_SOURCE =
+  '({' +
+  ' has(t, k) { return (k in t.inner) || (k in t.outer); },' +
+  ' get(t, k) { return (k in t.inner) ? t.inner[k] : t.outer[k]; },' +
+  ' set(t, k, v) { if (k in t.inner) { t.inner[k] = v; } else { t.outer[k] = v; } return true; }' +
+  ' })';
+let _withChainHandlerAst = null;
+function withChainHandlerAst() {
+  if (_withChainHandlerAst) return _withChainHandlerAst;
+  const expr = parseModule(WITH_CHAIN_HANDLER_SOURCE, '<with-chain>', { sourceType: 'script' }).body[0].expression;
+  // Synthetic code has no position in the user's file; `in` tests are
+  // with-lookups.
+  const stack = [expr];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n || typeof n !== 'object') continue;
+    if (Array.isArray(n)) {
+      for (const c of n) stack.push(c);
+      continue;
+    }
+    if (typeof n.type !== 'string') continue;
+    for (const k of Object.keys(n)) {
+      if (k !== 'loc' && n[k] && typeof n[k] === 'object') stack.push(n[k]);
+    }
+    n.loc = null;
+    n.start = 0;
+    n.end = 0;
+    if (n.type === 'BinaryExpression' && n.operator === 'in') n._isWithCheck = true;
+  }
+  _withChainHandlerAst = expr;
+  return expr;
+}
+
+// The innermost `with` chain enclosing the current point, as a register
+// valid in the current function, or null when there is none.
+function enclosingWithChain(ctx, loc) {
+  const local = ctx._withStack || NO_WITH_OBJECTS;
+  if (local.length > 0) return local[local.length - 1].chainReg;
+  const inherited = ctx._outerWiths || NO_WITH_OBJECTS;
+  if (inherited.length === 0) return null;
+  const name = inherited[0].chainHiddenName;
+  const reg = lookupName(ctx.scope, name);
+  return reg != null ? reg : tryCaptureFromOuterScope(ctx, name, loc);
+}
+
+function emitWithChain(ctx, withObjReg, loc) {
+  if (!isLiveOpenBlock(ctx.currentBlock)) return withObjReg;
+  const outerReg = enclosingWithChain(ctx, loc);
+  if (outerReg == null) return withObjReg;
+  const pairReg = newRegister(ctx.module);
+  emit(ctx.module, ctx.currentBlock, {
+    op: OP.ALLOC, dest: pairReg, kind: 'Object',
+    fields: new Map([['inner', withObjReg], ['outer', outerReg]]),
+  }, loc);
+  const handlerReg = lowerExpression(ctx, withChainHandlerAst());
+  const chainReg = newRegister(ctx.module);
+  emit(ctx.module, ctx.currentBlock, {
+    op: OP.ALLOC, dest: chainReg, kind: 'Proxy',
+    fields: new Map([['__proxyTarget__', pairReg], ['__proxyHandler__', handlerReg]]),
+  }, loc);
+  return chainReg;
 }
 
 function lowerThrow(ctx, node, loc) {
@@ -4462,6 +5357,12 @@ function collectAssignedNames(nodes, out) {
         if (d.id) collectPatternIdentifiers(d.id, out);
         if (d.init) collectAssignedNamesFromExpression(d.init, out);
       }
+      continue;
+    }
+    if (n.type === 'FunctionDeclaration') {
+      // Only reachable below the list being scanned, i.e. block-level:
+      // evaluating it may write the var-scoped binding (Annex B.3.3).
+      if (n.id && n.id.name) out.add(n.id.name);
       continue;
     }
     if (n.type === 'ExpressionStatement') {
@@ -4662,11 +5563,22 @@ function tryCaptureFromOuterScope(ctx, name, loc) {
     const parentBinding = lookupBinding(parentScope, name);
     if (!parentBinding || parentBinding.reg == null) continue;
 
+    // `capturedFrom`: the function level and frame depth of the variable's
+    // own declaration — what decides which enclosing `with` scopes sit
+    // between a use and the declaration.
+    const capturedFrom = parentBinding.capturedFrom ||
+      (parentBinding.implicitGlobal
+        ? GLOBAL_ORIGIN
+        : { level: level - 1, depth: bindingFrameDepth(parentScope, name) });
+    const defineCapture = (reg) => {
+      const i = nearestFunctionFrame(levelScope);
+      const rec = makeBinding(reg, BIND.VAR, levelScope.frames[i].id, !!parentBinding.boxed, parentBinding.boxKey);
+      rec.capturedFrom = capturedFrom;
+      setFrameBinding(levelScope, i, name, rec);
+    };
     if (!levelFn._captureMap) levelFn._captureMap = Object.create(null);
     if (levelFn._captureMap[name] != null) {
-      if (lookupBinding(levelScope, name) == null) {
-        defineHoisted(levelScope, name, levelFn._captureMap[name], BIND.VAR, !!parentBinding.boxed);
-      }
+      if (lookupBinding(levelScope, name) == null) defineCapture(levelFn._captureMap[name]);
       continue;
     }
     const innerReg = newRegister(ctx.module);
@@ -4683,7 +5595,7 @@ function tryCaptureFromOuterScope(ctx, name, loc) {
       tdzAtCapture: !!parentBinding.tdz,
       boxed: !!parentBinding.boxed,
     });
-    defineHoisted(levelScope, name, innerReg, BIND.VAR, !!parentBinding.boxed);
+    defineCapture(innerReg);
   }
 
   return lookupName(ctx.scope, name);
@@ -4784,13 +5696,27 @@ function exprToPattern(root) {
 // (`const { [k]: v } = o`), rest elements, and defaults.
 function destructureTargetIter(ctx, rootTarget, rootSrcReg, isAssign, bindKind, loc) {
   if (!rootTarget) return;
-  const work = [{ kind: 'node', target: rootTarget, srcReg: rootSrcReg }];
+  const work = [{ kind: 'node', target: rootTarget, srcReg: rootSrcReg, ref: null }];
+
+  // DestructuringAssignmentEvaluation evaluates a non-pattern target's
+  // REFERENCE (base object, then computed key) BEFORE reading the value
+  // it will receive from the source, so `({ p: o.x } = src)` stores into
+  // the object `o` named before `src.p` (possibly a getter) ran.
+  const preEvalRef = (target) => {
+    if (!isAssign || !target) return null;
+    const t = target.type === 'AssignmentPattern' ? target.left : target;
+    if (!t || t.type !== 'MemberExpression') return null;
+    const objReg = lowerExpression(ctx, assignTargetBase(t));
+    const keyReg = t.computed ? lowerExpression(ctx, t.property) : null;
+    return { objReg, keyReg };
+  };
 
   while (work.length > 0) {
     const item = work.pop();
     if (item.kind === 'obj_prop') {
       const { prop, srcReg, namedKeys } = item;
       if (prop.type === 'RestElement') {
+        const ref = preEvalRef(prop.argument);
         const restReg = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
           op: OP.ALLOC,
@@ -4800,13 +5726,15 @@ function destructureTargetIter(ctx, rootTarget, rootSrcReg, isAssign, bindKind, 
           restSource: srcReg,
           restOmit: namedKeys.slice(),
         }, loc);
-        work.push({ kind: 'node', target: prop.argument, srcReg: restReg });
+        work.push({ kind: 'node', target: prop.argument, srcReg: restReg, ref });
         continue;
       }
       if (prop.type !== 'Property') continue;
       let elemReg;
+      let ref;
       if (prop.computed && prop.key) {
         const keyReg = lowerExpression(ctx, prop.key);
+        ref = preEvalRef(prop.value);
         elemReg = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
           op: OP.GET_INDEX, dest: elemReg, object: srcReg, key: keyReg,
@@ -4815,18 +5743,20 @@ function destructureTargetIter(ctx, rootTarget, rootSrcReg, isAssign, bindKind, 
         const keyName = prop.key && prop.key.type === 'Identifier' ? prop.key.name
           : prop.key && prop.key.type === 'Literal' ? String(prop.key.value) : null;
         if (keyName == null) continue;
+        ref = preEvalRef(prop.value);
         elemReg = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
           op: OP.GET_PROP, dest: elemReg, object: srcReg, propName: keyName,
         }, loc);
       }
-      work.push({ kind: 'node', target: prop.value, srcReg: elemReg });
+      work.push({ kind: 'node', target: prop.value, srcReg: elemReg, ref });
       continue;
     }
 
     if (item.kind === 'arr_elem') {
       const { elem, index, srcReg } = item;
       if (elem.type === 'RestElement') {
+        const ref = preEvalRef(elem.argument);
         const restReg = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
           op: OP.ALLOC,
@@ -4836,9 +5766,10 @@ function destructureTargetIter(ctx, rootTarget, rootSrcReg, isAssign, bindKind, 
           restSource: srcReg,
           restSliceFrom: index,
         }, loc);
-        work.push({ kind: 'node', target: elem.argument, srcReg: restReg });
+        work.push({ kind: 'node', target: elem.argument, srcReg: restReg, ref });
         continue;
       }
+      const ref = preEvalRef(elem);
       const idxReg = newRegister(ctx.module);
       emit(ctx.module, ctx.currentBlock, {
         op: OP.CONST, dest: idxReg, value: index,
@@ -4847,7 +5778,7 @@ function destructureTargetIter(ctx, rootTarget, rootSrcReg, isAssign, bindKind, 
       emit(ctx.module, ctx.currentBlock, {
         op: OP.GET_INDEX, dest: elemReg, object: srcReg, key: idxReg,
       }, loc);
-      work.push({ kind: 'node', target: elem, srcReg: elemReg });
+      work.push({ kind: 'node', target: elem, srcReg: elemReg, ref });
       continue;
     }
 
@@ -4862,7 +5793,7 @@ function destructureTargetIter(ctx, rootTarget, rootSrcReg, isAssign, bindKind, 
           existing = lookupBinding(ctx.scope, target.name);
         }
         if (existing && existing.boxed) {
-          emitWriteBox(ctx, existing.reg, srcReg, loc);
+          emitWriteBox(ctx, existing, srcReg, loc);
         } else if (!existing || existing.implicitGlobal) {
           emit(ctx.module, ctx.currentBlock, {
             op: OP.SET_GLOBAL, name: target.name, value: srcReg,
@@ -4882,13 +5813,8 @@ function destructureTargetIter(ctx, rootTarget, rootSrcReg, isAssign, bindKind, 
     }
 
     if (target.type === 'AssignmentPattern') {
-      const defReg = lowerExpression(ctx, target.right);
-      const mergedReg = newRegister(ctx.module);
-      emit(ctx.module, ctx.currentBlock, {
-        op: OP.BIN_OP, dest: mergedReg, operator: '??',
-        left: srcReg, right: defReg,
-      }, loc);
-      work.push({ kind: 'node', target: target.left, srcReg: mergedReg });
+      const mergedReg = emitDefaultInitializer(ctx, srcReg, target.right, loc);
+      work.push({ kind: 'node', target: target.left, srcReg: mergedReg, ref: item.ref });
       continue;
     }
 
@@ -4927,15 +5853,17 @@ function destructureTargetIter(ctx, rootTarget, rootSrcReg, isAssign, bindKind, 
     }
 
     if (isAssign && target.type === 'MemberExpression') {
-      const objReg = lowerExpression(ctx, target.object);
+      const ref = item.ref || preEvalRef(target);
       if (target.computed) {
-        const keyReg = lowerExpression(ctx, target.property);
         emit(ctx.module, ctx.currentBlock, {
-          op: OP.SET_INDEX, object: objReg, key: keyReg, value: srcReg,
+          op: OP.SET_INDEX, object: ref.objReg, key: ref.keyReg, value: srcReg,
         }, loc);
       } else {
         emit(ctx.module, ctx.currentBlock, {
-          op: OP.SET_PROP, object: objReg, propName: target.property.name, value: srcReg,
+          op: OP.SET_PROP,
+          object: ref.objReg,
+          propName: manglePrivateKey(ctx, target.property.name),
+          value: srcReg,
         }, loc);
       }
       continue;
@@ -4954,16 +5882,75 @@ function destructureTargetIter(ctx, rootTarget, rootSrcReg, isAssign, bindKind, 
   }
 }
 
+// emitDefaultInitializer — `target = init` in a binding pattern,
+// assignment pattern or formal parameter list. The initialiser is
+// evaluated ONLY when the incoming value is `undefined` (not for
+// `null` or any other falsy value), so it is lowered into its own
+// block behind a `value === undefined` branch: side effects of an
+// initialiser that is never reached must not leak into the analysis.
+// Returns the register holding the value the target receives.
+function emitDefaultInitializer(ctx, srcReg, initNode, loc) {
+  if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, loc);
+  const predBlock = ctx.currentBlock;
+  if (!isLiveOpenBlock(predBlock)) {
+    // Unreachable code: lower the initialiser in place so any function
+    // it contains still gets a CFG; its value is never observed.
+    lowerExpression(ctx, initNode);
+    return srcReg;
+  }
+  const undefReg = newRegister(ctx.module);
+  emit(ctx.module, predBlock, { op: OP.CONST, dest: undefReg, value: undefined }, loc);
+  const isUndefReg = newRegister(ctx.module);
+  emit(ctx.module, predBlock, {
+    op: OP.BIN_OP, dest: isUndefReg, operator: '===', left: srcReg, right: undefReg,
+  }, loc);
+  const initBlock = createBlock(ctx.module);
+  const mergeBlock = createBlock(ctx.module);
+  ctx.blocks.set(initBlock.id, initBlock);
+  ctx.blocks.set(mergeBlock.id, mergeBlock);
+  emit(ctx.module, predBlock, {
+    op: OP.BRANCH, cond: isUndefReg, trueTarget: initBlock.id, falseTarget: mergeBlock.id,
+  }, loc);
+  addEdge(predBlock, initBlock);
+  addEdge(predBlock, mergeBlock);
+  const entryScope = snapshotScope(ctx.scope);
+
+  ctx.currentBlock = initBlock;
+  const initReg = lowerExpression(ctx, initNode);
+  if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, loc);
+  const initExitBlock = ctx.currentBlock;
+  const initScope = snapshotScope(ctx.scope);
+  if (isLiveOpenBlock(initExitBlock)) {
+    emit(ctx.module, initExitBlock, { op: OP.JUMP, target: mergeBlock.id }, loc);
+    addEdge(initExitBlock, mergeBlock);
+  }
+
+  ctx.currentBlock = mergeBlock;
+  restoreScope(ctx.scope, entryScope);
+  const preds = [{ block: predBlock, scope: entryScope }];
+  const incoming = [{ pred: predBlock.id, value: srcReg }];
+  if (initExitBlock.succs.includes(mergeBlock.id)) {
+    preds.push({ block: initExitBlock, scope: initScope });
+    incoming.push({ pred: initExitBlock.id, value: initReg });
+  }
+  emitScopePhis(ctx, mergeBlock, preds, loc);
+  if (incoming.length === 1) return srcReg;
+  const dest = newRegister(ctx.module);
+  emit(ctx.module, mergeBlock, { op: OP.PHI, dest, incoming }, loc);
+  return dest;
+}
+
 function assignDestructuringTarget(ctx, target, srcReg, loc) {
   destructureTargetIter(ctx, target, srcReg, true, BIND.VAR, loc);
 }
 
 function emitDisposeForFrame(ctx, frame) {
-  if (!frame || !frame._disposables || frame._disposables.length === 0) return;
+  if (!frame || !frame.disposables || frame.disposables.length === 0) return;
   if (!isLiveOpenBlock(ctx.currentBlock)) return;
   // ES2026 Explicit Resource Management: dispose resources in reverse (LIFO) order.
-  for (let i = frame._disposables.length - 1; i >= 0; i--) {
-    const d = frame._disposables[i];
+  const disposables = frame.disposables;
+  for (let i = disposables.length - 1; i >= 0; i--) {
+    const d = disposables[i];
     if (!d || d.reg == null || !isLiveOpenBlock(ctx.currentBlock)) continue;
     const loc = d.loc || null;
     const predBlock = ctx.currentBlock;
@@ -5048,7 +6035,7 @@ function lowerVarDecl(ctx, node, loc) {
       // parameter `function f(x) { var x; return x; }` or a prior
       // `var x = value; var x;`).
       const fnIdx = nearestFunctionFrame(ctx.scope);
-      const existing = ctx.scope.frames[fnIdx].bindings[decl.id.name];
+      const existing = frameBinding(ctx.scope.frames[fnIdx], decl.id.name);
       if (existing && !existing.tdz) continue;
     }
     let reg;
@@ -5063,9 +6050,7 @@ function lowerVarDecl(ctx, node, loc) {
     }
     bindDestructuringTarget(ctx, decl.id, reg, bindingKind, loc);
     if (isUsing && ctx.scope.frames.length > 0) {
-      const topFrame = ctx.scope.frames[ctx.scope.frames.length - 1];
-      if (!topFrame._disposables) topFrame._disposables = [];
-      topFrame._disposables.push({ reg, isAsync: declKind === 'await using', loc });
+      addFrameDisposable(ctx.scope, { reg, isAsync: declKind === 'await using', loc });
     }
   }
 }
@@ -5139,6 +6124,10 @@ function createHoistedFunctionShell(ctx, node, loc) {
   fn.isGenerator = !!node.generator;
   fn.location = loc;
   fn._astNode = node;
+  // Strictness is lexical: inherited from where the function is written,
+  // or switched on by its own directive prologue.
+  fn._strict = !!ctx._strict ||
+    !!(node.body && node.body.type === 'BlockStatement' && hasUseStrictDirective(node.body.body));
   const fnEntry = createBlock(ctx.module);
   fn.cfg = { entry: fnEntry.id, exit: null, blocks: new Map([[fnEntry.id, fnEntry]]) };
   const dest = newRegister(ctx.module);
@@ -5167,25 +6156,48 @@ function reserveFunctionShell(ctx, node, loc) {
 function lowerFunctionDecl(ctx, node, loc, opts) {
   let fn, dest;
   if (!opts && ctx._hoistedFnNodes && ctx._hoistedFnNodes.has(node)) {
+    // The declaration was instantiated when its scope was entered (see
+    // "Hoisting"); reaching the statement does not bind its name again.
     const shell = ctx._hoistedFnNodes.get(node);
     fn = shell.fn;
-    // Emit a fresh OP.FUNC register at the source-order position
-    // (preserving SSA single-assignment alongside the hoisted
-    // OP.FUNC emitted at block entry) so post-init captures
-    // snapshot initialized outer bindings.
-    dest = newRegister(ctx.module);
-    const funcInstr = {
-      op: OP.FUNC,
-      dest,
-      functionId: fn.id,
-      captures: [],
-      _emitScope: snapshotScope(ctx.scope),
-    };
-    emit(ctx.module, ctx.currentBlock, funcInstr, loc);
-    fn._funcInstr = funcInstr;
-    fn._funcInstrs.push(funcInstr);
-    if (node.id) {
-      bindOrWriteBox(ctx, nearestFunctionFrame(ctx.scope), node.id.name, dest, BIND.FUNCTION, loc);
+    dest = shell.dest;
+    const name = node.id && node.id.name;
+    let frameIdx = -1;
+    for (let i = ctx.scope.frames.length - 1; i >= 0; i--) {
+      if (ctx.scope.frames[i].id === shell.frameId) { frameIdx = i; break; }
+    }
+    const own = (name && frameIdx >= 0) ? frameBinding(ctx.scope.frames[frameIdx], name) : null;
+    if (own && !own.boxed && own.reg === shell.dest) {
+      // The name still holds exactly the closure created at scope entry.
+      // Re-create that same closure here — same function, same function
+      // object — so its capture snapshot sees the outer bindings that
+      // were initialised between scope entry and this point. This is a
+      // refresh of the closure VALUE only; it is skipped whenever the
+      // name may hold anything else (a reassignment, a later duplicate
+      // declaration, a merge of the two).
+      dest = newRegister(ctx.module);
+      const funcInstr = {
+        op: OP.FUNC,
+        dest,
+        functionId: fn.id,
+        captures: [],
+        _emitScope: snapshotScope(ctx.scope),
+      };
+      emit(ctx.module, ctx.currentBlock, funcInstr, loc);
+      fn._funcInstr = funcInstr;
+      fn._funcInstrs.push(funcInstr);
+      setFrameBinding(ctx.scope, frameIdx, name, makeBinding(dest, own.kind, own.frameId, false));
+    }
+    if (shell.blockLevel && own && ctx._annexBFnNodes && ctx._annexBFnNodes.has(node)) {
+      // Annex B.3.3: evaluating a block-level function declaration
+      // stores the block-scoped binding's CURRENT value (which an
+      // earlier statement of the block may have reassigned) into the
+      // var-scoped binding of the same name.
+      const cur = frameBinding(ctx.scope.frames[frameIdx], name);
+      const valReg = cur.boxed ? emitReadBox(ctx, cur, loc) : cur.reg;
+      const fnIdx = nearestFunctionFrame(ctx.scope);
+      const outer = frameBinding(ctx.scope.frames[fnIdx], name);
+      bindOrWriteBox(ctx, fnIdx, name, valReg, outer ? outer.kind : BIND.VAR, loc);
     }
     if (!shell.bodyLowered) {
       shell.bodyLowered = true;
@@ -5281,7 +6293,23 @@ function enterFunctionStep(ctx, task) {
     _pendingLabels: ctx._pendingLabels,
     _privateScopeStack: ctx._privateScopeStack,
     _withStack: ctx._withStack,
+    _outerWiths: ctx._outerWiths,
+    _strict: ctx._strict,
   });
+  // `with` statements enclosing this function, innermost first: the ones
+  // open in the enclosing function right now, then the ones it inherited.
+  // `level` is the _funcStack index of the function that owns the `with`.
+  const outerWiths = [];
+  const enclosingWiths = ctx._withStack || [];
+  for (let i = enclosingWiths.length - 1; i >= 0; i--) {
+    outerWiths.push({
+      hiddenName: enclosingWiths[i].hiddenName,
+      chainHiddenName: enclosingWiths[i].chainHiddenName,
+      level: ctx._funcStack.length - 1,
+      scopeDepth: enclosingWiths[i].scopeDepth,
+    });
+  }
+  for (const w of ctx._outerWiths || []) outerWiths.push(w);
   const fn = task.fn;
   ctx.fn = fn;
   ctx.scope = createScopeMap(ctx.module, fn._astNode || null);
@@ -5293,13 +6321,20 @@ function enterFunctionStep(ctx, task) {
   ctx._pendingLabels = null;
   ctx._privateScopeStack = fn._privateScopeStack ? fn._privateScopeStack.slice() : null;
   ctx._withStack = [];
+  ctx._outerWiths = outerWiths;
+  ctx._strict = !!fn._strict;
 
   // Named FunctionExpression: bind its own name inside its own
   // scope (BEFORE formal params so params shadow it per JS spec).
   if (fn._isNamedExpr && fn.name) {
     const selfReg = newRegister(ctx.module);
     fn.selfReg = selfReg;
-    defineHoisted(ctx.scope, fn.name, selfReg, BIND.CONST);
+    // Conceptually this binding lives in a scope of its own just outside
+    // the function, so a parameter, `var` or function declaration of the
+    // same name replaces it (`selfName` lets hoisting tell them apart).
+    setFrameBinding(ctx.scope, 0, fn.name, {
+      reg: selfReg, kind: BIND.CONST, frameId: ctx.scope.frames[0].id, selfName: true,
+    });
   }
 
   // Named ClassExpression method/ctor/static-block: capture the
@@ -5307,17 +6342,55 @@ function enterFunctionStep(ctx, task) {
   if (fn._classExprSelf) {
     const capReg = tryCaptureFromOuterScope(ctx, fn._classExprSelf.hiddenName, fn.location);
     if (capReg != null) {
-      defineHoisted(ctx.scope, fn._classExprSelf.name, capReg, BIND.CONST);
+      setFrameBinding(ctx.scope, 0, fn._classExprSelf.name, {
+        reg: capReg, kind: BIND.CONST, frameId: ctx.scope.frames[0].id, selfName: true,
+      });
+    }
+  }
+
+  // The `arguments` object is created once, on entry, before the
+  // parameters are initialised — every reference in the body (and in
+  // arrow functions inside it, which capture this binding) denotes the
+  // same object.
+  const paramNodes = fn.paramNodes || [];
+  const argsInfo = (!fn.isArrow && ctx._argumentsInfo) ? ctx._argumentsInfo.get(fn._astNode) : null;
+  let mappedArgs = null;
+  if (argsInfo && argsInfo.referenced) {
+    const argsReg = newRegister(ctx.module);
+    emit(ctx.module, ctx.currentBlock, { op: OP.GET_ARGS, dest: argsReg }, fn.location);
+    const frameId = ctx.scope.frames[0].id;
+    setFrameBinding(ctx.scope, 0, 'arguments', makeBinding(argsReg, BIND.VAR, frameId, false));
+    // Sloppy function with a simple parameter list: `arguments[i]` and
+    // the i-th parameter are ONE variable (a "mapped" arguments object).
+    // When the body can observe that — it may store into the object or
+    // let it escape, or it assigns a parameter and reads elements — the
+    // parameters are bound as fields of the arguments object, so both
+    // spellings read and write the same heap slot. Otherwise the alias
+    // is unobservable and parameters stay plain SSA registers.
+    const simpleParams = paramNodes.length > 0 && paramNodes.every(p => p && p.type === 'Identifier');
+    if (!fn._strict && simpleParams &&
+        (argsInfo.nonPure || (argsInfo.paramAssigned && argsInfo.elementRead))) {
+      const lenReg = newRegister(ctx.module);
+      emit(ctx.module, ctx.currentBlock, {
+        op: OP.GET_PROP, dest: lenReg, object: argsReg, propName: 'length',
+      }, fn.location);
+      mappedArgs = { reg: argsReg, lenReg, frameId };
+      fn.hasMappedArguments = true;
     }
   }
 
   // Bind formal parameters in the function frame.
-  const paramNodes = fn.paramNodes || [];
   for (let i = 0; i < paramNodes.length; i++) {
     const p = paramNodes[i];
     const paramReg = newRegister(ctx.module);
     fn.params.push(paramReg);
     if (!p) continue;
+    if (mappedArgs) {
+      const cellReg = emitMappedParamCell(ctx, mappedArgs, i, paramReg, fn.location);
+      setFrameBinding(ctx.scope, 0, p.name,
+        makeBinding(cellReg, BIND.PARAM, mappedArgs.frameId, true, String(i)));
+      continue;
+    }
     if (p.type === 'Identifier') {
       bindOrWriteBox(ctx, nearestFunctionFrame(ctx.scope), p.name, paramReg, BIND.PARAM, fn.location);
       continue;
@@ -5329,6 +6402,47 @@ function enterFunctionStep(ctx, task) {
     }
     bindDestructuringTarget(ctx, p, paramReg, BIND.PARAM, fn.location);
   }
+}
+
+// The heap cell holding formal parameter `index` of a function with a
+// mapped arguments object. Only the parameters that received an argument
+// are mapped: for `index < arguments.length` the cell IS the arguments
+// object (field `index`), otherwise the parameter is an ordinary variable,
+// given a private cell with the same field name so every later access is
+// spelled the same way. The private cell starts from the parameter
+// register (`undefined` when no argument was passed), which also keeps
+// the caller-supplied value reachable when the engine cannot tell how
+// many arguments an invocation has.
+function emitMappedParamCell(ctx, mappedArgs, index, paramReg, loc) {
+  const predBlock = ctx.currentBlock;
+  const idxReg = newRegister(ctx.module);
+  emit(ctx.module, predBlock, { op: OP.CONST, dest: idxReg, value: index }, loc);
+  const isMappedReg = newRegister(ctx.module);
+  emit(ctx.module, predBlock, {
+    op: OP.BIN_OP, dest: isMappedReg, operator: '<', left: idxReg, right: mappedArgs.lenReg,
+  }, loc);
+  const ownBlock = createBlock(ctx.module);
+  const mergeBlock = createBlock(ctx.module);
+  ctx.blocks.set(ownBlock.id, ownBlock);
+  ctx.blocks.set(mergeBlock.id, mergeBlock);
+  emit(ctx.module, predBlock, {
+    op: OP.BRANCH, cond: isMappedReg, trueTarget: mergeBlock.id, falseTarget: ownBlock.id,
+  }, loc);
+  addEdge(predBlock, mergeBlock);
+  addEdge(predBlock, ownBlock);
+  const ownCellReg = newRegister(ctx.module);
+  emit(ctx.module, ownBlock, {
+    op: OP.ALLOC, dest: ownCellReg, kind: 'ClosureCell', fields: new Map([[String(index), paramReg]]),
+  }, loc);
+  emit(ctx.module, ownBlock, { op: OP.JUMP, target: mergeBlock.id }, loc);
+  addEdge(ownBlock, mergeBlock);
+  const cellReg = newRegister(ctx.module);
+  emit(ctx.module, mergeBlock, {
+    op: OP.PHI, dest: cellReg,
+    incoming: [{ pred: predBlock.id, value: mappedArgs.reg }, { pred: ownBlock.id, value: ownCellReg }],
+  }, loc);
+  ctx.currentBlock = mergeBlock;
+  return cellReg;
 }
 
 // leave_function — adds the implicit `return undefined` if control
@@ -5364,6 +6478,8 @@ function leaveFunctionStep(ctx, task) {
   ctx._pendingLabels = saved._pendingLabels;
   ctx._privateScopeStack = saved._privateScopeStack;
   ctx._withStack = saved._withStack;
+  ctx._outerWiths = saved._outerWiths;
+  ctx._strict = saved._strict;
 }
 
 // snapshotFinalBindings — flatten a scope's frames into a
@@ -5371,10 +6487,9 @@ function leaveFunctionStep(ctx, task) {
 function snapshotFinalBindings(scope) {
   const out = Object.create(null);
   for (const f of scope.frames) {
-    for (const k in f.bindings) {
-      const b = f.bindings[k];
-      if (b && !b.tdz) out[k] = b.reg;
-    }
+    forEachFrameBinding(f, (name, b) => {
+      if (!b.tdz) out[name] = b.reg;
+    });
   }
   return out;
 }
@@ -5431,6 +6546,7 @@ function lowerExpressionIter(ctx, root) {
           right: rightReg,
         };
         if (task.isPrivateIn) binInstr.isPrivateIn = true;
+        if (task.isWithCheck) binInstr.isWithCheck = true;
         emit(ctx.module, ctx.currentBlock, binInstr, task.loc);
         results.push(dest);
         break;
@@ -6002,12 +7118,32 @@ function lowerExpressionIter(ctx, root) {
         const computedPairs = [];   // [ { keyReg, valReg, accessorKind? } ]
         const spreadSources = [];   // [ reg ]
         const entries = [];         // source-ordered property/computed/spread entries
+        // A later definition of a statically named property REPLACES an
+        // earlier one of the other sort: `{ x: 1, get x() {} }` has only
+        // the accessor, `{ get x() {}, x: 1 }` only the data property
+        // (a getter and a setter of one name coexist). The replaced
+        // definition's value was still evaluated — its register simply
+        // is not stored.
+        const lastStaticDef = new Map();   // name → index into task.kinds
         for (let i = 0; i < task.kinds.length; i++) {
           const k = task.kinds[i];
-          if (k === 'prop' || k === 'shorthand') {
+          if ((k === 'prop' || k === 'shorthand' || k === 'get' || k === 'set') && task.staticKeys[i] != null) {
+            lastStaticDef.set(task.staticKeys[i], i);
+          }
+        }
+        const isReplaced = (i) => {
+          const last = lastStaticDef.get(task.staticKeys[i]);
+          if (last === i) return false;
+          const lastIsAccessor = isAccessorKind(task.kinds[last]);
+          return lastIsAccessor !== isAccessorKind(task.kinds[i]);
+        };
+        for (let i = 0; i < task.kinds.length; i++) {
+          const k = task.kinds[i];
+          if (k === 'prop' || k === 'shorthand' || k === 'get' || k === 'set') {
             const valReg = popped[pIdx++];
-            const key = task.staticKeys[i];
-            if (key != null) {
+            const name = task.staticKeys[i];
+            if (name != null && !isReplaced(i)) {
+              const key = isAccessorKind(k) ? accessorFieldKey(k, name) : name;
               fields.set(key, valReg);
               entries.push({ kind: 'prop', key, valReg });
             }
@@ -6041,146 +7177,14 @@ function lowerExpressionIter(ctx, root) {
       }
       case 'emit_assign': {
         if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, task.loc);
-        const rhsReg = results[results.length - 1];  // leave as final result
-        const performOuterAssign = () => {
-          let existingBinding = lookupBinding(ctx.scope, task.name);
-          if (!existingBinding) {
-            tryCaptureFromOuterScope(ctx, task.name, task.loc);
-            existingBinding = lookupBinding(ctx.scope, task.name);
-          }
-          if (existingBinding && existingBinding.boxed) {
-            emitWriteBox(ctx, existingBinding.reg, rhsReg, task.loc);
-          } else if (!existingBinding || existingBinding.implicitGlobal) {
-            emit(ctx.module, ctx.currentBlock, {
-              op: OP.SET_GLOBAL,
-              name: task.name,
-              value: rhsReg,
-            }, task.loc);
-            if (task.name !== 'location' && task.name !== 'window' && task.name !== 'document') {
-              updateName(ctx.scope, task.name, rhsReg);
-            }
-          } else {
-            updateName(ctx.scope, task.name, rhsReg);
-          }
-        };
-        if (ctx._withStack && ctx._withStack.length > 0 && isLiveOpenBlock(ctx.currentBlock)) {
-          let bindDepth = -1;
-          for (let fi = ctx.scope.frames.length - 1; fi >= 0; fi--) {
-            if (Object.prototype.hasOwnProperty.call(ctx.scope.frames[fi].bindings, task.name)) {
-              bindDepth = fi;
-              break;
-            }
-          }
-          const topWith = ctx._withStack[ctx._withStack.length - 1];
-          if (bindDepth < topWith.scopeDepth) {
-            const predBlock = ctx.currentBlock;
-            const entryScope = snapshotScope(ctx.scope);
-            const keyReg = newRegister(ctx.module);
-            emit(ctx.module, predBlock, { op: OP.CONST, dest: keyReg, value: task.name }, task.loc);
-            const hasReg = newRegister(ctx.module);
-            emit(ctx.module, predBlock, {
-              op: OP.BIN_OP, dest: hasReg, operator: 'in', left: keyReg, right: topWith.objReg, isWithCheck: true,
-            }, task.loc);
-            const hitBlock = createBlock(ctx.module);
-            const missBlock = createBlock(ctx.module);
-            const mergeBlock = createBlock(ctx.module);
-            ctx.blocks.set(hitBlock.id, hitBlock);
-            ctx.blocks.set(missBlock.id, missBlock);
-            ctx.blocks.set(mergeBlock.id, mergeBlock);
-            emit(ctx.module, predBlock, {
-              op: OP.BRANCH, cond: hasReg, trueTarget: hitBlock.id, falseTarget: missBlock.id,
-            }, task.loc);
-            addEdge(predBlock, hitBlock);
-            addEdge(predBlock, missBlock);
-            ctx.currentBlock = hitBlock;
-            emit(ctx.module, hitBlock, {
-              op: OP.SET_PROP, object: topWith.objReg, propName: task.name, value: rhsReg,
-            }, task.loc);
-            const hitScope = snapshotScope(ctx.scope);
-            emit(ctx.module, hitBlock, { op: OP.JUMP, target: mergeBlock.id }, task.loc);
-            addEdge(hitBlock, mergeBlock);
-            ctx.currentBlock = missBlock;
-            restoreScope(ctx.scope, entryScope);
-            performOuterAssign();
-            const missExitBlock = ctx.currentBlock;
-            const missScope = snapshotScope(ctx.scope);
-            if (isLiveOpenBlock(missExitBlock)) {
-              emit(ctx.module, missExitBlock, { op: OP.JUMP, target: mergeBlock.id }, task.loc);
-              addEdge(missExitBlock, mergeBlock);
-            }
-            ctx.currentBlock = mergeBlock;
-            restoreScope(ctx.scope, entryScope);
-            emitScopePhis(ctx, mergeBlock, [
-              { block: hitBlock, scope: hitScope },
-              { block: missExitBlock, scope: missScope },
-            ], task.loc);
-            break;
-          }
-        }
-        performOuterAssign();
-        break;
-      }
-      case 'emit_assign_compound': {
-        const rhsReg = results.pop();
-        let existingBinding = lookupBinding(ctx.scope, task.name);
-        if (!existingBinding) {
-          tryCaptureFromOuterScope(ctx, task.name, task.loc);
-          existingBinding = lookupBinding(ctx.scope, task.name);
-        }
-        let lhsReg = existingBinding ? existingBinding.reg : null;
-        const isBoxed = !!(existingBinding && existingBinding.boxed);
-        if (isBoxed) {
-          lhsReg = emitReadBox(ctx, existingBinding.reg, task.loc);
-        } else if (lhsReg == null) {
-          lhsReg = newRegister(ctx.module);
-          emit(ctx.module, ctx.currentBlock, {
-            op: OP.CONST, dest: lhsReg, value: undefined,
-          }, task.loc);
-          defineHoisted(ctx.scope, task.name, lhsReg, BIND.VAR);
-          ctx.assumptions.raise(
-            REASONS.ENVIRONMENTAL,
-            'implicit global creation via compound assignment to `' + task.name + '`',
-            task.loc
-          );
-        }
-        const dest = newRegister(ctx.module);
-        emit(ctx.module, ctx.currentBlock, {
-          op: OP.BIN_OP,
-          dest,
-          operator: task.operator,
-          left: lhsReg,
-          right: rhsReg,
-        }, task.loc);
-        if (isBoxed) {
-          emitWriteBox(ctx, existingBinding.reg, dest, task.loc);
-        } else {
-          updateName(ctx.scope, task.name, dest);
-        }
-        results.push(dest);
+        // PutValue: the assigned value stays on `results` as the
+        // expression's own value.
+        emitIdentStore(ctx, task.name, results[results.length - 1], task.loc);
         break;
       }
       case 'emit_update_ident': {
-        let existingBinding = lookupBinding(ctx.scope, task.name);
-        if (!existingBinding) {
-          tryCaptureFromOuterScope(ctx, task.name, task.loc);
-          existingBinding = lookupBinding(ctx.scope, task.name);
-        }
-        let lhsReg = existingBinding ? existingBinding.reg : null;
-        const isBoxed = !!(existingBinding && existingBinding.boxed);
-        if (isBoxed) {
-          lhsReg = emitReadBox(ctx, existingBinding.reg, task.loc);
-        } else if (lhsReg == null) {
-          lhsReg = newRegister(ctx.module);
-          emit(ctx.module, ctx.currentBlock, {
-            op: OP.CONST, dest: lhsReg, value: undefined,
-          }, task.loc);
-          defineHoisted(ctx.scope, task.name, lhsReg, BIND.VAR);
-          ctx.assumptions.raise(
-            REASONS.ENVIRONMENTAL,
-            'implicit global creation via update of `' + task.name + '`',
-            task.loc
-          );
-        }
+        // `results` holds GetValue(x), read by the preceding visit.
+        const oldReg = results.pop();
         const oneReg = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
           op: OP.CONST, dest: oneReg, value: 1,
@@ -6190,16 +7194,33 @@ function lowerExpressionIter(ctx, root) {
           op: OP.BIN_OP,
           dest: newReg,
           operator: task.op,
-          left: lhsReg,
+          left: oldReg,
           right: oneReg,
         }, task.loc);
-        if (isBoxed) {
-          emitWriteBox(ctx, existingBinding.reg, newReg, task.loc);
-        } else {
-          updateName(ctx.scope, task.name, newReg);
-        }
+        emitIdentStore(ctx, task.name, newReg, task.loc);
         // Prefix returns the updated value; postfix returns the prior value.
-        results.push(task.prefix ? newReg : lhsReg);
+        results.push(task.prefix ? newReg : oldReg);
+        break;
+      }
+      case 'emit_ref_get_prop': {
+        // GetValue of a property reference whose base object stays on
+        // `results` for the PutValue that follows the right-hand side.
+        const objReg = results[results.length - 1];
+        const dest = newRegister(ctx.module);
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.GET_PROP, dest, object: objReg, propName: manglePrivateKey(ctx, task.propName),
+        }, task.loc);
+        results.push(dest);
+        break;
+      }
+      case 'emit_ref_get_index': {
+        const keyReg = results[results.length - 1];
+        const objReg = results[results.length - 2];
+        const dest = newRegister(ctx.module);
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.GET_INDEX, dest, object: objReg, key: keyReg,
+        }, task.loc);
+        results.push(dest);
         break;
       }
       case 'emit_yield': {
@@ -6254,42 +7275,6 @@ function lowerExpressionIter(ctx, root) {
           value: valReg,
         }, task.loc);
         results.push(valReg);
-        break;
-      }
-      case 'emit_set_prop_compound': {
-        const rhsReg = results.pop();
-        const objReg = results.pop();
-        const mProp = manglePrivateKey(ctx, task.propName);
-        const oldReg = newRegister(ctx.module);
-        emit(ctx.module, ctx.currentBlock, {
-          op: OP.GET_PROP, dest: oldReg, object: objReg, propName: mProp,
-        }, task.loc);
-        const newReg = newRegister(ctx.module);
-        emit(ctx.module, ctx.currentBlock, {
-          op: OP.BIN_OP, dest: newReg, operator: task.op, left: oldReg, right: rhsReg,
-        }, task.loc);
-        emit(ctx.module, ctx.currentBlock, {
-          op: OP.SET_PROP, object: objReg, propName: mProp, value: newReg,
-        }, task.loc);
-        results.push(newReg);
-        break;
-      }
-      case 'emit_set_index_compound': {
-        const rhsReg = results.pop();
-        const keyReg = results.pop();
-        const objReg = results.pop();
-        const oldReg = newRegister(ctx.module);
-        emit(ctx.module, ctx.currentBlock, {
-          op: OP.GET_INDEX, dest: oldReg, object: objReg, key: keyReg,
-        }, task.loc);
-        const newReg = newRegister(ctx.module);
-        emit(ctx.module, ctx.currentBlock, {
-          op: OP.BIN_OP, dest: newReg, operator: task.op, left: oldReg, right: rhsReg,
-        }, task.loc);
-        emit(ctx.module, ctx.currentBlock, {
-          op: OP.SET_INDEX, object: objReg, key: keyReg, value: newReg,
-        }, task.loc);
-        results.push(newReg);
         break;
       }
       case 'emit_update_member_prop': {
@@ -6356,6 +7341,170 @@ function lowerExpressionIter(ctx, root) {
     return results[results.length - 1];
   }
   return results[0];
+}
+
+// emitIdentStore — PutValue(name, valueReg) for an identifier reference:
+// a boxed slot is written through its cell, an undeclared or implicit
+// global emits OP.SET_GLOBAL, and anything else rebinds the name to the
+// new SSA register. Inside `with (obj)` the write goes to `obj[name]`
+// when `name in obj`, and to the lexical binding otherwise.
+//
+// Every write to an identifier goes through here (`=`, compound and
+// logical assignment, `++` / `--`) so they all agree on resolution.
+function emitIdentStore(ctx, name, valueReg, loc) {
+  const storeToBinding = () => {
+    let existingBinding = lookupBinding(ctx.scope, name);
+    if (!existingBinding) {
+      tryCaptureFromOuterScope(ctx, name, loc);
+      existingBinding = lookupBinding(ctx.scope, name);
+    }
+    if (existingBinding && existingBinding.boxed) {
+      emitWriteBox(ctx, existingBinding, valueReg, loc);
+    } else if (!existingBinding || existingBinding.implicitGlobal) {
+      emit(ctx.module, ctx.currentBlock, {
+        op: OP.SET_GLOBAL,
+        name,
+        value: valueReg,
+      }, loc);
+      if (name !== 'location' && name !== 'window' && name !== 'document') {
+        updateName(ctx.scope, name, valueReg);
+      }
+    } else {
+      updateName(ctx.scope, name, valueReg);
+    }
+  };
+  const withObjRegs = activeWithObjects(ctx, name, loc);
+  if (withObjRegs.length === 0) {
+    storeToBinding();
+    return;
+  }
+  // Walk the `with` objects innermost first: the first one that has the
+  // property receives the write; if none has it, the lexical binding does.
+  const entryScope = snapshotScope(ctx.scope);
+  const mergeBlock = createBlock(ctx.module);
+  ctx.blocks.set(mergeBlock.id, mergeBlock);
+  const preds = [];
+  for (const objReg of withObjRegs) {
+    const checkBlock = ctx.currentBlock;
+    const keyReg = newRegister(ctx.module);
+    emit(ctx.module, checkBlock, { op: OP.CONST, dest: keyReg, value: name }, loc);
+    const hasReg = newRegister(ctx.module);
+    emit(ctx.module, checkBlock, {
+      op: OP.BIN_OP, dest: hasReg, operator: 'in', left: keyReg, right: objReg, isWithCheck: true,
+    }, loc);
+    const hitBlock = createBlock(ctx.module);
+    const missBlock = createBlock(ctx.module);
+    ctx.blocks.set(hitBlock.id, hitBlock);
+    ctx.blocks.set(missBlock.id, missBlock);
+    emit(ctx.module, checkBlock, {
+      op: OP.BRANCH, cond: hasReg, trueTarget: hitBlock.id, falseTarget: missBlock.id,
+    }, loc);
+    addEdge(checkBlock, hitBlock);
+    addEdge(checkBlock, missBlock);
+    emit(ctx.module, hitBlock, {
+      op: OP.SET_PROP, object: objReg, propName: name, value: valueReg,
+    }, loc);
+    emit(ctx.module, hitBlock, { op: OP.JUMP, target: mergeBlock.id }, loc);
+    addEdge(hitBlock, mergeBlock);
+    preds.push({ block: hitBlock, scope: entryScope });
+    ctx.currentBlock = missBlock;
+  }
+  storeToBinding();
+  const missExitBlock = ctx.currentBlock;
+  const missScope = snapshotScope(ctx.scope);
+  if (isLiveOpenBlock(missExitBlock)) {
+    emit(ctx.module, missExitBlock, { op: OP.JUMP, target: mergeBlock.id }, loc);
+    addEdge(missExitBlock, mergeBlock);
+  }
+  preds.push({ block: missExitBlock, scope: missScope });
+  ctx.currentBlock = mergeBlock;
+  restoreScope(ctx.scope, entryScope);
+  emitScopePhis(ctx, mergeBlock, preds, loc);
+}
+
+// The expression whose value receives a write through the member
+// reference `memberNode`. `super.x = v` performs the [[Set]] with
+// `this` as the receiver, so (absent an inherited setter) the property
+// lands on `this` — never on the parent class object that a `super`
+// READ resolves against.
+function assignTargetBase(memberNode) {
+  const obj = memberNode.object;
+  if (obj && obj.type === 'Super') {
+    return { type: 'ThisExpression', loc: obj.loc, start: obj.start, end: obj.end };
+  }
+  return obj;
+}
+
+// A variable that is not declared by any enclosing function.
+const GLOBAL_ORIGIN = Object.freeze({ level: -1, depth: -1 });
+const NO_WITH_OBJECTS = Object.freeze([]);
+
+// The `with` scope objects an identifier reference to `name` must consult
+// before its lexical binding, innermost first, as registers valid in the
+// current function. A `with` applies when it was entered INSIDE the scope
+// that declares the name — its own function's later frames, or (for a name
+// that is free in this function) the `with` statements enclosing the
+// function, down to the one that encloses the name's declaration.
+function activeWithObjects(ctx, name, loc) {
+  const local = ctx._withStack || NO_WITH_OBJECTS;
+  const inherited = ctx._outerWiths || NO_WITH_OBJECTS;
+  if (local.length === 0 && inherited.length === 0) return NO_WITH_OBJECTS;
+  if (!isLiveOpenBlock(ctx.currentBlock)) return NO_WITH_OBJECTS;
+  // Builder-internal bindings ('<with:1>', '<class_field_key_2>') are
+  // not source identifiers and are never looked up dynamically.
+  if (name.charCodeAt(0) === 60) return NO_WITH_OBJECTS;
+  const own = lookupBinding(ctx.scope, name);
+  const declaredHere = !!(own && !own.capturedFrom && !own.implicitGlobal);
+  const ownDepth = declaredHere ? bindingFrameDepth(ctx.scope, name) : -1;
+  // How many of the enclosing `with` statements apply, innermost first.
+  let localCount = 0;
+  for (let i = local.length - 1; i >= 0; i--) {
+    if (ownDepth >= local[i].scopeDepth) break;
+    localCount++;
+  }
+  let inheritedCount = 0;
+  if (!declaredHere && localCount === local.length && inherited.length > 0) {
+    const origin = (own && own.capturedFrom) ? own.capturedFrom : findBindingOrigin(ctx, name);
+    for (const w of inherited) {
+      const inside = w.level > origin.level || (w.level === origin.level && w.scopeDepth > origin.depth);
+      if (!inside) break;
+      inheritedCount++;
+    }
+  }
+  if (localCount + inheritedCount === 0) return NO_WITH_OBJECTS;
+  // All of them: one test against the innermost chain object covers the
+  // whole nest (see "with scope chains").
+  if (localCount === local.length && inheritedCount === inherited.length) {
+    const chainReg = enclosingWithChain(ctx, loc);
+    if (chainReg != null) return [chainReg];
+  }
+  // Only the inner ones (a lexical declaration sits between two `with`
+  // statements): test those scope objects one by one.
+  const out = [];
+  for (let i = 0; i < localCount; i++) out.push(local[local.length - 1 - i].objReg);
+  for (let i = 0; i < inheritedCount; i++) {
+    const w = inherited[i];
+    let reg = lookupName(ctx.scope, w.hiddenName);
+    if (reg == null) reg = tryCaptureFromOuterScope(ctx, w.hiddenName, loc);
+    if (reg != null) out.push(reg);
+  }
+  return out;
+}
+
+// Where a name that is free in the current function is declared:
+// `{ level, depth }` — the _funcStack index of the declaring function and
+// the frame depth inside it — or GLOBAL_ORIGIN.
+function findBindingOrigin(ctx, name) {
+  const stack = ctx._funcStack || [];
+  for (let i = stack.length - 1; i >= 0; i--) {
+    const scope = stack[i].scope;
+    const b = lookupBinding(scope, name);
+    if (!b) continue;
+    if (b.capturedFrom) return b.capturedFrom;
+    if (b.implicitGlobal) return GLOBAL_ORIGIN;
+    return { level: i, depth: bindingFrameDepth(scope, name) };
+  }
+  return GLOBAL_ORIGIN;
 }
 
 // Resolve `this` inside a regular function (OP.GET_THIS) or an
@@ -6445,12 +7594,20 @@ function resolveSuperTarget(ctx, loc) {
 
 // Unwind an optional chain (`a?.b.c(x)?.[k]`) iteratively into its base
 // expression and ordered link list. Returns null if no link is optional.
+//
+// A chain with no optional link is lowered link by link, and each inner
+// link is itself asked this question when it is visited. Every link of
+// such a chain is remembered in `_plainChainLinks`, so the chain is
+// walked once in total rather than once per link.
+const _plainChainLinks = new WeakSet();
 function unwindOptionalChain(node) {
+  if (_plainChainLinks.has(node)) return null;
   const links = [];
   let hasOpt = false;
   let cur = node;
   while (cur && (cur.type === 'MemberExpression' || cur.type === 'CallExpression')) {
     if (cur.optional) hasOpt = true;
+    else if (!hasOpt && _plainChainLinks.has(cur)) break;   // the rest is known to be plain
     links.push(cur);
     const next = cur.type === 'MemberExpression' ? cur.object : cur.callee;
     if (next && next._paren) {
@@ -6459,7 +7616,10 @@ function unwindOptionalChain(node) {
     }
     cur = next;
   }
-  if (!hasOpt) return null;
+  if (!hasOpt) {
+    for (const link of links) _plainChainLinks.add(link);
+    return null;
+  }
   links.reverse();
   return { root: cur, links };
 }
@@ -6529,7 +7689,7 @@ function visitNode(ctx, node, tasks, results) {
       const resolveOuterIdent = () => {
         let binding = lookupBinding(ctx.scope, node.name);
         if (binding && binding.reg != null) {
-          return binding.boxed ? emitReadBox(ctx, binding.reg, loc) : binding.reg;
+          return binding.boxed ? emitReadBox(ctx, binding, loc) : binding.reg;
         }
         if (node.name === 'arguments' && ctx.fn && !ctx.fn.isArrow && ctx.fn !== ctx.module.top) {
           const dest = newRegister(ctx.module);
@@ -6539,7 +7699,7 @@ function visitNode(ctx, node, tasks, results) {
         const captured = tryCaptureFromOuterScope(ctx, node.name, loc);
         if (captured != null) {
           binding = lookupBinding(ctx.scope, node.name);
-          return (binding && binding.boxed) ? emitReadBox(ctx, captured, loc) : captured;
+          return (binding && binding.boxed) ? emitReadBox(ctx, binding, loc) : captured;
         }
         const dest = newRegister(ctx.module);
         emit(ctx.module, ctx.currentBlock, {
@@ -6547,25 +7707,14 @@ function visitNode(ctx, node, tasks, results) {
         }, loc);
         return dest;
       };
-      if (ctx._withStack && ctx._withStack.length > 0 && isLiveOpenBlock(ctx.currentBlock)) {
-        let bindDepth = -1;
-        for (let fi = ctx.scope.frames.length - 1; fi >= 0; fi--) {
-          if (Object.prototype.hasOwnProperty.call(ctx.scope.frames[fi].bindings, node.name)) {
-            bindDepth = fi;
-            break;
-          }
-        }
-        const activeWiths = [];
-        for (let wi = ctx._withStack.length - 1; wi >= 0; wi--) {
-          if (bindDepth < ctx._withStack[wi].scopeDepth) activeWiths.push(ctx._withStack[wi]);
-          else break;
-        }
-        if (activeWiths.length > 0) {
+      {
+        const withObjRegs = activeWithObjects(ctx, node.name, loc);
+        if (withObjRegs.length > 0) {
           const mergeBlock = createBlock(ctx.module);
           ctx.blocks.set(mergeBlock.id, mergeBlock);
           const phiIncoming = [];
-          for (let wi = 0; wi < activeWiths.length; wi++) {
-            const wEntry = activeWiths[wi];
+          for (let wi = 0; wi < withObjRegs.length; wi++) {
+            const wEntry = { objReg: withObjRegs[wi] };
             const checkBlock = ctx.currentBlock;
             const keyReg = newRegister(ctx.module);
             emit(ctx.module, checkBlock, { op: OP.CONST, dest: keyReg, value: node.name }, loc);
@@ -6651,7 +7800,7 @@ function visitNode(ctx, node, tasks, results) {
     }
     case 'BinaryExpression': {
       const isPrivateIn = node.operator === 'in' && node.left && node.left.type === 'PrivateIdentifier';
-      tasks.push({ kind: 'emit_binop', operator: node.operator, isPrivateIn, loc });
+      tasks.push({ kind: 'emit_binop', operator: node.operator, isPrivateIn, isWithCheck: !!node._isWithCheck, loc });
       tasks.push({ kind: 'visit', node: node.right });
       tasks.push({ kind: 'visit', node: node.left });
       return;
@@ -6695,23 +7844,25 @@ function visitNode(ctx, node, tasks, results) {
       if (node.argument.type === 'Identifier') {
         tasks.push({ kind: 'emit_update_ident',
           name: node.argument.name, op, prefix: node.prefix, loc });
+        tasks.push({ kind: 'visit', node: node.argument });
         return;
       }
       if (node.argument.type === 'MemberExpression') {
+        const baseNode = assignTargetBase(node.argument);
         if (node.argument.computed) {
           tasks.push({
             kind: 'emit_update_member_index',
             op, prefix: node.prefix, loc,
           });
           tasks.push({ kind: 'visit', node: node.argument.property });
-          tasks.push({ kind: 'visit', node: node.argument.object });
+          tasks.push({ kind: 'visit', node: baseNode });
         } else {
           tasks.push({
             kind: 'emit_update_member_prop',
             propName: node.argument.property.name,
             op, prefix: node.prefix, loc,
           });
-          tasks.push({ kind: 'visit', node: node.argument.object });
+          tasks.push({ kind: 'visit', node: baseNode });
         }
         return;
       }
@@ -6790,50 +7941,49 @@ function visitNode(ctx, node, tasks, results) {
       return;
     }
     case 'AssignmentExpression': {
-      if (node.left.type === 'Identifier') {
-        if (node.operator === '=') {
-          tasks.push({ kind: 'emit_assign', name: node.left.name, loc });
+      // ECMAScript evaluation order for `lhs op= rhs`:
+      //   1. evaluate the lhs REFERENCE (base object, then key);
+      //   2. compound / logical only: GetValue(lhs);
+      //   3. evaluate rhs — for `&&=` `||=` `??=` only when the old
+      //      value does not already decide the result;
+      //   4. combine, then PutValue(lhs).
+      // The tasks below are pushed in reverse of that order.
+      const op = node.operator === '=' ? null : node.operator.slice(0, -1);
+      const isLogical = op === '&&' || op === '||' || op === '??';
+      const logicCtx = isLogical ? { operator: op } : null;
+      const pushRhs = () => {
+        if (isLogical) {
+          // The store sits inside the rhs arm, so a short-circuited
+          // assignment neither evaluates rhs nor writes the target.
           tasks.push({ kind: 'visit', node: node.right });
+          tasks.push({ kind: 'logic_after_left', logicCtx, loc });
         } else {
-          tasks.push({
-            kind: 'emit_assign_compound',
-            name: node.left.name,
-            operator: node.operator.slice(0, -1),
-            loc,
-          });
+          if (op) tasks.push({ kind: 'emit_binop', operator: op, loc });
           tasks.push({ kind: 'visit', node: node.right });
         }
+      };
+      if (node.left.type === 'Identifier') {
+        if (isLogical) tasks.push({ kind: 'logic_merge', logicCtx, loc });
+        tasks.push({ kind: 'emit_assign', name: node.left.name, loc });
+        pushRhs();
+        if (op) tasks.push({ kind: 'visit', node: node.left });
         return;
       }
       if (node.left.type === 'MemberExpression') {
-        const isCompound = node.operator !== '=';
-        const op = isCompound ? node.operator.slice(0, -1) : null;
+        const baseNode = assignTargetBase(node.left);
+        if (isLogical) tasks.push({ kind: 'logic_merge', logicCtx, loc });
         if (node.left.computed) {
-          if (isCompound) {
-            tasks.push({ kind: 'emit_set_index_compound', op, loc });
-          } else {
-            tasks.push({ kind: 'emit_set_index', loc });
-          }
-          tasks.push({ kind: 'visit', node: node.right });
+          tasks.push({ kind: 'emit_set_index', loc });
+          pushRhs();
+          if (op) tasks.push({ kind: 'emit_ref_get_index', loc });
           tasks.push({ kind: 'visit', node: node.left.property });
-          tasks.push({ kind: 'visit', node: node.left.object });
+          tasks.push({ kind: 'visit', node: baseNode });
         } else {
-          if (isCompound) {
-            tasks.push({
-              kind: 'emit_set_prop_compound',
-              propName: node.left.property.name,
-              op,
-              loc,
-            });
-          } else {
-            tasks.push({
-              kind: 'emit_set_prop',
-              propName: node.left.property.name,
-              loc,
-            });
-          }
-          tasks.push({ kind: 'visit', node: node.right });
-          tasks.push({ kind: 'visit', node: node.left.object });
+          const propName = node.left.property.name;
+          tasks.push({ kind: 'emit_set_prop', propName, loc });
+          pushRhs();
+          if (op) tasks.push({ kind: 'emit_ref_get_prop', propName, loc });
+          tasks.push({ kind: 'visit', node: baseNode });
         }
         return;
       }
@@ -7095,10 +8245,10 @@ function visitNode(ctx, node, tasks, results) {
             visitNodes.push(p.value);
             continue;
           }
-          kinds.push('prop');
+          kinds.push(p.kind);
           const base = p.key.type === 'Identifier' ? p.key.name
             : p.key.type === 'Literal' ? String(p.key.value) : null;
-          staticKeys.push(base ? '__' + p.kind + '_' + base + '__' : null);
+          staticKeys.push(base);
           visitNodes.push(p.value);
           continue;
         }
@@ -7115,6 +8265,7 @@ function visitNode(ctx, node, tasks, results) {
         kinds.push('prop');
         const key = p.key.type === 'Identifier' ? p.key.name
           : p.key.type === 'Literal' ? String(p.key.value) : null;
+        noteReservedAccessorKey(ctx, key, loc);
         staticKeys.push(key);
         visitNodes.push(p.value);
       }
@@ -7146,39 +8297,23 @@ function lowerUnimplementedExpr(ctx, node, loc) {
 
 // --- Scope snapshots for phi generation ---------------------------------
 
-// Shallow-clone each frame so the snapshot captures the current
-// binding registers and frame IDs without aliasing future mutations.
+// A snapshot is the stack of (immutable) frame values current at one
+// program point. Taking one shares the scope's frame array; the scope
+// copies it on its next change (see ownScopeFrames), so neither taking
+// nor restoring a snapshot costs anything per binding or per frame.
 function snapshotScope(scope) {
-  return {
-    frames: scope.frames.map(f => ({
-      id: f.id,
-      kind: f.kind,
-      scopeNode: f.scopeNode || null,
-      bindings: Object.assign(Object.create(null), f.bindings),
-    })),
-  };
+  if (!scope._snap) scope._snap = { frames: scope.frames };
+  scope._shared = true;
+  return scope._snap;
 }
 function restoreScope(scope, snap) {
-  scope.frames = snap.frames.map(f => ({
-    id: f.id,
-    kind: f.kind,
-    scopeNode: f.scopeNode || null,
-    bindings: Object.assign(Object.create(null), f.bindings),
-  }));
+  scope.frames = snap.frames;
+  scope._shared = true;
+  scope._snap = snap;
 }
 function lookupInSnapshot(snap, name) {
-  for (let i = snap.frames.length - 1; i >= 0; i--) {
-    const b = snap.frames[i].bindings[name];
-    if (b) return b.reg;
-  }
-  return null;
-}
-function allNamesInSnapshot(snap) {
-  const out = new Set();
-  for (const f of snap.frames) {
-    for (const k in f.bindings) out.add(k);
-  }
-  return out;
+  const b = lookupBinding(snap, name);
+  return b ? b.reg : null;
 }
 
 // --- Module validation --------------------------------------------------
@@ -7204,6 +8339,14 @@ function validateModule(module) {
     if (fn.cfg.exit && !fn.cfg.blocks.has(fn.cfg.exit)) {
       throw new Error('ir: function ' + fn.id + ' exit block missing: ' + fn.cfg.exit);
     }
+    // Membership sets for the edge-symmetry check, built once per block
+    // that is the target of an edge.
+    const predSets = new Map();
+    const hasPred = (succ, predId) => {
+      let set = predSets.get(succ.id);
+      if (!set) { set = new Set(succ.preds); predSets.set(succ.id, set); }
+      return set.has(predId);
+    };
     for (const [blockId, block] of fn.cfg.blocks) {
       if (!block.terminator || !TERMINATOR_KINDS.has(block.terminator.op)) {
         throw new Error('ir: block ' + blockId + ' in ' + fn.id + ' has no valid terminator');
@@ -7254,7 +8397,7 @@ function validateModule(module) {
         if (!succ) {
           throw new Error('ir: succ ' + sId + ' of ' + blockId + ' not in ' + fn.id);
         }
-        if (!succ.preds.includes(blockId)) {
+        if (!hasPred(succ, blockId)) {
           throw new Error('ir: asymmetric edge ' + blockId + ' -> ' + sId + ' in ' + fn.id);
         }
       }
@@ -7274,6 +8417,8 @@ function validateModule(module) {
 module.exports = {
   OP,
   TERMINATOR_KINDS,
+  ACCESSOR_KEYS,
+  accessorFieldKey,
   buildModule,
   buildProjectModule,
   resolveRelativeModulePath,

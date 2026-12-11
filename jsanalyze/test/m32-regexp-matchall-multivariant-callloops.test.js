@@ -163,7 +163,7 @@ const tests = [
           }
           h += '</ul>';
           document.write(h);
-        `, [/createDocumentFragment\(\)/, /createElement\("ul"\)/, /for \(const x of items\)/, /document\.body\.appendChild\(__f\)/]],
+        `, [/createDocumentFragment\(\)/, /createElement\("ul"\)/, /for \(const x of items\)/, /__jsaWrite\(__f\)/]],
         ['setHTMLUnsafe array-push+join accumulator', `
           const items = JSON.parse(location.hash.slice(1));
           const out = [];
@@ -171,7 +171,7 @@ const tests = [
             out.push('<p>' + x.text + '</p>');
           }
           document.getElementById('host').setHTMLUnsafe(out.join(''));
-        `, [/replaceChildren\(\)/, /for \(const x of items\)/, /createElement\("p"\)/]],
+        `, [/replaceChildren\(__f\)/, /for \(const x of items\)/, /createElement\("p"\)/]],
         ['insertAdjacentHTML forEach accumulator', `
           const items = JSON.parse(location.hash.slice(1));
           let h = '<section>';
@@ -262,7 +262,9 @@ const tests = [
       const converted = res.convertedFiles && res.convertedFiles['app.js'];
       assert(converted &&
         !/\.(insertAdjacentHTML|setHTMLUnsafe)\(/.test(converted) &&
-        converted.includes('__safeNav') &&
+        // r.href is not untrusted here: the script-scheme filter (__safeUrl)
+        // guards it; untrusted URLs would get the __safeNav allowlist.
+        /__safe(?:Url|Nav)\(/.test(converted) &&
         converted.includes('for (const r of rows)') &&
         converted.includes('for (const it of items)'),
         'both insertAdjacentHTML loop and setHTMLUnsafe array-push loop converted cleanly');

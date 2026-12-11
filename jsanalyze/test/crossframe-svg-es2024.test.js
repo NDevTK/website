@@ -180,7 +180,8 @@ const tests = [
         'tainted script.textContent should be blocked:\n' + out);
 
       // setHTMLUnsafe & createContextualFragment rewritten to safe DOM APIs.
-      assert(!out.includes('setHTMLUnsafe(') && out.includes('document.body.replaceChildren();'),
+      // Built detached, committed with a single replaceChildren(fragment).
+      assert(!out.includes('setHTMLUnsafe(') && out.includes('document.body.replaceChildren(__f);'),
         'setHTMLUnsafe template should convert to DOM builder:\n' + out);
       assert(!out.includes('createContextualFragment(') && out.includes('createElement("span")'),
         'createContextualFragment template should convert to DocumentFragment IIFE:\n' + out);

@@ -266,11 +266,62 @@ Variables modified inside the loop get φ instructions at the
 header block, with edges from the preheader (B0) and the latch
 (B2).
 
+### Evaluation order
+
+The lowering follows ECMAScript evaluation order exactly; an operand's
+value is fixed in a register at the point the language evaluates it.
+In particular:
+
+- `a op= b` and `o[k] op= b`: the target reference (object, then key)
+  is evaluated, its old value is read (`GetProp` / `GetIndex` / the
+  binding), THEN `b` is evaluated, then the `BinOp` and the store.
+- `a &&= b`, `a ||= b`, `a ??= b`: the old value is read and branched
+  on; `b` and the store live in the arm that is only reached when the
+  old value does not decide the result.
+- Calls: callee (and receiver) before arguments, arguments left to
+  right. Object literals: each computed key before its value. Classes:
+  heritage, then every computed member key once in source order, then
+  methods (instance and static), then static fields and static blocks
+  in source order; instance-field keys are read back from a hidden
+  binding by the constructor rather than re-evaluated.
+- Destructuring assignment: a member target's object and key are
+  evaluated before the value is read from the source.
+- `target = init` (parameter, binding or assignment default): `init` is
+  lowered into its own block behind a `value === undefined` branch and
+  merged with a `Phi`. It is not evaluated for any other value.
+
 ### Function declarations
 
 Each function definition creates a new `Function` in the module.
 Nested functions have their parent's registers listed in
 `captures` if they're referenced from the inner function's body.
+
+Declarations are instantiated when their scope is ENTERED:
+
+- A declaration directly in a function / script / module body gets a
+  `Func` instruction in the entry block, after the `undefined`
+  initialisation of `var` names, and its name is bound to that closure
+  (replacing a parameter or `var` of the same name; of several
+  declarations of one name the last one wins).
+- A declaration directly in a block (or a `switch` body, or as the bare
+  branch of an `if`) gets its `Func` where the block is entered and is
+  bound in the block's own frame.
+- Reaching the declaration STATEMENT binds nothing. Two things may be
+  emitted there: (1) a second `Func` for the same `functionId` when the
+  name provably still holds the entry closure — the same function
+  object with a fresh capture snapshot; (2) for a block-level function
+  in sloppy code (Annex B.3.3), a copy of the block binding's current
+  value into the var-scoped binding of the same name, which was
+  initialised to `undefined` at function entry. Strict code (a
+  `"use strict"` prologue, class bodies, module syntax) has no (2).
+
+A project module (several classic scripts in one global scope) binds
+every script's `var`, function and top-level lexical NAMES up front, but
+instantiates each script's function declarations when that script
+starts. Each script's statements are lowered as the protected region of
+an empty handler — `try { script } catch {}` without the block scope — so
+an uncaught throw ends that script only, and the next script starts
+from the join of the script's normal exit and its throw points.
 
 ### Closures
 
@@ -278,6 +329,63 @@ Closure capture is explicit: the `Func` instruction at the
 creation site lists exactly which outer registers the closure
 references. When the closure is called later, the callee's
 `captures` are bound to those same values at call time.
+
+Each capture names a slot `"<functionId>:<frameId>:<name>"`. `Call`
+and `New` instructions carry `liveBindings`, a read-only map from every
+captured slot of the frames in scope at the call to the register
+holding it there. The maps are shared between instructions and layered
+through their prototype chain (a map holds only the slots that changed
+since an older map and inherits the rest), so consumers must read them
+with `map[slotKey]` and `for (key in map)` — never `Object.keys`.
+
+A variable assigned from a nested function lives in a `ClosureCell`
+(`Alloc` with one field `v`); its binding register holds the cell and
+every access is a `GetProp` / `SetProp` on it.
+
+### `arguments`
+
+A non-arrow function whose `arguments` object is referenced (by itself
+or by an arrow function inside it) evaluates `GetArguments` once, in its
+entry block, and binds the result as the local `arguments`.
+
+In a sloppy function with a simple parameter list, `arguments[i]` and
+the i-th parameter are one variable. When the body can observe that —
+it may store into the object or let it escape, or it assigns a parameter
+and also reads elements — `Function.hasMappedArguments` is set and each
+parameter is bound as field `i` of a cell: the arguments object itself
+when `i < arguments.length`, otherwise a private `ClosureCell` seeded
+from the parameter register. Parameter reads and writes are then
+`GetProp` / `SetProp` on that cell.
+
+### Accessor properties
+
+`get name() {}` / `set name(v) {}` arrive from the parser as ESTree
+`kind: 'get' | 'set'` members under the property's own name. In the
+object model an accessor closure is stored in the object's field table
+under the reserved key `accessorFieldKey(kind, name)` (`ACCESSOR_KEYS`
+in `ir.js`: `"__get:" + name + "__"`, `"__set:" + name + "__"`; a class
+prototype accessor is `"__proto_" +` that key). The key contains a `:`,
+so no identifier-named property can spell it; a quoted property name
+inside the namespace raises an assumption at lowering time. Computed
+accessor keys use `accessorKind` on the `Alloc` entry / `SetIndex`.
+
+### `with`
+
+`with (obj) body` evaluates `obj` to a scope object (`Cast withScope`)
+that is also bound to a hidden lexical, so functions created in the body
+capture it. An identifier reference or write inside is lowered as a
+`"name" in scope` test (`BinOp in`, `isWithCheck: true`): a hit reads /
+writes the property, a miss falls through to the lexical binding.
+
+A `with` nested in another one additionally builds a CHAIN object — an
+`Alloc` of kind `Proxy` over `{ inner: <this scope object>, outer:
+<enclosing chain> }` with synthetic `has` / `get` / `set` traps that try
+`inner` and then defer to `outer`. A reference consults the innermost
+chain with ONE test, so the IR does not grow with nesting depth; the
+engine's ordinary Proxy semantics walk the chain. Only the `with`
+statements entered inside the scope that declares the name apply; when
+that is a proper subset (a `let` between two statements), those scope
+objects are tested one by one instead.
 
 ### try / catch / finally
 

@@ -18,7 +18,7 @@ function createObjectBuiltins(deps) {
     parseSimpleCaptureRegex, classifyBlobMime, buildConcreteRegExpValue,
     evalObjectHasKey, deletePropFromObjectCell, propLookupForVariant,
     writePropCore, writeHeapField, replaceHeapCell, writeHeapCell,
-    mergeOpaqueSourceIntoFields, collectWebPairEntries,
+    mergeOpaqueSourceIntoFields, collectWebPairEntries, enumerableOwnEntries,
     invokeCalleeValue, resolveCallReturnViaDB, applyCallWrites,
     expandSpreadArgs, applyConstructCore, siteObjId, isInternalFieldKey,
     getProxyTrap, markMayThrow, markDefiniteThrow,
@@ -35,9 +35,22 @@ function createObjectBuiltins(deps) {
   // properties), `writable` (defaults `false` on new data properties), and
   // forwards through `Proxy.defineProperty` traps.
   async function definePropertyOnTarget(ctx, state, instr, tgt, ks, descVal, loc, w) {
-    if (!tgt || tgt.kind !== D.V.OBJECT || !tgt.objId) return state;
-    const tc0 = D.overlayGet(state.heap, tgt.objId);
-    if (!tc0) return state;
+    if (!tgt) return state;
+    // A function object's own properties live in its `fnCell`
+    // (`Object.defineProperty(Ctor, 'create', …)` — static members).
+    if ((tgt.kind === D.V.CLOSURE || tgt.boundCall) && tgt.fnCell) {
+      tgt = D.objectRef(tgt.fnCell, 'Object', loc);
+    }
+    if (tgt.kind !== D.V.OBJECT || !tgt.objId) return state;
+    // A prototype object nothing has written to yet (`F.prototype`,
+    // `C.prototype`) has no heap cell: defining a property creates it.
+    const tc0 = D.overlayGet(state.heap, tgt.objId) || Object.freeze({
+      kind: 'object',
+      fields: Object.freeze(Object.create(null)),
+      typeName: null,
+      origin: loc,
+    });
+    if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
     if (tc0.kind === 'Proxy' && tc0.fields) {
       if (tc0.fields.__revoked__ && tc0.fields.__revoked__.kind === D.V.CONCRETE && tc0.fields.__revoked__.value === true) {
         return markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
@@ -81,7 +94,23 @@ function createObjectBuiltins(deps) {
     }
     const isAccessor = !!(getterFn || setterFn);
     const nf = Object.assign(Object.create(null), tc0.fields || null);
-    if (isAccessor) {
+    const descResolved = !!(descVal && descVal.kind === D.V.OBJECT && descVal.objId &&
+      D.overlayGet(state.heap, descVal.objId));
+    if (!descResolved && descVal && descVal.kind !== D.V.CONCRETE && descVal.kind !== D.V.BOTTOM) {
+      // A descriptor the analysis cannot see into may define anything:
+      // the property becomes an unknown value carrying whatever taint
+      // the descriptor can reach, and the gap is recorded.
+      const reached = collectReachableHeapTaint(state, [descVal]);
+      const a = ctx.assumptions.raise(
+        REASONS.UNIMPLEMENTED,
+        'property `' + ks + '` defined from a descriptor object the analysis cannot resolve — ' +
+          'its value / accessors are unknown',
+        loc,
+        { affects: ks, chain: reached.chainIds.length > 0 ? reached.chainIds : undefined }
+      );
+      const unk = D.opaque(reached.chainIds.concat([a.id]), null, loc, reached.labels);
+      nf[ks] = nf[ks] !== undefined ? D.join(nf[ks], unk) : unk;
+    } else if (isAccessor) {
       if (!w) delete nf[ks];
       if (getterFn) nf[GETTER_PREFIX + ks + ACCESSOR_SUFFIX] = getterFn;
       if (setterFn) nf[SETTER_PREFIX + ks + ACCESSOR_SUFFIX] = setterFn;
@@ -172,13 +201,12 @@ function createObjectBuiltins(deps) {
               if (sv && sv.kind === D.V.OBJECT && sv.objId) {
                 const sc = D.overlayGet(state.heap, sv.objId);
                 if (sc && sc.fields) {
-                  for (const k in sc.fields) {
-                    if (k === 'length' && sc.kind === 'Array') continue;
-                    if (isInternalFieldKey(k)) continue;
-                    if (sc.nonEnum && sc.nonEnum.has(k)) continue;
-                    const fv = sc.fields[k];
+                  // [[Get]] on the source (getters run), [[Set]] on the target.
+                  const own = await enumerableOwnEntries(ctx, state, sv, sc, loc);
+                  state = own.state;
+                  for (const ent of own.entries) {
                     for (const tgt of targetVariants) {
-                      state = await writePropCore(ctx, state, tgt, k, fv, loc, srcWeak);
+                      state = await writePropCore(ctx, state, tgt, ent.key, ent.value, loc, srcWeak);
                     }
                   }
                   if (sc.fields.__opaqueSource__) {
@@ -245,6 +273,7 @@ function createObjectBuiltins(deps) {
           // and multi-variant Disjuncts of concrete objects without smearing
           // per-key values into Opaque).
           const resolvedCells = [];
+          const resolvedVals = [];
           let allHeapCells = variants.length > 0;
           for (let vi = 0; vi < variants.length; vi++) {
             const vv = variants[vi];
@@ -254,6 +283,7 @@ function createObjectBuiltins(deps) {
             const cell = cid ? D.overlayGet(state.heap, cid) : null;
             if (cell && cell.fields) {
               resolvedCells.push(cell);
+              resolvedVals.push(vv);
             } else {
               allHeapCells = false;
               break;
@@ -265,15 +295,20 @@ function createObjectBuiltins(deps) {
             let dynSrc = null;
             for (let ci = 0; ci < resolvedCells.length; ci++) {
               const c = resolvedCells[ci];
-              for (const k in c.fields) {
-                if (k === 'length' && c.kind === 'Array' && m !== 'getOwnPropertyNames') continue;
-                if (isInternalFieldKey(k)) continue;
-                if (m !== 'getOwnPropertyNames' && c.nonEnum && c.nonEnum.has(k)) continue;
+              // Accessor properties are keys too; `values` / `entries`
+              // read them (the getter runs), the key lists do not.
+              const own = await enumerableOwnEntries(ctx, state, resolvedVals[ci], c, loc, {
+                includeNonEnumerable: m === 'getOwnPropertyNames',
+                keysOnly: isKeyListOp,
+              });
+              state = own.state;
+              for (const ent of own.entries) {
+                const k = ent.key;
                 if (!valByKey.has(k)) {
                   keyOrder.push(k);
-                  valByKey.set(k, c.fields[k]);
-                } else {
-                  valByKey.set(k, D.join(valByKey.get(k), c.fields[k]));
+                  valByKey.set(k, ent.value);
+                } else if (!isKeyListOp) {
+                  valByKey.set(k, D.join(valByKey.get(k), ent.value));
                 }
               }
               const ds = c.fields.__opaqueSource__ || c.fields.__any__ || null;
@@ -424,6 +459,7 @@ function createObjectBuiltins(deps) {
           return { state, value: resVal || D.opaque([], 'Boolean', loc) };
         }
         case 'getPrototypeOf': {
+          ctx._builtinProtoTouched = true;
           const arg = unwrapPromiseValue(effectiveArgs[0]);
           if (arg && arg.kind === D.V.OBJECT && arg.objId) {
             const pc = D.overlayGet(state.heap, arg.objId);
@@ -735,7 +771,7 @@ function createObjectBuiltins(deps) {
           if (!target || target.kind === D.V.BOTTOM) {
             return { state, value: D.concrete(undefined, undefined, loc) };
           }
-          if (target.kind === D.V.CONCRETE) {
+          if (target.kind === D.V.CONCRETE && (target.value === null || typeof target.value !== 'object')) {
             return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
           }
           const keyCands = (keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol')
@@ -756,7 +792,7 @@ function createObjectBuiltins(deps) {
           if (!target || target.kind === D.V.BOTTOM) {
             return { state, value: D.concrete(undefined, undefined, loc) };
           }
-          if (target.kind === D.V.CONCRETE) {
+          if (target.kind === D.V.CONCRETE && (target.value === null || typeof target.value !== 'object')) {
             return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
           }
           if (propsObj && propsObj.kind === D.V.OBJECT && propsObj.objId) {

@@ -15,6 +15,8 @@ const D = require('./domain.js');
 const { REASONS } = require('./assumptions.js');
 const TDB = require('./typedb.js');
 const SMT = require('./smt.js');
+const TF = require('./taint-facts.js');
+const GEN = require('./generations.js');
 const {
   formulaOf, isStringLikeValue, nullishness,
   computeBinOp, computeIntervalBinOp, buildBinOpFormula, evalJsBinOp, binOpThrowInfo,
@@ -67,14 +69,15 @@ function unwrapPromiseVariant(v) {
   let cur = v;
   const seen = new Set();
   while (cur && !seen.has(cur)) {
-    if (cur.resolutionValue) {
+    // A promise can carry a value known at creation (`resolutionValue`)
+    // and one delivered through its resolver functions (`_promiseBox`,
+    // see "Promise boxes" below); what it resolves to is their join.
+    const boxed = cur._promiseBox ? cur._promiseBox.value : null;
+    if (cur.resolutionValue || boxed) {
       seen.add(cur);
-      cur = cur.resolutionValue;
-      continue;
-    }
-    if (cur._promiseBox && cur._promiseBox.value) {
-      seen.add(cur);
-      cur = cur._promiseBox.value;
+      cur = (cur.resolutionValue && boxed)
+        ? D.join(cur.resolutionValue, boxed)
+        : (cur.resolutionValue || boxed);
       continue;
     }
     if (cur.kind === D.V.OPAQUE && cur.typeName === 'Promise' && cur.innerType) {
@@ -190,10 +193,13 @@ function getAnalyseFunction() {
 
 // --- Accessor properties (get / set) --------------------------------------
 //
-// The parser stores `get v() {…}` / `set v(x) {…}` on the object
-// (or the class instance) under the mangled keys `__get_v__` /
-// `__set_v__`, so the accessor body survives as a closure in the
-// heap. Nothing ever invoked it, though: a getter is only ever
+// The IR stores `get v() {…}` / `set v(x) {…}` on the object (or
+// the class instance) under the reserved field keys defined by
+// `ACCESSOR_KEYS` in ir.js (`accessorFieldKey('get', 'v')`), so the
+// accessor body survives as a closure in the heap. Those keys cannot
+// be spelled as an identifier-named property, so a user property
+// never shadows or impersonates an accessor.
+// Nothing ever invoked it, though: a getter is only ever
 // called through a property READ, and property reads went
 // straight to the field table.
 //
@@ -210,117 +216,139 @@ function getAnalyseFunction() {
 // interprocedural walk minus the parts that only make sense for
 // a syntactic call site (spread/rest expansion, the summary
 // cache, TypeDB descriptor resolution).
-const GETTER_PREFIX = '__get_';
-const SETTER_PREFIX = '__set_';
-const ACCESSOR_SUFFIX = '__';
+const { GETTER_PREFIX, SETTER_PREFIX, ACCESSOR_SUFFIX } = require('./ir.js').ACCESSOR_KEYS;
 
 // Find all accessor closures for `prop` on a receiver (supporting
 // multi-variant Disjunct accessors). An own data property of the
 // same name wins: a class that assigns `this.v = …` in its
 // constructor has shadowed the prototype accessor, which is what
 // JS does too.
+//
+// The accessor may live on the object itself or anywhere up its
+// prototype chain (`Object.defineProperty(Ctor.prototype, 'v',
+// { get })`, the shape every compiled class has): the first object
+// along the chain that defines `prop` — as data or as an accessor —
+// decides.
 function accessorClosures(state, obj, prefix, prop) {
   if (!obj || obj.kind !== D.V.OBJECT || !prop) return [];
-  const cell = D.overlayGet(state.heap, obj.objId);
-  if (!cell || !cell.fields) return [];
-  if (cell.fields[prop] !== undefined) return [];
-  const fn = cell.fields[prefix + prop + ACCESSOR_SUFFIX];
-  if (!fn) return [];
-  if (fn.kind === D.V.CLOSURE && fn.functionId) return [fn];
-  if (fn.kind === D.V.DISJUNCT) {
-    const out = [];
-    for (const v of fn.variants) {
-      if (v && v.kind === D.V.CLOSURE && v.functionId) out.push(v);
+  const key = prefix + prop + ACCESSOR_SUFFIX;
+  const closuresOf = (fn) => {
+    if (!fn) return [];
+    if (fn.kind === D.V.CLOSURE && fn.functionId) return [fn];
+    if (fn.kind === D.V.DISJUNCT) {
+      const out = [];
+      for (const v of fn.variants) {
+        if (v && v.kind === D.V.CLOSURE && v.functionId) out.push(v);
+      }
+      return out;
     }
-    return out;
+    return [];
+  };
+  const ownCell = D.overlayGet(state.heap, obj.objId);
+  if (!ownCell) return [];
+  const seen = new Set();
+  let curId = obj.objId;
+  let cell = ownCell;
+  while (cell && !seen.has(curId)) {
+    seen.add(curId);
+    if (cell.fields) {
+      if (cell.fields[prop] !== undefined) return [];
+      if (cell.fields[key] !== undefined) return closuresOf(cell.fields[key]);
+    }
+    if (typeof cell.proto !== 'string') break;
+    curId = cell.proto;
+    cell = D.overlayGet(state.heap, curId);
+  }
+  // Instance of a user class: its classes' prototype objects.
+  const protoCells = classPrototypeCells(state, ownCell);
+  for (let i = 0; i < protoCells.length; i++) {
+    const pf = protoCells[i].fields;
+    if (!pf) continue;
+    if (pf[prop] !== undefined) return [];
+    if (pf[key] !== undefined) return closuresOf(pf[key]);
   }
   return [];
 }
 
-// invokeAccessor — walk an accessor body and return its value.
+// --- Class prototype objects ----------------------------------------------
 //
-// Returns `{ state, value }`: the state carries any heap writes
-// the accessor performed (a setter's whole purpose), and `value`
-// is the join of the closure's return registers.
-//
-// Recursion is guarded the same way ordinary calls are — a
-// getter that reads its own property would otherwise walk
-// forever. On a guarded re-entry we return an opaque value that
-// keeps the receiver's labels, which is the sound answer.
-async function invokeAccessor(ctx, state, closureValue, thisValue, args, loc) {
-  const fn = ctx.module.functions.find(f => f.id === closureValue.functionId);
-  if (!fn || !fn.cfg) return { state, value: null };
+// A class's methods live on the class cell (`__proto_<name>` fields,
+// copied onto each instance at construction). `C.prototype` is a
+// separate heap object, `<classObjId>:proto`, that holds whatever
+// code adds to the prototype afterwards — `C.prototype.m = f`,
+// `Object.defineProperty(C.prototype, …)` — and is consulted by
+// every instance of `C` and of its subclasses.
+const CLASS_PROTO_SUFFIX = ':proto';
 
-  let init = D.createStateSharingHeap(state);
-  if (ctx.currentPath) init = D.withPath(init, ctx.currentPath);
-
-  // Captures, resolved against the caller's live state first so
-  // the accessor sees current values, then the definition-time
-  // snapshot for closures that have escaped their defining
-  // frame.
-  for (const c of closureValue.captures || []) {
-    if (!c || c.innerReg == null) continue;
-    let val = null;
-    if (c.outerReg != null) {
-      const live = D.getReg(state, c.outerReg);
-      if (live && live.kind !== D.V.BOTTOM) val = live;
-    }
-    if (!val && c.value && c.value.kind !== D.V.BOTTOM) val = c.value;
-    if (val) init = D.setReg(init, c.innerReg, val);
+// The materialised prototype cells of an instance's classes, most
+// derived first. Empty for anything that is not a class instance.
+function classPrototypeCells(state, instCell) {
+  const out = [];
+  if (!instCell || !Array.isArray(instCell.classChain)) return out;
+  for (let i = instCell.classChain.length - 1; i >= 0; i--) {
+    const pc = D.overlayGet(state.heap, instCell.classChain[i] + CLASS_PROTO_SUFFIX);
+    if (pc) out.push(pc);
   }
-
-  const params = fn.params || [];
-  for (let i = 0; i < params.length; i++) {
-    const v = args[i] || D.concrete(undefined, undefined, loc);
-    init = D.setReg(init, params[i], v);
-  }
-
-  const frame = { funcId: fn.id, argsFp: 'accessor' };
-  if (D.callStackContains(init, frame)) {
-    const a = ctx.assumptions.raise(
-      REASONS.UNIMPLEMENTED,
-      'recursive accessor invocation on `' + (fn.name || fn.id) +
-        '` — result conservatively inherits the receiver\'s labels',
-      loc
-    );
-    return {
-      state,
-      value: D.opaque([a.id], null, loc, thisValue && thisValue.labels),
-    };
-  }
-  init = D.pushCallStack(init, frame);
-
-  const savedPath = ctx.currentPath;
-  const savedBlockId = ctx.currentBlockId;
-  const savedThis = ctx._currentThisValue;
-  let result = null;
-  if (thisValue) ctx._currentThisValue = thisValue;
-  try {
-    const analyse = getAnalyseFunction();
-    result = await analyse(ctx.module, fn, init, ctx);
-  } finally {
-    ctx.currentPath = savedPath;
-    ctx.currentBlockId = savedBlockId;
-    ctx._currentThisValue = savedThis;
-  }
-
-  let outState = state;
-  if (result && result.exitState) {
-    const exitHeap = result.exitState.heap;
-    if (!isEmptyOverlayOver(exitHeap, state.heap)) {
-      outState = D.withHeap(state, exitHeap);
-    }
-  }
-
-  let value = null;
-  if (fn.returns && fn.returns.length > 0 && result && result.exitState) {
-    for (const retReg of fn.returns) {
-      const v = D.getReg(result.exitState, retReg);
-      if (v) value = value ? D.join(value, v) : v;
-    }
-  }
-  return { state: outState, value };
+  return out;
 }
+
+// A member declared in the class body, read through `C.prototype`.
+function classBodyMember(state, protoObjId, prop) {
+  if (typeof protoObjId !== 'string' || !protoObjId.endsWith(CLASS_PROTO_SUFFIX)) return undefined;
+  let cls = D.overlayGet(state.heap, protoObjId.slice(0, -CLASS_PROTO_SUFFIX.length));
+  const seen = new Set();
+  while (cls && cls.kind === 'Class' && cls.fields && !seen.has(cls)) {
+    seen.add(cls);
+    const v = cls.fields['__proto_' + prop];
+    if (v !== undefined) return v;
+    const parent = cls.fields.__parent__;
+    cls = (parent && parent.kind === D.V.OBJECT && parent.objId)
+      ? D.overlayGet(state.heap, parent.objId)
+      : null;
+  }
+  return undefined;
+}
+
+// invokeAccessor — run an accessor body and return its value.
+//
+// Returns `{ state, value }`: the state carries any heap writes the
+// accessor performed (a setter's whole purpose) and, like any call,
+// whatever it threw (`__pendingThrown__`, a definite throw aborts
+// the instruction so an enclosing `catch` sees it).
+//
+// An accessor call is an ordinary function call that happens to have
+// no call syntax, so it goes through `invokeUserFunction`: captured
+// variables resolve through the same live-binding path explicit
+// calls use (the property-access instruction being applied carries
+// `liveBindings` just like a `Call`), `arguments` is the argument
+// list, recursion is guarded, and the summary cache applies.
+async function invokeAccessor(ctx, state, closureValue, thisValue, args, loc) {
+  const fn = closureValue && closureValue.functionId
+    ? ctx.module.functions.find(f => f.id === closureValue.functionId)
+    : null;
+  if (!fn || !fn.cfg) return { state, value: null };
+  return await invokeUserFunction(
+    ctx, state, implicitCallInstr(ctx, 'acc:' + fn.id), closureValue, fn,
+    thisValue || null, args || [], loc
+  );
+}
+
+// The call-site record for a call the source does not spell out (an
+// accessor, a coercion method, an iterator step): it happens AT the
+// instruction currently being applied, so it shares that
+// instruction's identity and its view of the live captured slots.
+function implicitCallInstr(ctx, tag) {
+  const cur = ctx._currentInstr || null;
+  return {
+    _id: (cur && cur._id != null ? cur._id : 'x') + ':' + tag,
+    calleeName: null,
+    methodName: null,
+    args: [],
+    spreadAt: null,
+    liveBindings: (cur && cur.liveBindings) || null,
+  };
+}
+
 
 // iteratedElementType — the type a typed iterable yields when
 // indexed or iterated, declared as `iteratesType` on the
@@ -359,6 +387,16 @@ function iteratedElementTypeForValue(ctx, v) {
 // `ctx` carries the module, assumption tracker, and heap-
 // allocation counter.
 async function applyInstruction(ctx, state, instr) {
+  // The instruction being applied, for calls it makes implicitly
+  // (accessors, coercions, iterator steps): see implicitCallInstr.
+  const outerInstr = ctx._currentInstr;
+  ctx._currentInstr = instr;
+  const out = await applyInstructionByOp(ctx, state, instr);
+  ctx._currentInstr = outerInstr;
+  return out;
+}
+
+async function applyInstructionByOp(ctx, state, instr) {
   switch (instr.op) {
     case OP.CONST: return applyConst(ctx, state, instr);
     case OP.BIN_OP: return await applyBinOp(ctx, state, instr);
@@ -530,13 +568,53 @@ function extractExactOwnObjectKeys(state, objVal) {
   return { keys, nullProto: isNullProto, isArray: cell.kind === 'Array', proto: cell.proto };
 }
 
+// forInKeys — what `for (k in o)` enumerates: the object's own
+// enumerable keys, then those of each object on its prototype chain
+// (`Object.create(proto)`, `F.prototype.x = …`), each name once.
+// Returns null when any link of the chain is not exactly known.
+function forInKeys(state, v) {
+  const own = extractExactOwnObjectKeys(state, v);
+  if (!own) return null;
+  if (own.nullProto || typeof own.proto !== 'string') return own;
+  const keys = own.keys.slice();
+  const seenKeys = new Set(keys);
+  const seenCells = new Set();
+  let protoId = own.proto;
+  while (typeof protoId === 'string' && !protoId.startsWith('builtin:') && !seenCells.has(protoId)) {
+    seenCells.add(protoId);
+    const pc = D.overlayGet(state.heap, protoId);
+    if (!pc) break;
+    const inherited = extractExactOwnObjectKeys(state, D.objectRef(protoId, 'Object', null));
+    if (!inherited) return null;
+    for (const k of inherited.keys) {
+      if (!seenKeys.has(k)) { seenKeys.add(k); keys.push(k); }
+    }
+    if (inherited.nullProto) break;
+    protoId = inherited.proto;
+  }
+  return { keys, nullProto: false, isArray: own.isArray, proto: own.proto };
+}
+
+// Method name under which `x[Symbol.iterator]` of a built-in iterable
+// is dispatched to the built-in models. Not a valid identifier, so it
+// cannot collide with a real method.
+const DEFAULT_ITERATOR_METHOD = '@@iterator';
+
 const INTERNAL_FIELD_KEYS = new Set([
   '__opaqueSource__', '__any__', '__restOmit__', '__keys__',
   '__ctor__', '__parent__', '__urlParamsBacked__', '__tainted__',
   '__peerPort__', '__channelName__', '__weakTarget__', '__ownerUrl__',
   '__widened__', '__proxyTarget__', '__proxyHandler__',
-  '__genCursor__', '__genReturn__', '__revoked__',
+  '__genCursor__', '__genReturn__', '__genThrown__', '__revoked__',
 ]);
+
+// What a generator's body throws reaches whoever consumes it.
+function raiseGeneratorThrow(state, cell) {
+  const t = cell && cell.fields ? cell.fields.__genThrown__ : null;
+  if (!t || t.kind === D.V.BOTTOM) return state;
+  const prev = D.getReg(state, '__pendingThrown__');
+  return D.setReg(state, '__pendingThrown__', (prev && prev.kind !== D.V.BOTTOM) ? D.join(prev, t) : t);
+}
 
 function isInternalFieldKey(k) {
   if (typeof k !== 'string' || k.length < 4 || k.charCodeAt(0) !== 95 || k.charCodeAt(1) !== 95) {
@@ -620,6 +698,40 @@ function collectProtoChainKeys(state, startProto) {
   return { keys, endsAtNull: false };
 }
 
+// Membership of `ks` beyond the enumerable own keys already checked:
+// true / false when decidable, null when the engine cannot tell.
+function inheritedOrHiddenMember(state, db, objVal, info, ks) {
+  const v = D.disjunctVariants(objVal)[0];
+  if (!v) return null;
+  const cellId = (v.kind === D.V.OBJECT && v.objId) ? v.objId
+    : (((v.kind === D.V.CLOSURE || v.boundCall) && v.fnCell) ? v.fnCell : null);
+  const cell = cellId ? D.overlayGet(state.heap, cellId) : null;
+  if (cell && cell.fields && !isInternalFieldKey(ks)) {
+    if (hasOwn(cell.fields, ks)) return true;
+    if (hasOwn(cell.fields, GETTER_PREFIX + ks + ACCESSOR_SUFFIX) ||
+        hasOwn(cell.fields, SETTER_PREFIX + ks + ACCESSOR_SUFFIX)) {
+      return true;
+    }
+  }
+  if (info.nullProto) return false;
+  const isFn = v.kind === D.V.CLOSURE || !!v.boundCall;
+  if (isFn && ks === 'prototype') return true;
+  const builtinType = isFn ? 'Function' : (info.isArray ? 'Array' : 'Object');
+  const chain = builtinProtoChain(db, builtinType);
+  for (let i = 0; i < chain.length; i++) {
+    const pc = D.overlayGet(state.heap, builtinProtoId(chain[i]));
+    if (pc && pc.fields && pc.fields[ks] !== undefined) return true;
+  }
+  if (db && (TDB.lookupProp(db, builtinType, ks) || TDB.lookupMethod(db, builtinType, ks))) return true;
+  if (ks === 'constructor') return true;
+  // Object.prototype and Function.prototype are closed sets; so are
+  // the index / length slots of a fully tracked array.
+  if (builtinType !== 'Array') return false;
+  const idx = Number(ks);
+  if (ks === 'length' || (Number.isInteger(idx) && idx >= 0 && String(idx) === ks)) return false;
+  return null;
+}
+
 function evalObjectHasKey(state, objVal, keyVal, includeProto, loc, db) {
   const kv0 = unwrapPromiseValue(keyVal);
   const obj0 = unwrapPromiseValue(objVal);
@@ -692,7 +804,17 @@ function evalObjectHasKey(state, objVal, keyVal, includeProto, loc, db) {
   if (kv && kv.kind === D.V.CONCRETE && kv.value != null &&
       (typeof kv.value === 'string' || typeof kv.value === 'number' || typeof kv.value === 'boolean')) {
     const ks = String(kv.value);
-    const has = allKeys.indexOf(ks) !== -1;
+    let has = allKeys.indexOf(ks) !== -1;
+    if (!has && includeProto) {
+      // `allKeys` lists enumerable own keys plus Object.prototype. An
+      // `in` test also sees non-enumerable own properties, accessors,
+      // and whatever the receiver's built-in prototype provides — and
+      // for Array.prototype the engine's list is not exhaustive, so an
+      // unlisted name is "unknown", never "absent".
+      const more = inheritedOrHiddenMember(state, db, obj0, info, ks);
+      if (more === null) return null;
+      has = more;
+    }
     let out = D.concrete(has, 'boolean', loc);
     out = D.withFormula(out, SMT.mkConst(has));
     return out;
@@ -1232,7 +1354,11 @@ async function applyBinOp(ctx, state, instr) {
   let right = D.getReg(state, instr.right);
   const loc = instrLoc(ctx, instr);
   const op = instr.operator;
-  const throwInfo = binOpThrowInfo(op, left, right);
+  // A Concrete can hold a non-primitive (a regex literal): `k in /re/`
+  // is a legal property test, not the TypeError `k in "str"` is.
+  const rhsIsConcreteObject = op === 'in' && right && right.kind === D.V.CONCRETE &&
+    right.value !== null && typeof right.value === 'object';
+  const throwInfo = rhsIsConcreteObject ? null : binOpThrowInfo(op, left, right);
   if (throwInfo) {
     if (throwInfo.kind === 'definite') {
       state = markDefiniteThrow(ctx, state, D.opaque([], throwInfo.errorType, loc), loc);
@@ -1329,7 +1455,7 @@ async function applyBinOp(ctx, state, instr) {
       state = rr.state; right = rr.value;
     }
   }
-  const result = computeBinOp(op, left, right, loc);
+  const result = computeBinOp(op, left, right, loc, ctx.typeDB);
   return D.setReg(state, instr.dest, result);
 }
 
@@ -1617,6 +1743,15 @@ function applyGetGlobal(ctx, state, instr) {
       return D.setReg(state, instr.dest, D.boundMethod('Window', instr.name, loc));
     }
   }
+  // A bare global the TypeDB names as the page's own origin (`origin`,
+  // i.e. `window.origin`) is that Window property read.
+  const selfOrigins = db && db.originChecks && db.originChecks.selfOrigin;
+  if (Array.isArray(selfOrigins) &&
+      selfOrigins.some(s => s.type === 'Window' && s.prop === instr.name)) {
+    const winProp = propLookupForVariant(ctx, state, D.opaque([], 'Window', loc),
+      Object.assign({}, instr, { propName: instr.name }), loc);
+    if (winProp) return D.setReg(state, instr.dest, winProp);
+  }
   // Truly unknown identifier (or standard JS builtin under a minimal custom TypeDB).
   // Reading an undeclared global may throw ReferenceError at runtime.
   state = markMayThrow(state);
@@ -1871,7 +2006,7 @@ async function applyGetProp(ctx, state, instr) {
         let joined = null;
         let curSt = state;
         for (const fnVal of gClosures) {
-          const r = await invokeAccessorClosure(ctx, curSt, fnVal, thisVal, [], loc);
+          const r = await invokeAccessor(ctx, curSt, fnVal, thisVal, [], loc);
           curSt = r.state;
           joined = joined ? D.join(joined, r.value) : r.value;
         }
@@ -1890,7 +2025,7 @@ async function applyGetProp(ctx, state, instr) {
       if (cell && cell.fields) {
         if (cell.fields[protoGetterKey] !== undefined) {
           const thisVal = instr.superFallbackThis != null ? D.getReg(state, instr.superFallbackThis) : obj;
-          const r = await invokeAccessorClosure(ctx, state, cell.fields[protoGetterKey], thisVal, [], loc);
+          const r = await invokeAccessor(ctx, state, cell.fields[protoGetterKey], thisVal, [], loc);
           return D.setReg(r.state, instr.dest, r.value);
         }
         if (cell.fields[protoKey] !== undefined) {
@@ -2049,6 +2184,12 @@ function lookupInProtoChain(state, startProto, propName) {
 }
 
 function propLookupForVariant(ctx, state, obj, instr, loc) {
+  // `super(…)` reads the parent's constructor through the internal
+  // `__ctor__` slot. A built-in parent (`class E extends Error`) is its
+  // own constructor.
+  if (instr.propName === '__ctor__' && obj.kind !== D.V.OBJECT && TDB.builtinNameOf(ctx.typeDB, obj)) {
+    return obj;
+  }
   if (obj.kind === D.V.KEY_LIST) {
     if (instr.propName === 'length') {
       return D.concrete(obj.keys.length, 'number', loc);
@@ -2061,10 +2202,12 @@ function propLookupForVariant(ctx, state, obj, instr, loc) {
   }
   if (obj.kind === D.V.BOUND_METHOD) {
     const db = ctx.typeDB;
+    const userFn = lookupUserBuiltinProto(ctx, state, 'Function', instr.propName);
+    if (userFn !== undefined) return userFn;
     if (db && TDB.lookupMethod(db, 'Function', instr.propName)) {
       return D.boundMethod('Function', instr.propName, loc);
     }
-    return D.concrete(undefined, undefined, loc);
+    return functionMemberFallback(ctx, obj, instr.propName, loc);
   }
   if (obj.kind === D.V.OBJECT) {
     const cell = D.overlayGet(state.heap, obj.objId);
@@ -2073,9 +2216,25 @@ function propLookupForVariant(ctx, state, obj, instr, loc) {
       if (typeof cell.proto === 'string') return D.objectRef(cell.proto, 'Object', loc);
       return D.objectRef('builtin:Object.prototype', 'Object', loc);
     }
+    // A member added to a class's prototype object after the class was
+    // declared overrides the class-body method copied onto instances.
+    const protoCells = classPrototypeCells(state, cell);
+    if (protoCells.length > 0 && !(cell.fields && cell.fields[instr.propName] !== undefined &&
+        !(cell.nonEnum && cell.nonEnum.has(instr.propName)))) {
+      for (let pi = 0; pi < protoCells.length; pi++) {
+        const pf = protoCells[pi].fields;
+        if (pf && pf[instr.propName] !== undefined) return pf[instr.propName];
+      }
+    }
     if (cell && cell.fields && cell.fields[instr.propName] !== undefined) {
       return cell.fields[instr.propName];
     }
+    // `C.prototype` of a class, and class-body members read through it.
+    if (cell && cell.kind === 'Class' && instr.propName === 'prototype') {
+      return D.objectRef(obj.objId + CLASS_PROTO_SUFFIX, 'Object', loc);
+    }
+    const viaClassBody = classBodyMember(state, obj.objId, instr.propName);
+    if (viaClassBody !== undefined) return viaClassBody;
     // Walk live `cell.proto` prototype chain (`Object.create(p)`, `new UserCtor()`,
     // `Object.setPrototypeOf(o, p)`) before built-in prototype methods.
     // `builtin:Object.prototype` has `proto: null` (top of the prototype chain),
@@ -2086,10 +2245,49 @@ function propLookupForVariant(ctx, state, obj, instr, loc) {
       if (protoHit.found) return protoHit.value;
       if (protoHit.endsAtNull) endsAtNullProto = true;
     }
+    // The built-in type whose prototype this object inherits from.
+    const db = ctx.typeDB;
+    const isClassCell = !!(cell && cell.kind === 'Class');
+    const builtinType = isClassCell ? 'Function'
+      : ((cell && cell.builtinBase) ? cell.builtinBase
+        : (((cell && cell.kind === 'Array') || obj.typeName === 'Array') ? 'Array'
+          : ((obj.typeName && dbType(db, obj.typeName)) ? obj.typeName
+            : ((cell && cell.kind && cell.kind !== 'object' && dbType(db, cell.kind)) ? cell.kind : 'Object'))));
+    if (!endsAtNullProto) {
+      const userDef = lookupUserBuiltinProto(ctx, state, builtinType, instr.propName);
+      if (userDef !== undefined) return userDef;
+    }
+    // Static members a class inherits from a built-in parent
+    // (`class Q extends Array {}; Q.from(x)`, `class P extends Promise {}; P.resolve(v)`).
+    if (isClassCell && !isInternalFieldKey(instr.propName)) {
+      const seenCls = new Set([obj.objId]);
+      let parent = cell.fields ? cell.fields.__parent__ : null;
+      while (parent && parent.kind === D.V.OBJECT && parent.objId && !seenCls.has(parent.objId)) {
+        seenCls.add(parent.objId);
+        const pc = D.overlayGet(state.heap, parent.objId);
+        parent = (pc && pc.fields) ? pc.fields.__parent__ : null;
+      }
+      if (parent && parent.kind !== D.V.OBJECT && parent.kind !== D.V.BOTTOM &&
+          TDB.builtinNameOf(db, parent)) {
+        const inherited = propLookupForVariant(ctx, state, parent, instr, loc);
+        if (inherited && !inherited.unknownMemberOf &&
+            !(inherited.kind === D.V.CONCRETE && inherited.value === undefined)) {
+          return inherited;
+        }
+      }
+    }
+    // `x[Symbol.iterator]` of a built-in iterable: its default iterator
+    // factory (see `handleDefaultIterators`).
+    if (instr.propName === '__sym:iterator' && !endsAtNullProto && cell &&
+        (cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray' ||
+         cell.kind === 'Map' || cell.kind === 'Set' || cell.kind === 'Generator' ||
+         cell.kind === 'Iterator' || builtinType === 'Array')) {
+      return D.boundMethod(builtinType === 'Object' ? 'Array' : builtinType, DEFAULT_ITERATOR_METHOD,
+        loc, obj.labels, obj.assumptionIds);
+    }
     // If the heap object carries a known non-plain TypeDB type
     // (e.g. a host instance subclass), consult the TypeDB before
     // falling back to `undefined`.
-    const db = ctx.typeDB;
     if (db && obj.typeName && obj.typeName !== 'Object' && obj.typeName !== 'Array' &&
         dbType(db, obj.typeName)) {
       const desc = TDB.lookupProp(db, obj.typeName, instr.propName);
@@ -2148,11 +2346,68 @@ function propLookupForVariant(ctx, state, obj, instr, loc) {
       if (TDB.lookupMethod(db, 'Object', instr.propName)) {
         return D.boundMethod('Object', instr.propName, loc, obj.labels, obj.assumptionIds);
       }
+      // Members of the built-in base the object inherits from
+      // (`class Q extends Array`, class constructors → Function).
+      if (builtinType !== 'Object' && builtinType !== 'Array' && builtinType !== obj.typeName) {
+        const bdesc = TDB.lookupProp(db, builtinType, instr.propName);
+        if (bdesc) {
+          return D.opaque(obj.assumptionIds || [], bdesc.readType || null, loc, obj.labels);
+        }
+        if (TDB.lookupMethod(db, builtinType, instr.propName)) {
+          return D.boundMethod(builtinType, instr.propName, loc, obj.labels, obj.assumptionIds);
+        }
+      }
     }
     if (obj.labels && obj.labels.size > 0) {
       return D.opaque(obj.assumptionIds || [], null, loc, obj.labels);
     }
-    return D.concrete(undefined, undefined, loc);
+    if (endsAtNullProto) return D.concrete(undefined, undefined, loc);
+    if (instr.propName === 'constructor') {
+      // Instance of a user class: the class object itself.
+      if (cell && Array.isArray(cell.classChain) && cell.classChain.length > 0) {
+        const clsId = cell.classChain[cell.classChain.length - 1];
+        const clsCell = D.overlayGet(state.heap, clsId);
+        return D.objectRef(clsId, 'class:' + ((clsCell && clsCell.typeName) || 'anon'), loc);
+      }
+      // Instance of a user constructor function (`cell.proto` is its
+      // prototype object): not tracked back to the closure.
+      const userMade = !!(cell && typeof cell.proto === 'string' && !cell.proto.startsWith('builtin:'));
+      const ctorVal = userMade ? null : builtinCtorValue(ctx, builtinType, loc);
+      if (ctorVal) return ctorVal;
+      return unknownBuiltinMember(obj, builtinType, instr.propName, loc);
+    }
+    // Engine-internal keys and symbol slots are tracked exactly.
+    if (isInternalFieldKey(instr.propName) || instr.propName.startsWith('__sym:') ||
+        instr.propName.startsWith('__proto_')) {
+      return D.concrete(undefined, undefined, loc);
+    }
+    // An element index of an array / typed array. When the array's
+    // length is exact, a missing index is a hole. When it is not (the
+    // array was built in a loop, filtered by an undecidable predicate,
+    // widened), the elements are only known as a set: any index may
+    // hold any of them.
+    if (cell && (cell.kind === 'Array' || cell.kind === 'TypedArray') && /^\d+$/.test(instr.propName)) {
+      const lenV = cell.fields ? cell.fields.length : null;
+      const exactLen = !!(lenV && lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number');
+      if (cell.fields && (!exactLen || cell.fields.__widened__)) {
+        let any = cell.fields.__any__ || null;
+        for (const k in cell.fields) {
+          if (/^\d+$/.test(k)) any = any ? D.join(any, cell.fields[k]) : cell.fields[k];
+        }
+        if (any) return D.join(any, D.concrete(undefined, undefined, loc));
+      }
+      return D.concrete(undefined, undefined, loc);
+    }
+    // No cell at all: an object the engine never saw initialised
+    // (an empty prototype object, a lazily created function cell).
+    if (!cell) return D.concrete(undefined, undefined, loc);
+    if (isClassCell || isClosedShapeCell(ctx, state, obj, cell)) {
+      return D.concrete(undefined, undefined, loc);
+    }
+    // A built-in instance (Map, Date, Error, DOM object …) or an
+    // object with a built-in base: the name has no model, which is
+    // not the same as the property being absent.
+    return unknownBuiltinMember(obj, builtinType, instr.propName, loc);
   }
   if (obj.kind === D.V.OPAQUE) {
     const db = ctx.typeDB;
@@ -2168,16 +2423,26 @@ function propLookupForVariant(ctx, state, obj, instr, loc) {
     // and symbolic reasoning flow through the DOM unbroken.
     const tracked = domCellRead(state, obj.domCell, instr.propName);
     if (tracked) return tracked;
-    if (obj.refinedProps && hasOwn(obj.refinedProps, instr.propName)) {
+    const aliasGap = globalVarAliasGap(ctx, obj, instr.propName, loc, false);
+    if (aliasGap) return D.opaque([aliasGap.id], null, loc, obj.labels);
+    if (obj.refinedProps && hasOwn(obj.refinedProps, instr.propName) &&
+        GEN.refinementLive(ctx, obj.refinedProps)) {
       return obj.refinedProps[instr.propName];
     }
+    const viaDom = domStateFallbackRead(ctx, state, obj, instr.propName, loc);
+    if (viaDom) return viaDom;
     if (db && obj.typeName) {
       if (instr.propName === 'prototype') {
-        const bName = TDB.builtinNameOf(db, obj);
-        if (bName === 'Object' || bName === 'Array' || bName === 'Function') {
-          return D.objectRef('builtin:' + bName + '.prototype', bName, loc);
+        // `X.prototype` of a built-in constructor is a real heap object
+        // analysed code can extend (`String.prototype.fmt = …`).
+        const instType = builtinInstanceTypeOfCtor(db, obj);
+        if (instType) {
+          ctx._builtinProtoTouched = true;
+          return D.objectRef(builtinProtoId(instType), instType, loc);
         }
       }
+      const userDef = lookupUserBuiltinProto(ctx, state, obj.typeName, instr.propName);
+      if (userDef !== undefined) return userDef;
       const desc = TDB.lookupProp(db, obj.typeName, instr.propName);
       if (desc) {
         // A sub-object of a tracked element (`el.dataset`) is
@@ -2198,7 +2463,7 @@ function propLookupForVariant(ctx, state, obj, instr, loc) {
         let resultLabels = existingLabels;
         const chainIds = obj.assumptionIds ? obj.assumptionIds.slice() : [];
         let resultFormula = null;
-        if (desc.source && !(obj.sameOriginTrusted && desc.source === 'postMessage')) {
+        if (desc.source) {
           const reason = sourceLabelToReason(desc.source);
           const assumption = ctx.assumptions.raise(
             reason,
@@ -2239,7 +2504,8 @@ function propLookupForVariant(ctx, state, obj, instr, loc) {
             obj.typeName + '.' + instr.propName,
             readTypeToSort(desc.readType), scope,
             { delivery: desc.delivery || null,
-              typeName: obj.typeName, prop: instr.propName });
+              typeName: obj.typeName, prop: instr.propName,
+              receiverIds: obj.assumptionIds || null });
           // Record the delivery declared on this specific
           // descriptor so flow emission can attribute the
           // correct delivery mechanism to the source. For
@@ -2364,26 +2630,56 @@ function propLookupForVariant(ctx, state, obj, instr, loc) {
   }
   // Property access on a primitive: model autoboxing via the
   // TypeDB's wrapper type when available.
-  if (obj.kind === D.V.CONCRETE) {
-    if (typeof obj.value === 'string' && instr.propName === 'length') {
-      return D.concrete(obj.value.length, 'number', loc, obj.labels);
+  const primType = primitiveTypeOfValue(obj);
+  if (primType) {
+    if (obj.kind === D.V.CONCRETE && typeof obj.value === 'string') {
+      if (instr.propName === 'length') {
+        return D.concrete(obj.value.length, 'number', loc, obj.labels);
+      }
+      const idx = Number(instr.propName);
+      if (Number.isInteger(idx) && idx >= 0 && String(idx) === instr.propName) {
+        return idx < obj.value.length
+          ? D.concrete(obj.value[idx], 'string', loc, obj.labels)
+          : D.concrete(undefined, undefined, loc);
+      }
     }
+    if (obj.kind === D.V.CONCRETE && primType === 'RegExp') {
+      const reProp = concreteRegExpProp(obj, instr.propName, loc);
+      if (reProp) return reProp;
+    }
+    const userDef = lookupUserBuiltinProto(ctx, state, primType, instr.propName);
+    if (userDef !== undefined) return userDef;
     const db = ctx.typeDB;
-    const wrapperType = primitiveWrapperType(obj.value);
-    if (db && wrapperType) {
-      const desc = TDB.lookupProp(db, wrapperType, instr.propName);
+    if (db) {
+      const desc = TDB.lookupProp(db, primType, instr.propName);
       if (desc) {
         return D.opaque(obj.assumptionIds || [], desc.readType || null, loc,
           obj.labels);
       }
-      const mdesc = TDB.lookupMethod(db, wrapperType, instr.propName);
+      const mdesc = TDB.lookupMethod(db, primType, instr.propName);
       if (mdesc) {
-        return D.boundMethod(wrapperType, instr.propName, loc, obj.labels, obj.assumptionIds);
+        return D.boundMethod(primType, instr.propName, loc, obj.labels, obj.assumptionIds);
       }
     }
-    // Unknown property on a primitive: standard JS returns
-    // undefined (and throws on null/undefined receiver, which we
-    // don't model yet).
+    if (instr.propName === 'constructor') {
+      const ctorVal = builtinCtorValue(ctx, primType, loc);
+      if (ctorVal) return ctorVal;
+    }
+    // A string iterates over its code points.
+    if (instr.propName === '__sym:iterator' && primType === 'String') {
+      return D.boundMethod('String', DEFAULT_ITERATOR_METHOD, loc, obj.labels, obj.assumptionIds);
+    }
+    // Other engine-internal keys (symbol slots, accessor slots) are
+    // never members of a primitive wrapper prototype.
+    if (isInternalFieldKey(instr.propName) || instr.propName.startsWith('__sym:')) {
+      return D.concrete(undefined, undefined, loc);
+    }
+    // No model for this name on a built-in prototype: NOT `undefined`.
+    return unknownBuiltinMember(obj, primType, instr.propName, loc);
+  }
+  if (obj.kind === D.V.CONCRETE) {
+    // `null` / `undefined` receivers never get here (applyGetProp
+    // raises the TypeError); any other concrete has a wrapper type.
     return D.concrete(undefined, undefined, loc);
   }
   // Function-as-object own property lookup (`fn.prop`, `jQuery.ajax`,
@@ -2398,13 +2694,15 @@ function propLookupForVariant(ctx, state, obj, instr, loc) {
       const protoId = obj.fnCell + ':proto';
       return D.objectRef(protoId, 'Object', loc);
     }
+    const userFn = lookupUserBuiltinProto(ctx, state, 'Function', instr.propName);
+    if (userFn !== undefined) return userFn;
     const db = ctx.typeDB;
     if (db && TDB.lookupMethod(db, 'Function', instr.propName)) {
       return D.boundMethod('Function', instr.propName, loc);
     }
-    return D.concrete(undefined, undefined, loc);
+    return functionMemberFallback(ctx, obj, instr.propName, loc);
   }
-  // OneOf / Interval / StrPattern / Top: opaque result.
+  // Mixed OneOf / Top: opaque result.
   const a = ctx.assumptions.raise(
     REASONS.UNIMPLEMENTED,
     'property access on ' + obj.kind + ' value not yet modeled',
@@ -2422,8 +2720,205 @@ function primitiveWrapperType(v) {
     case 'string':  return 'String';
     case 'number':  return 'Number';
     case 'boolean': return 'Boolean';
+    case 'bigint':  return 'BigInt';
+    case 'symbol':  return 'Symbol';
+    case 'object':
+      // Concrete regex literal / `new RegExp("…")` (see buildConcreteRegExpValue).
+      if (v instanceof RegExp || typeof v.pattern === 'string' || v.value instanceof RegExp) return 'RegExp';
+      return null;
     default: return null;
   }
+}
+
+// Wrapper type of a primitive-valued abstract Value of any lattice
+// kind (Concrete, Interval, StrPattern, single-typed OneOf), or null.
+function primitiveTypeOfValue(v) {
+  if (!v) return null;
+  if (v.kind === D.V.CONCRETE) return primitiveWrapperType(v.value);
+  if (v.kind === D.V.INTERVAL) return 'Number';
+  if (v.kind === D.V.STR_PATTERN) return 'String';
+  if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+    let t = null;
+    for (let i = 0; i < v.values.length; i++) {
+      const wt = primitiveWrapperType(v.values[i]);
+      if (!wt) return null;
+      if (t === null) t = wt;
+      else if (t !== wt) return null;
+    }
+    return t;
+  }
+  return null;
+}
+
+// Exact accessor properties of a concrete RegExp value.
+function concreteRegExpProp(obj, propName, loc) {
+  const rv = obj.value;
+  const src = rv instanceof RegExp ? rv.source
+    : (rv && rv.value instanceof RegExp ? rv.value.source : rv.pattern);
+  const flags = rv instanceof RegExp ? rv.flags
+    : (rv && rv.value instanceof RegExp ? rv.value.flags : (rv.flags || ''));
+  if (typeof src !== 'string') return null;
+  const mk = (val, type) => {
+    let out = D.concrete(val, type, loc, obj.labels);
+    if (obj.assumptionIds && obj.assumptionIds.length > 0) out = D.withAssumptionIds(out, obj.assumptionIds);
+    return out;
+  };
+  switch (propName) {
+    case 'source':      return mk(src, 'string');
+    case 'flags':       return mk(flags, 'string');
+    case 'global':      return mk(flags.indexOf('g') !== -1, 'boolean');
+    case 'ignoreCase':  return mk(flags.indexOf('i') !== -1, 'boolean');
+    case 'multiline':   return mk(flags.indexOf('m') !== -1, 'boolean');
+    case 'dotAll':      return mk(flags.indexOf('s') !== -1, 'boolean');
+    case 'unicode':     return mk(flags.indexOf('u') !== -1, 'boolean');
+    case 'unicodeSets': return mk(flags.indexOf('v') !== -1, 'boolean');
+    case 'sticky':      return mk(flags.indexOf('y') !== -1, 'boolean');
+    case 'hasIndices':  return mk(flags.indexOf('d') !== -1, 'boolean');
+    default: return null;
+  }
+}
+
+// The constructor global of a built-in instance type (`"".constructor`
+// is `String`), resolved through the TypeDB roots.
+function builtinCtorValue(ctx, instanceType, loc) {
+  const db = ctx.typeDB;
+  const rootType = dbRoot(db, instanceType);
+  if (rootType && dbType(db, rootType)) return D.opaque([], rootType, loc);
+  return null;
+}
+
+// Members every function object has beyond its own properties and
+// the TypeDB's `Function` methods. `Function.prototype` is a closed,
+// spec-frozen set, so an unknown name here really is `undefined`.
+function functionMemberFallback(ctx, obj, propName, loc) {
+  const db = ctx.typeDB;
+  if (db) {
+    const desc = TDB.lookupProp(db, 'Function', propName);
+    if (desc) return D.opaque(obj.assumptionIds || [], desc.readType || null, loc, obj.labels);
+  }
+  if (propName === 'constructor') {
+    const ctorVal = builtinCtorValue(ctx, 'Function', loc);
+    if (ctorVal) return ctorVal;
+  }
+  return D.concrete(undefined, undefined, loc);
+}
+
+// --- Built-in prototypes: user extensions and unmodelled members ------------
+//
+// The TypeDB is the engine's knowledge of what built-in prototypes
+// contain, and that knowledge is partial by construction: the
+// platform grows, and nobody lists every member. So a name the
+// TypeDB does not know on a BUILT-IN receiver (a primitive, an
+// Array, a Map, a DOM node …) is not evidence that the property is
+// absent. Treating it as `undefined` made `(1.5).toFixed(2)` a
+// TypeError and silently discarded the rest of the program.
+//
+// The rule, applied by `propLookupForVariant`:
+//
+//   1. A property analysed code installed on the built-in prototype
+//      (`Array.prototype.last = function () {…}`) is found first.
+//   2. A TypeDB descriptor is used when there is one.
+//   3. Otherwise the result is an Opaque "unknown built-in member"
+//      that keeps the receiver's labels. Calling it is an ordinary
+//      unresolved call (`opaque-call`, soundness) whose result keeps
+//      receiver and argument labels.
+//
+// Only objects whose whole shape the engine tracks — plain user
+// objects and closures, whose only built-in ancestors are
+// `Object.prototype` / `Function.prototype` — answer `undefined`
+// for a name nobody defined.
+
+function builtinProtoId(typeName) {
+  return 'builtin:' + typeName + '.prototype';
+}
+
+// Instance type → the chain of built-in prototypes it inherits from:
+// the type itself, its TypeDB `extends` ancestors, then `Object`.
+function builtinProtoChain(db, typeName) {
+  const chain = [];
+  const seen = new Set();
+  let cur = typeName;
+  while (typeof cur === 'string' && cur && !seen.has(cur)) {
+    seen.add(cur);
+    chain.push(cur);
+    const td = dbType(db, cur);
+    cur = (td && typeof td.extends === 'string') ? td.extends : null;
+  }
+  if (!seen.has('Object')) chain.push('Object');
+  return chain;
+}
+
+// `X.prototype` for a TypeDB constructor / interface global: the
+// instance type is what `new X()` returns, else the declared
+// `builtinName`.
+function builtinInstanceTypeOfCtor(db, ctorVal) {
+  if (!db || !ctorVal || !ctorVal.typeName) return null;
+  const td = dbType(db, ctorVal.typeName);
+  if (!td) return null;
+  if (td.construct && typeof td.construct.returnType === 'string') return td.construct.returnType;
+  if (td.call && typeof td.call.returnType === 'string' && typeof td.builtinName === 'string') {
+    return td.call.returnType;
+  }
+  if (typeof td.builtinName === 'string' && (td.construct || td.call)) return td.builtinName;
+  return null;
+}
+
+// A property that analysed code defined on a built-in prototype the
+// receiver inherits from. Returns the stored Value or undefined.
+// Gated on `ctx._builtinProtoTouched`, which is set the first time
+// the program evaluates any `X.prototype` of a built-in.
+function lookupUserBuiltinProto(ctx, state, typeName, propName) {
+  if (!ctx || !ctx._builtinProtoTouched || !typeName || !state || !state.heap) return undefined;
+  const chain = builtinProtoChain(ctx.typeDB, typeName);
+  for (let i = 0; i < chain.length; i++) {
+    const cell = D.overlayGet(state.heap, builtinProtoId(chain[i]));
+    if (cell && cell.fields && cell.fields[propName] !== undefined) return cell.fields[propName];
+  }
+  return undefined;
+}
+
+// Opaque stand-in for a member of a built-in the TypeDB has no
+// descriptor for. Keeps the receiver's labels so a derived value
+// (`re.source`, `n.toFixed(2)`) stays tainted.
+function unknownBuiltinMember(obj, ownerType, propName, loc) {
+  return Object.freeze(Object.assign(
+    {},
+    D.opaque(obj.assumptionIds || [], null, loc, obj.labels),
+    { unknownMemberOf: ownerType || null, unknownMemberName: propName }
+  ));
+}
+
+// Does the engine know the complete shape of this heap object? True
+// for plain objects, class instances and class constructors whose
+// prototype chain it tracks cell by cell; false as soon as a
+// built-in other than Object.prototype / Function.prototype, or a
+// value it cannot see into, is involved.
+function isClosedShapeCell(ctx, state, obj, cell) {
+  if (!cell || !cell.fields) return false;
+  if (cell.kind !== 'Object' && cell.kind !== 'object') return false;
+  // A TypeDB type name other than Object means a built-in instance
+  // (Error, Event, …); user constructor / class names are not in the DB.
+  if (obj.typeName && obj.typeName !== 'Object' && dbType(ctx.typeDB, obj.typeName)) return false;
+  if (cell.typeName && cell.typeName !== 'Object' && cell.typeName !== obj.typeName &&
+      dbType(ctx.typeDB, cell.typeName)) {
+    return false;
+  }
+  if (cell.fields.__opaqueSource__ || cell.fields.__any__ || cell.fields.__urlParamsBacked__) return false;
+  if (cell.builtinBase) return false;
+  if (obj.labels && obj.labels.size > 0) return false;
+  const seen = new Set();
+  let cur = cell.proto;
+  while (typeof cur === 'string' && !seen.has(cur)) {
+    seen.add(cur);
+    if (cur.startsWith('builtin:')) {
+      return cur === 'builtin:Object.prototype' || cur === 'builtin:Function.prototype';
+    }
+    const pc = D.overlayGet(state.heap, cur);
+    if (!pc) return true;
+    if (pc.builtinBase || (pc.fields && (pc.fields.__opaqueSource__ || pc.fields.__any__))) return false;
+    cur = pc.proto;
+  }
+  return true;
 }
 
 // Helper for applyGetIndex: largest integer key present in a
@@ -2603,7 +3098,11 @@ async function indexLookupForVariant(ctx, state, obj, instr, loc, resolvedKey) {
     if (keyStr === 'prototype') {
       return D.setReg(state, instr.dest, D.objectRef(obj.fnCell + ':proto', 'Object', loc));
     }
-    return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+    // `fn["call"]`, `fn["length"]`, … resolve exactly like the dotted form.
+    const v = propLookupForVariant(ctx, state, obj, {
+      object: instr.object, propName: keyStr, dest: instr.dest,
+    }, loc);
+    return D.setReg(state, instr.dest, v);
   }
 
   // Concrete string indexed by concrete integer (`"abc"[0]`) or property.
@@ -2909,6 +3408,103 @@ function channelKeyForTarget(state, targetVal) {
   return null;
 }
 
+// --- Callable resolution ---------------------------------------------------
+//
+// Every place the platform accepts "a function to call later"
+// (event listeners, `on*` handlers, timers, observers, promise
+// reactions, callbacks handed to unanalysed code) goes through
+// `resolveCallableTargets`, so they all agree on what counts as
+// callable:
+//
+//   * a closure;
+//   * a `.bind()` result — unwrapped to its target with the bound
+//     `this` and the bound leading arguments;
+//   * an EventListener object (`{ handleEvent(e) {…} }`) where the
+//     API takes one — the method, with the object as `this`;
+//   * a promise resolver / rejecter (`setTimeout(resolve, 10)`);
+//   * a Disjunct of the above — each variant.
+//
+// Each target is `{ closure | native, thisValue, boundArgs, hasBoundThis }`.
+// `unknown` is true when some variant may be a function the engine
+// cannot see into (an untyped Opaque, a value from unanalysed
+// code): the caller reports that the callback body is unanalysed.
+function resolveCallableTargets(ctx, state, value, loc, opts) {
+  const targets = [];
+  let unknown = false;
+  const acceptListenerObject = !!(opts && opts.listenerObject);
+  const seenObjs = new Set();
+  const work = [{ v: value, thisValue: null, boundArgs: [], hasBoundThis: false }];
+  while (work.length > 0) {
+    const item = work.pop();
+    let v = item.v;
+    if (!v || v.kind === D.V.BOTTOM) continue;
+    if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+      for (let i = v.variants.length - 1; i >= 0; i--) {
+        work.push({ v: v.variants[i], thisValue: item.thisValue, boundArgs: item.boundArgs, hasBoundThis: item.hasBoundThis });
+      }
+      continue;
+    }
+    let thisValue = item.thisValue;
+    let boundArgs = item.boundArgs;
+    let hasBoundThis = item.hasBoundThis;
+    if (v.boundCall) {
+      const b = unwrapBoundCall(v, null, []);
+      // A bound function ignores the `this` it is called with.
+      thisValue = b.thisValue;
+      hasBoundThis = true;
+      boundArgs = (b.args || []).concat(boundArgs);
+      v = b.callee;
+      if (!v) continue;
+      if (v.kind === D.V.DISJUNCT) {
+        work.push({ v, thisValue, boundArgs, hasBoundThis });
+        continue;
+      }
+    }
+    if (v.kind === D.V.CLOSURE && v.functionId) {
+      targets.push({ closure: v, native: null, thisValue, boundArgs, hasBoundThis });
+      continue;
+    }
+    if (v._promiseResolveToken || v._promiseRejectToken) {
+      targets.push({ closure: null, native: v, thisValue, boundArgs, hasBoundThis });
+      continue;
+    }
+    if (v.kind === D.V.BOUND_METHOD) continue;          // native method: nothing to walk
+    if (v.kind === D.V.CONCRETE || v.kind === D.V.ONE_OF || v.kind === D.V.INTERVAL ||
+        v.kind === D.V.STR_PATTERN || v.kind === D.V.KEY_LIST) {
+      continue;                                          // not a function
+    }
+    if (v.kind === D.V.OBJECT && v.objId) {
+      const cell = D.overlayGet(state.heap, v.objId);
+      if (cell && cell.kind === 'Proxy' && cell.fields && cell.fields.__proxyTarget__) {
+        if (!seenObjs.has(v.objId)) {
+          seenObjs.add(v.objId);
+          work.push({ v: cell.fields.__proxyTarget__, thisValue, boundArgs, hasBoundThis });
+        }
+        continue;
+      }
+      if (acceptListenerObject && !seenObjs.has(v.objId)) {
+        seenObjs.add(v.objId);
+        const he = propLookupForVariant(ctx, state, v, { propName: 'handleEvent' }, loc);
+        if (he && he.kind !== D.V.BOTTOM && !(he.kind === D.V.CONCRETE && he.value == null)) {
+          work.push({ v: he, thisValue: v, boundArgs: [], hasBoundThis: true });
+        }
+      }
+      continue;
+    }
+    if (v.kind === D.V.OPAQUE) {
+      // A typed platform value that is not a function type is not callable.
+      const td = v.typeName ? dbType(ctx.typeDB, v.typeName) : null;
+      if (td && !td.call && !td.construct) continue;
+      if (td && (td.call || td.construct)) continue;    // native callable: nothing to walk
+      if (v.typeName && v.typeName !== 'Function' && v.typeName !== 'Object') continue;
+      unknown = true;
+      continue;
+    }
+    if (v.kind === D.V.TOP) unknown = true;
+  }
+  return { targets, unknown };
+}
+
 async function registerChannelListener(ctx, state, chanInfo, cb, loc, instr, thisValue) {
   if (!chanInfo || !cb || cb.kind !== D.V.CLOSURE || !cb.functionId) return state;
   if (!ctx._channelListeners) ctx._channelListeners = new Map();
@@ -2944,37 +3540,112 @@ async function maybeRegisterOnEventHandler(ctx, state, targetTypeName, propName,
   if (typeof propName !== 'string' || propName.length <= 2 || !propName.startsWith('on')) {
     return false;
   }
-  const closures = [];
-  for (const vv of D.disjunctVariants(val)) {
-    if (vv && vv.kind === D.V.CLOSURE && vv.functionId) closures.push(vv);
+  // `el.onclick = f` calls `f` with `this` = `el`. Bound functions
+  // and promise resolvers are callable handlers too; an EventListener
+  // object is NOT (an `on*` property ignores non-callables).
+  const resolvedCb = resolveCallableTargets(ctx, state, val, loc, { listenerObject: false });
+  if (resolvedCb.targets.length === 0) {
+    if (resolvedCb.unknown && targetTypeName && isDomMutationType(ctx, targetTypeName)) {
+      ctx.assumptions.raise(
+        REASONS.OPAQUE_CALL,
+        'handler assigned to `' + targetTypeName + '.' + propName +
+          '` is not a function the analysis can resolve — its body is not analysed',
+        loc
+      );
+    }
+    return false;
   }
-  if (closures.length === 0) return false;
   const db = ctx.typeDB;
   const evName = propName.slice(2).toLowerCase();
   const mapped = dbEvent(db, evName);
-  const firstParamType = (mapped && dbType(db, mapped)) ? mapped : null;
+  let firstParamType = (mapped && dbType(db, mapped)) ? mapped : null;
+  if (!firstParamType && targetTypeName) {
+    firstParamType = defaultEventTypeFor(db, targetTypeName, evName);
+  }
   const handlerContext = {
     event: evName,
     registrationSite: loc,
     calleeName: (targetTypeName ? targetTypeName + '.' : '') + propName,
   };
   const chanInfo = evName === 'message' ? channelKeyForTarget(state, targetVal) : null;
-  for (const cl of closures) {
-    if (chanInfo) {
-      await registerChannelListener(ctx, state, chanInfo, cl, loc, null, targetVal);
+  // The global object's handlers (`window.onmessage = f`, bare
+  // `onmessage = f`) run with `this` = window, which is the default.
+  const targetIsGlobal = !!(targetVal && targetVal.domCell === 'dom:global:window');
+  const platformThis = (targetVal && !targetIsGlobal) ? targetVal : null;
+  for (const target of resolvedCb.targets) {
+    const callOpts = {
+      native: target.native,
+      thisValue: target.hasBoundThis ? target.thisValue : platformThis,
+      boundArgs: target.boundArgs,
+      eventTarget: targetVal || null,
+    };
+    if (chanInfo && target.closure) {
+      await registerChannelListener(ctx, state, chanInfo, target.closure, loc, null, callOpts.thisValue || targetVal);
     }
-    await walkCallback(ctx, state, cl, loc, firstParamType, handlerContext, null);
+    await walkCallback(ctx, state, target.closure, loc, firstParamType, handlerContext, null, null, false, callOpts);
   }
   return true;
 }
 
 // Shared property-write engine used by both `applySetProp` and
 // `applySetIndex` (when the index key is concrete or OneOf).
+// --- Sinks take strings ------------------------------------------------------
+//
+// A DOM sink stringifies what it is given: `el.innerHTML = obj` runs
+// `obj.toString()`, `el.innerHTML = [a, b]` joins the array,
+// `a.href = new URL(u)` uses its `href`. The value that reaches the
+// sink — and that sink classification must look at — is the result of
+// that conversion (ECMA-262 ToString → ToPrimitive, hint "string"),
+// user `toString` / `valueOf` / `Symbol.toPrimitive` included.
+async function coerceForStringSink(ctx, state, val, loc) {
+  if (!val || !D.disjunctVariants(val).some(v => v && v.kind === D.V.OBJECT && v.objId)) {
+    return { state, value: val };
+  }
+  const r = await coerceObjectToPrimitive(ctx, state, implicitCallInstr(ctx, 'tostr'), val, 'string', loc);
+  return { state: r.state, value: (r.value && r.value.kind !== D.V.BOTTOM) ? r.value : val };
+}
+
+// Arguments of a call that the callee's TypeDB descriptor marks as
+// sinks, converted as the callee will convert them.
+async function coerceSinkArgs(ctx, state, instr, callee, thisValue, args, loc) {
+  if (!ctx.typeDB || !args || args.length === 0) return { state, args };
+  if (!args.some(a => a && D.disjunctVariants(a).some(v => v && v.kind === D.V.OBJECT && v.objId))) {
+    return { state, args };
+  }
+  let out = null;
+  for (const tv of (thisValue ? D.disjunctVariants(thisValue) : [null])) {
+    const resolved = resolveCallDescriptor(ctx.typeDB, instr, callee, tv, false);
+    const desc = resolved && resolved.desc;
+    if (!desc || (desc.effect && desc.effect.kind === 'code-eval' && desc.effect.form === 'eval')) continue;
+    // `setAttribute(name, value)`-style writers stringify the value too
+    // (whether it is a sink depends on the attribute name).
+    const stateValueArg = desc.domStateWrite ? desc.domStateWrite.valueArg : -1;
+    for (let i = 0; i < args.length; i++) {
+      const ad = (Array.isArray(desc.args) && desc.args[i]) ? desc.args[i] : (desc.restSink || null);
+      if (i !== stateValueArg && (!ad || !ad.sink)) continue;
+      const r = await coerceForStringSink(ctx, state, (out || args)[i], loc);
+      state = r.state;
+      if (r.value !== (out || args)[i]) {
+        if (!out) out = args.slice();
+        out[i] = r.value;
+      }
+    }
+  }
+  return { state, args: out || args };
+}
+
 async function writePropCore(ctx, state, obj, propName, val, loc, forceWeak) {
   markEscapedArgsValue(ctx, val);
   obj = unwrapPromiseValue(obj);
   const variants = D.disjunctVariants(obj);
   const useWeak = !!forceWeak || variants.length > 1;
+  // A host object's sink property receives the string form of the value.
+  if (typeof propName === 'string' && ctx.typeDB && TDB.propIsEverASink(ctx.typeDB, propName) &&
+      variants.some(v => v && v.kind === D.V.OPAQUE && v.typeName)) {
+    const coerced = await coerceForStringSink(ctx, state, val, loc);
+    state = coerced.state;
+    val = coerced.value;
+  }
 
   // Setter path: `o.v = x` where `v` is an accessor runs the
   // setter body with `x` bound to its parameter, so a sink
@@ -3020,6 +3691,13 @@ async function writePropCore(ctx, state, obj, propName, val, loc, forceWeak) {
       if (await maybeRegisterOnEventHandler(ctx, state, variant.typeName, propName, val, loc, variant)) {
         registeredOnHandler = true;
       }
+    }
+  }
+  // Tainted DOM state is also pooled, for reads that reach it by
+  // another route (see "DOM state reached by another route").
+  for (const variant of variants) {
+    if (isDomStateHolder(ctx, variant)) {
+      state = domPoolWrite(ctx, state, domPoolKindOfProp(variant, propName, false), val);
     }
   }
   // Heap write: fan out over object-ref / domCell variants.
@@ -3086,6 +3764,31 @@ async function writePropCore(ctx, state, obj, propName, val, loc, forceWeak) {
             })));
           }
         }
+        // `arr.length = n` truncates: elements at index >= n cease to
+        // exist. Unknown `n` (or a weak update) makes every affected
+        // element "maybe gone" rather than leaving it definitely there.
+        if (propName === 'length') {
+          const curCell = D.overlayGet(newState.heap, variant.objId);
+          const nv = unwrapPromiseValue(val);
+          const exactN = (nv && nv.kind === D.V.CONCRETE && typeof nv.value === 'number' &&
+            Number.isInteger(nv.value) && nv.value >= 0) ? nv.value : null;
+          if (curCell && curCell.fields) {
+            let nf = null;
+            for (const k in curCell.fields) {
+              const n = Number(k);
+              if (!Number.isInteger(n) || n < 0 || String(n) !== k) continue;
+              if (exactN !== null && n < exactN) continue;
+              if (!nf) nf = Object.assign(Object.create(null), curCell.fields);
+              if (exactN !== null && !useWeak) delete nf[k];
+              else nf[k] = D.join(curCell.fields[k], D.concrete(undefined, undefined, loc));
+            }
+            if (nf) {
+              newState = replaceHeapCell(newState, variant.objId, Object.freeze(Object.assign({}, curCell, {
+                fields: Object.freeze(nf),
+              })), false);
+            }
+          }
+        }
         const idx = Number(propName);
         if (Number.isInteger(idx) && idx >= 0 && String(idx) === propName) {
           const oldLen = cell.fields && cell.fields.length;
@@ -3139,24 +3842,29 @@ async function writePropCore(ctx, state, obj, propName, val, loc, forceWeak) {
               if (ef && !ef.incompatible) htmlEscVal = D.withFormula(htmlEscVal, ef);
             }
           }
-          if (val.sanitizedFor && vLabels.size > 0) {
-            htmlEscVal = D.withSanitizedFor(htmlEscVal, val.sanitizedFor);
+          if (vLabels.size > 0) {
+            htmlEscVal = D.withSanitizedFor(htmlEscVal, TF.textSerializationFacts(TF.factsOfValue(val)));
           }
-          const escSet = new Set(val.htmlEscaped || []);
-          escSet.add('<');
-          escSet.add('>');
-          htmlEscVal = Object.freeze(Object.assign({}, htmlEscVal, { htmlEscaped: Object.freeze(escSet) }));
           const oldIh = (cell && cell.fields) ? cell.fields.innerHTML : undefined;
           const nextIh = (useWeak && oldIh !== undefined) ? D.join(oldIh, htmlEscVal) : htmlEscVal;
           newState = writeHeapField(newState, variant.domCell, 'innerHTML', nextIh);
         }
       } else if (!registeredOnHandler) {
-        ctx.assumptions.raise(
+        const he = ctx.assumptions.raise(
           REASONS.HEAP_ESCAPE,
           'property write on opaque object — mutation not tracked',
           loc,
           { affects: propName, chain: variant.assumptionIds }
         );
+        // Tainted data stored on an object of unknown origin (not a
+        // platform type the TypeDB describes) has left the analysed code.
+        if (!variant.typeName || !dbType(ctx.typeDB, variant.typeName)) {
+          recordTaintEscape(ctx, newState, loc, {
+            value: val, role: 'property', argIndex: null,
+            callee: (variant.globalName || '<expr>') + '.' + propName,
+            reason: REASONS.HEAP_ESCAPE, assumptionId: he.id,
+          });
+        }
       }
     }
   }
@@ -3172,7 +3880,27 @@ async function applySetProp(ctx, state, instr) {
     return markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
   }
   if (nullThrow === 'may') state = markMayThrow(state);
+  for (const ov of D.disjunctVariants(obj)) globalVarAliasGap(ctx, ov, instr.propName, loc, true);
   return await writePropCore(ctx, state, obj, instr.propName, val, loc, false);
+}
+
+// A top-level `var` / function declaration IS a property of the global
+// object. The spellings the IR can see (`window.g`, `self.g`,
+// `globalThis["g"]`, top-level `this.g`) are lowered as the variable
+// itself (see global-alias.js). One that reaches the engine as a
+// property access went through a route it could not: an alias
+// (`var w = window; w.g`), a shadowed name. The variable and the
+// property are then tracked separately, which can miss a flow — say so.
+function globalVarAliasGap(ctx, obj, propName, loc, isWrite) {
+  const names = ctx.module && ctx.module._globalVarNames;
+  if (!names || !obj || obj.domCell !== 'dom:global:window' || typeof propName !== 'string') return null;
+  if (!names.has(propName)) return null;
+  return ctx.assumptions.raise(
+    REASONS.UNIMPLEMENTED,
+    'top-level variable `' + propName + '` is ' + (isWrite ? 'written' : 'read') +
+      ' as a property of the global object through an alias — the property and the variable are tracked separately',
+    loc
+  );
 }
 
 
@@ -3332,17 +4060,57 @@ async function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, ca
         const iterType = iteratedElementTypeForValue(ctx, tv);
         if (iterType) cbParamType = iterType;
       }
-      for (const v of D.disjunctVariants(cbValue)) {
-        if (v && v.kind === D.V.CLOSURE && v.functionId) {
+      // An event listener runs with `this` = the EventTarget it was
+      // added to (`event.currentTarget`); every other callback API
+      // calls with `this` undefined (the global object in sloppy code).
+      const isListenerApi = typeof desc.callbackEventNameArg === 'number';
+      const platformThis = isListenerApi ? (tv || null) : null;
+      // An untyped target (`es.addEventListener('update', …)` on an
+      // EventSource) still delivers its type's default event.
+      if (isListenerApi && !cbParamType && tv && tv.typeName) {
+        const dflt = defaultEventTypeFor(db, tv.typeName, eventName);
+        if (dflt) cbParamType = dflt;
+      }
+      const resolvedCb = resolveCallableTargets(ctx, state, cbValue, loc, { listenerObject: isListenerApi });
+      if (resolvedCb.unknown) {
+        ctx.assumptions.raise(
+          REASONS.OPAQUE_CALL,
+          'callback passed to `' + (resolved.prop || instr.methodName || instr.calleeName || 'call') +
+            '` is not a function the analysis can resolve — its body is not analysed',
+          loc
+        );
+      }
+      for (const target of resolvedCb.targets) {
+        const v = target.closure;
+        const callOpts = {
+          native: target.native,
+          thisValue: target.hasBoundThis ? target.thisValue : platformThis,
+          boundArgs: target.boundArgs,
+          eventTarget: isListenerApi ? (tv || null) : null,
+        };
+        // A reaction on a boxed promise reads its argument from the box
+        // every time it is walked, and its result settles the promise
+        // `.then()` returned.
+        if (tv && tv._promiseBox && (instr.methodName === 'then' || instr.methodName === 'catch')) {
+          callOpts.promiseBox = tv._promiseBox;
+          callOpts.promiseReject = desc.callbackRejectArg === idx;
+          callOpts.derivedBox = derivedPromiseBox(ctx, tv._promiseBox, instr);
+        }
+        if (!v) {
+          // Promise resolver used directly as the callback.
+          await walkCallback(ctx, state, null, loc, cbParamType, handlerContext, cbParamVal, extraCbArgs, false, callOpts);
+          continue;
+        }
+        {
           if (msgChanInfo) {
-            await registerChannelListener(ctx, state, msgChanInfo, v, loc, instr, tv);
+            await registerChannelListener(ctx, state, msgChanInfo, v, loc, instr, callOpts.thisValue || tv);
           }
           if (eventName) {
             if (!ctx._customEventListeners) ctx._customEventListeners = new Map();
             let list = ctx._customEventListeners.get(eventName);
             if (!list) { list = []; ctx._customEventListeners.set(eventName, list); }
             if (!list.some(item => item.cb.functionId === v.functionId && item.loc === loc)) {
-              list.push({ cb: v, loc, instr, thisValue: tv || null });
+              list.push({ cb: v, loc, instr, thisValue: callOpts.thisValue || tv || null });
             }
             if (!cbParamVal && ctx._dispatchedEvents && ctx._dispatchedEvents.has(eventName)) {
               cbParamVal = ctx._dispatchedEvents.get(eventName);
@@ -3374,11 +4142,33 @@ async function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, ca
             }
             if (anyCbOnStack) continue;
           }
-          await walkCallback(ctx, state, v, loc, cbParamType, handlerContext, cbParamVal, extraCbArgs);
+          await walkCallback(ctx, state, v, loc, cbParamType, handlerContext, cbParamVal, extraCbArgs, false, callOpts);
         }
       }
     }
   }
+}
+
+// Event type a target delivers for an event name the global
+// `eventMap` does not classify, declared on the target's type as
+// `eventTypes: { '*': 'MessageEvent', open: 'Event', … }`.
+function defaultEventTypeFor(db, typeName, eventName) {
+  const seen = new Set();
+  let cur = typeName;
+  while (typeof cur === 'string' && cur && !seen.has(cur)) {
+    seen.add(cur);
+    const td = dbType(db, cur);
+    if (!td) return null;
+    if (td.eventTypes) {
+      const et = (eventName != null && hasOwn(td.eventTypes, eventName))
+        ? td.eventTypes[eventName]
+        : (hasOwn(td.eventTypes, '*') ? td.eventTypes['*'] : null);
+      if (et && dbType(db, et)) return et;
+      if (et) return null;
+    }
+    cur = td.extends || null;
+  }
+  return null;
 }
 
 // walkCallback — REGISTRATION ONLY (post-fixpoint redesign).
@@ -3470,14 +4260,210 @@ function buildMergedLiveSlots(ctx, state, instr) {
   return merged;
 }
 
+// registerCallable — the single registration entry point. Resolves
+// `value` to its callable targets and queues each for the
+// whole-program fixpoint with the platform's calling convention:
+//
+//   spec.thisValue     the `this` the platform supplies (the
+//                      EventTarget for a listener); a bound
+//                      function's own `this` takes precedence and
+//                      arrow functions ignore both.
+//   spec.eventTarget   the object the event is dispatched on, used
+//                      to type `event.currentTarget` (and `target`
+//                      when the target cannot have descendants).
+//   spec.listenerObject accept `{ handleEvent }` objects.
+//
+// Returns the number of targets registered. A callable the engine
+// cannot resolve raises a soundness assumption: its body, and any
+// sink in it, is not analysed.
+async function registerCallable(ctx, state, value, loc, spec) {
+  const res = resolveCallableTargets(ctx, state, value, loc, { listenerObject: !!spec.listenerObject });
+  for (const t of res.targets) {
+    await walkCallback(
+      ctx, state, t.closure, loc, spec.firstParamType || null, spec.handlerContext || null,
+      spec.firstParamValue || null, spec.extraArgs || null, !!spec.opaqueFallback,
+      {
+        native: t.native,
+        thisValue: t.hasBoundThis ? t.thisValue : (spec.thisValue || null),
+        boundArgs: t.boundArgs,
+        eventTarget: spec.eventTarget || null,
+      }
+    );
+  }
+  if (res.unknown && !spec.silentUnknown) {
+    ctx.assumptions.raise(
+      REASONS.OPAQUE_CALL,
+      'callback registered with `' + (spec.calleeLabel || 'a platform API') +
+        '` is not a function the analysis can resolve — its body is not analysed',
+      loc
+    );
+  }
+  return res.targets.length;
+}
+
+// --- Entry points ------------------------------------------------------------
+//
+// A function the analysed code never calls can still run: an
+// `export`ed binding is called by whoever imports the module, and a
+// function stored on the global object (`window.render = r`) by any
+// other script on the page. Those are entry points. Each is queued
+// for the whole-program fixpoint like a registered callback and
+// walked with UNKNOWN arguments — opaque, untainted placeholders.
+//
+// Unknown, not attacker-controlled: an entry point's caller is other
+// trusted code, so `export function show(el, h) { el.innerHTML = h }`
+// alone is not a finding; a source read inside the function, or
+// state the program itself tainted, is.
+//
+// A class is entered through an instance: the constructor runs once
+// with unknown arguments and every prototype method is queued with
+// that instance as `this` (static methods with the class). A plain
+// object's function-valued properties are queued with the object as
+// `this`. `registerEntryPoints` returns the state after any
+// construction it performed.
+async function registerEntryPoints(ctx, state, entries) {
+  for (const entry of entries) {
+    const value = entryPointValue(state, entry.value);
+    if (!value) continue;
+    for (const v of D.disjunctVariants(unwrapPromiseValue(value))) {
+      if (!v) continue;
+      if (v.kind === D.V.CLOSURE || v.boundCall) {
+        await registerEntryCallable(ctx, state, v, entry.name, null, entry.onlyIfUncalled);
+        continue;
+      }
+      if (v.kind !== D.V.OBJECT || !v.objId) continue;
+      const cell = D.overlayGet(state.heap, v.objId);
+      if (!cell || !cell.fields) continue;
+      if (cell.kind === 'Class' || cell.fields.__ctor__) {
+        state = await registerEntryClass(ctx, state, v, cell, entry.name, entry.onlyIfUncalled);
+        continue;
+      }
+      if (cell.kind !== 'Object' && cell.kind !== 'object') continue;
+      for (const k in cell.fields) {
+        if (isInternalFieldKey(k)) continue;
+        const fv = entryPointValue(state, cell.fields[k]);
+        if (fv) await registerEntryCallable(ctx, state, fv, entry.name + '.' + k, v, entry.onlyIfUncalled);
+      }
+    }
+  }
+  return state;
+}
+
+// A binding assigned from a nested function is held in a ClosureCell.
+function entryPointValue(state, v) {
+  if (!v || v.kind === D.V.BOTTOM) return null;
+  if (v.kind === D.V.OBJECT && v.typeName === 'ClosureCell' && v.objId) {
+    const cc = D.overlayGet(state.heap, v.objId);
+    return (cc && cc.fields && cc.fields.v && cc.fields.v.kind !== D.V.BOTTOM) ? cc.fields.v : null;
+  }
+  return v;
+}
+
+function entryPointLoc(ctx, closure) {
+  const fn = closure && closure.functionId
+    ? ctx.module.functions.find(f => f.id === closure.functionId)
+    : null;
+  return (fn && (fn.location || fn.loc)) ||
+    (closure && closure.provenance && closure.provenance[0]) ||
+    { file: ctx.module.name, line: 0, col: 0, pos: 0 };
+}
+
+async function registerEntryCallable(ctx, state, value, name, thisValue, onlyIfUncalled) {
+  const res = resolveCallableTargets(ctx, state, value, null, { listenerObject: false });
+  for (const t of res.targets) {
+    if (!t.closure) continue;
+    await walkCallback(ctx, state, t.closure, entryPointLoc(ctx, t.closure), null, null, null, null, true, {
+      thisValue: t.hasBoundThis ? t.thisValue : (thisValue || null),
+      boundArgs: t.boundArgs,
+      entryPoint: name,
+      onlyIfUncalled: !!onlyIfUncalled,
+    });
+  }
+}
+
+async function registerEntryClass(ctx, state, classRef, classCell, name, onlyIfUncalled) {
+  if (!ctx._entryClassesDone) ctx._entryClassesDone = new Set();
+  if (ctx._entryClassesDone.has(classRef.objId)) return state;
+  ctx._entryClassesDone.add(classRef.objId);
+  // Construct one instance with unknown arguments.
+  const ctorVal = classCell.fields.__ctor__;
+  const ctorFn = (ctorVal && ctorVal.kind === D.V.CLOSURE && ctorVal.functionId)
+    ? ctx.module.functions.find(f => f.id === ctorVal.functionId)
+    : null;
+  // Published on the global object and already instantiated by the
+  // analysed code: its callers are visible.
+  if (onlyIfUncalled && ctorFn && ctx._invokedFns && ctx._invokedFns.has(ctorFn.id)) return state;
+  const loc = entryPointLoc(ctx, ctorVal) || { file: ctx.module.name, line: 0, col: 0, pos: 0 };
+  const nParams = (ctorFn && ctorFn.params) ? ctorFn.params.length : 0;
+  const args = [];
+  for (let i = 0; i < nParams; i++) args.push(D.opaque([], null, loc));
+  const destReg = '%entry:' + name;
+  const synthInstr = {
+    op: OP.NEW, _id: 'entry:' + classRef.objId, dest: destReg, ctor: null, args: [], spreadAt: null,
+    calleeName: null,
+  };
+  const savedPath = ctx.currentPath;
+  ctx.currentPath = null;
+  let working = D.unfreezeState(D.freezeState(state));
+  const savedThrew = ctx._instrThrew;
+  working = await applyConstructCore(ctx, working, synthInstr, classRef, args, loc);
+  ctx._instrThrew = savedThrew;
+  ctx.currentPath = savedPath;
+  const instance = D.getReg(working, destReg);
+  working = clearThrowRegs(D.setReg(working, destReg, D.bottom()));
+  state = D.freezeState(working);
+  const thisForMethods = (instance && instance.kind !== D.V.BOTTOM) ? instance : null;
+  // Prototype methods (own and inherited) with the instance as `this`.
+  const seen = new Set();
+  let cls = classCell;
+  while (cls && cls.fields && !seen.has(cls)) {
+    seen.add(cls);
+    for (const k in cls.fields) {
+      if (!k.startsWith('__proto_')) continue;
+      const mv = cls.fields[k];
+      if (mv) await registerEntryCallable(ctx, state, mv, name + '.prototype.' + k.slice('__proto_'.length), thisForMethods, onlyIfUncalled);
+    }
+    const parent = cls.fields.__parent__;
+    cls = (parent && parent.kind === D.V.OBJECT && parent.objId) ? D.overlayGet(state.heap, parent.objId) : null;
+  }
+  // Static methods with the class as `this`.
+  for (const k in classCell.fields) {
+    if (isInternalFieldKey(k)) continue;
+    const sv = classCell.fields[k];
+    if (sv && (sv.kind === D.V.CLOSURE || sv.boundCall)) {
+      await registerEntryCallable(ctx, state, sv, name + '.' + k, classRef, onlyIfUncalled);
+    }
+  }
+  return state;
+}
+
+function clearThrowRegs(state) {
+  let out = state;
+  for (const r of ['__pendingThrown__', '__definiteThrow__', '__mayThrow__']) {
+    const v = D.getReg(out, r);
+    if (v && v.kind !== D.V.BOTTOM) out = D.setReg(out, r, D.bottom());
+  }
+  return out;
+}
+
 async function walkCallback(ctx, state, closureValue, loc, firstParamType, handlerContext,
-                            firstParamValue, extraArgs, opaqueFallback) {
-  const calleeFn = ctx.module.functions.find(f => f.id === closureValue.functionId);
-  if (!calleeFn || !calleeFn.cfg) return;
+                            firstParamValue, extraArgs, opaqueFallback, callOpts) {
+  const nativeCallee = (callOpts && callOpts.native) || null;
+  const calleeFn = closureValue
+    ? ctx.module.functions.find(f => f.id === closureValue.functionId)
+    : null;
+  if (!nativeCallee && (!calleeFn || !calleeFn.cfg)) return;
+  const cbThis = (callOpts && callOpts.thisValue) || null;
+  const boundArgs = (callOpts && callOpts.boundArgs && callOpts.boundArgs.length > 0)
+    ? callOpts.boundArgs.slice() : null;
+  const eventTarget = (callOpts && callOpts.eventTarget) || null;
+  const promiseBox = (callOpts && callOpts.promiseBox) || null;
+  const promiseReject = !!(callOpts && callOpts.promiseReject);
+  const derivedBox = (callOpts && callOpts.derivedBox) || null;
 
   // Snapshot captures (preferring live slot value at registration
   // time, falling back to the closure's applyFunc-time snapshot).
-  const closureCaptures = closureValue.captures || [];
+  const closureCaptures = (closureValue && closureValue.captures) || [];
   const resolvedCaptures = [];
   for (const c of closureCaptures) {
     if (!c || c.innerReg == null) continue;
@@ -3493,11 +4479,17 @@ async function walkCallback(ctx, state, closureValue, loc, firstParamType, handl
   const extraFp = (extraArgs && extraArgs.length > 0)
     ? '|x=' + extraArgs.map(D.valueFingerprint).join(',')
     : '';
+  const bindFp = (cbThis ? '|t=' + D.valueFingerprint(cbThis) : '') +
+    (boundArgs ? '|b=' + boundArgs.map(D.valueFingerprint).join(',') : '') +
+    (promiseBox ? '|pb=' + (promiseReject ? 'R:' : 'F:') + promiseBox.key : '');
   const paramFp = (firstParamType || '') + '|' +
-    (firstParamValue ? D.valueFingerprint(firstParamValue) : '') + extraFp;
+    (firstParamValue ? D.valueFingerprint(firstParamValue) : '') + extraFp + bindFp;
   const evKey = (handlerContext && handlerContext.event) || '';
   const pathKey = ctx.currentPath ? ctx.currentPath.expr : '';
-  const key = (calleeFn.id || 0) + '@' +
+  const calleeKey = calleeFn
+    ? (calleeFn.id || 0)
+    : ('native:' + (nativeCallee._promiseResolveToken || nativeCallee._promiseRejectToken || ''));
+  const key = calleeKey + '@' +
     (loc && loc.file ? loc.file : '') + ':' +
     (loc && loc.pos != null ? loc.pos : 0) +
     '|e=' + evKey + '|p=' + pathKey + '|c=' + capFp + '|a=' + paramFp;
@@ -3535,12 +4527,27 @@ async function walkCallback(ctx, state, closureValue, loc, firstParamType, handl
   }
   const taintSig = (sigLbls.size > 0 ? 'L[' + Array.from(sigLbls).sort().join(',') + ']' : '') +
     (sigForms.size > 0 ? 'F[' + Array.from(sigForms).sort().join('|') + ']' : '');
-  const siteKey = (calleeFn.id || 0) + '@' +
+  if (cbThis) collectTaintSig(cbThis, sigLbls, sigForms);
+  if (boundArgs) {
+    for (let i = 0; i < boundArgs.length; i++) collectTaintSig(boundArgs[i], sigLbls, sigForms);
+  }
+  const taintSig2 = (sigLbls.size > 0 ? 'L[' + Array.from(sigLbls).sort().join(',') + ']' : '') +
+    (sigForms.size > 0 ? 'F[' + Array.from(sigForms).sort().join('|') + ']' : '');
+  const siteKey = calleeKey + '@' +
     (loc && loc.file ? loc.file : '') + ':' +
     (loc && loc.pos != null ? loc.pos : 0) +
-    '|e=' + evKey + '|t=' + (firstParamType || '') + '|ts=' + taintSig;
+    '|e=' + evKey + '|t=' + (firstParamType || '') + '|ts=' + (cbThis || boundArgs ? taintSig2 : taintSig) +
+    '|bn=' + (boundArgs ? boundArgs.length : 0) +
+    (promiseBox ? '|pb=' + (promiseReject ? 'R:' : 'F:') + promiseBox.key : '');
   const prev = ctx._registeredCallbackBySite.get(siteKey);
   if (prev) {
+    if (cbThis) prev.thisValue = prev.thisValue ? D.join(prev.thisValue, cbThis) : cbThis;
+    if (eventTarget) prev.eventTarget = prev.eventTarget ? D.join(prev.eventTarget, eventTarget) : eventTarget;
+    if (boundArgs && prev.boundArgs) {
+      for (let i = 0; i < boundArgs.length; i++) {
+        prev.boundArgs[i] = prev.boundArgs[i] ? D.join(prev.boundArgs[i], boundArgs[i]) : boundArgs[i];
+      }
+    }
     prev.registrationPath = D.joinPaths(prev.registrationPath, ctx.currentPath || null);
     const byReg = new Map();
     for (let i = 0; i < prev.resolvedCaptures.length; i++) {
@@ -3580,9 +4587,44 @@ async function walkCallback(ctx, state, closureValue, loc, firstParamType, handl
     registrationLoc: loc,
     registrationPath: ctx.currentPath || null,
     opaqueFallback: !!opaqueFallback,
+    native: nativeCallee,
+    thisValue: cbThis,
+    boundArgs,
+    eventTarget,
+    promiseBox,
+    promiseReject,
+    derivedBox,
+    entryPoint: (callOpts && callOpts.entryPoint) || null,
+    onlyIfUncalled: !!(callOpts && callOpts.onlyIfUncalled),
   };
   ctx._registeredCallbackBySite.set(siteKey, entry);
   ctx._registeredCallbacks.push(entry);
+}
+
+// The Event object a listener receives, as far as the registration
+// tells us: `currentTarget` is the object the listener sits on. For
+// a target that cannot have descendants (XHR, WebSocket, FileReader,
+// a Worker, `window` …) the event is dispatched AT it, so `target`
+// and `srcElement` are the same object. A DOM Node may receive an
+// event bubbling up from a descendant, so those stay unknown.
+function refineEventParam(ctx, evVal, cb) {
+  const tgt = cb.eventTarget;
+  if (!tgt || !evVal || evVal.kind !== D.V.OPAQUE) return evVal;
+  const props = Object.assign(Object.create(null), evVal.refinedProps || null);
+  if (!hasOwn(props, 'currentTarget')) props.currentTarget = tgt;
+  let canBubbleFromDescendant = false;
+  for (const tv of D.disjunctVariants(tgt)) {
+    const tn = tv && tv.typeName;
+    if (!tn || D.typeChainIncludes(ctx.typeDB, tn, 'Node') || tn === 'Window') {
+      canBubbleFromDescendant = true;
+      break;
+    }
+  }
+  if (!canBubbleFromDescendant) {
+    if (!hasOwn(props, 'target')) props.target = tgt;
+    if (!hasOwn(props, 'srcElement')) props.srcElement = tgt;
+  }
+  return Object.freeze(Object.assign({}, evVal, { refinedProps: Object.freeze(props) }));
 }
 
 function buildCallbackInitState(ctx, cb, persistedState) {
@@ -3614,10 +4656,24 @@ function buildCallbackInitState(ctx, cb, persistedState) {
       }
     }
   }
+  // Lexical `this` register: nested arrow functions read the
+  // handler's `this` through it.
+  if (cb.fn.thisReg != null) {
+    init = D.setReg(init, cb.fn.thisReg, cb.thisValue ||
+      D.withDomCell(D.opaque([], 'Window', cb.registrationLoc), 'dom:global:window'));
+  }
   const params = cb.fn.params || [];
+  const nBound = cb.boundArgs ? cb.boundArgs.length : 0;
   if (!ctx._calledParamAssumptions) ctx._calledParamAssumptions = new Set();
-  for (let pi = 0; pi < params.length; pi++) {
-    const paramReg = params[pi];
+  for (let ppi = 0; ppi < params.length; ppi++) {
+    const paramReg = params[ppi];
+    // Arguments fixed by `.bind(thisArg, a, b)` come first; the
+    // runtime-supplied ones (event, timer args) follow.
+    if (ppi < nBound) {
+      init = D.setReg(init, paramReg, cb.boundArgs[ppi] || D.concrete(undefined, undefined, cb.registrationLoc));
+      continue;
+    }
+    const pi = ppi - nBound;
     if (cb.extraArgs && pi < cb.extraArgs.length && cb.extraArgs[pi]) {
       init = D.setReg(init, paramReg, cb.extraArgs[pi]);
       continue;
@@ -3626,12 +4682,23 @@ function buildCallbackInitState(ctx, cb, persistedState) {
     const paramKey = cb.fn.id + ':' + paramReg;
     let aId;
     if (!ctx._calledParamAssumptions.has(paramKey)) {
-      const a = ctx.assumptions.raise(
-        REASONS.UI_INTERACTION,
-        'callback argument is supplied by the runtime — walking with an Opaque placeholder' +
-          (typeName ? ' typed as ' + typeName : ''),
-        cb.registrationLoc
-      );
+      // An entry point's caller is code outside the analysis: what it
+      // passes is unknown, and walking with an untainted placeholder
+      // can miss a flow that depends on it — a soundness assumption.
+      const a = cb.entryPoint
+        ? ctx.assumptions.raise(
+          REASONS.EXTERNAL_MODULE,
+          'parameter of entry point `' + cb.entryPoint + '` is supplied by a caller outside the analysed code — ' +
+            'walked with an unknown, untainted placeholder; a flow that depends on what the caller passes is not reported',
+          cb.registrationLoc,
+          { severity: 'soundness' }
+        )
+        : ctx.assumptions.raise(
+          REASONS.UI_INTERACTION,
+          'callback argument is supplied by the runtime — walking with an Opaque placeholder' +
+            (typeName ? ' typed as ' + typeName : ''),
+          cb.registrationLoc
+        );
       aId = a.id;
       ctx._calledParamAssumptions.add(paramKey);
       ctx._calledParamAssumptionIds = ctx._calledParamAssumptionIds || Object.create(null);
@@ -3642,15 +4709,56 @@ function buildCallbackInitState(ctx, cb, persistedState) {
     // A known resolution value (see walkCallbackArgs) replaces
     // the opaque placeholder for the first parameter, so taint
     // carried by the promise reaches the handler body.
-    if (pi === 0 && cb.firstParamValue) {
-      init = D.setReg(init, paramReg, cb.firstParamValue);
+    const p0 = pi === 0 ? callbackFirstArg(cb) : null;
+    if (p0) {
+      init = D.setReg(init, paramReg, p0);
       continue;
     }
-    init = D.setReg(init, paramReg,
-      D.opaque(aId != null ? [aId] : [], typeName, cb.registrationLoc));
+    let pv = D.opaque(aId != null ? [aId] : [], typeName, cb.registrationLoc);
+    if (pi === 0 && cb.handlerContext && cb.handlerContext.event) pv = refineEventParam(ctx, pv, cb);
+    init = D.setReg(init, paramReg, pv);
   }
   if (cb.registrationPath) init = D.withPath(init, cb.registrationPath);
   return init;
+}
+
+// First runtime-supplied argument of a registered callback when it
+// is known: the value recorded at registration, joined — for a
+// promise reaction — with whatever the promise's box holds NOW, so
+// a resolution that happened after registration is seen on the next
+// fixpoint pass.
+function callbackFirstArg(cb) {
+  let p0 = cb.firstParamValue || null;
+  if (cb.promiseBox) {
+    const bv = cb.promiseReject ? cb.promiseBox.rejected : cb.promiseBox.value;
+    if (bv) {
+      // A registration-time value that is the still-pending promise
+      // itself says nothing beyond what the box now says.
+      p0 = (p0 && !p0._promiseBox) ? D.join(p0, bv) : bv;
+    }
+  }
+  return p0;
+}
+
+// The runtime-supplied argument list of a registered callback, for
+// targets that are not closures (promise resolvers).
+function callbackRuntimeArgs(ctx, cb) {
+  const out = cb.boundArgs ? cb.boundArgs.slice() : [];
+  if (cb.extraArgs && cb.extraArgs.length > 0) {
+    for (let i = 0; i < cb.extraArgs.length; i++) {
+      out.push(cb.extraArgs[i] || D.concrete(undefined, undefined, cb.registrationLoc));
+    }
+    return out;
+  }
+  const p0 = callbackFirstArg(cb);
+  if (p0) {
+    out.push(p0);
+  } else {
+    let pv = D.opaque([], cb.firstParamType || null, cb.registrationLoc);
+    if (cb.handlerContext && cb.handlerContext.event) pv = refineEventParam(ctx, pv, cb);
+    out.push(pv);
+  }
+  return out;
 }
 
 // walkRegisteredCallback — walks one registered callback against
@@ -3658,9 +4766,33 @@ function buildCallbackInitState(ctx, cb, persistedState) {
 // state (or null when recursion-guarded). Used by the fixpoint
 // driver to iterate callbacks with the growing persisted heap.
 async function walkRegisteredCallback(ctx, cb, persistedState) {
+  if (cb.native) {
+    // A native callable registered as a callback (a promise resolver
+    // handed to a timer or used as an event handler): "calling" it
+    // settles its promise with the runtime-supplied argument.
+    let st = D.createStateSharingHeap(persistedState);
+    if (cb.registrationPath) st = D.withPath(st, cb.registrationPath);
+    const savedPathN = ctx.currentPath;
+    const savedHandlerCtxN = ctx._currentHandlerContext;
+    ctx.currentPath = cb.registrationPath || null;
+    ctx._currentHandlerContext = cb.handlerContext || null;
+    try {
+      const r = await invokeCalleeValue(
+        ctx, st, { _id: 'cbn' }, cb.native,
+        cb.thisValue || D.concrete(undefined, undefined, cb.registrationLoc),
+        callbackRuntimeArgs(ctx, cb), cb.registrationLoc
+      );
+      const end = D.freezeState(r.state);
+      return { exitState: end, exitVariants: [end], thrownStates: [] };
+    } finally {
+      ctx.currentPath = savedPathN;
+      ctx._currentHandlerContext = savedHandlerCtxN;
+    }
+  }
   if (!cb.fn || !cb.fn.cfg) return null;
   let init = buildCallbackInitState(ctx, cb, persistedState);
-  const fp = buildArgsFingerprint(cb.fn, init, cb.fn.captures || [], null);
+  const cbThis = cb.fn.isArrow ? null : (cb.thisValue || null);
+  const fp = buildArgsFingerprint(cb.fn, init, cb.fn.captures || [], cbThis);
   const frame = { funcId: cb.fn.id, argsFp: fp, callSiteId: 'cb:' + cb.fn.id };
   if (D.callStackContains(init, frame)) return null;
   init = D.pushCallStack(init, frame);
@@ -3669,17 +4801,60 @@ async function walkRegisteredCallback(ctx, cb, persistedState) {
   const savedBlockId = ctx.currentBlockId;
   const savedThis = ctx._currentThisValue;
   const savedHandlerCtx = ctx._currentHandlerContext;
-  ctx._currentThisValue = null;
+  ctx._currentThisValue = cbThis;
   ctx._currentHandlerContext = cb.handlerContext || null;
+  // `arguments` inside the callback: the values bound to its
+  // parameters, then any further runtime-supplied arguments.
+  const savedEffArgs = ctx._currentEffectiveArgs;
+  const savedFrameArgsIds = ctx._frameArgsIds;
+  const runtimeArgs = callbackRuntimeArgs(ctx, cb);
+  const cbParams = cb.fn.params || [];
+  const restAt = cb.fn.restParamIndex != null ? cb.fn.restParamIndex : -1;
+  const effArgs = [];
+  for (let ai = 0; ai < Math.max(runtimeArgs.length, restAt >= 0 ? 0 : cbParams.length); ai++) {
+    const pv = (ai < cbParams.length && ai !== restAt && (restAt < 0 || ai < restAt))
+      ? D.getReg(init, cbParams[ai])
+      : null;
+    effArgs.push((pv && pv.kind !== D.V.BOTTOM) ? pv : (runtimeArgs[ai] || D.concrete(undefined, undefined, cb.registrationLoc)));
+  }
+  ctx._currentEffectiveArgs = effArgs;
+  ctx._frameArgsIds = null;
   try {
     const analyse = getAnalyseFunction();
     const result = await analyse(ctx.module, cb.fn, init, ctx);
+    // A promise reaction's outcome settles the promise that `then` /
+    // `catch` returned: its return value fulfils it, an uncaught
+    // throw rejects it. (An async reaction's own Promise is adopted.)
+    if (cb.derivedBox && result) {
+      let st = D.freezeState(result.exitState || init);
+      let rv = result.returnValue || null;
+      const tv = result.thrownValue || null;
+      if (cb.fn.isAsync && (rv || tv)) {
+        rv = wrapPromiseValue(result.alwaysThrows ? null : rv, cb.registrationLoc, tv);
+      }
+      if (rv && rv.kind !== D.V.BOTTOM && !(result.alwaysThrows && !cb.fn.isAsync)) {
+        st = await settlePromiseBox(ctx, st, { _id: 'cbr' }, cb.derivedBox, false, rv, cb.registrationLoc);
+      }
+      if (!cb.fn.isAsync && tv && tv.kind !== D.V.BOTTOM) {
+        st = await settlePromiseBox(ctx, st, { _id: 'cbr' }, cb.derivedBox, true, tv, cb.registrationLoc);
+      }
+    }
     return result;
   } finally {
+    if (ctx._frameArgsIds && ctx._activeArgsCount) {
+      for (let ai = 0; ai < ctx._frameArgsIds.length; ai++) {
+        const aid = ctx._frameArgsIds[ai];
+        const prevCount = ctx._activeArgsCount.get(aid) || 0;
+        if (prevCount <= 1) ctx._activeArgsCount.delete(aid);
+        else ctx._activeArgsCount.set(aid, prevCount - 1);
+      }
+    }
     ctx.currentPath = savedPath;
     ctx.currentBlockId = savedBlockId;
     ctx._currentThisValue = savedThis;
     ctx._currentHandlerContext = savedHandlerCtx;
+    ctx._currentEffectiveArgs = savedEffArgs;
+    ctx._frameArgsIds = savedFrameArgsIds;
   }
 }
 
@@ -3860,6 +5035,7 @@ function writeHeapField(state, objId, field, value) {
   if (cell && cell.proto !== undefined) newObj.proto = cell.proto;
   if (cell && cell.nullProto) newObj.nullProto = true;
   if (cell && cell.classChain) newObj.classChain = cell.classChain;
+  if (cell && cell.builtinBase) newObj.builtinBase = cell.builtinBase;
   if (cell && cell.nonEnum) newObj.nonEnum = cell.nonEnum;
   if (cell && cell.nonWritable) newObj.nonWritable = cell.nonWritable;
   if (cell && cell.frozen) newObj.frozen = true;
@@ -3881,6 +5057,179 @@ function writeHeapField(state, objId, field, value) {
     callStack: state.callStack,
     _frozen: true,
   });
+}
+
+// --- DOM state reached by another route -------------------------------------
+//
+// A value written into the DOM through one access path and read back
+// through THE SAME path round-trips exactly (the element's `domCell`).
+// The DOM, though, is one shared structure, and the same state is
+// reachable by other routes:
+//
+//   * the same element through another query — `querySelector("#id")`
+//     and `getElementById("id")` (same cell, see `canonicalDomCell`);
+//   * the same state through its other face — a reflected attribute
+//     and its property (`setAttribute("title", v)` / `el.title`,
+//     `data-foo-bar` / `dataset.fooBar`);
+//   * an element whose identity the engine cannot relate to the one
+//     written (`querySelectorAll("div")[0]`, `el.parentNode`), or an
+//     ancestor whose text CONTAINS what was written into a descendant
+//     (`document.body.textContent`).
+//
+// The first two are resolved exactly. For the third the engine keeps a
+// pool — one heap cell, a field per kind of state — of every TAINTED
+// value analysed code wrote into the DOM. A read that misses the exact
+// cell and could be observing such a write returns the pooled value's
+// labels and raises `dom-state`: the element read may be, or contain,
+// the element written. Reads of state nothing tainted was written to
+// are unaffected.
+const DOM_POOL_CELL = 'dom:pool';
+const DOM_TEXT_WRITE_PROPS = new Set([
+  'textContent', 'innerText', 'outerText', 'innerHTML', 'outerHTML', 'nodeValue', 'data', 'text',
+]);
+// Reads that return the element's TEXT (markup is serialised escaped
+// by `innerHTML` / `outerHTML`, so those do not hand the text back raw).
+const DOM_TEXT_READ_PROPS = new Set(['textContent', 'innerText', 'outerText', 'nodeValue', 'data', 'text']);
+const DOM_ATTR_OF_PROP = { className: 'class', htmlFor: 'for', httpEquiv: 'http-equiv', acceptCharset: 'accept-charset' };
+const DOM_PROP_OF_ATTR = { 'class': 'className', 'for': 'htmlFor', 'http-equiv': 'httpEquiv', 'accept-charset': 'acceptCharset' };
+
+function domAttrOfProp(prop) {
+  return hasOwn(DOM_ATTR_OF_PROP, prop) ? DOM_ATTR_OF_PROP[prop] : prop.toLowerCase();
+}
+function domPropOfAttr(attr) {
+  const a = attr.toLowerCase();
+  return hasOwn(DOM_PROP_OF_ATTR, a) ? DOM_PROP_OF_ATTR[a] : a;
+}
+function datasetKeyOfAttr(attr) {
+  const a = attr.toLowerCase();
+  if (!a.startsWith('data-') || a.length <= 5) return null;
+  const parts = a.slice(5).split('-');
+  let out = parts[0];
+  for (let i = 1; i < parts.length; i++) out += parts[i].charAt(0).toUpperCase() + parts[i].slice(1);
+  return out;
+}
+function attrOfDatasetKey(key) {
+  let out = 'data-';
+  for (let i = 0; i < key.length; i++) {
+    const ch = key.charAt(i);
+    out += (ch >= 'A' && ch <= 'Z') ? '-' + ch.toLowerCase() : ch;
+  }
+  return out;
+}
+
+const DOM_NODE_ROOT_TYPES = new Set([
+  'Node', 'Element', 'HTMLElement', 'SVGElement', 'Document', 'DocumentFragment', 'ShadowRoot',
+  'CharacterData', 'Text', 'Attr',
+]);
+
+// A DOM node (or an element's `dataset`): the things whose state is
+// part of the document. Events, windows, storage are not.
+function isDomStateHolder(ctx, v) {
+  if (!v || v.kind !== D.V.OPAQUE || !v.typeName) return false;
+  if (v.typeName === 'DOMStringMap') return true;
+  if (!ctx._domNodeTypeCache) ctx._domNodeTypeCache = new Map();
+  const cached = ctx._domNodeTypeCache.get(v.typeName);
+  if (cached !== undefined) return cached;
+  let t = v.typeName;
+  let isNode = false;
+  const visited = new Set();
+  while (t && !visited.has(t)) {
+    visited.add(t);
+    if (DOM_NODE_ROOT_TYPES.has(t)) { isNode = true; break; }
+    const desc = dbType(ctx.typeDB, t);
+    t = desc ? (desc.extends || null) : null;
+  }
+  ctx._domNodeTypeCache.set(v.typeName, isNode);
+  return isNode;
+}
+
+// Pool kind of a property write / read on `obj`, or null.
+function domPoolKindOfProp(obj, propName, forRead) {
+  if (typeof propName !== 'string' || propName.length === 0) return null;
+  if (obj.typeName === 'DOMStringMap') return 'attr:' + attrOfDatasetKey(propName);
+  if (forRead ? DOM_TEXT_READ_PROPS.has(propName) : DOM_TEXT_WRITE_PROPS.has(propName)) return 'text';
+  if (DOM_TEXT_WRITE_PROPS.has(propName)) return null;
+  return 'attr:' + domAttrOfProp(propName);
+}
+
+function domPoolWrite(ctx, state, kind, val) {
+  if (!kind || !val || !val.labels || val.labels.size === 0) return state;
+  const prev = domCellRead(state, DOM_POOL_CELL, kind);
+  return writeHeapField(state, DOM_POOL_CELL, kind, prev ? D.join(prev, val) : val);
+}
+
+// Is `cellId` an identity no OTHER access path can denote — a created
+// element, an element looked up by id, `document.body`?
+function isExactDomIdentity(cellId) {
+  if (typeof cellId !== 'string') return false;
+  const base = cellId.endsWith('.dataset') ? cellId.slice(0, -'.dataset'.length) : cellId;
+  if (base.startsWith('cel:')) return true;
+  if (base.indexOf('(') < 0) return true;                 // singleton
+  return /^dom:[A-Za-z]*\.?getElementById\([^()]*\)$/.test(base);
+}
+
+function domPoolRead(ctx, state, obj, kind, loc) {
+  if (!kind) return null;
+  const cellId = obj.domCell || null;
+  if (cellId && cellId.startsWith('cel:')) return null;   // holds only what was put into it
+  if (kind !== 'text' && isExactDomIdentity(cellId)) return null;
+  const pooled = domCellRead(state, DOM_POOL_CELL, kind);
+  if (!pooled || !pooled.labels || pooled.labels.size === 0) return null;
+  const a = ctx.assumptions.raise(
+    REASONS.DOM_STATE,
+    kind === 'text'
+      ? 'text read from the DOM after analysed code wrote tainted content into it through another access path — ' +
+        'the node read may be, or contain, the node written'
+      : 'DOM state `' + kind.slice('attr:'.length) + '` read after analysed code wrote a tainted value to it ' +
+        'through another access path — the element read may be the element written',
+    loc
+  );
+  const ids = (pooled.assumptionIds || []).concat([a.id]);
+  return D.opaque(ids, 'String', loc, pooled.labels);
+}
+
+// A property read on a DOM object that missed its own cell: the other
+// face of the same state, then the pool.
+function domStateFallbackRead(ctx, state, obj, propName, loc) {
+  if (!isDomStateHolder(ctx, obj) || typeof propName !== 'string') return null;
+  if (obj.domCell) {
+    if (obj.typeName === 'DOMStringMap' && obj.domCell.endsWith('.dataset')) {
+      const viaAttr = domCellRead(state, obj.domCell.slice(0, -'.dataset'.length), 'attr:' + attrOfDatasetKey(propName));
+      if (viaAttr) return viaAttr;
+    } else if (!DOM_TEXT_WRITE_PROPS.has(propName)) {
+      const viaAttr = domCellRead(state, obj.domCell, 'attr:' + domAttrOfProp(propName));
+      if (viaAttr) return viaAttr;
+    }
+  }
+  return domPoolRead(ctx, state, obj, domPoolKindOfProp(obj, propName, true), loc);
+}
+
+// `getAttribute(name)` that missed `attr:name`: the reflecting
+// property / `dataset` entry on the same element, then the pool.
+function domAttrFallbackRead(ctx, state, obj, attrName, loc) {
+  if (!obj || typeof attrName !== 'string') return null;
+  if (obj.domCell) {
+    const viaProp = domCellRead(state, obj.domCell, domPropOfAttr(attrName));
+    if (viaProp) return viaProp;
+    const dsKey = datasetKeyOfAttr(attrName);
+    if (dsKey) {
+      const viaDataset = domCellRead(state, obj.domCell + '.dataset', dsKey);
+      if (viaDataset) return viaDataset;
+    }
+  }
+  if (!isDomStateHolder(ctx, obj)) return null;
+  return domPoolRead(ctx, state, obj, 'attr:' + attrName.toLowerCase(), loc);
+}
+
+// `querySelector("#id")` on the document denotes the element
+// `getElementById("id")` does.
+function canonicalDomCell(cell, methodName, argStrings, receiverCell) {
+  if (!cell || receiverCell || methodName !== 'querySelector') return cell;
+  const sel = argStrings && argStrings[0];
+  const m = typeof sel === 'string' ? /^\s*#([A-Za-z_][\w-]*)\s*$/.exec(sel) : null;
+  if (!m) return cell;
+  const at = cell.lastIndexOf('querySelector(');
+  return at < 0 ? cell : cell.slice(0, at) + 'getElementById(' + m[1] + ')';
 }
 
 // --- Alloc / Func / New / Call / Cast -----------------------------------
@@ -3930,7 +5279,68 @@ function mergeOpaqueSourceIntoFields(ctx, state, fields, opaqueVal, loc, srcOmit
     : opaqueVal;
 }
 
-function applyObjectSpreadIntoFields(ctx, state, fields, srcVal, metaOut, loc) {
+// Name of the property an accessor field key stands for, or null.
+function accessorPropName(k, prefix) {
+  return (typeof k === 'string' && k.startsWith(prefix) && k.endsWith(ACCESSOR_SUFFIX) &&
+      k.length > prefix.length + ACCESSOR_SUFFIX.length)
+    ? k.slice(prefix.length, k.length - ACCESSOR_SUFFIX.length)
+    : null;
+}
+
+// enumerableOwnEntries — the own enumerable string-keyed properties of
+// a heap object as `[key, value]` pairs in property order, the way
+// `{...o}`, `Object.assign`, `Object.keys/values/entries` and JSON
+// serialisation observe them: a data property contributes its value,
+// an ACCESSOR property contributes what its getter returns (the
+// getter runs, with the object as `this`, so sinks inside it fire and
+// its result — tainted or not — is what gets copied). A setter-only
+// property reads as `undefined`.
+//
+// Returns `{ state, entries: [{ key, value }] }`.
+async function enumerableOwnEntries(ctx, state, objVal, cell, loc, opts) {
+  const entries = [];
+  if (!cell || !cell.fields) return { state, entries };
+  const isArr = cell.kind === 'Array' || (objVal && objVal.typeName === 'Array');
+  const includeNonEnum = !!(opts && opts.includeNonEnumerable);
+  const seen = new Set();
+
+  for (const k in cell.fields) {
+    if (isArr && k === 'length' && !includeNonEnum) continue;
+    const gName = accessorPropName(k, GETTER_PREFIX);
+    const sName = gName === null ? accessorPropName(k, SETTER_PREFIX) : null;
+    const name = gName !== null ? gName : (sName !== null ? sName : k);
+    if (gName === null && sName === null && isInternalFieldKey(k)) continue;
+    if (isInternalFieldKey(name) || seen.has(name)) continue;
+    // Non-enumerable: `defineProperty` records the property name, class
+    // members inherited onto an instance cell record the field key.
+    if (!includeNonEnum && cell.nonEnum && (cell.nonEnum.has(name) || cell.nonEnum.has(k))) continue;
+    if (gName !== null) {
+      seen.add(name);
+      if (opts && opts.keysOnly) { entries.push({ key: name, value: null }); continue; }
+      let joined = null;
+      for (const g of accessorClosures(state, objVal, GETTER_PREFIX, name)) {
+        const r = await invokeAccessor(ctx, state, g, objVal, [], loc);
+        state = r.state;
+        const v = r.value || D.concrete(undefined, undefined, loc);
+        if (v.kind !== D.V.BOTTOM) joined = joined ? D.join(joined, v) : v;
+      }
+      entries.push({ key: name, value: joined || D.concrete(undefined, undefined, loc) });
+      continue;
+    }
+    if (sName !== null) {
+      // Reported once, by the getter if there is one.
+      if (cell.fields[GETTER_PREFIX + name + ACCESSOR_SUFFIX] !== undefined) continue;
+      seen.add(name);
+      entries.push({ key: name, value: D.concrete(undefined, undefined, loc) });
+      continue;
+    }
+    seen.add(name);
+    entries.push({ key: name, value: cell.fields[k] });
+  }
+  return { state, entries };
+}
+
+async function applyObjectSpreadIntoFields(ctx, state, fields, srcVal, metaOut, loc) {
   const unwrapped = unwrapPromiseValue(srcVal);
   const variants = D.disjunctVariants(unwrapped);
   const weak = variants.length > 1;
@@ -3939,15 +5349,13 @@ function applyObjectSpreadIntoFields(ctx, state, fields, srcVal, metaOut, loc) {
     if (sv.kind === D.V.OBJECT) {
       const srcCell = D.overlayGet(state.heap, sv.objId);
       if (srcCell && srcCell.fields) {
-        const isArr = srcCell.kind === 'Array' || sv.typeName === 'Array';
-        for (const k in srcCell.fields) {
-          // Skip non-enumerable properties, Array `.length`, and internal markers.
-          if (isArr && k === 'length') continue;
-          if (k === '__opaqueSource__' || k === '__any__' || k === '__restOmit__') continue;
-          if (isInternalFieldKey(k)) continue;
-          if (srcCell.nonEnum && srcCell.nonEnum.has(k)) continue;
-          const v = srcCell.fields[k];
-          fields[k] = (weak && fields[k] !== undefined) ? D.join(fields[k], v) : v;
+        // Enumerable own properties; accessors are READ (their getters
+        // run) and land in the copy as plain data properties.
+        const own = await enumerableOwnEntries(ctx, state, sv, srcCell, loc);
+        state = own.state;
+        for (const ent of own.entries) {
+          const k = ent.key;
+          fields[k] = (weak && fields[k] !== undefined) ? D.join(fields[k], ent.value) : ent.value;
         }
         if (srcCell.fields.__opaqueSource__) {
           mergeOpaqueSourceIntoFields(ctx, state, fields, srcCell.fields.__opaqueSource__, loc, srcCell.fields.__restOmit__);
@@ -3969,6 +5377,7 @@ function applyObjectSpreadIntoFields(ctx, state, fields, srcVal, metaOut, loc) {
       }
     }
   }
+  return state;
 }
 
 function collectWebPairEntries(ctx, state, val, loc) {
@@ -4066,7 +5475,7 @@ async function applyAlloc(ctx, state, instr) {
           fields[wrapAcc('__computed_' + (computedIdx++) + '__')] = valVal;
         }
       } else if (entry.kind === 'spread') {
-        applyObjectSpreadIntoFields(ctx, state, fields, D.getReg(state, entry.reg), allocMeta, loc);
+        state = await applyObjectSpreadIntoFields(ctx, state, fields, D.getReg(state, entry.reg), allocMeta, loc);
       }
     }
   } else {
@@ -4084,7 +5493,7 @@ async function applyAlloc(ctx, state, instr) {
       for (const k in fields) staticFields[k] = fields[k];
       for (const k in fields) delete fields[k];
       for (const srcReg of instr.spreads) {
-        applyObjectSpreadIntoFields(ctx, state, fields, D.getReg(state, srcReg), allocMeta, loc);
+        state = await applyObjectSpreadIntoFields(ctx, state, fields, D.getReg(state, srcReg), allocMeta, loc);
       }
       for (const k in staticFields) {
         fields[k] = fields[k] !== undefined ? D.join(fields[k], staticFields[k]) : staticFields[k];
@@ -4248,6 +5657,7 @@ async function applyAlloc(ctx, state, instr) {
       } else if (srcVariants.length === 1 && srcVariants[0].kind === D.V.OBJECT) {
         const srcCell = D.overlayGet(state.heap, srcVariants[0].objId);
         if (srcCell && (srcCell.kind === 'Set' || srcCell.kind === 'Generator' || srcCell.kind === 'Iterator')) {
+          state = raiseGeneratorThrow(state, srcCell);
           const se = collectSetElements(srcCell);
           for (let k = 0; k < se.items.length; k++) {
             rebuilt[String(outIdx)] = se.items[k];
@@ -4592,6 +6002,248 @@ function wrapPromiseValue(val, loc, rejVal) {
   const extra = { resolutionValue: v };
   if (rejVal) extra.rejectionValue = rejVal;
   return Object.freeze(Object.assign({}, wrapped, extra));
+}
+
+// --- Promise boxes -----------------------------------------------------------
+//
+// A promise created by `new Promise(executor)` (or
+// `Promise.withResolvers()`, or `.then()` on such a promise) is
+// settled by calling its resolver functions — and those are
+// first-class values: stored, passed to `setTimeout`, called from an
+// XHR `onload` three callbacks later. The value the promise resolves
+// to is therefore not known where the promise is created.
+//
+// Each such promise owns a BOX, keyed by its allocation site so that
+// re-walking the site (loop, callback fixpoint) finds the same box.
+// The box holds the JOIN of every value any call of its resolve /
+// reject function has passed, wherever that call happened. That is a
+// flow-insensitive summary, sound because it only grows. The promise
+// value and both resolver values point at the box, and reads of the
+// promise (`await`, `.then` reactions, property access through
+// `unwrapPromiseValue`) consult it at the time of the read.
+//
+// Late resolution is handled by the whole-program fixpoint:
+//   * a `.then` / `.catch` reaction is a registered callback whose
+//     parameter is read from the box each time it is walked;
+//   * the callback's return value settles the DERIVED promise's box,
+//     so chains propagate;
+//   * `ctx._promiseEpoch` counts box growth, and the driver keeps
+//     iterating while it changes (and re-walks the top level when a
+//     top-level `await` read a box that later grew).
+function promiseBoxFor(ctx, key) {
+  if (!ctx._promiseResolveBoxes) ctx._promiseResolveBoxes = new Map();
+  let box = ctx._promiseResolveBoxes.get(key);
+  if (!box) {
+    box = {
+      key,
+      value: null,
+      rejected: null,
+      onFulfilled: [],
+      onRejected: [],
+      fired: new Set(),
+      passFulfil: [],     // boxes that adopt this box's fulfilment unchanged
+      passReject: [],     // boxes that adopt this box's rejection unchanged
+    };
+    ctx._promiseResolveBoxes.set(key, box);
+  }
+  return box;
+}
+
+function promiseResolverValues(box, loc) {
+  const resolveFn = Object.freeze(Object.assign({},
+    D.opaque([], 'Function', loc),
+    { _promiseResolveToken: box.key, entityId: 'pres:' + box.key }
+  ));
+  const rejectFn = Object.freeze(Object.assign({},
+    D.opaque([], 'Function', loc),
+    { _promiseRejectToken: box.key, entityId: 'prej:' + box.key }
+  ));
+  return { resolveFn, rejectFn };
+}
+
+// Attach `box` to a promise value (each variant of a Disjunct).
+function withPromiseBox(val, box, loc) {
+  const attach = (v) => {
+    const base = (v && v.kind === D.V.OPAQUE && v.typeName === 'Promise')
+      ? v
+      : wrapPromiseValue(v, loc);
+    return Object.freeze(Object.assign({}, base, { _promiseBox: box, entityId: 'pbox:' + box.key }));
+  };
+  if (!val || val.kind === D.V.BOTTOM) return attach(D.opaque([], 'Promise', loc));
+  if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
+    let acc = null;
+    for (const v of val.variants) {
+      const a = attach(v);
+      acc = acc ? D.join(acc, a) : a;
+    }
+    return acc;
+  }
+  return attach(val);
+}
+
+// The box a `then` / `catch` call on a boxed promise
+// settles: one per (parent box, call site).
+function derivedPromiseBox(ctx, parentBox, instr) {
+  return promiseBoxFor(ctx, 'then:' + parentBox.key + '@' + (instr && instr._id != null ? instr._id : '?'));
+}
+
+function linkPromisePassThrough(ctx, from, to, kind) {
+  const list = kind === 'reject' ? from.passReject : from.passFulfil;
+  if (from === to || list.indexOf(to) !== -1) return;
+  list.push(to);
+}
+
+// The user-defined `then` method of a heap object (a "thenable"), or
+// null. Promises of the engine's own are not heap objects.
+function userThenOf(ctx, state, v, loc) {
+  if (!v || v.kind !== D.V.OBJECT || !v.objId) return null;
+  const cell = D.overlayGet(state.heap, v.objId);
+  if (!cell || !cell.fields) return null;
+  const thenVal = propLookupForVariant(ctx, state, v, { propName: 'then' }, loc);
+  if (!thenVal) return null;
+  const callables = D.disjunctVariants(thenVal).filter(x => x && (x.kind === D.V.CLOSURE || x.boundCall));
+  if (callables.length === 0) return null;
+  return callables.length === 1 ? callables[0] : D.disjunct(callables, loc);
+}
+
+// A promise resolved with `value` where `value` is, or may be, a user
+// thenable (`Promise.resolve(th)`, `return th` from an async
+// function): the promise adopts the thenable — its `then` is called
+// with the promise's resolving functions. Returns `{ state, value }`
+// with a boxed promise, or null when no variant of `value` is a
+// thenable and the ordinary representation applies.
+async function promiseResolvedWith(ctx, state, instr, value, loc, tag) {
+  if (!value || value.kind === D.V.BOTTOM) return null;
+  if (!D.disjunctVariants(value).some(v => userThenOf(ctx, state, v, loc))) return null;
+  const box = promiseBoxFor(ctx, siteObjId(ctx, state, instr, tag || 'thn'));
+  state = await settlePromiseBox(ctx, state, instr, box, false, value, loc);
+  return { state, value: withPromiseBox(null, box, loc) };
+}
+
+// settlePromiseBox — record that `box` may be resolved (or rejected)
+// with `val`, then run whatever is already waiting on it. Returns
+// the state after any reactions it ran. Resolving with a promise
+// adopts that promise's own outcome.
+async function settlePromiseBox(ctx, state, instr, box, isReject, val, loc) {
+  const work = [{ box, isReject, val }];
+  const linked = new Set();
+  while (work.length > 0) {
+    const item = work.pop();
+    const b = item.box;
+    let v = item.val || D.concrete(undefined, undefined, loc);
+    if (!item.isReject) {
+      // Adoption: `resolve(otherPromise)`.
+      const pvs = D.disjunctVariants(v);
+      let plain = null;
+      let adopted = false;
+      for (const pv of pvs) {
+        if (pv && pv.kind === D.V.OPAQUE && pv.typeName === 'Promise' &&
+            (pv.resolutionValue || pv.rejectionValue || pv._promiseBox || pv.innerType)) {
+          adopted = true;
+          if (pv.resolutionValue) work.push({ box: b, isReject: false, val: pv.resolutionValue });
+          if (pv.rejectionValue) work.push({ box: b, isReject: true, val: pv.rejectionValue });
+          if (pv._promiseBox && pv._promiseBox !== b) {
+            const src = pv._promiseBox;
+            linkPromisePassThrough(ctx, src, b, 'fulfil');
+            linkPromisePassThrough(ctx, src, b, 'reject');
+            if (src.value) work.push({ box: b, isReject: false, val: src.value });
+            if (src.rejected) work.push({ box: b, isReject: true, val: src.rejected });
+          }
+          if (!pv.resolutionValue && !pv._promiseBox && pv.innerType) {
+            work.push({ box: b, isReject: false, val: unwrapPromiseVariant(pv) });
+          }
+        } else if (pv && userThenOf(ctx, state, pv, loc)) {
+          // Adoption of a user thenable: `resolve({ then(res, rej) {…} })`
+          // calls its `then` with this promise's resolving functions.
+          adopted = true;
+          const thenKey = b.key + '|' + pv.objId;
+          if (!linked.has(thenKey)) {
+            linked.add(thenKey);
+            const fns = promiseResolverValues(b, loc);
+            const tr = await invokeCalleeValue(ctx, state, instr, userThenOf(ctx, state, pv, loc), pv,
+              [fns.resolveFn, fns.rejectFn], loc);
+            state = tr.state;
+          }
+        } else if (pv) {
+          plain = plain ? D.join(plain, pv) : pv;
+        }
+      }
+      if (adopted) {
+        if (!plain) continue;
+        v = plain;
+      }
+    }
+    const slot = item.isReject ? 'rejected' : 'value';
+    const prev = b[slot];
+    const next = prev ? D.join(prev, v) : v;
+    if (!prev || D.valueFingerprint(next) !== D.valueFingerprint(prev)) {
+      b[slot] = next;
+      ctx._promiseEpoch = (ctx._promiseEpoch || 0) + 1;
+    }
+    // Reactions registered before this settlement run now, in the
+    // settling job's state (their own walk as registered callbacks
+    // covers the rest).
+    const waiters = item.isReject ? b.onRejected : b.onFulfilled;
+    if (waiters && waiters.length > 0) {
+      const vfp = D.valueFingerprint(b[slot]);
+      for (let wi = 0; wi < waiters.length; wi++) {
+        const w = waiters[wi];
+        const fireKey = (item.isReject ? 'R:' : 'F:') + wi + ':' + vfp;
+        if (b.fired.has(fireKey)) continue;
+        b.fired.add(fireKey);
+        const r = await invokeCalleeValue(
+          ctx, state, w.instr || instr, w.cb,
+          D.concrete(undefined, undefined, w.loc || loc), [b[slot]], w.loc || loc
+        );
+        state = r.state;
+      }
+    }
+    const pass = item.isReject ? b.passReject : b.passFulfil;
+    for (let pi = 0; pi < pass.length; pi++) {
+      const lk = b.key + '>' + pass[pi].key + ':' + slot + ':' + D.valueFingerprint(b[slot]);
+      if (linked.has(lk)) continue;
+      linked.add(lk);
+      work.push({ box: pass[pi], isReject: item.isReject, val: b[slot] });
+    }
+  }
+  return state;
+}
+
+// An `await` (which cannot be re-run on its own) read `box`. Remember
+// what it saw while the top-level job was being walked, so the driver
+// can tell whether a later settlement made that read stale.
+function promiseBoxFingerprint(box) {
+  return (box.value ? D.valueFingerprint(box.value) : '-') + '/' +
+    (box.rejected ? D.valueFingerprint(box.rejected) : '-');
+}
+
+function noteAwaitRead(ctx, box) {
+  if (!ctx._inTopLevelWalk) return;
+  if (!ctx._awaitReads) ctx._awaitReads = new Map();
+  ctx._awaitReads.set(box, promiseBoxFingerprint(box));
+}
+
+// True when some promise box awaited during the top-level walk has
+// since been settled with more than that `await` saw.
+function hasStaleAwaitReads(ctx) {
+  if (!ctx._awaitReads) return false;
+  for (const [box, fp] of ctx._awaitReads) {
+    if (promiseBoxFingerprint(box) !== fp) return true;
+  }
+  return false;
+}
+
+// Values the promise boxes keep alive (heap GC roots for the driver).
+function promiseBoxRoots(ctx) {
+  const out = [];
+  if (!ctx._promiseResolveBoxes) return out;
+  for (const box of ctx._promiseResolveBoxes.values()) {
+    if (box.value) out.push(box.value);
+    if (box.rejected) out.push(box.rejected);
+    for (const w of box.onFulfilled) if (w.cb) out.push(w.cb);
+    for (const w of box.onRejected) if (w.cb) out.push(w.cb);
+  }
+  return out;
 }
 
 function replaceHeapCell(state, objId, cell, weak) {
@@ -4960,10 +6612,15 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
   const pureArgsFp = (heapIndependentInputs && !calleeFn._usesThis && thisValue)
     ? buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, null, false, effectiveArgs)
     : argsFingerprint;
+  // Promise boxes are state the heap tag does not cover: a summary
+  // computed before a box was settled must not be replayed after.
+  const boxEpochKey = (ctx._promiseResolveBoxes && ctx._promiseResolveBoxes.size > 0)
+    ? '|pe=' + (ctx._promiseEpoch || 0)
+    : '';
   const pureCacheKey = heapIndependentInputs
-    ? ('b=' + calleeFn.id + '|a=' + pureArgsFp + '|p=' + pathKey + '|s=' + effLiveSlotsKey)
+    ? ('b=' + calleeFn.id + '|a=' + pureArgsFp + '|p=' + pathKey + '|s=' + effLiveSlotsKey + boxEpochKey)
     : null;
-  const baseCacheKey = 'b=' + calleeFn.id + '|a=' + argsFingerprint + '|h=' + heapTag + '|p=' + pathKey + '|s=' + effLiveSlotsKey;
+  const baseCacheKey = 'b=' + calleeFn.id + '|a=' + argsFingerprint + '|h=' + heapTag + '|p=' + pathKey + '|s=' + effLiveSlotsKey + boxEpochKey;
   const siteCacheKey = baseCacheKey + '|cs=' + instr._id;
   let calleeResult = cacheAllowed
     ? ((pureCacheKey && calleeFn._summaryCache.get(pureCacheKey)) ||
@@ -4984,6 +6641,11 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
     if (!ctx._syncInvokedZeroArgFns) ctx._syncInvokedZeroArgFns = new Set();
     ctx._syncInvokedZeroArgFns.add(calleeFn.id);
   }
+  // Functions the analysed code itself calls (see entry points: a
+  // function published on the global object is an entry point only
+  // while nothing analysed calls it).
+  if (!ctx._invokedFns) ctx._invokedFns = new Set();
+  ctx._invokedFns.add(calleeFn.id);
   calleeInit = D.pushCallStack(calleeInit, recursionFrame);
 
   const savedPath = ctx.currentPath;
@@ -5009,7 +6671,10 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
   nextEnvCells[calleeFn.id] = calleeEnvCellId;
   const genYieldBag = calleeFn.isGenerator ? { items: [], exact: true } : null;
   if (!cacheHit) {
-    ctx._currentThisValue = thisValue || null;
+    // An arrow function has no `this` of its own: one that reads
+    // `this` directly (rather than through its host's lexical
+    // register) sits at the top level, where `this` is the global.
+    ctx._currentThisValue = calleeFn.isArrow ? null : (thisValue || null);
     ctx._currentNewTarget = callNewTarget;
     ctx._liveSlots = mergedLiveSlots;
     ctx._envCells = nextEnvCells;
@@ -5178,6 +6843,10 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
     }
     gFields.__genCursor__ = D.concrete(0, 'number', loc);
     if (genRet && genRet.kind !== D.V.BOTTOM) gFields.__genReturn__ = genRet;
+    // The body runs when the generator is CONSUMED, so what it throws
+    // surfaces at `next()` / `for…of` / spread, not at this call.
+    const genThrown = calleeResult && calleeResult.thrownValue;
+    if (genThrown && genThrown.kind !== D.V.BOTTOM) gFields.__genThrown__ = genThrown;
     if (genYieldBag && !genYieldBag.exact) {
       gFields.__widened__ = D.concrete(true, 'boolean', loc);
     }
@@ -5226,7 +6895,15 @@ async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, th
   // A synchronous function propagates its uncaught `thrownValue` into
   // `__pendingThrown__` so an enclosing try/catch handler binds it.
   if (calleeFn.isAsync && (returnValue || thrownValue)) {
-    returnValue = wrapPromiseValue(alwaysThrows ? null : returnValue, loc, thrownValue);
+    const adopted = (!alwaysThrows && !thrownValue)
+      ? await promiseResolvedWith(ctx, state, instr, returnValue, loc, 'athn')
+      : null;
+    if (adopted) {
+      state = adopted.state;
+      returnValue = adopted.value;
+    } else {
+      returnValue = wrapPromiseValue(alwaysThrows ? null : returnValue, loc, thrownValue);
+    }
   } else if (!calleeFn.isAsync && alwaysThrows && thrownValue && thrownValue.kind !== D.V.BOTTOM) {
     state = markDefiniteThrow(ctx, state, thrownValue, loc);
   } else if (!calleeFn.isAsync && thrownValue && thrownValue.kind !== D.V.BOTTOM) {
@@ -5353,23 +7030,88 @@ async function dispatchBuiltinBoundMethod(ctx, state, instr, effCallee, effThis,
     }
     return { state, value: D.opaque([], 'String', loc) };
   }
+  // `Object.prototype.valueOf` returns its receiver unchanged.
+  if (effCallee.ownerType === 'Object' && effCallee.methodName === 'valueOf' && effThis) {
+    const recv = unwrapPromiseValue(effThis);
+    if (recv && recv.kind !== D.V.BOTTOM &&
+        !(recv.kind === D.V.CONCRETE && (recv.value === null || recv.value === undefined))) {
+      return { state, value: recv };
+    }
+  }
   if (effCallee.ownerType === 'Object' && effCallee.methodName === 'hasOwnProperty') {
     const res = evalObjectHasKey(state, effThis, effArgs[0], false, loc, ctx.typeDB);
     if (res) return { state, value: res };
     return { state, value: D.opaque([], 'Boolean', loc) };
   }
-  if (effCallee.ownerType === 'Array' && effThis && effCallee.methodName) {
-    const arrInstr = {
+  // Any other detached prototype method (`Array.prototype.slice.call(x)`,
+  // `String.prototype.trim.call(s)`, `Number.prototype.toFixed.call(n, 2)`):
+  // run the receiver-typed built-in model with the explicit `this`.
+  if (effThis && effCallee.methodName && effCallee.ownerType !== 'Function') {
+    const detachedInstr = {
       _id: instr._id,
       calleeName: null,
       methodName: effCallee.methodName,
       args: [],
       spreadAt: null,
     };
-    const bmRes = await applyBuiltinMethodCall(ctx, state, arrInstr, effThis, effArgs, loc, effCallee);
+    // An Array method borrowed for an array-LIKE object
+    // (`[].slice.call({0: x, length: 1})`) reads `length` and the
+    // index properties: run the Array model on that view.
+    if (effCallee.ownerType === 'Array') {
+      const view = arrayLikeView(ctx, state, detachedInstr, effThis, loc);
+      if (view) {
+        const vRes = await applyBuiltinMethodCall(ctx, view.state, detachedInstr, view.value, effArgs, loc, effCallee);
+        if (vRes) return vRes;
+      }
+    }
+    const bmRes = await applyBuiltinMethodCall(ctx, state, detachedInstr, effThis, effArgs, loc, effCallee);
     if (bmRes) return bmRes;
   }
   return null;
+}
+
+// arrayLikeView — the Array an Array.prototype method sees when its
+// receiver is a plain object with a `length` and index properties.
+// Returns `{ state, value }` (a fresh Array holding the indexed
+// elements; exact when `length` is a known integer, otherwise a
+// widened one), or null when the receiver is not such an object —
+// real arrays, `arguments` and typed collections keep their own models.
+function arrayLikeView(ctx, state, instr, recv, loc) {
+  const v = unwrapPromiseValue(recv);
+  // A host list (`NodeList`, `HTMLCollection`, `FileList`): unknown
+  // length, elements of the type the TypeDB says it iterates.
+  if (v && v.kind === D.V.OPAQUE && v.typeName && v.typeName !== 'Array') {
+    const elemType = iteratedElementTypeForValue(ctx, v);
+    if (!elemType) return null;
+    const elem = D.opaque(v.assumptionIds || [], elemType, loc, v.labels);
+    const hostRes = allocArrayFromValues(ctx, state, instr, 'alv', [elem], null, loc);
+    return { state: hostRes.state, value: hostRes.ref };
+  }
+  if (!v || v.kind !== D.V.OBJECT || !v.objId) return null;
+  const cell = D.overlayGet(state.heap, v.objId);
+  if (!cell || !cell.fields || (cell.kind !== 'Object' && cell.kind !== 'object')) return null;
+  if (isArrayCell(v, cell) || cell.fields.length === undefined) return null;
+  const lenV = cell.fields.length;
+  const exact = (lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number' &&
+    Number.isInteger(lenV.value) && lenV.value >= 0) ? lenV.value : null;
+  const items = [];
+  if (exact !== null) {
+    for (let i = 0; i < exact; i++) {
+      const fv = cell.fields[String(i)];
+      items.push(fv !== undefined ? fv : D.concrete(undefined, undefined, loc));
+    }
+  } else {
+    let joined = null;
+    for (const k in cell.fields) {
+      if (!/^\d+$/.test(k)) continue;
+      joined = joined ? D.join(joined, cell.fields[k]) : cell.fields[k];
+    }
+    const dyn = cell.fields.__any__ || cell.fields.__opaqueSource__ || null;
+    if (dyn) joined = joined ? D.join(joined, dyn) : dyn;
+    if (joined) items.push(joined);
+  }
+  const res = allocArrayFromValues(ctx, state, instr, 'alv', items, exact, loc);
+  return { state: res.state, value: res.ref };
 }
 
 async function invokeCalleeValue(ctx, state, instr, calleeVal, thisVal, args, loc) {
@@ -5420,19 +7162,12 @@ async function invokeCalleeValue(ctx, state, instr, calleeVal, thisVal, args, lo
       }
     }
   }
-  if (effCallee && effCallee._promiseResolveToken && ctx._promiseResolveBoxes) {
-    const box = ctx._promiseResolveBoxes.get(effCallee._promiseResolveToken);
+  if (effCallee && (effCallee._promiseResolveToken || effCallee._promiseRejectToken) && ctx._promiseResolveBoxes) {
+    const isReject = !effCallee._promiseResolveToken;
+    const box = ctx._promiseResolveBoxes.get(effCallee._promiseResolveToken || effCallee._promiseRejectToken);
     if (box) {
-      const rv = effArgs[0] || D.concrete(undefined, undefined, loc);
-      box.value = box.value ? D.join(box.value, rv) : rv;
-    }
-    return { state, value: D.concrete(undefined, undefined, loc) };
-  }
-  if (effCallee && effCallee._promiseRejectToken && ctx._promiseResolveBoxes) {
-    const box = ctx._promiseResolveBoxes.get(effCallee._promiseRejectToken);
-    if (box) {
-      const rj = effArgs[0] || D.concrete(undefined, undefined, loc);
-      box.rejected = box.rejected ? D.join(box.rejected, rj) : rj;
+      state = await settlePromiseBox(ctx, state, instr, box, isReject,
+        effArgs[0] || D.concrete(undefined, undefined, loc), loc);
     }
     return { state, value: D.concrete(undefined, undefined, loc) };
   }
@@ -5459,15 +7194,257 @@ async function invokeCalleeValue(ctx, state, instr, calleeVal, thisVal, args, lo
   }
   const tdbRes = resolveCallReturnViaDB(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee, false);
   if (tdbRes) {
+    // A TypeDB-described method reached indirectly
+    // (`[].forEach.call(nodeList, fn)`, `el.addEventListener.call(el, …)`)
+    // invokes / registers its callback arguments just as a direct call does.
+    if (effCallee && effCallee.kind === D.V.BOUND_METHOD && syntheticInstr.methodName) {
+      await walkCallbackArgs(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee);
+    }
     const nextState = applyCallWrites(ctx, state, effThis, effArgs, tdbRes.desc, loc);
     return { state: nextState, value: tdbRes.value };
   }
   const reached = collectReachableHeapTaint(state, effThis ? [effThis, ...effArgs] : effArgs);
-  return { state, value: D.opaque(reached.chainIds, null, loc, reached.labels) };
+  // A callee value the analysis cannot see into, invoked indirectly
+  // (`f.call(x, v)`, a stored callback): same contract as a direct
+  // unresolved call.
+  const chain = reached.chainIds.slice();
+  const isUnknownCallable = !!(effCallee && (effCallee.kind === D.V.TOP ||
+    (effCallee.kind === D.V.OPAQUE && !effCallee.unknownMemberOf &&
+     (!effCallee.typeName || effCallee.typeName === 'Function' || effCallee.typeName === 'Object'))));
+  if (isUnknownCallable) {
+    const a = ctx.assumptions.raise(
+      REASONS.OPAQUE_CALL,
+      'indirect call to an unresolved or unanalysed callee — return value conservatively inherits all argument labels',
+      loc,
+      { chain: chain.length > 0 ? chain : undefined }
+    );
+    chain.push(a.id);
+    recordCallTaintEscapes(ctx, state, syntheticInstr, loc, effCallee, effThis, effArgs,
+      unresolvedCalleeReason(ctx, effCallee), a.id);
+  }
+  return { state, value: D.opaque(chain, null, loc, reached.labels) };
 }
 
 
 
+
+// --- Taint escapes ---------------------------------------------------------
+//
+// A tainted value handed to code the analysis cannot see — an
+// unresolved callee, a function from a module that was not provided,
+// a property of an object of unknown origin — has LEFT the analysed
+// program. Whether it reaches a sink there is unknowable, so it is
+// neither a finding nor nothing: it is recorded as a first-class
+// `TaintEscape` on the trace (`trace.taintEscapes`), tied to the
+// soundness assumption raised at the same site.
+//
+// One record per (site, role, argument index); later arrivals at the
+// same site merge their sources and disjoin their path.
+function describeCallee(instr, callee, thisValue) {
+  if (instr && instr.calleeName) return instr.calleeName;
+  const m = (instr && instr.methodName) || (callee && callee.unknownMemberName) || null;
+  if (m) {
+    const recv = thisValue
+      ? (thisValue.globalName || thisValue.typeName || null)
+      : null;
+    return (recv ? recv : '<expr>') + '.' + m;
+  }
+  if (callee && callee.globalName) return callee.globalName;
+  return '<expr>';
+}
+
+function recordTaintEscape(ctx, state, loc, spec) {
+  if (ctx.taintEnabled === false || !ctx.taintEscapes) return;
+  const raw = spec.value;
+  if (!raw || raw.kind === D.V.BOTTOM) return;
+  // The value itself, or — for a container — an Opaque summarising
+  // every label reachable through it.
+  let carrier = unwrapPromiseValue(raw);
+  if (!carrier.labels || carrier.labels.size === 0 ||
+      carrier.kind === D.V.OBJECT || carrier.kind === D.V.DISJUNCT) {
+    const reached = collectReachableHeapTaint(state, [raw]);
+    if (reached.labels.size === 0) return;
+    carrier = D.opaque(reached.chainIds, null,
+      (raw.provenance && raw.provenance.length > 0) ? raw.provenance : loc, reached.labels);
+  }
+  // Reuse the flow recorder for source attribution (label, location,
+  // delivery, handler context) without emitting a flow.
+  const shim = Object.create(ctx);
+  shim.taintFlows = [];
+  shim._emittedFlowsByKey = new Map();
+  shim.nextFlowId = 0;
+  shim.taintEnabled = true;
+  emitTaintFlow(shim, { type: 'escape', prop: spec.callee, severity: 'info', exploit: null }, loc, carrier, null);
+  const proto = shim.taintFlows[0];
+  if (!proto) return;
+  const key = (loc && loc.file ? loc.file : '') + ':' + (loc && loc.pos != null ? loc.pos : -1) +
+    '|' + spec.role + '|' + (spec.argIndex != null ? spec.argIndex : '');
+  if (!ctx._taintEscapesByKey) ctx._taintEscapesByKey = new Map();
+  const prev = ctx._taintEscapesByKey.get(key);
+  if (prev) {
+    const seen = new Set(prev.source.map(s => s.label + '|' + (s.delivery || '') + '|' + (s.queryParam || '')));
+    for (const s of proto.source) {
+      const k = s.label + '|' + (s.delivery || '') + '|' + (s.queryParam || '');
+      if (!seen.has(k)) { seen.add(k); prev.source.push(s); }
+    }
+    prev.pathFormula = D.joinPaths(prev.pathFormula, proto.pathFormula);
+    const ids = new Set(prev.assumptionIds);
+    for (const id of proto.assumptionIds) ids.add(id);
+    if (spec.assumptionId != null) ids.add(spec.assumptionId);
+    prev.assumptionIds = Array.from(ids);
+    return;
+  }
+  const ids = proto.assumptionIds.slice();
+  if (spec.assumptionId != null && ids.indexOf(spec.assumptionId) === -1) ids.push(spec.assumptionId);
+  const rec = {
+    id: ctx.taintEscapes.length + 1,
+    source: proto.source,
+    callee: spec.callee,
+    role: spec.role,
+    argIndex: spec.argIndex != null ? spec.argIndex : null,
+    site: loc,
+    reason: spec.reason,
+    assumptionId: spec.assumptionId != null ? spec.assumptionId : null,
+    assumptionIds: ids,
+    pathFormula: proto.pathFormula,
+  };
+  ctx._taintEscapesByKey.set(key, rec);
+  ctx.taintEscapes.push(rec);
+}
+
+// Record every tainted argument (and a tainted object receiver) of a
+// call whose callee is outside the analysed code.
+function recordCallTaintEscapes(ctx, state, instr, loc, callee, thisValue, args, reason, assumptionId) {
+  if (ctx.taintEnabled === false || !ctx.taintEscapes) return;
+  const name = describeCallee(instr, callee, thisValue);
+  for (let i = 0; i < args.length; i++) {
+    recordTaintEscape(ctx, state, loc, {
+      value: args[i], role: 'argument', argIndex: i, callee: name, reason, assumptionId,
+    });
+  }
+  // `this`: only a heap object the unknown function can read from.
+  const recv = thisValue ? unwrapPromiseValue(thisValue) : null;
+  if (recv && D.disjunctVariants(recv).some(v => v && v.kind === D.V.OBJECT)) {
+    recordTaintEscape(ctx, state, loc, {
+      value: recv, role: 'receiver', argIndex: null, callee: name, reason, assumptionId,
+    });
+  }
+}
+
+// Which assumption explains why `callee` is not analysable?
+// `external-module` when the callee value was bound by an import the
+// driver could not resolve (the import statement's site is in
+// `ctx.externalImportSites`); `opaque-call` otherwise.
+function unresolvedCalleeReason(ctx, callee) {
+  if (callee && callee.assumptionIds && ctx.assumptions && typeof ctx.assumptions.recordOf === 'function') {
+    for (let i = 0; i < callee.assumptionIds.length; i++) {
+      const a = ctx.assumptions.recordOf(callee.assumptionIds[i]);
+      if (!a) continue;
+      if (a.reason === REASONS.EXTERNAL_MODULE) return REASONS.EXTERNAL_MODULE;
+      if (ctx.externalImportSites && a.location &&
+          ctx.externalImportSites.has(a.location.file + ':' + a.location.pos)) {
+        return REASONS.EXTERNAL_MODULE;
+      }
+    }
+  }
+  return REASONS.OPAQUE_CALL;
+}
+
+// Is `callee` precisely known to be a non-function at this call?
+//
+// A concrete non-function value qualifies when it did not come out
+// of missing knowledge: a bare call (`var f; f()`), or a method
+// call on a receiver whose every property the engine tracks (plain
+// user object, class instance, function). A method call on a
+// built-in receiver never qualifies — `propLookupForVariant` does
+// not hand out `undefined` for those, and this check keeps it that
+// way for any other path a concrete callee might arrive by.
+function isDefinitelyNotCallable(ctx, state, instr, callee, thisValue) {
+  if (!callee || callee.kind !== D.V.CONCRETE) return false;
+  if (!instr.methodName || !thisValue) return true;
+  const variants = D.disjunctVariants(thisValue);
+  if (variants.length === 0) return false;
+  for (let i = 0; i < variants.length; i++) {
+    const tv = variants[i];
+    if (!tv) return false;
+    if (tv.kind === D.V.CLOSURE || tv.kind === D.V.BOUND_METHOD) continue;
+    if (tv.kind === D.V.KEY_LIST) continue;
+    if (tv.kind !== D.V.OBJECT || !tv.objId) return false;
+    const cell = D.overlayGet(state.heap, tv.objId);
+    if (!cell) continue;
+    if (cell.kind === 'Class' || cell.proto === null || cell.nullProto) continue;
+    if (cell.fields && hasOwn(cell.fields, instr.methodName)) continue;
+    if (!isClosedShapeCell(ctx, state, tv, cell)) return false;
+  }
+  return true;
+}
+
+// --- Code from data ------------------------------------------------------------
+//
+// `eval(s)`, `new Function(…, s)` and `setTimeout(s, n)` run the code
+// in the string `s`. Where `s` is a string literal the code was
+// inlined before lowering (inline-code.js) and no such call reaches
+// the engine. A call that DOES reach it therefore runs code the
+// analysis has not seen — the string is computed, concatenated, read
+// from somewhere, or the evaluator was reached through an alias — and
+// whatever that code does (sinks, writes to analysed state) is
+// missing from the result. That is the `code-from-data` soundness
+// assumption. It is independent of the code-injection FINDING, which
+// is emitted when the string carries taint.
+function codeEvaluatorOf(ctx, callee) {
+  if (!callee) return null;
+  if (callee.kind === D.V.BOUND_METHOD && callee.ownerType === 'Window') {
+    if (callee.methodName === 'eval') return 'eval';
+    if (callee.methodName === 'setTimeout' || callee.methodName === 'setInterval') return 'timer';
+    return null;
+  }
+  if (callee.kind !== D.V.OPAQUE || !callee.typeName) return null;
+  if (callee.typeName === 'GlobalEval') return 'eval';
+  if (callee.typeName === 'GlobalSetTimeout' || callee.typeName === 'GlobalSetInterval') return 'timer';
+  return (callee.typeName === 'GlobalFunctionCtor' || TDB.builtinNameOf(ctx.typeDB, callee) === 'Function')
+    ? 'Function'
+    : null;
+}
+
+function noteCodeFromData(ctx, callee, args, loc) {
+  const kind = codeEvaluatorOf(ctx, callee);
+  if (!kind || !args || args.length === 0) return null;
+  // The literal at this call was inlined beside it: nothing unseen runs.
+  const inlinedSites = ctx.module && ctx.module._inlinedCodeSites;
+  if (inlinedSites && loc && inlinedSites.has((loc.file || '') + ':' + (loc.pos || 0))) return null;
+  const code = unwrapPromiseValue(kind === 'Function' ? args[args.length - 1] : args[0]);
+  if (!code || code.kind === D.V.BOTTOM) return null;
+  const variants = D.disjunctVariants(code);
+  let sawString = false;
+  let allConcrete = true;
+  for (const v of variants) {
+    if (!v) continue;
+    if (v.kind === D.V.CONCRETE) {
+      if (typeof v.value === 'string') sawString = true;
+      continue;
+    }
+    // A timer's first argument is normally a function; only a value
+    // known to be a string is code. `eval` / `Function` evaluate
+    // whatever string they are given.
+    if (kind === 'timer') {
+      if (v.kind === D.V.OPAQUE && (v.typeName === 'String' || v.strPattern)) { sawString = true; allConcrete = false; }
+      continue;
+    }
+    if (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD) continue;
+    sawString = true;
+    allConcrete = false;
+  }
+  if (!sawString) return null;
+  const what = kind === 'eval' ? '`eval`' : (kind === 'Function' ? 'the `Function` constructor' : 'a string timer');
+  return ctx.assumptions.raise(
+    REASONS.CODE_FROM_DATA,
+    allConcrete
+      ? what + ' runs a code string that is known but not written as a literal at the call ' +
+        '(computed, or reached through an alias) — that code is not analysed'
+      : what + ' runs a code string built at run time — the code it runs is not analysed',
+    loc
+  );
+}
 
 async function applyCall(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
@@ -5492,6 +7469,15 @@ async function applyCall(ctx, state, instr) {
   if (callee && callee._proxyRevokeTarget) {
     state = writeHeapField(state, callee._proxyRevokeTarget, '__revoked__', D.concrete(true, 'boolean', loc));
     return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+  }
+  noteCodeFromData(ctx, callee, effectiveArgs, loc);
+  // `super(args)` in a class whose parent is a built-in
+  // (`class HttpError extends Error`): the built-in constructor
+  // initialises `this` with exactly these arguments.
+  if (instr.isSuperCtorCall && callee && callee.kind !== D.V.CLOSURE && callee.kind !== D.V.OBJECT &&
+      thisValue && thisValue.kind === D.V.OBJECT && TDB.builtinNameOf(ctx.typeDB, callee)) {
+    state = await _constructApi.adoptBuiltinInstance(ctx, state, instr, thisValue, callee, effectiveArgs, loc);
+    return D.setReg(state, instr.dest, thisValue);
   }
   if (callee && callee.kind === D.V.OBJECT && callee.objId) {
     const pCell = D.overlayGet(state.heap, callee.objId);
@@ -5520,47 +7506,12 @@ async function applyCall(ctx, state, instr) {
 
   // Synthetic `resolve(val)` / `reject(err)` tokens created by
   // `new Promise(executor)` or `Promise.withResolvers()`.
-  if (callee && callee._promiseResolveToken && ctx._promiseResolveBoxes) {
-    const box = ctx._promiseResolveBoxes.get(callee._promiseResolveToken);
+  if (callee && (callee._promiseResolveToken || callee._promiseRejectToken) && ctx._promiseResolveBoxes) {
+    const isReject = !callee._promiseResolveToken;
+    const box = ctx._promiseResolveBoxes.get(callee._promiseResolveToken || callee._promiseRejectToken);
     if (box) {
-      const rv = effectiveArgs[0] || D.concrete(undefined, undefined, loc);
-      box.value = box.value ? D.join(box.value, rv) : rv;
-      if (box.onFulfilled && box.onFulfilled.length > 0) {
-        const vfp = D.valueFingerprint(box.value);
-        for (let wi = 0; wi < box.onFulfilled.length; wi++) {
-          const w = box.onFulfilled[wi];
-          const fireKey = 'F:' + wi + ':' + vfp;
-          if (box.fired.has(fireKey)) continue;
-          box.fired.add(fireKey);
-          const r = await invokeCalleeValue(
-            ctx, state, w.instr || instr, w.cb,
-            D.concrete(undefined, undefined, w.loc || loc), [box.value], w.loc || loc
-          );
-          state = r.state;
-        }
-      }
-    }
-    return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
-  }
-  if (callee && callee._promiseRejectToken && ctx._promiseResolveBoxes) {
-    const box = ctx._promiseResolveBoxes.get(callee._promiseRejectToken);
-    if (box) {
-      const rj = effectiveArgs[0] || D.concrete(undefined, undefined, loc);
-      box.rejected = box.rejected ? D.join(box.rejected, rj) : rj;
-      if (box.onRejected && box.onRejected.length > 0) {
-        const vfp = D.valueFingerprint(box.rejected);
-        for (let wi = 0; wi < box.onRejected.length; wi++) {
-          const w = box.onRejected[wi];
-          const fireKey = 'R:' + wi + ':' + vfp;
-          if (box.fired.has(fireKey)) continue;
-          box.fired.add(fireKey);
-          const r = await invokeCalleeValue(
-            ctx, state, w.instr || instr, w.cb,
-            D.concrete(undefined, undefined, w.loc || loc), [box.rejected], w.loc || loc
-          );
-          state = r.state;
-        }
-      }
+      state = await settlePromiseBox(ctx, state, instr, box, isReject,
+        effectiveArgs[0] || D.concrete(undefined, undefined, loc), loc);
     }
     return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
   }
@@ -5628,6 +7579,11 @@ async function applyCall(ctx, state, instr) {
   //
   // Fans out across both Disjunct receivers (`(anchor|iframe).method()`)
   // and Disjunct callees (`[eval, safeFn][i](x)`).
+  {
+    const coercedArgs = await coerceSinkArgs(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+    state = coercedArgs.state;
+    effectiveArgs = coercedArgs.args;
+  }
   if (thisValue && thisValue.kind === D.V.DISJUNCT) {
     for (const thisVariant of thisValue.variants) {
       maybeEmitSinkFlowForCall(ctx, instr, thisVariant, effectiveArgs, loc, callee, false);
@@ -5802,7 +7758,10 @@ async function applyCall(ctx, state, instr) {
     state = markMayThrow(state);
     return D.setReg(state, instr.dest, tdbResult);
   }
-  if (callee && callee.kind === D.V.CONCRETE) {
+  // Calling a value that is KNOWN not to be a function is a TypeError.
+  // "Known" is the operative word: a callee the engine merely has no
+  // model for falls through to the unresolved-call fallback below.
+  if (isDefinitelyNotCallable(ctx, state, instr, callee, thisValue)) {
     state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
     return D.setReg(state, instr.dest, D.bottom());
   }
@@ -5819,10 +7778,13 @@ async function applyCall(ctx, state, instr) {
   for (let ai = 0; ai < effectiveArgs.length; ai++) {
     const av = effectiveArgs[ai];
     if (!av) continue;
-    for (const v of D.disjunctVariants(av)) {
-      if (v && v.kind === D.V.CLOSURE && v.functionId) {
-        await walkCallback(ctx, state, v, loc, null, null, null, null, true);
-      }
+    const cbTargets = resolveCallableTargets(ctx, state, av, loc, { listenerObject: false }).targets;
+    for (const target of cbTargets) {
+      await walkCallback(ctx, state, target.closure, loc, null, null, null, null, true, {
+        native: target.native,
+        thisValue: target.hasBoundThis ? target.thisValue : null,
+        boundArgs: target.boundArgs,
+      });
     }
   }
   const reached = collectReachableHeapTaint(
@@ -5830,13 +7792,25 @@ async function applyCall(ctx, state, instr) {
   );
   const conservativeLabels = reached.labels;
   const conservativeChain = reached.chainIds.slice();
+  const unmodelledOwner = (callee && callee.unknownMemberOf) ||
+    (instr.methodName && thisValue ? primitiveTypeOfValue(thisValue) : null);
   const a = ctx.assumptions.raise(
     REASONS.OPAQUE_CALL,
-    'call to unresolved or unanalysed callee — return value conservatively inherits all argument labels',
+    unmodelledOwner
+      ? 'call to `' + unmodelledOwner + '.prototype.' + (instr.methodName || callee.unknownMemberName || '?') +
+        '`, a built-in member with no model — return value conservatively inherits receiver and argument labels'
+      : 'call to unresolved or unanalysed callee — return value conservatively inherits all argument labels',
     loc,
     { chain: conservativeChain.length > 0 ? conservativeChain : undefined }
   );
   conservativeChain.push(a.id);
+  // Tainted data handed to code outside the analysis is recorded as a
+  // taint escape. A built-in member that merely lacks a model is not
+  // "outside": its result keeps the taint and the flow continues.
+  if (!unmodelledOwner) {
+    recordCallTaintEscapes(ctx, state, instr, loc, callee, thisValue, effectiveArgs,
+      unresolvedCalleeReason(ctx, callee), a.id);
+  }
   state = markMayThrow(state);
   return D.setReg(state, instr.dest,
     D.opaque(conservativeChain, null, loc, conservativeLabels));
@@ -5946,7 +7920,12 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
     if (field) {
       const variants = D.disjunctVariants(thisValue);
       for (const variant of variants) {
-        const tracked = domCellRead(state, variant.domCell, field);
+        let tracked = domCellRead(state, variant.domCell, field);
+        // The same state through its other face (the reflecting
+        // property, `dataset`) or through another access path.
+        if (!tracked && field.startsWith('attr:')) {
+          tracked = domAttrFallbackRead(ctx, state, variant, field.slice('attr:'.length), loc);
+        }
         if (tracked) {
           trackedDomAcc = trackedDomAcc ? D.join(trackedDomAcc, tracked) : tracked;
         } else {
@@ -6049,8 +8028,11 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
             : D.opaque([], null, loc, resultLabels);
         }
       }
+      // Facts survive a call only as far as the TypeDB method descriptor
+      // declares (`facts: 'identity' | 'case' | 'substring'`); the
+      // default is to drop them.
       if (carrier && carrier.sanitizedFor && carrier.sanitizedFor.size > 0) {
-        resultSanitizedFor = carrier.sanitizedFor;
+        resultSanitizedFor = TF.propagate(desc.facts || null, TF.factsOfValue(carrier));
       }
     }
   }
@@ -6125,7 +8107,9 @@ function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, ca
       resolved.prop || instr.methodName || instr.calleeName || '',
       argStrings,
       thisValue && thisValue.domCell);
-    if (cell) result = D.withDomCell(result, cell);
+    const canonCell = canonicalDomCell(cell, resolved.prop || instr.methodName || instr.calleeName || '',
+      argStrings, thisValue && thisValue.domCell);
+    if (canonCell) result = D.withDomCell(result, canonCell);
   } else if ((instr.methodName === 'createElement' || instr.methodName === 'createElementNS') &&
       thisValue && (thisValue.typeName === 'Document' || thisValue.typeName === 'HTMLDocument' || thisValue.typeName === 'XMLDocument')) {
     result = D.withDomCell(result, 'cel:' + siteObjId(ctx, state, instr, 'cel'));
@@ -6234,6 +8218,7 @@ function applyCallWrites(ctx, state, thisValue, argValues, desc, loc) {
           state = writeHeapField(state, variant.domCell, field, nextVal);
         }
       }
+      if (field.startsWith('attr:')) state = domPoolWrite(ctx, state, field.toLowerCase(), written);
     }
   }
   if (!desc.writes || desc.writes.length === 0) return state;
@@ -6353,11 +8338,31 @@ async function applyCast(ctx, state, instr) {
       if (!v || v.kind === D.V.BOTTOM) continue;
       let rej = v.rejectionValue || null;
       let res = v.resolutionValue || null;
-      if (v._promiseBox && v.objId) {
-        const bc = D.overlayGet(state.heap, v.objId);
-        if (bc && bc.fields) {
-          if (bc.fields.rejected) rej = rej ? D.join(rej, bc.fields.rejected) : bc.fields.rejected;
-          if (bc.fields.value) res = res ? D.join(res, bc.fields.value) : bc.fields.value;
+      let pendingBox = v._promiseBox || null;
+      // Thenable: `await obj` calls `obj.then(resolve, reject)`.
+      if (!pendingBox && v.kind === D.V.OBJECT && v.objId) {
+        const thenFn = propLookupForVariant(ctx, state, v, { propName: 'then' }, loc);
+        if (thenFn && resolveCallableTargets(ctx, state, thenFn, loc, null).targets.length > 0) {
+          const tbox = promiseBoxFor(ctx, siteObjId(ctx, state, instr, 'thenable'));
+          const fns = promiseResolverValues(tbox, loc);
+          const tr = await invokeCalleeValue(ctx, state, instr, thenFn, v, [fns.resolveFn, fns.rejectFn], loc);
+          state = tr.state;
+          pendingBox = tbox;
+        }
+      }
+      if (pendingBox) {
+        // Whatever the promise's resolver functions have delivered so
+        // far; the driver re-walks this code if more arrives later.
+        if (pendingBox.rejected) rej = rej ? D.join(rej, pendingBox.rejected) : pendingBox.rejected;
+        if (pendingBox.value) res = res ? D.join(res, pendingBox.value) : pendingBox.value;
+        noteAwaitRead(ctx, pendingBox);
+        allDefinitelyRejected = false;
+        if (pendingBox !== v._promiseBox) {
+          // Thenable object: the await yields only what it resolved with.
+          if (rej && rej.kind !== D.V.BOTTOM) rejectedJoined = rejectedJoined ? D.join(rejectedJoined, rej) : rej;
+          if (res && res.kind !== D.V.BOTTOM) resolvedJoined = resolvedJoined ? D.join(resolvedJoined, res) : res;
+          else anyOpaquePromise = true;
+          continue;
         }
       }
       if (rej && rej.kind !== D.V.BOTTOM) {
@@ -6366,7 +8371,7 @@ async function applyCast(ctx, state, instr) {
       if (res && res.kind !== D.V.BOTTOM) {
         resolvedJoined = resolvedJoined ? D.join(resolvedJoined, res) : res;
         allDefinitelyRejected = false;
-      } else if (rej && rej.kind !== D.V.BOTTOM) {
+      } else if (rej && rej.kind !== D.V.BOTTOM && !pendingBox) {
         // Definitely-rejected Promise variant: does not fulfill.
       } else if (v.kind === D.V.OPAQUE && v.typeName === 'Promise') {
         anyOpaquePromise = true;
@@ -6461,6 +8466,7 @@ async function applyCast(ctx, state, instr) {
             }
           }
         }
+        if (cell.kind === 'Generator') state = raiseGeneratorThrow(state, cell);
         if (cell.kind === 'Set' || cell.kind === 'Generator' || cell.kind === 'Iterator') {
           const elems = collectSetElements(cell);
           if (elems.exact) {
@@ -6674,7 +8680,7 @@ async function applyCast(ctx, state, instr) {
   }
   if (instr.castKind === 'forInKeys') {
     const loc = instrLoc(ctx, instr);
-    const info = extractExactOwnObjectKeys(state, src);
+    const info = forInKeys(state, src);
     if (info) {
       return D.setReg(state, instr.dest, D.keyList(info.keys, info.isArray, loc));
     }
@@ -6888,6 +8894,7 @@ function ctorTypeName(ctx, ctorValue, instr) {
 }
 
 _builtinsApi = createBuiltins({
+  DEFAULT_ITERATOR_METHOD,
   ERROR_CTORS, GETTER_PREFIX, SETTER_PREFIX, ACCESSOR_SUFFIX, PROMISE_METHODS,
   hasOwn, dbType, mergeLabelSets, unwrapPromiseValue, wrapPromiseValue,
   collectReachableHeapTaint, allocSourceSym, allocChildSym, recordSourceDelivery,
@@ -6896,12 +8903,15 @@ _builtinsApi = createBuiltins({
   parseSimpleCaptureRegex, classifyBlobMime, buildConcreteRegExpValue,
   evalObjectHasKey, deletePropFromObjectCell, propLookupForVariant,
   writePropCore, writeHeapField, replaceHeapCell, writeHeapCell,
-  mergeOpaqueSourceIntoFields, collectWebPairEntries,
+  mergeOpaqueSourceIntoFields, collectWebPairEntries, enumerableOwnEntries, raiseGeneratorThrow,
   invokeCalleeValue, resolveCallReturnViaDB, applyCallWrites,
   expandSpreadArgs, applyConstructCore, siteObjId, serializeUrlSearchParamsValue,
   isInternalFieldKey, markEscapedObjIds, stateRegsMentionObjId,
   coerceObjectToPrimitive, materializeCustomIterable, invokeUserFunction,
   getProxyTrap, markMayThrow, markDefiniteThrow, emitTaintFlow,
+  promiseBoxFor, promiseResolverValues, withPromiseBox, settlePromiseBox,
+  derivedPromiseBox, linkPromisePassThrough, resolveCallableTargets, promiseResolvedWith,
+  lookupUserBuiltinProto, builtinProtoId,
 });
 
 const {
@@ -6924,6 +8934,8 @@ _constructApi = createConstruct({
   isArrayCell, isSetCell, isGeneratorCell, mapKeyForValue,
   collectSetElements, inspectArrayCell, allocArrayFromValues,
   siteObjId, markMayThrow, markDefiniteThrow, getProxyTrap,
+  promiseBoxFor, promiseResolverValues, withPromiseBox, settlePromiseBox,
+  recordCallTaintEscapes, unresolvedCalleeReason, replaceHeapCell, noteCodeFromData,
 });
 
 module.exports = {
@@ -6931,4 +8943,7 @@ module.exports = {
   computeBinOp,
   evalJsBinOp,
   walkRegisteredCallback,
+  hasStaleAwaitReads,
+  promiseBoxRoots,
+  registerEntryPoints,
 };

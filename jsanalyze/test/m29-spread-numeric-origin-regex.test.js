@@ -154,7 +154,7 @@ const tests = [
           const panel = document.getElementById('panel');
           const rows = location.hash.slice(1).split(',');
           panel.setHTMLUnsafe(rows.map(r => '<p>' + r + '</p>').join(''));
-        `, /panel\.replaceChildren\(\)/],
+        `, /panel\.replaceChildren\(__f\)/],
         ['createContextualFragment reduce', `
           const host = document.getElementById('host');
           const items = location.hash.slice(1).split(',');
@@ -164,7 +164,7 @@ const tests = [
         ['document.write map+join', `
           const items = location.hash.slice(1).split(',');
           document.write('<ul>' + items.map(x => '<li>' + x + '</li>').join('') + '</ul>');
-        `, /document\.body\.appendChild\(__f\)/],
+        `, /__jsaWrite\(__f\)/],
       ];
       for (const [label, code, expectedRe] of cases) {
         const out = await domConvert.convertProject({ 'app.js': code });

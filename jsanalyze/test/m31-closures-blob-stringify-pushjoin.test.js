@@ -292,7 +292,7 @@ const tests = [
           }
           document.getElementById('tbl').innerHTML = '<tbody>' + out.join('') + '</tbody>';
         `, [/createElement\("tbody"\)/, /createElement\("tr"\)/, /createElement\("td"\)/]],
-        ['forEach accumulator with outer wrapper + nested card + blocked onclick', `
+        ['forEach accumulator with outer wrapper + nested card + static onclick listener', `
           const items = JSON.parse(location.hash.slice(1));
           let h = '<ul class="cards">';
           items.forEach((x) => {
@@ -300,7 +300,7 @@ const tests = [
           });
           h += '</ul>';
           document.getElementById('list').innerHTML = h;
-        `, [/items\.forEach/, /createElement\("ul"\)/, /createElement\("b"\)/, /__safeNav/, /blocked: unsafe attribute "onclick"/]],
+        `, [/items\.forEach/, /createElement\("ul"\)/, /createElement\("b"\)/, /__safeNav/, /addEventListener\("click", function\(event\)/]],
       ];
 
       for (const [label, code, patterns] of cases) {

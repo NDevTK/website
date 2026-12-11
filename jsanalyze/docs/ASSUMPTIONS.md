@@ -130,8 +130,10 @@ plumbing. The analyzer cannot predict what URL will be sent.
 unknown.
 
 **How to narrow.** Sanitise (e.g. `encodeURIComponent`,
-`DOMPurify.sanitize`) before use. Sanitisers declared in the
-TypeDB clear the label on their output.
+`DOMPurify.sanitize`) before use. A sanitiser declared in the
+TypeDB attaches FACTS to its output (the label stays); the flow
+is dropped when the facts prove the value inert in the HTML /
+URL / code context it actually reaches (DESIGN-DECISIONS §D22).
 
 ### `persistent-state`
 
@@ -358,6 +360,25 @@ SMT reachability query include:
 No solver, no matter how advanced, can return a yes/no answer
 for these inputs.
 
+The same code marks the places where the engine declined to
+evaluate something exactly because a named bound
+(`src/bounds.js`, DESIGN-DECISIONS §D25) or the regex safety
+gate said no:
+
+- a regex from the analysed program was not run on a concrete
+  string because it can backtrack super-linearly, is outside
+  the engine's regex front end, or exceeds
+  `NATIVE_REGEX_STEP_BUDGET` for that subject (`details` starts
+  with "program regex not evaluated");
+- a concrete `repeat` / `padStart` / `padEnd` result longer
+  than `CONCRETE_STRING_FOLD_LIMIT` was not materialised;
+- a `re.test` over a finite language larger than
+  `REGEX_FINITE_LANGUAGE_LIMIT` was not expanded into a path
+  formula.
+
+In each case the result is treated as unknown and taint is
+preserved.
+
 **Severity.** `precision`. When SMT returns unknown, the
 analyzer treats the branch as reachable (sound over-approximation).
 
@@ -402,6 +423,30 @@ arg-to-heap side effects are not. A function `f(obj)` that
 mutates `obj.field` to a tainted value escapes detection until
 heap-escape / effect-summary analysis is added.
 
+**Taint escapes.** When a value carrying taint labels is an
+argument (or the `this` object) of such a call, the analysis
+additionally records a `TaintEscape` on `trace.taintEscapes`
+(`query.taintEscapes(trace)`), naming the source, the callee, the
+argument index, the call site and this assumption's id. The same
+happens for an unresolved constructor, for a function imported from
+a module that was not provided (reason `external-module`) and for a
+tainted value stored on an object of unknown origin (reason
+`heap-escape`). An escape is not a finding — nothing is known about
+what the receiving code does — but a trace with escapes is not a
+clean result either: tainted data left the analysed code at a
+known place. Calls to a built-in prototype member that merely has no
+model (`s.someNewStringMethod()`) raise `opaque-call` too, but are not
+escapes: the result keeps the receiver's and arguments' labels and
+the flow continues inside the analysed code.
+
+**Not a TypeError.** A method the TypeDB does not list on a built-in
+receiver (a primitive, an Array, a Map, a DOM object) is treated as an
+unmodelled member, never as `undefined`: calling it raises this
+assumption and execution continues. Only a call whose callee is
+precisely known not to be a function — a missing method on an object
+whose whole shape is tracked, a literal `undefined` — is a definite
+TypeError that ends the path.
+
 **How to narrow.** Add a TypeDB entry for the function
 declaring:
 - Argument types and how they flow to the return.
@@ -434,6 +479,19 @@ whose source is genuinely unavailable (Node native addons,
 binary imports), add TypeDB type declarations describing the
 module's exports.
 
+**Callers outside the input.** The same reason is raised in the
+other direction: a function the analysed code never calls but its
+environment can — an `export` of a root module, a function stored on
+the global object (`window.render = r`) that nothing analysed calls —
+is walked as an *entry point*. Each of its parameters is an unknown,
+**untainted** placeholder, and one `external-module` assumption per
+parameter records that the caller was not analysed. So
+`export function show() { el.innerHTML = location.hash }` is a
+finding; `export function show(el, h) { el.innerHTML = h }` is not —
+what `h` holds depends on a caller the analyser does not have — but
+it is not a clean result either: the assumption names the entry
+point. A function without parameters raises nothing.
+
 ### `code-from-data`
 
 **When raised.** Code whose **source is a runtime value** —
@@ -454,11 +512,26 @@ some sense — the term means nothing specific. `code-from-data`
 precisely names the condition: the code's source bytes are a
 runtime value, not a source-file constant.
 
-**Constant-string eval is NOT this class.** When `eval("...")`
-or `setTimeout("...", ms)` has a known constant string, the
-engine tokenizes the string and walks it inline without
-raising any assumption. The A11-closure pattern applies: the
-code is analyzable, just lexically embedded in a string.
+**String-literal code is NOT this class.** When the code argument
+of `eval("...")`, `setTimeout("...", ms)` / `setInterval`, or
+`new Function("a", "...")` / `Function(...)` is a string *literal*
+(also through `window.` / `self.` / `globalThis.`), the string is
+parsed and its code placed beside the call before lowering
+(`src/inline-code.js`): a direct `eval` in the scope it is written
+in, a timer string as an asynchronous callback, a `Function` body
+as a function. No assumption is raised; sinks inside the string are
+findings located at the call. The call itself stays in the trace
+(`trace.calls`, effect `code-eval`), so consumers still see that the
+page evaluates strings.
+
+**What does raise it.** Any call of those evaluators that reaches
+the engine with a string that was not inlined: a string built at run
+time, and also a string the engine knows but that was not a literal
+at the call — concatenated (`eval(a + "…")`), or evaluated through an
+alias (`var e = eval; e("…")`) — or a literal that does not parse.
+The assumption's `details` says which. (Timer arguments count only
+when they are known to be strings; an unresolvable callback is
+`opaque-call`.)
 
 **Why it's not eliminable in isolation.** For truly
 runtime-computed source, the bytes are determined by

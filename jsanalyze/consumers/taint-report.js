@@ -35,7 +35,7 @@
 
 'use strict';
 
-const { analyze, defaultTypeDB: TDB, smt: SMT, z3: Z3 } = require('../src/index.js');
+const { analyze, query, defaultTypeDB: TDB, smt: SMT, z3: Z3 } = require('../src/index.js');
 const PocOracle = require('./poc-oracle.js');
 
 // Trigger predicates: map TypeDB trigger-name → SMT helper.
@@ -1197,6 +1197,23 @@ async function analyzeReport(input, options) {
     byFile[file].push(f);
   }
 
+  // Taint escapes: tainted data that left the analysed code (an
+  // unresolved callee, an external module, an object of unknown
+  // origin). They are reported next to the flows but are NOT
+  // findings — nothing is known about what happens to the data — so
+  // they get no severity and no PoC, and `counts.total` excludes them.
+  const escapes = query.taintEscapes(trace).map(e => ({
+    id: e.id,
+    source: e.source,
+    callee: e.callee,
+    expression: e.expression || null,
+    role: e.role,
+    argIndex: e.argIndex,
+    site: e.site,
+    reason: e.reason,
+    assumptionId: e.assumptionId,
+  }));
+
   const counts = {
     total:    flows.length,
     critical: (bySeverity.critical || []).length,
@@ -1204,12 +1221,14 @@ async function analyzeReport(input, options) {
     medium:   (bySeverity.medium || []).length,
     low:      (bySeverity.low || []).length,
     refuted:  refuted.length,
+    escapes:  escapes.length,
   };
 
   return {
     schemaVersion: '2',
     flows,
     refuted,
+    escapes,
     grouped: { bySource, bySink, bySeverity, byFile },
     counts,
     partial:  trace.partial,
@@ -1227,7 +1246,8 @@ function render(report, opts) {
     (c.high     ? '  ' + c.high     + ' high'     : '') +
     (c.medium   ? '  ' + c.medium   + ' medium'   : '') +
     (c.low      ? '  ' + c.low      + ' low'      : '') +
-    (c.refuted  ? '  (' + c.refuted + ' refuted by SMT)' : ''));
+    (c.refuted  ? '  (' + c.refuted + ' refuted by SMT)' : '') +
+    (c.escapes  ? '  [' + c.escapes + ' taint escape(s) into unanalysed code]' : ''));
   if (report.partial) lines.push('  partial trace — analysis incomplete');
   if (report.warnings && report.warnings.length) {
     for (const w of report.warnings) {
@@ -1251,6 +1271,18 @@ function render(report, opts) {
       const poc = f.poc && f.poc.payload != null ? '  payload: ' + f.poc.payload : '';
       lines.push('    ' + (loc ? loc.file + ':' + loc.line : '?') +
         '  ->  ' + ((f.sink && f.sink.prop) || '?') + poc);
+    }
+  }
+  if (report.escapes && report.escapes.length > 0) {
+    lines.push('');
+    lines.push('  tainted data left the analysed code (not findings — the receiving code was not analysed):');
+    for (const e of report.escapes) {
+      const loc = e.site;
+      const labels = (e.source || []).map(s => s.label).filter((l, i, a) => a.indexOf(l) === i).join(', ');
+      const what = e.role === 'argument' ? 'argument ' + e.argIndex + ' of ' + e.callee
+        : (e.role === 'receiver' ? '`this` of ' + e.callee : 'assigned to ' + e.callee);
+      lines.push('    ' + (loc ? loc.file + ':' + loc.line : '?') + '  ' + labels + '  ->  ' + what +
+        '  (' + e.reason + ')');
     }
   }
   return lines.join('\n');

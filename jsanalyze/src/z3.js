@@ -43,6 +43,8 @@
 'use strict';
 
 const SMT = require('./smt.js');
+const RX = require('./regex.js');
+const BOUNDS = require('./bounds.js');
 const { REASONS } = require('./assumptions.js');
 
 // --- Loader ---------------------------------------------------------------
@@ -962,7 +964,7 @@ async function _solveWithStringNormalizers(formula, timeoutMs, opts) {
 
 async function _solveWithDecoderReduction(formula, timeoutMs, depth, opts) {
   if (!formula || typeof formula.expr !== 'string' ||
-      depth > 4 || !_hasSymbolicDecoder(formula.expr)) {
+      depth > BOUNDS.WITNESS_DECODER_NESTING_LIMIT || !_hasSymbolicDecoder(formula.expr)) {
     return await _getModelRaw(formula, timeoutMs);
   }
   const rep = _replaceOutermostDecoder(formula.expr, depth);
@@ -1617,7 +1619,7 @@ async function solveWithBrowserInvariants(candFormula, symbolTable, timeoutMs) {
 
 async function resolveVirtualDecoderRoots(witness, solveFormula, symbolTable, timeoutMs, depth) {
   depth = depth || 0;
-  if (!witness || !symbolTable || depth > 4) return null;
+  if (!witness || !symbolTable || depth > BOUNDS.WITNESS_DECODER_NESTING_LIMIT) return null;
 
   const childToParent = buildChildToParentMap(null, symbolTable);
   const jsonGroups = Object.create(null);
@@ -1777,8 +1779,16 @@ async function resolveVirtualDecoderRoots(witness, solveFormula, symbolTable, ti
     if (typeof g.meta.rePattern !== 'string' || !/^[dimsuv]*$/.test(cleanFlags)) {
       return { status: 'unknown', model: null };
     }
+    // The program's regex is only run natively when the engine's regex
+    // front end proves it free of super-linear backtracking.
+    const reParsed = RX.parseRegex(g.meta.rePattern, cleanFlags);
+    if (!reParsed.ok || !RX.executionProfile(reParsed).safe) {
+      return { status: 'unknown', model: null };
+    }
+    const reProfile = RX.executionProfile(reParsed);
     const jsRe = new RegExp(g.meta.rePattern, cleanFlags);
     const checkMatch = (str) => {
+      if (RX.estimatedSteps(reProfile, str.length) > RX.NATIVE_REGEX_STEP_BUDGET) return false;
       const m = jsRe.exec(str);
       if (!m) return false;
       for (const k of Object.keys(g.caps)) {

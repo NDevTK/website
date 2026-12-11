@@ -197,6 +197,7 @@ const tests = [
         setAttribute() {},
         appendChild() {},
         replaceChildren() {},
+        normalize() {},
       });
       const domSandbox = {
         location: { href: 'https://example.com/', search: '', hash: '#https://example.com/ok' },
@@ -204,6 +205,8 @@ const tests = [
         document: {
           body: stubEl(),
           createElement: stubEl,
+          // Converted sinks build their nodes in a detached fragment.
+          createDocumentFragment: stubEl,
           createTextNode: () => ({}),
         },
         window: {

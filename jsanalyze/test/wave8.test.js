@@ -234,15 +234,21 @@ const tests = [
     },
   },
   {
-    name: 'Wave8: object literal getter stored under mangled name',
+    name: 'Wave8: object literal getter runs on property read, not under a mangled name',
     fn: async () => {
-      // The getter function body runs when invoked via the
-      // mangled name; the flow propagates through the returned
-      // location.hash.
+      // The getter body runs when the property is READ; the flow
+      // propagates through the returned location.hash.
       const t = await analyze(
-        'var o = { get x() { return location.hash; } }; document.body.innerHTML = o.__get_x__();',
+        'var o = { get x() { return location.hash; } }; document.body.innerHTML = o.x;',
         { typeDB: TDB });
       assertEqual(t.taintFlows.length, 1);
+      // No property named `__get_x__` exists on the object: the accessor
+      // is not reachable through an ordinary identifier-named property
+      // (in JS `o.__get_x__` is undefined and calling it throws).
+      const t2 = await analyze(
+        'var o = { get x() { return location.hash; } }; try { document.body.innerHTML = o.__get_x__(); } catch (e) {}',
+        { typeDB: TDB });
+      assertEqual(t2.taintFlows.length, 0);
     },
   },
 ];

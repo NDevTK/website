@@ -1515,6 +1515,37 @@ function rewriteSmtAst(root, visitor) {
   return lastVal;
 }
 
+// Rename symbols of a Formula. `map` is a Map from symbol name to new
+// symbol name; symbols not in the map are kept. Returns the same Formula
+// object when no symbol of it is renamed. The result has the same sort
+// / value / flag metadata with the sort table re-keyed.
+function renameSymbols(f, map) {
+  if (!f || !f.sorts || !map || map.size === 0) return f;
+  let hit = false;
+  for (const k in f.sorts) { if (map.has(k)) { hit = true; break; } }
+  if (!hit) return f;
+  const quoted = new Map();
+  for (const [from, to] of map) {
+    quoted.set(quoteName(from).slice(1, -1), quoteName(to).slice(1, -1));
+  }
+  const ast = rewriteSmtAst(astOf(f), (n) => {
+    if (n && n.sym !== undefined && n.piped && quoted.has(n.sym)) {
+      return { sym: quoted.get(n.sym), piped: true };
+    }
+    return n;
+  });
+  const sorts = Object.create(null);
+  for (const k in f.sorts) sorts[map.has(k) ? map.get(k) : k] = f.sorts[k];
+  if (f.sorts.__conflict) Object.defineProperty(sorts, '__conflict', { value: true });
+  return _mkFormula(ast, sorts, f.isBool, {
+    value: f.value,
+    symName: f.symName !== undefined ? (map.has(f.symName) ? map.get(f.symName) : f.symName) : undefined,
+    stringResult: f.stringResult,
+    incompatible: f.incompatible,
+    _indexOfZero: f._indexOfZero,
+  });
+}
+
 // AST-based no-op reduction for `(str.replace_all INNER NEEDLE REPL)`:
 // replaces each call bottom-up with `INNER` and collects the sound guard
 // `(not (str.contains INNER NEEDLE))`.
@@ -1619,7 +1650,7 @@ module.exports = {
   mkArith, mkIte,
   hasSym, emitDeclarations,
   // Canonical AST-first SMT primitives, rewriters, prefix/pattern queries, catch-free codecs & evaluator
-  astOf, astEquals, parseSmtExpr, serializeSmtAst, rewriteSmtAst, nodeKey, readSmtSexp, parseSmtStringLit,
+  astOf, astEquals, parseSmtExpr, serializeSmtAst, rewriteSmtAst, renameSymbols, nodeKey, readSmtSexp, parseSmtStringLit,
   extractStaticPrefix, extractConcatPattern, evalSmtString,
   reduceReplaceAllNoOp, replaceAllEliminatesSubstr, pathForbidsPayloadSubstr,
   encodeBase64Latin1, decodeBase64Latin1,

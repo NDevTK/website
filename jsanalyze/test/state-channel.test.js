@@ -227,19 +227,32 @@ const tests = [
     },
   },
   {
-    name: 'dom-state: an unresolvable selector stays untracked',
+    name: 'dom-state: an unresolvable selector is not tracked exactly, but its tainted write is not lost',
     fn: async () => {
       // The engine cannot say WHICH element a computed selector
-      // denotes, so it must not pretend to track it. The write
-      // still raises heap-escape, as before.
+      // denotes, so it has no exact cell for it and the write still
+      // raises heap-escape. The program nevertheless writes
+      // `location.hash` to `el.dataset.v` and evaluates that same
+      // property: a real flow. It is reported through the DOM-state
+      // pool, marked with a `dom-state` assumption (the element read
+      // may be the element written), rather than silently dropped.
       const trace = await analyze(
         'var el = document.querySelector(sel);' +
         'el.dataset.v = location.hash;' +
         'eval(el.dataset.v);');
       const flow = trace.taintFlows.find(f => f.sink && f.sink.kind === 'code');
-      assert.ok(!flow, 'no flow is claimed through an unidentified element');
+      assert.ok(flow, 'the write-then-read through the same element is a flow');
+      assert.ok(trace.assumptions.some(a => a.reason === 'dom-state'),
+        'the flow is qualified by a dom-state assumption');
       assert.ok(trace.assumptions.some(a => a.reason === 'heap-escape'),
         'the untracked write is still recorded as a soundness gap');
+      // Nothing tainted written: the read stays clean.
+      const clean = await analyze(
+        'var el = document.querySelector(sel);' +
+        'el.dataset.v = "safe"; var h = location.hash;' +
+        'eval(el.dataset.v);');
+      assert.ok(!clean.taintFlows.find(f => f.sink && f.sink.kind === 'code'),
+        'no flow when only untainted data was written');
     },
   },
   {

@@ -1,7 +1,7 @@
 {
-  "dependencies": {
-    "acorn": "^8.16.0",
-    "jsdom": "^29.0.2",
-    "z3-solver": "^4.16.0"
+  "private": true,
+  "scripts": {
+    "test": "node jsanalyze/test/run.js",
+    "build": "node jsanalyze/scripts/build-bundle.js"
   }
 }

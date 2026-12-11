@@ -709,7 +709,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
             if (mimeCls === 'inert-all') {
               return {
                 state,
-                value: D.withSanitizedFor(out, ['html', 'url', 'navigation', 'code']),
+                value: D.withSanitizedFor(out, ['html', 'url', 'navigation', 'url-origin', 'code']),
               };
             }
             if (mimeCls === 'inert-non-script' || mimeCls === 'script') {

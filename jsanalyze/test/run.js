@@ -90,15 +90,40 @@ const testFiles = [
   'architecture-boundary.test.js',
 ];
 
+// The list above fixes the execution order of the established suites.
+// Any other `*.test.js` file in this directory is discovered and run
+// after them, so a new suite can never be silently left out. Optional
+// CLI arguments filter by substring: `node run.js parse html`.
+function resolveTestFiles(filters) {
+  const onDisk = fs.readdirSync(__dirname).filter(f => f.endsWith('.test.js')).sort();
+  const listed = new Set(testFiles);
+  const all = testFiles.concat(onDisk.filter(f => !listed.has(f)));
+  if (filters.length === 0) return all;
+  return all.filter(f => filters.some(q => f.includes(q)));
+}
+
 async function main() {
   let total = 0, passed = 0, failed = 0;
   const failures = [];
-  for (const tf of testFiles) {
+  const filters = process.argv.slice(2);
+  const selected = resolveTestFiles(filters);
+  if (selected.length === 0) {
+    console.log('No test files match: ' + filters.join(' '));
+    process.exit(1);
+  }
+  for (const tf of selected) {
     const full = path.join(__dirname, tf);
-    if (!fs.existsSync(full)) continue;
+    if (!fs.existsSync(full)) {
+      total++;
+      failed++;
+      failures.push({ file: tf, name: '(load)', error: new Error('listed test file does not exist') });
+      continue;
+    }
     const mod = require(full);
     if (!mod.tests || !Array.isArray(mod.tests)) {
-      console.log('SKIP', tf, '(no tests exported)');
+      total++;
+      failed++;
+      failures.push({ file: tf, name: '(load)', error: new Error('test file does not export a `tests` array') });
       continue;
     }
     console.log('\n' + tf);

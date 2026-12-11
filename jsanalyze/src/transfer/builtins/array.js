@@ -7,6 +7,7 @@ const { REASONS } = require('../../assumptions.js');
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
+const TF = require('../../taint-facts.js');
 
 function createArrayBuiltins(deps) {
   const {
@@ -18,7 +19,7 @@ function createArrayBuiltins(deps) {
     parseSimpleCaptureRegex, classifyBlobMime, buildConcreteRegExpValue,
     evalObjectHasKey, deletePropFromObjectCell, propLookupForVariant,
     writePropCore, writeHeapField, replaceHeapCell, writeHeapCell,
-    mergeOpaqueSourceIntoFields, collectWebPairEntries,
+    mergeOpaqueSourceIntoFields, collectWebPairEntries, raiseGeneratorThrow, coerceObjectToPrimitive,
     invokeCalleeValue, resolveCallReturnViaDB, applyCallWrites,
     expandSpreadArgs, applyConstructCore, siteObjId, markEscapedObjIds, stateRegsMentionObjId,
     materializeCustomIterable,
@@ -107,7 +108,7 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
             const e = endArg && typeof endArg.value === 'number' ? endArg.value : undefined;
             let sliced = D.concrete(nextContent.value.slice(s, e), 'string', loc, nextContent.labels);
             if (nextContent.assumptionIds) sliced = D.withAssumptionIds(sliced, nextContent.assumptionIds);
-            if (nextContent.sanitizedFor) sliced = D.withSanitizedFor(sliced, nextContent.sanitizedFor);
+            sliced = D.withSanitizedFor(sliced, TF.propagate('substring', TF.factsOfValue(nextContent)));
             nextContent = sliced;
           } else if (nextContent.formula && nextContent.formula.stringResult && (startArg || endArg)) {
             const sNum = (!startArg || (startArg.kind === D.V.CONCRETE && startArg.value === undefined))
@@ -133,7 +134,7 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
             }
             let sliced = D.opaque(nextContent.assumptionIds || [], 'String', loc, nextContent.labels);
             if (nextF && !nextF.incompatible) sliced = D.withFormula(sliced, nextF);
-            if (nextContent.sanitizedFor) sliced = D.withSanitizedFor(sliced, nextContent.sanitizedFor);
+            sliced = D.withSanitizedFor(sliced, TF.propagate('substring', TF.factsOfValue(nextContent)));
             nextContent = sliced;
           }
           let nextType = cell.fields.type || D.concrete('', 'string', loc);
@@ -411,6 +412,29 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
             if (info.exactLen === 0) {
               return { state, value: D.concrete('', 'string', loc) };
             }
+            // `join` stringifies each element: an object element
+            // contributes what its `toString` / `Symbol.toPrimitive`
+            // returns (user code, run here). Join the converted array.
+            if (info.exactLen !== null) {
+              let changed = false;
+              const items = [];
+              for (let i = 0; i < info.exactLen; i++) {
+                let ev = hasOwn(info.fields, String(i)) ? info.fields[String(i)] : undefined;
+                if (ev && D.disjunctVariants(ev).some(x => x && x.kind === D.V.OBJECT && x.objId)) {
+                  const cr = await coerceObjectToPrimitive(ctx, state, instr, ev, 'string', loc);
+                  state = cr.state;
+                  if (cr.value && cr.value.kind !== D.V.BOTTOM && cr.value !== ev) {
+                    ev = cr.value;
+                    changed = true;
+                  }
+                }
+                items.push(ev);
+              }
+              if (changed) {
+                const conv = allocArrayFromValues(ctx, state, instr, 'jcv', items, info.exactLen, loc);
+                return await handleInstances(ctx, conv.state, instr, conv.ref, effectiveArgs, loc, weak, m);
+              }
+            }
             // Idiomatic JS `str.split(needle).join(repl)` is mathematically identical
             // to `str.replaceAll(needle, repl)` (with literal replacement — no `$`
             // special patterns). When the array came directly from `.split(needle)`
@@ -423,7 +447,6 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
                 sepVal.kind === D.V.CONCRETE && (!sepVal.labels || sepVal.labels.size === 0)) {
               const needle = splitSep.value;
               const replStr = sepVal.value == null ? 'null' : String(sepVal.value);
-              const HTML_META_CHARS = ['<', '>', '"', "'"];
               const srcLabels = splitSrc.labels || D.EMPTY_LABELS;
               const srcChain = splitSrc.assumptionIds ? splitSrc.assumptionIds.slice() : [];
               let outVal = D.opaque(srcChain, 'String', loc, srcLabels);
@@ -432,30 +455,15 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
                 const repF = SMT.mkReplaceAll(srcF, SMT.mkConst(needle), SMT.mkConst(replStr));
                 if (repF && !repF.incompatible) outVal = D.withFormula(outVal, repF);
               }
-              const escaped = new Set(splitSrc.htmlEscaped || []);
-              for (const mc of HTML_META_CHARS) {
-                if (replStr.indexOf(mc) !== -1) escaped.delete(mc);
-              }
-              if (needle.length === 1 && HTML_META_CHARS.indexOf(needle) !== -1 &&
-                  replStr.indexOf(needle) === -1) {
-                escaped.add(needle);
-              }
-              if (splitSrc.sanitizedFor && srcLabels.size > 0) {
-                outVal = D.withSanitizedFor(outVal, splitSrc.sanitizedFor);
-              }
-              if (escaped.size > 0) {
-                if (HTML_META_CHARS.every(mc => escaped.has(mc)) && srcLabels.size > 0) {
-                  const mergedSan = new Set(outVal.sanitizedFor || []);
-                  mergedSan.add('html');
-                  outVal = D.withSanitizedFor(outVal, mergedSan);
-                }
-                outVal = Object.freeze(Object.assign({}, outVal, { htmlEscaped: Object.freeze(escaped) }));
+              if (srcLabels.size > 0) {
+                outVal = D.withSanitizedFor(outVal, TF.replaceFacts(
+                  TF.factsOfValue(splitSrc), needle.length === 1 ? needle : null, [replStr], true
+                ));
               }
               return { state, value: outVal };
             }
             let labels = sepVal.labels || D.EMPTY_LABELS;
             const chainIds = sepVal.assumptionIds ? sepVal.assumptionIds.slice() : [];
-            let sanCarrier = sepVal;
             for (const ev of info.elemVals) {
               if (ev && ev.labels && ev.labels.size > 0) {
                 labels = mergeLabelSets(labels, ev.labels);
@@ -463,16 +471,23 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
               if (ev && ev.assumptionIds) {
                 for (const id of ev.assumptionIds) chainIds.push(id);
               }
-              if (ev && ev.labels && ev.labels.size > 0) {
-                const mergedSan = D.mergeSanitizedFor(sanCarrier, ev);
-                sanCarrier = mergedSan
-                  ? D.withSanitizedFor(D.opaque([], 'String', loc, labels), mergedSan)
-                  : D.opaque([], 'String', loc, labels);
-              }
             }
-            const finalSan = (sanCarrier && sanCarrier.sanitizedFor && labels.size > 0)
-              ? sanCarrier.sanitizedFor
-              : null;
+            // Sanitizer facts of the joined string (src/taint-facts.js): an
+            // exact array is a concatenation in program order; otherwise the
+            // number of pieces (and separators) is attacker-influenced.
+            let finalSan = null;
+            {
+              const exactJoin = info.exactLen !== null && info.numKeys.length === info.exactLen;
+              const joinParts = [];
+              if (exactJoin) {
+                for (let ji = 0; ji < info.exactLen; ji++) {
+                  joinParts.push(info.fields[String(ji)] || D.concrete('', 'string', loc));
+                }
+              } else {
+                for (const ev of info.elemVals) if (ev) joinParts.push(ev);
+              }
+              finalSan = TF.joinFacts(ctx.typeDB, joinParts, sepVal, exactJoin);
+            }
             // Single-element `[x].join(sep)` (or 0-or-1 element `[x].filter(pred).join(sep)`)
             // never inserts `sep`; map `x == null ? "" : String(x)` pointwise over
             // `Disjunct` variants so `strPattern`, concrete strings, formulas, and
@@ -518,7 +533,7 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
               if (allConcrete) {
                 let out = D.concrete(parts.join(String(sepVal.value)), 'string', loc, labels);
                 if (chainIds.length > 0) out = D.withAssumptionIds(out, chainIds);
-                if (finalSan) out = D.withSanitizedFor(out, finalSan);
+                if (finalSan && labels.size > 0) out = D.withSanitizedFor(out, finalSan);
                 return { state, value: out };
               }
             }
@@ -1409,6 +1424,7 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
               if (info.joinedElems) elems.push(info.joinedElems);
             }
           } else if (isSetCell(iter, c) || isGeneratorCell(iter, c)) {
+            state = raiseGeneratorThrow(state, c);
             const se = collectSetElements(c);
             exact = se.exact;
             elems = se.items.slice();
@@ -1494,8 +1510,8 @@ function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
             ? tv.innerType
             : iteratedElementType(ctx, tv.typeName);
           elem = D.opaque(tv.assumptionIds || [], elemType, loc, tv.labels);
-          if (tv.sanitizedFor && tv.labels && tv.labels.size > 0) {
-            elem = D.withSanitizedFor(elem, tv.sanitizedFor);
+          if (tv.labels && tv.labels.size > 0) {
+            elem = D.withSanitizedFor(elem, TF.propagate('substring', TF.factsOfValue(tv)));
           }
           if (tv.jsonDecoded) {
             elem = Object.freeze(Object.assign({}, elem, { jsonDecoded: true }));

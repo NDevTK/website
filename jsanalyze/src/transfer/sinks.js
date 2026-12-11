@@ -8,6 +8,8 @@ const { REASONS } = require('../assumptions.js');
 const D = require('../domain.js');
 const TDB = require('../typedb.js');
 const SMT = require('../smt.js');
+const TF = require('../taint-facts.js');
+const GEN = require('../generations.js');
 
 function createSinks(deps) {
   const { hasOwn, dbRoot, dbType, unwrapPromiseValue, extractStringCandidates, classifyBlobMime } = deps;
@@ -130,34 +132,85 @@ function createSinks(deps) {
     }, meta || {});
   }
 
+  // The identity of the event object a per-invocation ('call'-scoped)
+  // source is read from: the assumption id of the runtime-supplied
+  // callback argument it is (transfer.buildCallbackInitState raises one
+  // per callback parameter and every value derived from the event keeps
+  // it in its chain). Reads of `ev.data` / `ev.origin` in the handler,
+  // in a helper it passes `ev` to, or in a continuation that captured
+  // `ev` all denote the SAME event and share a symbol; two handlers get
+  // distinct symbols. Falls back to the containing function when the
+  // receiver is not a callback argument.
+  function eventKeyOf(ctx, receiverIds) {
+    const byParam = ctx._calledParamAssumptionIds;
+    if (byParam && receiverIds && receiverIds.length > 0) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (ctx._paramIdSet) {
+          for (let i = 0; i < receiverIds.length; i++) {
+            if (ctx._paramIdSet.has(receiverIds[i])) return 'ev:' + receiverIds[i];
+          }
+        }
+        if (attempt === 0) {
+          const set = new Set();
+          for (const k in byParam) set.add(byParam[k]);
+          ctx._paramIdSet = set;
+        }
+      }
+    }
+    return ctx._currentFnId != null ? 'fn:' + ctx._currentFnId : null;
+  }
+
   function allocSourceSym(ctx, label, loc, discriminator, sort, scope, meta) {
     if (!ctx._symCache) ctx._symCache = new Map();
     const disc = discriminator || '';
     const s = sort || 'Int';
-    // Per-call scope keys on the CONTAINING FUNCTION ID (set by
-    // worklist.analyseFunction). Two reads of `event.data` at
-    // different positions inside ONE handler body share a sym
-    // (they observe the same MessageEvent per invocation). Two
-    // reads in two DIFFERENT handlers get distinct syms because
-    // the runtime delivers independent events to each. When we
-    // have no function context (e.g. a synthetic read outside
-    // any walk), fall back to the page-scoped key so the
-    // allocation still behaves soundly.
     let key;
-    if (scope === 'call' && ctx._currentFnId != null) {
-      key = label + ':' + disc + '@fn:' + ctx._currentFnId;
+    let eventKey = null;
+    if (scope === 'call') eventKey = eventKeyOf(ctx, meta && meta.receiverIds);
+    if (eventKey !== null) {
+      key = label + ':' + disc + '@' + eventKey;
     } else {
+      // A page-scoped source (`location.hash`, a storage key, the cookie
+      // jar, `window.name`) denotes "the value at this moment". Two reads
+      // are the same symbol only within one job and only while the job
+      // has not (possibly) mutated the source in between; after that,
+      // each read site gets its own symbol. Reads in different jobs —
+      // module top level vs a later callback, two callbacks — are
+      // independent (src/generations.js).
       key = label + ':' + disc;
+      if (ctx._jobKey) key += '@job:' + ctx._jobKey;
+      if (ctx._jobInvalidated && ctx._jobInvalidated.has(label)) {
+        key += '@site:' + (loc ? (loc.file || '') + ':' + loc.pos : '?');
+      }
+      GEN.noteSourceRead(ctx);
     }
     let entry = ctx._symCache.get(key);
     if (entry) return SMT.mkSym(entry.name, entry.sort);
     if (ctx.nextSymId == null) ctx.nextSymId = 1;
     const name = (disc || label) + '_' + (ctx.nextSymId++);
     ctx._symCache.set(key, { name, sort: s });
-    recordSymbol(ctx, name, Object.assign({
+    const symMeta = Object.assign({
       label, discriminator: disc || label, scope: scope || 'page',
       location: loc,
-    }, meta || {}));
+    }, meta || {});
+    delete symMeta.receiverIds;
+    if (eventKey === null && ctx._jobKey) {
+      symMeta.jobKey = ctx._jobKey;
+      GEN.markCurrent(ctx, name);
+    }
+    if (eventKey !== null) {
+      symMeta.eventKey = eventKey;
+      // A per-invocation value: an earlier invocation's stored copy is
+      // not this read (src/generations.js).
+      GEN.markCurrent(ctx, name);
+      const oc = ctx.typeDB && ctx.typeDB.originChecks;
+      if (oc && symMeta.delivery && symMeta.delivery === oc.originDelivery) {
+        if (!ctx._originSymsByEvent) ctx._originSymsByEvent = Object.create(null);
+        if (!ctx._originSymsByEvent[eventKey]) ctx._originSymsByEvent[eventKey] = [];
+        ctx._originSymsByEvent[eventKey].push(name);
+      }
+    }
+    recordSymbol(ctx, name, symMeta);
     return SMT.mkSym(name, s);
   }
 
@@ -178,8 +231,22 @@ function createSinks(deps) {
   // MessageEvent.data.payload across sites.
   function allocChildSym(ctx, fullName, parentName, prop, scope, meta) {
     if (!ctx._symCache) ctx._symCache = new Map();
+    // A field of a STORED per-invocation value (an instance symbol, see
+    // src/generations.js) is the instance, at the same location, of the
+    // corresponding field of the base symbol.
+    if (GEN.isInstance(ctx, parentName)) {
+      const baseParent = GEN.baseOf(ctx, parentName);
+      const baseFull = fullName.startsWith(parentName)
+        ? baseParent + fullName.slice(parentName.length)
+        : baseParent + '.' + prop;
+      const baseChild = allocChildSym(ctx, baseFull, baseParent, prop, scope, meta);
+      return SMT.mkSym(GEN.instanceFor(ctx, baseChild.symName, GEN.locationOf(parentName)), 'String');
+    }
+    // A parent that may have been mutated: each read site is a new
+    // version of the field (src/generations.js markOpaqueMutated).
     const key = 'child:' + parentName + '::' + prop +
-      (scope === 'call' ? ':call' : '');
+      (scope === 'call' ? ':call' : '') +
+      (GEN.isMutatedSym(ctx, parentName) ? '@site:' + (ctx._curInstrId != null ? ctx._curInstrId : '?') : '');
     let entry = ctx._symCache.get(key);
     if (entry) return SMT.mkSym(entry.name, entry.sort);
     if (ctx.nextSymId == null) ctx.nextSymId = 1;
@@ -187,7 +254,21 @@ function createSinks(deps) {
     const sort = 'String';
     ctx._symCache.set(key, { name, sort });
     recordSymChild(ctx, parentName, name, prop);
+    GEN.noteFieldSymbol(ctx, parentName, prop, name);
     const parentMeta = (ctx._symbolTable && ctx._symbolTable[parentName]) || null;
+    // Fields of a per-invocation value are per-invocation; so are the
+    // pieces a virtual decoder (split / regex / JSON) cuts out of one.
+    let perInvocation = GEN.isCurrent(ctx, parentName);
+    if (!perInvocation && parentMeta) {
+      for (const mk in parentMeta) {
+        if (!(mk.length > 11 && mk.endsWith('SourceSorts')) || !parentMeta[mk]) continue;
+        for (const sn in parentMeta[mk]) {
+          if (GEN.isCurrent(ctx, sn)) { perInvocation = true; break; }
+        }
+      }
+      if (perInvocation) GEN.markCurrent(ctx, parentName);
+    }
+    if (perInvocation) GEN.markCurrent(ctx, name);
     recordSymbol(ctx, name, Object.assign({
       label:      parentMeta ? parentMeta.label : null,
       delivery:   parentMeta ? parentMeta.delivery : null,
@@ -455,14 +536,146 @@ function createSinks(deps) {
     return null;
   }
 
+  // --- Message-origin trust ------------------------------------------------
+  //
+  // Data of a cross-document message is attacker-controlled unless the
+  // handler checked who sent it. That check is an ordinary PATH fact:
+  // `ev.origin` is a symbolic string, the comparison constrains it on
+  // the branch edges, and at the sink the message data is trusted only
+  // if the path condition ENTAILS that the origin of the very event the
+  // data came from equals the page's own origin (or, when the TypeDB
+  // opts in with `trustConcreteOrigins`, a concrete origin literal /
+  // allowlist member). Joins are sound by construction (a path that is the
+  // disjunction of a checked and an unchecked route does not entail it),
+  // and `indexOf` / `startsWith` / `endsWith` / unanchored-regex tests
+  // never produce the required equality.
+  //
+  // The TypeDB names the mechanism (`originChecks`: the taint label of
+  // message data and the delivery code of the sender-origin property).
+  function isFromTrustedOrigin(ctx, value) {
+    const oc = ctx.typeDB && ctx.typeDB.originChecks;
+    if (!oc || !ctx.currentPath || !ctx._originSymsByEvent || !ctx._symbolTable) return false;
+    const variants = D.disjunctVariants(value);
+    let any = false;
+    for (let i = 0; i < variants.length; i++) {
+      const v = variants[i];
+      if (!v || !v.labels || v.labels.size === 0) continue;
+      any = true;
+      for (const l of v.labels) if (l !== oc.label) return false;
+      const f = v.formula;
+      if (!f || !f.sorts) return false;
+      const events = messageEventsOf(ctx, f, oc);
+      if (!events || events.size === 0) return false;
+      for (const ev of events) {
+        const originSyms = ctx._originSymsByEvent[ev];
+        if (!originSyms || !pathEntailsTrustedOrigin(ctx, ctx.currentPath, originSyms)) return false;
+      }
+    }
+    return any;
+  }
+
+  // The events whose data the symbols of `formula` denote; null when a
+  // symbol is not (current-invocation) message data.
+  function messageEventsOf(ctx, formula, oc) {
+    const table = ctx._symbolTable;
+    const events = new Set();
+    const seen = new Set();
+    const work = [];
+    for (const s in formula.sorts) work.push(s);
+    while (work.length > 0) {
+      const name = work.pop();
+      if (seen.has(name)) continue;
+      seen.add(name);
+      const meta = table[name];
+      if (!meta) return null;
+      // A value stored by an earlier invocation is not this event's data.
+      if (GEN.isInstance(ctx, name)) return null;
+      if (meta.parent) { work.push(meta.parent); continue; }
+      let viaSource = false;
+      for (const mk in meta) {
+        if (!(mk.length > 11 && mk.endsWith('SourceSorts')) || !meta[mk]) continue;
+        for (const sn in meta[mk]) { work.push(sn); viaSource = true; }
+      }
+      if (viaSource) continue;
+      if (meta.label !== oc.label || !meta.eventKey) return null;
+      events.add(meta.eventKey);
+    }
+    return events;
+  }
+
+  // Does `path` entail `origin == <trusted origin>` for one of the
+  // symbols in `originSyms`? Structural entailment over the path AST:
+  // a conjunction entails it if some conjunct does, a disjunction only
+  // if every disjunct does.
+  function pathEntailsTrustedOrigin(ctx, path, originSyms) {
+    const root = SMT.astOf(path);
+    if (!root) return false;
+    const quotedOrigins = new Set();
+    for (let i = 0; i < originSyms.length; i++) quotedOrigins.add(SMT.mkSym(originSyms[i], 'String').ast.sym);
+    const isOriginSym = (n) => !!(n && n.sym !== undefined && n.piped && quotedOrigins.has(n.sym));
+    const isTrustedTerm = (n) => {
+      if (!n) return false;
+      if (n.lit !== undefined) {
+        return ctx.typeDB.originChecks.trustConcreteOrigins === true &&
+          /^[a-z][a-z0-9+.-]*:\/\/[^\/?#\s@\\]+$/i.test(n.lit);
+      }
+      if (n.sym !== undefined && n.piped) {
+        const meta = ctx._symbolTable[SMT._internals.unquoteName('|' + n.sym + '|')];
+        const self = ctx.typeDB.originChecks.selfOrigin || [];
+        if (!meta) return false;
+        for (let i = 0; i < self.length; i++) {
+          if (meta.typeName === self[i].type && meta.prop === self[i].prop) return true;
+        }
+      }
+      return false;
+    };
+    const atom = (n) => {
+      if (!n || n.op !== '=' || !Array.isArray(n.args) || n.args.length !== 2) return false;
+      return (isOriginSym(n.args[0]) && isTrustedTerm(n.args[1])) ||
+        (isOriginSym(n.args[1]) && isTrustedTerm(n.args[0]));
+    };
+    // Post-order evaluation with an explicit stack.
+    const result = new Map();
+    const stack = [root];
+    while (stack.length > 0) {
+      const n = stack[stack.length - 1];
+      if (result.has(n)) { stack.pop(); continue; }
+      if (n && (n.op === 'and' || n.op === 'or') && Array.isArray(n.args)) {
+        let pending = false;
+        for (let i = 0; i < n.args.length; i++) {
+          if (!result.has(n.args[i])) { stack.push(n.args[i]); pending = true; }
+        }
+        if (pending) continue;
+        stack.pop();
+        let r = n.op === 'or';
+        for (let i = 0; i < n.args.length; i++) {
+          const c = result.get(n.args[i]);
+          if (n.op === 'and') { if (c) r = true; } else if (!c) r = false;
+        }
+        result.set(n, n.args.length > 0 && r);
+        continue;
+      }
+      stack.pop();
+      // `(not (not A))` / `(not (distinct a b))`.
+      if (n && n.op === 'not' && n.args && n.args.length === 1 && n.args[0] &&
+          n.args[0].op === 'distinct' && n.args[0].args && n.args[0].args.length === 2) {
+        result.set(n, atom({ op: '=', args: n.args[0].args }));
+      } else {
+        result.set(n, atom(n));
+      }
+    }
+    return result.get(root) === true;
+  }
+
   function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
     if (!ctx.taintFlows) return;
     if (ctx.taintEnabled === false) return;
     if (!value || !value.labels || value.labels.size === 0) return;
-    if (value.sanitizedFor && sinkInfo) {
-      if (sinkInfo.type && value.sanitizedFor.has(sinkInfo.type)) return;
-      if (sinkInfo.exploit && value.sanitizedFor.has('exploit:' + sinkInfo.exploit)) return;
-    }
+    if (isFromTrustedOrigin(ctx, value)) return;
+    // A flow is dropped only when the value's sanitizer / guard facts
+    // PROVE it inert for this sink class (see src/taint-facts.js): the
+    // facts were derived for the exact context the tainted text sits in.
+    if (sinkInfo && TF.isInertAtSink(ctx.typeDB, sinkInfo, targetType, value)) return;
   
     // Dedup/merge key: one flow per (sinkLoc, sinkType, sinkProp,
     // targetType, labels). If the same sink is reached again under
@@ -653,6 +866,11 @@ function createSinks(deps) {
   // Otherwise emits a TaintFlow via emitTaintFlow.
   function maybeEmitSinkFlowForWrite(ctx, obj, propName, val, loc) {
     if (!ctx.typeDB || !obj || !obj.typeName) return;
+    // Writing a property that is itself a taint source (`location.hash`,
+    // `document.cookie`, `window.name`) changes what later reads of that
+    // source return.
+    const writtenDesc = TDB.lookupProp(ctx.typeDB, obj.typeName, propName);
+    if (writtenDesc && writtenDesc.source) GEN.invalidateSource(ctx, writtenDesc.source);
     if (val && (val._promiseBox || val.resolutionValue)) {
       val = unwrapPromiseValue(val);
     }
@@ -685,6 +903,19 @@ function createSinks(deps) {
       const desc = resolved.desc;
       const sinkProp = resolved.prop;
       const targetType = resolved.targetType;
+      // TypeDB-declared mutators of an argument object (`Object.assign`).
+      if (Array.isArray(desc.mutatesArgs)) {
+        for (let mi = 0; mi < desc.mutatesArgs.length; mi++) {
+          GEN.markOpaqueMutated(ctx, argValues[desc.mutatesArgs[mi]]);
+        }
+      }
+      // TypeDB-declared mutators of a source (`history.pushState`,
+      // `localStorage.setItem`, …).
+      if (Array.isArray(desc.invalidatesSource)) {
+        for (let si = 0; si < desc.invalidatesSource.length; si++) {
+          GEN.invalidateSource(ctx, desc.invalidatesSource[si]);
+        }
+      }
   
       // Method-level / call-level sink: every argument contributes
       // to the sink. Report once per tainted argument.

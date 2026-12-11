@@ -208,6 +208,22 @@ function cloneWithLabels(value, labels) {
 //     `"safe-" + encodeURIComponent(h)` stays safe for html/url);
 //     when both carry labels, intersect their sanitizedFor sets
 //     (e.g. `DOMPurify.sanitize(a) + b` loses 'html' safety).
+// Fact tokens that describe a string as the PREFIX of whatever it is
+// later concatenated into (tokenizer / URL-automaton end states, see
+// src/taint-facts.js "Untainted strings") are meaningful on an untainted
+// string too, and a merge cannot simply keep one side's. taint-facts.js
+// registers how they merge and compare; without a registration (the
+// domain used on its own) values carry taint facts only, as before.
+let _positionalFacts = null;
+function registerPositionalFacts(impl) { _positionalFacts = impl; }
+
+// Which values keep a `sanitizedFor` set: tainted ones, and untainted
+// strings the lattice no longer knows the text of.
+function carriesFacts(value, labels) {
+  if (labels && labels.size > 0) return true;
+  return !!(_positionalFacts && value && (value.kind === V.OPAQUE || value.kind === V.TOP));
+}
+
 function freezeSanitizedFor(s) {
   if (!s) return null;
   if (s instanceof Set) {
@@ -236,6 +252,11 @@ function withSanitizedFor(value, sinks) {
 }
 
 function mergeSanitizedFor(a, b) {
+  const base = mergeTaintFacts(a, b);
+  return _positionalFacts ? _positionalFacts.merge(a, b, base) : base;
+}
+
+function mergeTaintFacts(a, b) {
   const hasLA = !!(a && a.labels && a.labels.size > 0);
   const hasLB = !!(b && b.labels && b.labels.size > 0);
   if (!hasLA && !hasLB) return null;
@@ -268,6 +289,7 @@ function sanitizedForEqual(sa, sb) {
 }
 
 function sanitizedForLeq(a, b) {
+  if (_positionalFacts && !_positionalFacts.leq(a, b)) return false;
   // If `a` carries no taint labels, `a` can fire on zero sinks,
   // so it is below `b` regardless of `b.sanitizedFor`.
   if (!a || !a.labels || a.labels.size === 0) return true;
@@ -286,7 +308,7 @@ function sanitizedForLeq(a, b) {
 function attachMeta(val, ids, sanitizedFor) {
   let out = val;
   if (ids && ids.length > 0) out = withAssumptionIds(out, ids);
-  if (sanitizedFor && sanitizedFor.size > 0 && out && out.labels && out.labels.size > 0) {
+  if (sanitizedFor && sanitizedFor.size > 0 && out && carriesFacts(out, out.labels)) {
     out = withSanitizedFor(out, sanitizedFor);
   }
   return out;
@@ -435,7 +457,7 @@ function preserveValueMeta(orig, narrowed) {
   let out = narrowed;
   if (orig.formula) out = withFormula(out, orig.formula);
   if (orig.assumptionIds && orig.assumptionIds.length > 0) out = withAssumptionIds(out, orig.assumptionIds);
-  if (orig.sanitizedFor && orig.sanitizedFor.size > 0 && out.labels && out.labels.size > 0) {
+  if (orig.sanitizedFor && orig.sanitizedFor.size > 0 && carriesFacts(out, out.labels)) {
     out = withSanitizedFor(out, orig.sanitizedFor);
   }
   return out;
@@ -799,7 +821,15 @@ function refineInstanceof(value, ctorName, db) {
   if (value.kind === V.DISJUNCT) {
     return disjunctMap(value, (v) => refineInstanceof(v, ctorName, db));
   }
-  if (value.kind === V.CONCRETE) return bottom();  // primitives fail
+  if (value.kind === V.CONCRETE) {
+    // Primitives fail. A Concrete can also hold a non-primitive (a
+    // regex literal is `Concrete({pattern, flags}, 'RegExp')`), and
+    // that IS an object: decide it by its type like any other.
+    if (value.value === null || typeof value.value !== 'object') return bottom();
+    if (ctorName === 'Object' || !value.typeName) return value;
+    if (typeChainIncludes(db, value.typeName, ctorName)) return value;
+    return (hasTypeInDB(db, value.typeName) && hasTypeInDB(db, ctorName)) ? bottom() : value;
+  }
   if (value.kind === V.ONE_OF)   return bottom();  // all-primitive collapse
   if (value.kind === V.INTERVAL || value.kind === V.STR_PATTERN) return bottom();
   if (value.kind === V.OBJECT || value.kind === V.OPAQUE || value.kind === V.CLOSURE) {
@@ -807,7 +837,10 @@ function refineInstanceof(value, ctorName, db) {
     if (ctorName === 'Object') return value;
     if (ctorName === 'Function') {
       if (value.kind === V.CLOSURE) return value;
-      if (value.kind === V.OBJECT) return bottom();
+      // A class constructor is a heap object here but a function in JS.
+      if (value.kind === V.OBJECT) {
+        return (typeof value.typeName === 'string' && value.typeName.startsWith('class:')) ? value : bottom();
+      }
       const cat = typeNameToTypeof(value.typeName, db);
       if (cat === 'function') return value;
       if (cat === 'object') return bottom();
@@ -848,6 +881,11 @@ function refineNotInstanceof(value, ctorName, db) {
   }
   // Primitives never satisfy instanceof, so the negation always
   // holds for them — preserve.
+  if (value.kind === V.CONCRETE && value.value !== null && typeof value.value === 'object') {
+    // Concrete non-primitive (regex literal): an object of its type.
+    if (ctorName === 'Object') return bottom();
+    return (value.typeName && typeChainIncludes(db, value.typeName, ctorName)) ? bottom() : value;
+  }
   if (value.kind === V.CONCRETE || value.kind === V.ONE_OF ||
       value.kind === V.INTERVAL || value.kind === V.STR_PATTERN) {
     return value;
@@ -1194,7 +1232,7 @@ function mergeDuplicateVariant(a, b) {
     } else {
       delete base.formula;
     }
-    if (mergedSan && mergedLabels.size > 0) base.sanitizedFor = mergedSan;
+    if (mergedSan && carriesFacts(base, mergedLabels)) base.sanitizedFor = mergedSan;
     else delete base.sanitizedFor;
     out = Object.freeze(base);
   }
@@ -1367,6 +1405,7 @@ function variantKey(v) {
       return 'KL:' + (v.isArrayKeys ? '1:' : '0:') + v.keys.join(',');
     case V.OPAQUE: {
       const base = 'X:' + (v.typeName || '') +
+        (v.entityId ? ':E[' + v.entityId + ']' : '') +
         (v.innerType ? '<' + v.innerType + '>' : '') +
         (v.domCell ? ':D[' + v.domCell + ']' : '') +
         (v.globalName ? ':GN[' + v.globalName + ']' : '') +
@@ -1462,7 +1501,8 @@ function valueFingerprint(v, ignoreAssumptions) {
         : '';
       const resPart = v.resolutionValue ? ':PR[' + valueFingerprint(v.resolutionValue, ignoreAssumptions) + ']' : '';
       const rejPart = v.rejectionValue ? ':PJ[' + valueFingerprint(v.rejectionValue, ignoreAssumptions) + ']' : '';
-      return 'O:' + (v.typeName || '?') + innerPart + cellPart + gnPart + spPart + idsPart + resPart + rejPart + metaPart + formPart;
+      const entPart = v.entityId ? ':E[' + v.entityId + ']' : '';
+      return 'O:' + (v.typeName || '?') + entPart + innerPart + cellPart + gnPart + spPart + idsPart + resPart + rejPart + metaPart + formPart;
     }
     case V.OBJECT:   return 'R:' + v.objId + ':' + (v.typeName || '?') + metaPart;
     case V.CLOSURE: {
@@ -1748,7 +1788,7 @@ function widen(a, b, db) {
     let hasDupOpqBase = false;
     for (let i = 0; i < otherFinal.length; i++) {
       const v = otherFinal[i];
-      if (v && v.kind === V.OPAQUE && !v.resolutionValue && !v.rejectionValue && !v.boundCall) {
+      if (v && v.kind === V.OPAQUE && !v.resolutionValue && !v.rejectionValue && !v.boundCall && !v.entityId) {
         const bk = (v.typeName || '') + '\0' + (v.innerType || '') + '\0' +
           (v.domCell || '') + '\0' + (v.globalName || '') + '\0' +
           (v.strPattern ? (v.strPattern.prefix || '') + '\x01' + (v.strPattern.suffix || '') : '');
@@ -1796,7 +1836,7 @@ function widen(a, b, db) {
     for (let i = 0; i < otherFinal.length; i++) {
       const v = otherFinal[i];
       if (v && v.kind === V.OPAQUE && !v.typeName && !v.innerType && !v.domCell &&
-          !v.globalName && !v.strPattern && !v.resolutionValue && !v.rejectionValue && !v.boundCall) {
+          !v.globalName && !v.strPattern && !v.resolutionValue && !v.rejectionValue && !v.boundCall && !v.entityId) {
         untypedOpqIdx = i;
         break;
       }
@@ -1808,7 +1848,7 @@ function widen(a, b, db) {
         if (i === untypedOpqIdx) continue;
         const v = otherFinal[i];
         if (v && v.kind === V.OPAQUE && !v.domCell && !v.globalName &&
-            !v.resolutionValue && !v.rejectionValue && !v.boundCall && !v.strPattern) {
+            !v.resolutionValue && !v.rejectionValue && !v.boundCall && !v.strPattern && !v.entityId) {
           const mergedL = unionLabels(accU, v);
           const mergedA = unionAssumptionIds(accU, v) || [];
           const mergedS = mergeSanitizedFor(accU, v);
@@ -1888,7 +1928,7 @@ function widen(a, b, db) {
     }
     if (subsumed) {
       if (mergedLabels === (a.labels || EMPTY_LABELS) &&
-          sanitizedForEqual(a.sanitizedFor, mergedSan) &&
+          sanitizedForEqual(a.sanitizedFor, carriesFacts(a, mergedLabels) ? mergedSan : null) &&
           (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
         return a;
       }
@@ -2005,7 +2045,59 @@ function join(a, b) {
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
     const aIds = a.assumptionIds;
     const bIds = b.assumptionIds;
+    // An Opaque that stands for ONE specific runtime entity (a bound
+    // function, a pending promise, a promise resolver) carries an
+    // `entityId`. Two different entities are never blended into one
+    // value — that would forget which function to call or which
+    // promise to settle — and the same entity keeps its payload.
+    if ((a.entityId || null) !== (b.entityId || null)) {
+      return disjunct([a, b], mergeProvenance(a, b));
+    }
+    if (a.entityId) {
+      if (a === b) return a;
+      let ent = mergeDuplicateVariant(a, b);
+      const entExtra = {};
+      let hasEntExtra = false;
+      if (a.resolutionValue || b.resolutionValue) {
+        entExtra.resolutionValue = (a.resolutionValue && b.resolutionValue)
+          ? join(a.resolutionValue, b.resolutionValue)
+          : (a.resolutionValue || b.resolutionValue);
+        hasEntExtra = true;
+      }
+      if (a.rejectionValue || b.rejectionValue) {
+        entExtra.rejectionValue = (a.rejectionValue && b.rejectionValue)
+          ? join(a.rejectionValue, b.rejectionValue)
+          : (a.rejectionValue || b.rejectionValue);
+        hasEntExtra = true;
+      }
+      // Same `.bind()` site reached with different bound values.
+      if (a.boundCall && b.boundCall && a.boundCall !== b.boundCall) {
+        const ba = a.boundCall, bb = b.boundCall;
+        const n = Math.max(ba.args ? ba.args.length : 0, bb.args ? bb.args.length : 0);
+        const args = [];
+        for (let i = 0; i < n; i++) {
+          const xa = ba.args && ba.args[i], xb = bb.args && bb.args[i];
+          args.push((xa && xb) ? (xa === xb ? xa : join(xa, xb)) : (xa || xb));
+        }
+        entExtra.boundCall = Object.freeze({
+          target: ba.target === bb.target ? ba.target : join(ba.target, bb.target),
+          thisArg: ba.thisArg === bb.thisArg ? ba.thisArg : join(ba.thisArg, bb.thisArg),
+          args: Object.freeze(args),
+        });
+        hasEntExtra = true;
+      }
+      if (hasEntExtra) ent = Object.freeze(Object.assign({}, ent, entExtra));
+      return ent;
+    }
     if (a.typeName && b.typeName && a.typeName !== b.typeName) {
+      return disjunct([a, b], mergeProvenance(a, b));
+    }
+    // A value of a known host type joined with a value of unknown
+    // type (`e || window.event`, `el || lookup()`): keep both. Blending
+    // them into one untyped Opaque would forget that one side is, say,
+    // a MessageEvent whose `.data` is attacker-controlled.
+    if (!!a.typeName !== !!b.typeName && (a.typeName || b.typeName) !== 'String' &&
+        !a.strPattern && !b.strPattern) {
       return disjunct([a, b], mergeProvenance(a, b));
     }
     if (a.typeName && a.typeName === b.typeName &&
@@ -2101,7 +2193,7 @@ function join(a, b) {
   // Same concrete value → propagate labels, assumptionIds, sanitizedFor.
   if (a.kind === V.CONCRETE && b.kind === V.CONCRETE && canonKey(a.value) === canonKey(b.value)) {
     if (mergedLabels === (a.labels || EMPTY_LABELS) &&
-        sanitizedForEqual(a.sanitizedFor, mergedSan) &&
+        sanitizedForEqual(a.sanitizedFor, carriesFacts(a, mergedLabels) ? mergedSan : null) &&
         (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
       return a;
     }
@@ -2175,7 +2267,7 @@ function join(a, b) {
   if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
     if (a.objId === b.objId) {
       if (mergedLabels === (a.labels || EMPTY_LABELS) &&
-          sanitizedForEqual(a.sanitizedFor, mergedSan) &&
+          sanitizedForEqual(a.sanitizedFor, carriesFacts(a, mergedLabels) ? mergedSan : null) &&
           (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
         return a;
       }
@@ -2317,6 +2409,7 @@ function leq(a, b, db) {
     return false;
   }
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
+    if ((a.entityId || null) !== (b.entityId || null)) return false;
     if (b.typeName && a.typeName !== b.typeName) {
       if (!(db && a.typeName && typeChainIncludes(db, a.typeName, b.typeName))) return false;
     }
@@ -4247,7 +4340,7 @@ module.exports = {
   disjunct, disjunctMap, disjunctVariants, variantKey,
   join, widen, leq, equals, truthiness,
   withLabels, unionLabels, freezeLabels, EMPTY_LABELS,
-  withSanitizedFor, mergeSanitizedFor,
+  withSanitizedFor, mergeSanitizedFor, registerPositionalFacts,
   withFormula, withAssumptionIds, withDomCell, valueFormula,
   refineEq, refineNeq, refineNumericRange, refineByType, refineNotByType,
   refineInstanceof, refineNotInstanceof, typeChainIncludes,

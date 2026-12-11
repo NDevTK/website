@@ -69,6 +69,7 @@ function createBuiltins(deps) {
     _core.handleFunctionAndPromise,
     _array.handleInstances,
     _object.handle,
+    _collections.handleDefaultIterators,
     _collections.handleGroupBy,
     _web.handleMessaging,
     _collections.handleInstances,
@@ -76,6 +77,7 @@ function createBuiltins(deps) {
     _core.handleStatics,
     _array.handleStatics,
     _web.handleStatics,
+    _core.handlePrimitives,
     _stringRegexp.handle,
     _array.handleOpaqueIter,
   ];

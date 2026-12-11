@@ -28,7 +28,8 @@ const tests = [
       assertEqual(html.decodeEntities('javascript&colon;alert(1)'), 'javascript:alert(1)');
       assertEqual(html.decodeEntities('&#000000000000106;avascript:1'), 'javascript:1');
       assertEqual(html.decodeEntities('&#x00000000006a;avascript:1'), 'javascript:1');
-      assertEqual(html.decodeEntities('&#x41xyz;'), '&#x41xyz;');
+      // A numeric reference ends at its last digit, with or without `;`.
+      assertEqual(html.decodeEntities('&#x41xyz;'), 'Axyz;');
       assertEqual(html.decodeEntities('&#65'), 'A');
       assertEqual(html.decodeEntities('&amp'), '&');
     },
@@ -102,7 +103,11 @@ const tests = [
       const out1 = (await dc.convertProject({ 'a.js': src1 }))['a.js'];
       assert(out1.indexOf('"Hello "') >= 0, 'leading text preserved: ' + out1);
       assert(out1.indexOf('" (admin)"') >= 0, 'trailing text preserved: ' + out1);
-      assert(out1.indexOf('createTextNode(name)') >= 0, 'dynamic name preserved: ' + out1);
+      // `name` is not known to be plain text, so it keeps being parsed as
+      // markup (sanitized, in the context of its parent) instead of being
+      // shown literally.
+      assert(/__n0\.appendChild\(__jsaHtml\(__n0, "" \+ name\)\)/.test(out1), 'dynamic name preserved as markup: ' + out1);
+      assert(out1.indexOf('createTextNode(name)') < 0, 'unknown trusted value is not coerced to text: ' + out1);
 
       // Trailing sibling markup after closing tag must NOT be silently dropped:
       // multi-root templates convert ALL sibling nodes, while unbalanced
@@ -110,7 +115,7 @@ const tests = [
       const src2 = 'document.body.innerHTML = "<span>" + x + "</span><b>keep</b>";';
       const out2 = (await dc.convertProject({ 'b.js': src2 }))['b.js'];
       assert(out2.indexOf('createElement("span")') >= 0, 'first sibling span preserved: ' + out2);
-      assert(out2.indexOf('createTextNode(x)') >= 0, 'dynamic x preserved: ' + out2);
+      assert(/__jsaHtml\(__n0, "" \+ x\)/.test(out2), 'dynamic x preserved: ' + out2);
       assert(out2.indexOf('createElement("b")') >= 0, 'trailing sibling <b> preserved: ' + out2);
       assert(out2.indexOf('"keep"') >= 0, 'trailing sibling text preserved: ' + out2);
       const src2Bad = 'document.body.innerHTML = "<span>" + x + "</span><b>unclosed";';
@@ -227,8 +232,16 @@ const tests = [
 
       const src2 = 'document.body.innerHTML = "<a href=\\"" + userUrl + "\\">" + label + "</a>";';
       const out2 = (await dc.convertProject({ 'b.js': src2 }))['b.js'];
-      assert(out2.indexOf('__safeNav(') >= 0, 'dynamic href wrapped in __safeNav: ' + out2);
-      assert(out2.indexOf('function __safeNav(') >= 0, '__safeNav helper prepended: ' + out2);
+      // A dynamic URL that the analysis does not mark as untrusted keeps
+      // every non-script scheme (mailto:, tel:, blob:, …): __safeUrl only
+      // refuses javascript:/vbscript:/data:text/html. Untrusted URLs get the
+      // strict __safeNav allowlist (next case).
+      assert(out2.indexOf('__safeUrl(') >= 0, 'dynamic href wrapped in __safeUrl: ' + out2);
+      assert(out2.indexOf('function __safeUrl(') >= 0, '__safeUrl helper prepended: ' + out2);
+      const src2t = 'document.body.innerHTML = "<a href=\\"" + location.hash.slice(1) + "\\">x</a>";';
+      const out2t = (await dc.convertProject({ 'bt.js': src2t }))['bt.js'];
+      assert(out2t.indexOf('__safeNav(location.hash.slice(1))') >= 0, 'untrusted href wrapped in __safeNav: ' + out2t);
+      assert(out2t.indexOf('function __safeNav(') >= 0, '__safeNav helper prepended: ' + out2t);
 
       // setAttribute("onclick", ...) blocked, setAttribute("href", tainted) wrapped in __safeNav.
       const src3 = 'var a = document.createElement("a"); a.setAttribute("onclick", location.hash); a.setAttribute("href", location.hash);';

@@ -168,7 +168,7 @@ const tests = [
           h += '</ul>';
           const frag = document.createRange().createContextualFragment(h);
           document.body.appendChild(frag);
-        `, [/createDocumentFragment\(\)/, /createElement\("ul"\)/, /for \(const x of items\)/, /const frag = __f;/]],
+        `, [/createDocumentFragment\(\)/, /createElement\("ul"\)/, /for \(const x of items\)/, /let frag;\s*\{/, /frag = __f;\s*\}/]],
       ];
 
       for (const [label, code, patterns] of cases) {

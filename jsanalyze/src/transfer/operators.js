@@ -5,6 +5,7 @@
 
 const D = require('../domain.js');
 const SMT = require('../smt.js');
+const TF = require('../taint-facts.js');
 
 // Produce the SMT formula for a Value: the value's attached
 // formula if any, or a const-literal if the value is concrete,
@@ -55,7 +56,14 @@ function nullishness(v) {
   }
 }
 
-function computeBinOp(op, a, b, loc) {
+// An untainted built string carrying its prefix summary (taint-facts.js).
+function hasPrefixSummary(v) {
+  if (!v || !v.sanitizedFor || (v.labels && v.labels.size > 0)) return false;
+  for (const t of v.sanitizedFor) if (t.startsWith(TF.H_PREFIX)) return true;
+  return false;
+}
+
+function computeBinOp(op, a, b, loc, db) {
   // Taint labels propagate through every binary operation. The
   // result inherits the union of both operands' label sets,
   // regardless of whether the value itself folded to a concrete.
@@ -63,35 +71,25 @@ function computeBinOp(op, a, b, loc) {
   // must produce a string-valued result that still carries the
   // `url` label.
   const labels = D.unionLabels(a, b);
-  let mergedSan = D.mergeSanitizedFor(a, b);
-  // HTML-metachar escaping (`<>"'`) neutralizes HTML body/text/quoted-attr
-  // breakout, NOT URL-scheme attributes (`<iframe src="`, `<a href="`,
-  // `<object data="`, etc.) or `<script>` bodies. When an untainted HTML
-  // prefix places a tainted operand directly at the start of an active URL
-  // attribute or `<script>` body, strip `'html'` from `mergedSan` unless the
-  // operand is ALSO sanitized for `'url'` (or `'code'` for `<script>`).
-  if (op === '+' && mergedSan && mergedSan.has('html') &&
-      a && a.kind === D.V.CONCRETE && typeof a.value === 'string' &&
-      b && b.labels && b.labels.size > 0) {
-    const aStr = a.value;
-    const isUrlAttrSlot = /(?:<(?:iframe|frame|embed)\b[^>]*\bsrc|<object\b[^>]*\bdata|<a\b[^>]*\bhref|<form\b[^>]*\baction)\s*=\s*["']?$/i.test(aStr);
-    const isScriptBodySlot = /<script\b[^>]*>$/i.test(aStr);
-    const isEventHandlerAttrSlot = /<[a-z][a-z0-9-]*\b[^>]*\bon[a-z]+\s*=\s*(?:"[^"]*|'[^']*)$/i.test(aStr);
-    if ((isUrlAttrSlot && (!b.sanitizedFor || !b.sanitizedFor.has('url'))) ||
-        ((isScriptBodySlot || isEventHandlerAttrSlot) && (!b.sanitizedFor || !b.sanitizedFor.has('code')))) {
-      const nextSan = new Set(mergedSan);
-      nextSan.delete('html');
-      mergedSan = nextSan.size > 0 ? nextSan : null;
+  const tainted = !!(labels && labels.size > 0);
+  // Sanitizer / guard facts of the result (src/taint-facts.js):
+  //   * `+` builds a string: the facts are RE-DERIVED from the operands
+  //     by tokenizing the trusted text and checking every tainted piece
+  //     against the HTML / URL context it lands in. (If the `+` turns out
+  //     to be numeric, the result is a number, for which any fact holds.)
+  //   * bitwise operators coerce to a 32-bit integer (or BigInt): inert
+  //     scalar text everywhere. Other arithmetic carries no fact.
+  //   * the logical / nullish operators return one of their operands.
+  //   * comparisons yield booleans (no facts needed).
+  let mergedSan = null;
+  if (tainted) {
+    if (op === '+') {
+      mergedSan = TF.concatFacts(db || null, a, b);
+    } else if (op === '|' || op === '&' || op === '^' || op === '<<' || op === '>>' || op === '>>>') {
+      mergedSan = TF.NUM_ATOM;
+    } else if (op === '||' || op === '&&' || op === '??') {
+      mergedSan = D.mergeSanitizedFor(a, b);
     }
-  }
-
-  const BITWISE_INT_OPS = op === '|' || op === '&' || op === '^' ||
-    op === '<<' || op === '>>' || op === '>>>';
-  if (BITWISE_INT_OPS && labels && labels.size > 0) {
-    // 32-bit bitwise integer coercion (`x | 0`, `x >>> 0`, `x & 0xff`) always
-    // yields a finite integer (or BigInt), which can never carry HTML/JS/URL
-    // injection syntax.
-    mergedSan = Object.freeze(new Set(['html', 'code', 'url', 'navigation', 'css', 'text']));
   }
 
   // Assumption ids propagate from both operands. Previously
@@ -126,8 +124,15 @@ function computeBinOp(op, a, b, loc) {
 
   const attach = (v) => {
     let out = v;
-    if (out && out.labels && out.labels.size > 0 && mergedSan) {
-      out = D.withSanitizedFor(out, mergedSan);
+    if (out && out.labels && out.labels.size > 0) {
+      if (mergedSan) out = D.withSanitizedFor(out, mergedSan);
+    } else if (op === '+' && out && (out.kind === D.V.OPAQUE || out.kind === D.V.TOP) &&
+               (plusIsString || hasPrefixSummary(a) || hasPrefixSummary(b))) {
+      // An untainted string built from pieces: it is not a finding, but
+      // it keeps the summary of its text (tokenizer / URL end state) so
+      // a tainted piece appended later is judged in the right context.
+      const summary = TF.concatFacts(db || null, a, b);
+      if (summary) out = D.withSanitizedFor(out, summary);
     }
     if (formula) out = D.withFormula(out, formula);
     return out;
@@ -373,7 +378,7 @@ function computeBinOp(op, a, b, loc) {
     let acc = null;
     for (let vi = 0; vi < disj.variants.length; vi++) {
       const vv = disj.variants[vi];
-      const part = isLeftDisj ? computeBinOp('+', vv, b, loc) : computeBinOp('+', a, vv, loc);
+      const part = isLeftDisj ? computeBinOp('+', vv, b, loc, db) : computeBinOp('+', a, vv, loc, db);
       acc = acc ? D.join(acc, part) : part;
     }
     if (acc) return acc;

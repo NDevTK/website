@@ -71,6 +71,45 @@ function matchFlowFilter(f, filter) {
   return true;
 }
 
+// Taint escapes: tainted values handed to code outside the analysis
+// (an unresolved callee, an external module, a property of an object
+// of unknown origin). These are NOT findings — nothing is known about
+// what the receiving code does — but each one marks a place where a
+// real flow may continue unseen.
+//
+//   filter.source   — only escapes carrying this source label
+//   filter.reason   — reason code (or array): 'opaque-call',
+//                     'external-module', 'heap-escape'
+//   filter.role     — 'argument' | 'receiver' | 'property'
+//   filter.callee   — exact callee name, or a predicate over it
+function taintEscapes(trace, filter) {
+  const out = [];
+  for (const e of (trace && trace.taintEscapes) || []) {
+    if (filter && !matchEscapeFilter(e, filter)) continue;
+    out.push(e);
+  }
+  return out;
+}
+
+function matchEscapeFilter(e, filter) {
+  if (filter.source) {
+    if (!Array.isArray(e.source) || !e.source.some(s => s && s.label === filter.source)) return false;
+  }
+  if (filter.reason) {
+    const reasons = Array.isArray(filter.reason) ? filter.reason : [filter.reason];
+    if (!reasons.includes(e.reason)) return false;
+  }
+  if (filter.role && e.role !== filter.role) return false;
+  if (filter.callee !== undefined) {
+    if (typeof filter.callee === 'function') {
+      if (!filter.callee(e.callee)) return false;
+    } else if (e.callee !== filter.callee) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function innerHtmlAssignments(trace) {
   return trace.innerHtmlAssignments.slice();
 }
@@ -250,7 +289,7 @@ function typeName(value) {
 }
 
 module.exports = {
-  calls, effects, taintFlows, innerHtmlAssignments, stringLiterals,
+  calls, effects, taintFlows, taintEscapes, innerHtmlAssignments, stringLiterals,
   valueSetOf, callGraph, assumptions, reachability, pathTo,
   asConcrete, enumerate, typeName,
 };

@@ -9,6 +9,7 @@ const { OP } = require('../ir.js');
 const D = require('../domain.js');
 const SMT = require('../smt.js');
 const TDB = require('../typedb.js');
+const { REASONS } = require('../assumptions.js');
 
 function createConstruct(deps) {
   const {
@@ -22,6 +23,8 @@ function createConstruct(deps) {
     isArrayCell, isSetCell, isGeneratorCell, mapKeyForValue,
     collectSetElements, inspectArrayCell, allocArrayFromValues,
     siteObjId, markMayThrow, markDefiniteThrow, getProxyTrap,
+    promiseBoxFor, promiseResolverValues, withPromiseBox, settlePromiseBox,
+    recordCallTaintEscapes, unresolvedCalleeReason, replaceHeapCell, noteCodeFromData,
   } = deps;
 
   const TYPED_ARRAY_BPE = Object.freeze({
@@ -117,6 +120,8 @@ function createConstruct(deps) {
     };
     recordCallSite(ctx, newInstr, ctorValue, null, effectiveArgs, loc, state, true);
     recordStringLiteralArgs(ctx, newInstr, ctorValue, null, effectiveArgs, loc);
+    // `new Function(…, body)` with a body that was not a literal.
+    noteCodeFromData(ctx, ctorValue, effectiveArgs, loc);
   
     // Classify constructor sinks (`new Function("a", h)`, `new Worker(h)`, etc.).
     maybeEmitSinkFlowForCall(ctx, newInstr, null, effectiveArgs, loc, ctorValue, true);
@@ -397,18 +402,11 @@ function createConstruct(deps) {
     // Builtin `new Promise((resolve, reject) => ...)`.
     if (ctorBuiltin === 'Promise') {
       const execFn = effectiveArgs[0];
-      if (!ctx._promiseResolveBoxes) ctx._promiseResolveBoxes = new Map();
-      const token = 'pr_' + instr._id + '_' + ctx._promiseResolveBoxes.size;
-      const box = { value: null, rejected: null };
-      ctx._promiseResolveBoxes.set(token, box);
-      const resolveFn = Object.freeze(Object.assign({},
-        D.opaque([], 'Function', loc),
-        { _promiseResolveToken: token }
-      ));
-      const rejectFn = Object.freeze(Object.assign({},
-        D.opaque([], 'Function', loc),
-        { _promiseRejectToken: token }
-      ));
+      // One box per allocation site (see "Promise boxes" in transfer.js):
+      // the resolver functions are first-class and may be called long
+      // after the executor returns, from any callback.
+      const box = promiseBoxFor(ctx, siteObjId(ctx, state, instr, 'prom'));
+      const { resolveFn, rejectFn } = promiseResolverValues(box, loc);
       if (execFn && execFn.kind !== D.V.BOTTOM) {
         const prevThrown = D.getReg(state, '__pendingThrown__');
         const prevDef = D.getReg(state, '__definiteThrow__');
@@ -427,13 +425,18 @@ function createConstruct(deps) {
         ctx._instrThrew = prevFlag;
         state = D.setReg(D.setReg(D.setReg(r.state, '__pendingThrown__', prevThrown), '__definiteThrow__', prevDef), '__mayThrow__', prevMay);
         if (thrown && thrown.kind !== D.V.BOTTOM && !box.value) {
-          box.rejected = box.rejected ? D.join(box.rejected, thrown) : thrown;
+          // An executor that throws rejects the promise.
+          state = await settlePromiseBox(ctx, state, instr, box, true, thrown, loc);
         }
       }
-      if (box.value || box.rejected) {
-        return D.setReg(state, instr.dest, wrapPromiseValue(box.value, loc, box.rejected));
-      }
-      return D.setReg(state, instr.dest, wrapPromiseValue(D.opaque([], null, loc), loc));
+      // The promise value points at the box, so a resolution that
+      // happens later (timer, XHR handler, stored resolver) is seen by
+      // every read of the promise. What is already known is also kept
+      // on the value itself for the purely synchronous case.
+      const known = (box.value || box.rejected)
+        ? wrapPromiseValue(box.value, loc, box.rejected)
+        : D.opaque([], 'Promise', loc);
+      return D.setReg(state, instr.dest, withPromiseBox(known, box, loc));
     }
   
     // Builtin `new Blob(parts, options?)` / `new File(parts, name, options?)` —
@@ -971,6 +974,8 @@ function createConstruct(deps) {
     let classChainCells = null;  // class cells ordered root-first
     let classChainIds = null;    // class objIds ordered root-first (for `instanceof`)
     let ctorChain = null;        // ctors to invoke ordered root-first
+    let builtinBaseCtor = null;  // built-in the chain's root class extends (`class Q extends Array`)
+    let chainHasExplicitSuper = false;
     if (ctorValue && ctorValue.kind === D.V.OBJECT) {
       const cell = D.overlayGet(state.heap, ctorValue.objId);
       if (cell && cell.fields && cell.fields.__ctor__) {
@@ -989,6 +994,10 @@ function createConstruct(deps) {
           classChainIds.unshift(cur.objId);
           cur = c.fields.__parent__ || null;
         }
+        if (cur && cur.kind !== D.V.BOTTOM && !(cur.kind === D.V.CONCRETE && cur.value == null) &&
+            TDB.builtinNameOf(ctx.typeDB, cur)) {
+          builtinBaseCtor = cur;
+        }
         // Build ctorChain walking leaf-to-root, stopping as soon as a
         // constructor contains an explicit `super(...)` call (which will
         // invoke its parent constructor directly with the exact args).
@@ -999,7 +1008,7 @@ function createConstruct(deps) {
           const cfn = (cv && cv.kind === D.V.CLOSURE && cv.functionId)
             ? ctx.module.functions.find(f => f.id === cv.functionId)
             : null;
-          if (cfn && cfn.hasExplicitSuper) break;
+          if (cfn && cfn.hasExplicitSuper) { chainHasExplicitSuper = true; break; }
         }
         ctorValue = cell.fields.__ctor__;
       }
@@ -1053,7 +1062,26 @@ function createConstruct(deps) {
       typeName = 'Object';
     }
     const objId = siteObjId(ctx, state, instr, 'n');
-    const thisRef = D.objectRef(objId, typeName, loc);
+    let thisRef = D.objectRef(objId, typeName, loc);
+    // `new X(tainted)` where X is not analysable: the arguments have
+    // left the analysed code. The instance keeps their labels, and the
+    // hand-off is recorded as a taint escape.
+    if (chainEntries.length === 0 && !classTypeName &&
+        (!ctorValue || ctorValue.kind === D.V.TOP || ctorValue.kind === D.V.BOTTOM ||
+         (ctorValue.kind === D.V.OPAQUE && (!ctorValue.typeName || !hasOwn(ctx.typeDB.types || {}, ctorValue.typeName))))) {
+      const reachedArgs = collectReachableHeapTaint(state, effectiveArgs);
+      if (reachedArgs.labels.size > 0) {
+        const a = ctx.assumptions.raise(
+          REASONS.OPAQUE_CALL,
+          'construction with an unresolved or unanalysed constructor — the instance conservatively inherits all argument labels',
+          loc,
+          { chain: reachedArgs.chainIds.length > 0 ? reachedArgs.chainIds : undefined }
+        );
+        recordCallTaintEscapes(ctx, state, newInstr, loc, ctorValue, null, effectiveArgs,
+          unresolvedCalleeReason(ctx, ctorValue), a.id);
+        thisRef = D.withAssumptionIds(D.withLabels(thisRef, reachedArgs.labels), reachedArgs.chainIds.concat([a.id]));
+      }
+    }
     let newState = initHeapCell(state, objId, typeName);
 
     // Link `[[Prototype]]` (`cell.proto`) on instances of user constructors
@@ -1103,6 +1131,13 @@ function createConstruct(deps) {
       }
     }
   
+    // The chain ends in a built-in and no constructor calls `super(…)`
+    // itself: the implicit constructors forward the `new` arguments to
+    // it. (An explicit `super(…)` reaches the built-in from applyCall.)
+    if (builtinBaseCtor && !chainHasExplicitSuper) {
+      newState = await adoptBuiltinInstance(ctx, newState, instr, thisRef, builtinBaseCtor, effectiveArgs, loc);
+    }
+
     const mergedLiveSlots = buildMergedLiveSlots(ctx, state, instr);
   
     let lastExitState = null;
@@ -1110,6 +1145,8 @@ function createConstruct(deps) {
     for (const entry of chainEntries) {
       const fn = entry.fn;
       const closure = entry.closure;
+      if (!ctx._invokedFns) ctx._invokedFns = new Set();
+      ctx._invokedFns.add(fn.id);
       let calleeInit = D.createStateSharingHeap(newState);
       const closureCaptures = (closure && closure.captures) || fn.captures || [];
       for (const cap of closureCaptures) {
@@ -1368,10 +1405,51 @@ function createConstruct(deps) {
     return null;
   }
 
+  // adoptBuiltinInstance — make `thisRef` (an instance of a user class
+  // whose chain ends in a built-in: `class Q extends Array`,
+  // `class HttpError extends Error`) BE that built-in: construct the
+  // built-in with `args` exactly as `new Base(...args)` would, then
+  // give the instance its cell kind and fields — `length` and elements
+  // of an Array, the entries of a Map, an Error's `message` — under
+  // the class members already installed on it. The cell records
+  // `builtinBase` so member lookup falls through to the built-in's
+  // methods. Called once per construction: from `new` when every
+  // constructor in the chain is implicit, from the root class's
+  // `super(…)` call otherwise.
+  async function adoptBuiltinInstance(ctx, state, instr, thisRef, builtinCtor, args, loc) {
+    if (!thisRef || thisRef.kind !== D.V.OBJECT || !thisRef.objId) return state;
+    const baseName = TDB.builtinNameOf(ctx.typeDB, builtinCtor);
+    if (!baseName) return state;
+    const tmpReg = '%builtinBase:' + thisRef.objId;
+    const synth = {
+      op: OP.NEW, _id: String(instr && instr._id) + ':bb', dest: tmpReg, ctor: null, args: [],
+      spreadAt: null, calleeName: null,
+    };
+    let st = await applyConstructCore(ctx, state, synth, builtinCtor, args || [], loc);
+    const base = D.getReg(st, tmpReg);
+    st = D.setReg(st, tmpReg, D.bottom());
+    const thisCell = D.overlayGet(st.heap, thisRef.objId);
+    if (!thisCell) return st;
+    let merged = null;
+    if (base && base.kind === D.V.OBJECT && base.objId && base.objId !== thisRef.objId) {
+      const bc = D.overlayGet(st.heap, base.objId);
+      if (bc && bc.fields) {
+        const fields = Object.assign(Object.create(null), bc.fields, thisCell.fields);
+        merged = Object.assign({}, bc, { fields: Object.freeze(fields), builtinBase: baseName });
+        for (const k of ['nonEnum', 'classChain', 'proto']) {
+          if (thisCell[k] !== undefined) merged[k] = thisCell[k];
+        }
+      }
+    }
+    if (!merged) merged = Object.assign({}, thisCell, { builtinBase: baseName });
+    return replaceHeapCell(st, thisRef.objId, Object.freeze(merged), false);
+  }
+
   return {
     buildErrorObject,
     applyNew,
     applyConstructCore,
+    adoptBuiltinInstance,
     expandSpreadArgs,
     allocRestArray,
     writeHeapCell,

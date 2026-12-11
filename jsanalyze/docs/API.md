@@ -16,8 +16,18 @@ given a fixed input, TypeDB, and precision setting.
 **Parameters.**
 
 - `input: string | { [filename: string]: string }`
-  - Bare string: analysed as a single top-level script file named
-    `<input>.js`.
+  - Bare string: analysed as a single file. It is HTML (named
+    `<input>.html`: its inline scripts, event-handler attributes,
+    `javascript:` URLs and `srcdoc` documents are analysed) when it
+    starts with markup, and a top-level script (`<input>.js`)
+    otherwise. "Starts with markup" means: after an optional BOM,
+    white space and `<!-- … -->` comments, the next character is `<`
+    followed by a letter, `!`, `/` or `?` — something no JavaScript
+    program can begin with. Text that is only `<!--` comments, or whose
+    comment is followed by something else, is a script (`<!--` starts
+    a single-line comment in a classic script). Pass
+    `options.inputType` to decide explicitly, e.g. for HTML that
+    starts with plain text.
   - Object: analysed as a multi-file project. Keys are filenames,
     values are source strings. Evaluation order is supplied
     explicitly via `options.project: string[]`; when absent the
@@ -31,6 +41,11 @@ given a fixed input, TypeDB, and precision setting.
 
 ```ts
 type AnalyzeOptions = {
+  // How to read a bare-string `input`: 'html' or 'js'. Omitted: decided
+  // from the text (see `input` above). Ignored for an object input,
+  // where the file name decides (`.html` / `.htm` files are HTML).
+  inputType?: 'html' | 'js';
+
   // Explicit file evaluation order for a multi-file input.
   // Must be a subset of the input object's keys. The engine
   // concatenates these files' top-level statements into a
@@ -156,8 +171,34 @@ type AnalyzeOptions = {
     onFinding?: (flow: TaintFlow) => void;
     onAssumption?: (a: Assumption) => void;
   };
+
+  // Called once per entry of `trace.warnings` when analysis
+  // finishes. The library itself never writes to the console: a
+  // parse or walk error is reported as a warning, a soundness
+  // assumption and `trace.partial === true`. Pass
+  // `logger: w => console.error(w.message)` to have them printed.
+  logger?: (warning: { severity: string; message: string; file: string; stack?: string }) => void;
 };
 ```
+
+### What gets analysed: entry points
+
+Besides top-level code and the callbacks it registers (event
+listeners, timers, promise reactions, inline `on*` attributes), the
+engine walks code that only the program's environment can call:
+
+- every `export` of a root module (a module no other analysed module
+  imports) — functions, arrows, the methods of an exported object
+  literal, and for an exported class one instance (constructor run
+  with unknown arguments) with each prototype and static method;
+- every function the program stores on the global object
+  (`window.render = r`, `globalThis.App = { show() {…} }`), as long as
+  nothing analysed calls it.
+
+Their parameters are unknown and untainted; each one raises an
+`external-module` soundness assumption naming the entry point (see
+`docs/ASSUMPTIONS.md`). A top-level function that is merely declared
+and never called, exported or published is not walked.
 
 ## Trace
 
@@ -189,6 +230,15 @@ type Trace = {
   // only want surviving flows ignore it.
   refutedFlows?: TaintFlow[];
 
+  // Tainted values handed to code OUTSIDE the analysis: an
+  // argument (or `this`) of an unresolved / external callee, or a
+  // property of an object of unknown origin. These are not
+  // findings — the receiving code was not analysed, so nothing is
+  // known about what it does with the value — but each marks a
+  // place where a real flow may continue unseen. Deduplicated per
+  // (site, role, argument index). See `query.taintEscapes`.
+  taintEscapes: TaintEscape[];
+
   // Assumptions that were raised during the walk AND whose
   // reason code was NOT in `options.accept`. Empty when the
   // consumer didn't pass an accept set or when every raised
@@ -211,9 +261,12 @@ type Trace = {
   // Value sets per top-level binding name.
   mayBe: { [name: string]: ValueSet };
 
-  // Final top-level bindings — what each top-level name is
-  // bound to at the end of analysis.
-  bindings: { [name: string]: Value };
+  // Final value of every top-level SSA register, keyed by IR
+  // register name (`%r6`), NOT by source variable name. This is a
+  // low-level view for IR-aware tooling. For "what can variable
+  // `x` hold?" use `mayBe` / `query.valueSetOf(trace, 'x')`, which
+  // are keyed by source name.
+  bindings: { [register: string]: Value };
 
   // Call graph from observed calls.
   callGraph: {
@@ -526,6 +579,58 @@ type TaintFlowsFilter = {
 };
 ```
 
+### `query.taintEscapes(trace, filter?) → TaintEscape[]`
+
+Tainted values that left the analysed code. `$("#out").html(location.hash)`
+with `$` loaded from an external `<script src>` produces no `TaintFlow`
+— the analysis cannot see what `html` does — but it does produce a
+`TaintEscape`: the report is not clean, it is incomplete at a named
+place.
+
+```ts
+type TaintEscape = {
+  id: number;
+  // Same shape as TaintFlow.source.
+  source: { label: string; location: Location; delivery?: string | null }[];
+  callee: string;          // best-effort name: `render`, `<expr>.html`
+  expression: string | null; // source text of the call / assignment
+  role: 'argument' | 'receiver' | 'property';
+  argIndex: number | null; // for role 'argument'
+  site: Location;          // the call / assignment
+  reason: 'opaque-call' | 'external-module' | 'heap-escape';
+  assumptionId: number | null;   // the soundness assumption raised at the site
+  assumptionIds: number[];       // that one plus the value's own chain
+  pathFormula: Formula | null;   // reachability of the site (not refuted by the post-pass)
+};
+
+type TaintEscapesFilter = {
+  source?: string;                       // label
+  reason?: string | string[];
+  role?: 'argument' | 'receiver' | 'property';
+  callee?: string | ((name: string) => boolean);
+};
+```
+
+An escape is recorded when a value carrying taint labels (directly, or
+through the fields of an object) is
+
+- passed as an argument to a callee that is not analysable — an
+  unknown global, a function imported from a module that was not
+  provided, a value returned by such a function;
+- the `this` object of such a call;
+- passed to `new X(...)` for an unresolved constructor `X`;
+- assigned to a property of an object of unknown origin.
+
+It is NOT recorded for untainted values, for calls into analysed user
+functions, for TypeDB-described APIs (`console.log(x)`,
+`encodeURIComponent(x)` — those are modelled, sink or not), or for
+built-in prototype members that merely lack a model (the result keeps
+the taint and the flow continues).
+
+`consumers/taint-report.js` surfaces them as `report.escapes` /
+`report.counts.escapes`, separate from `report.flows`; no PoC is
+synthesised for an escape.
+
 ### `query.innerHtmlAssignments(trace) → InnerHtmlAssignment[]`
 
 Every `el.innerHTML = …`, `el.outerHTML = …`, `document.write(…)`
@@ -644,8 +749,133 @@ type MethodDescriptor = {
   // write to the `id` property.
   domStateWrite?: { nameArg: number; valueArg: number; prefix?: string };
   domStateRead?:  { nameArg: number; prefix?: string };
+
+  // Sanitizer facts (DESIGN-DECISIONS §D22). `sanitizes` lists the
+  // fact tokens the RESULT carries — what the function proves about
+  // its output, e.g. '@encodeURIComponent' (its output alphabet) or
+  // '@markup' (sanitizer-produced safe markup) — or 'all' for a
+  // numeric / boolean cast. It does not name sinks: whether the
+  // facts are sufficient is decided per HTML / URL / code context.
+  sanitizes?: string[] | 'all';
+
+  // How facts of the receiver survive a string method. Absent means
+  // the result carries none (default drop).
+  //   'identity'  — every fact still holds (`toString`, `trim*`)
+  //   'case'      — case mapping only
+  //   'substring' — a contiguous part (`slice`, `substr`, `charAt`):
+  //                 character-absence facts survive, URL-prefix and
+  //                 whole-value facts do not
+  facts?: 'identity' | 'case' | 'substring';
+
+  // This method (possibly) changes what a later read of the source
+  // carrying these labels returns (`history.pushState` → ['url'],
+  // `localStorage.setItem` → ['storage']). §D24.
+  invalidatesSource?: string[];
+
+  // Argument positions whose object this builtin mutates
+  // (`Object.assign(target, …)` → [0]): branch facts about fields of
+  // an opaque object passed there do not survive the call. §D24.
+  mutatesArgs?: number[];
 };
 ```
+
+Top-level TypeDB entries used by the guard / sanitizer layer:
+
+```ts
+type TypeDB = {
+  // …
+  // Labels an UNRESOLVABLE callee may have rewritten.
+  sourceInvalidation?: { byOpaqueCall: string[] };
+  // Message-origin trust (§D23). Equality with the page's own origin
+  // is always a trust proof; equality with a concrete origin literal
+  // or allowlist member only when `trustConcreteOrigins` is true.
+  originChecks?: {
+    label: string;                 // source label of message data
+    originDelivery: string;        // delivery of the sender-origin source
+    selfOrigin: Array<{ type: string; prop: string }>;
+    trustConcreteOrigins?: boolean;  // default false
+  };
+  // Elements whose `html`-class property is raw text, and the fact
+  // class a value needs there (`HTMLScriptElement: 'code'`).
+  rawTextElementSinks?: { [typeName: string]: string };
+};
+```
+
+## Consumer: DOM conversion (`consumers/dom-convert.js`)
+
+Rewrites a project so it runs under a strict Content-Security-Policy
+without changing what the pages do. The module header describes every
+rewrite; this section is the contract callers program against.
+
+```ts
+convertProjectDetailed(files, options?) → Promise<{ files: FileMap; diagnostics: ConvertDiagnostic[] }>
+convertProject(files, options?)         → Promise<FileMap>   // same map; `.diagnostics` is a
+                                                              // non-enumerable property on it
+convertJsFileDetailed(source, trace, filename?, options?) → { code: string; diagnostics: ConvertDiagnostic[] }
+convertJsFile(source, trace, filename?, options?)         → string
+convertHtmlMarkup(html, pagePath) → { html, handlers, early, extractedScripts, extractedStyles, diagnostics }
+  // handlers / early: { name, relName, content } | null. `early` is the load/error
+  // recorder (`<page>.handlers.early.js`) emitted when an element has onload/onerror.
+
+type FileMap = { [path: string]: string };   // only files that changed or were generated
+
+type ConvertOptions = AnalyzeOptions & {
+  // Called once per diagnostic, in addition to the returned list.
+  onDiagnostic?: (d: ConvertDiagnostic) => void;
+
+  // Schemes accepted for UNTRUSTED URLs besides http: and https:
+  // (e.g. ['mailto:', 'tel:', 'sms:', 'blob:']). javascript:, vbscript:
+  // and data: are never accepted. Widening the list means the converted
+  // code no longer re-analyses with zero URL flows, because the analyzer
+  // itself only accepts an http(s) check as a navigation guard.
+  untrustedUrlSchemes?: string[];
+};
+
+// convertJsFile only: facts the project-level entry point derives itself.
+type ConvertJsOptions = ConvertOptions & {
+  reservedNames?: Set<string>;                              // identifiers of the project's other scripts
+  pageElements?: { ids: { [id: string]: { tag: string; ns: string | null } } };
+  scriptKind?: 'classic' | 'module' | 'defer' | 'async';    // how the page loads this file
+};
+
+type ConvertDiagnostic = {
+  kind: 'converted'           // rewritten; detail.how tells how
+      | 'text-coerced'        // an untrusted value is inserted as text, not parsed as markup
+      | 'sanitized-fallback'  // a trusted value of unknown content is parsed at run time by the
+                              // sanitizing fragment helper (scripts, on* attributes,
+                              // script-scheme URLs and srcdoc removed)
+      | 'url-guarded'         // a dynamic URL is only used when its scheme is allowed
+      | 'blocked'             // a construct was removed (dynamic inline handler, eval, string
+                              // timer, srcdoc, script-scheme URL, inert <script> in a string)
+      | 'unconverted';        // a recognised HTML / code / navigation sink left unchanged
+  code: string;               // stable machine-readable reason, e.g. 'html-sink',
+                              // 'runtime-fragment', 'untrusted-text', 'inline-handler',
+                              // 'write-after-parsing', 'receiver-not-dom', 'library-html-call'
+  file: string;               // the file the site is in (as converted)
+  line: number;               // 1-based
+  col: number;                // 1-based
+  start: number;              // offsets into that file's source
+  end: number;
+  message: string;            // human-readable; for 'unconverted' it states the reason
+  detail?: {
+    sink?: string;            // 'innerHTML', 'insertAdjacentHTML', 'document.write', 'eval', …
+    how?: string;             // 'static-dom' | 'dom' | 'dom-with-runtime-fragments' |
+                              // 'runtime-fragment' | 'runtime-fragment-escaped' | 'accumulator-<kind>'
+    reason?: string;          // why a structural conversion was not possible
+    expression?: string;      // source text of the interpolated piece
+    attribute?: string;
+    assumedContext?: string;  // receiver element type assumed for untrusted table markup
+    [key: string]: unknown;
+  };
+};
+```
+
+`text-coerced`, `sanitized-fallback`, `url-guarded` and `blocked` are the
+deliberate behaviour changes; everything else the converter emits is meant
+to be observably equivalent to the original. `unconverted` is the list of
+sites a caller still has to review: nothing recognised is skipped
+silently. For a project with nothing to convert `files` is `{}` and
+`diagnostics` is `[]`.
 
 ## Stability
 

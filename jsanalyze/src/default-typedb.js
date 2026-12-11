@@ -203,8 +203,10 @@ const DEFAULT_TYPE_DB = {
     },
     History: {
       methods: {
-        pushState:    {},
-        replaceState: {},
+        // The URL changes without a navigation: later `location.*` reads
+        // in the same job are not the earlier value.
+        pushState:    { invalidatesSource: ['url'] },
+        replaceState: { invalidatesSource: ['url'] },
         back:         {},
         forward:      {},
         go:           {},
@@ -223,9 +225,9 @@ const DEFAULT_TYPE_DB = {
       delivery: 'localStorage',
       methods: {
         getItem:    { source: 'storage', returnType: 'String', delivery: 'localStorage' },
-        setItem:    {},
-        removeItem: {},
-        clear:      {},
+        setItem:    { invalidatesSource: ['storage'] },
+        removeItem: { invalidatesSource: ['storage'] },
+        clear:      { invalidatesSource: ['storage'] },
         key:        { source: 'storage', returnType: 'String', delivery: 'localStorage' },
       },
     },
@@ -948,34 +950,43 @@ const DEFAULT_TYPE_DB = {
     // back to the opaque-with-labels behaviour and, if a taint
     // flow reaches a sink without a valueFormula, raise an
     // `unsolvable-math` assumption naming the unmodelled op.
+    // `facts` declares which sanitizer / guard facts of the receiver
+    // still hold for the result (src/taint-facts.js `propagate`):
+    //   'identity'  same string (also trim*: the URL parser strips the
+    //               same leading whitespace; repeat)
+    //   'case'      ASCII case mapping
+    //   'substring' any contiguous part of the receiver
+    // A method without `facts` DROPS them — `replace`, `concat`, the
+    // `pad*` methods get precise handling in the string builtins;
+    // `normalize` can compose `<` out of compatibility characters.
     String: {
       methods: {
-        slice:       { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'slice'       },
-        substring:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'substring'   },
-        substr:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'substr'      },
-        toLowerCase: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsToLowerCase' },
-        toUpperCase: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsToUpperCase' },
-        trim:        { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrim'        },
-        trimStart:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimStart'   },
-        trimLeft:    { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimStart'   },
-        trimEnd:     { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimEnd'     },
-        trimRight:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimEnd'     },
-        charAt:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'charAt'      },
-        at:          { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'at'          },
+        slice:       { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'slice', facts: 'substring' },
+        substring:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'substring', facts: 'substring' },
+        substr:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'substr', facts: 'substring' },
+        toLowerCase: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsToLowerCase', facts: 'case' },
+        toUpperCase: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsToUpperCase', facts: 'case' },
+        trim:        { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrim', facts: 'identity' },
+        trimStart:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimStart', facts: 'identity' },
+        trimLeft:    { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimStart', facts: 'identity' },
+        trimEnd:     { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimEnd', facts: 'identity' },
+        trimRight:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimEnd', facts: 'identity' },
+        charAt:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'charAt', facts: 'substring' },
+        at:          { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'at', facts: 'substring' },
         concat:      { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'concat'      },
-        repeat:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:repeat' },
+        repeat:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:repeat', facts: 'identity' },
         replace:     { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'replace'     },
         replaceAll:  { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'replaceAll'  },
         padStart:    { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'unmodelled:padStart' },
         padEnd:      { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'unmodelled:padEnd'   },
         normalize:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:normalize' },
-        split:       { preservesLabelsFromReceiver: true, smtOp: 'unmodelled:split' },
+        split:       { preservesLabelsFromReceiver: true, smtOp: 'unmodelled:split', facts: 'substring' },
         indexOf:     { returnType: 'Number', smtOp: 'indexOf'   },
         lastIndexOf: { returnType: 'Number', smtOp: 'unmodelled:lastIndexOf' },
         includes:    { returnType: 'Boolean', smtOp: 'includes'   },
         startsWith:  { returnType: 'Boolean', smtOp: 'startsWith' },
         endsWith:    { returnType: 'Boolean', smtOp: 'endsWith'   },
-        toString:    { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'identity' },
+        toString:    { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'identity', facts: 'identity' },
       },
       props: {
         length: { smtOp: 'length' },
@@ -1107,8 +1118,8 @@ const DEFAULT_TYPE_DB = {
         searchParams: { readType: 'URLSearchParams', delivery: 'location-search' },
       },
       methods: {
-        toString: { returnType: 'String', preservesLabelsFromReceiver: true },
-        toJSON:   { returnType: 'String', preservesLabelsFromReceiver: true },
+        toString: { returnType: 'String', preservesLabelsFromReceiver: true, facts: 'identity' },
+        toJSON:   { returnType: 'String', preservesLabelsFromReceiver: true, facts: 'identity' },
       },
     },
     // URLSearchParams: iterating / reading query-string
@@ -1248,12 +1259,18 @@ const DEFAULT_TYPE_DB = {
       call: { returnType: 'String', preservesLabelsFromArg: 0 },
     },
     // Context-scoped sanitizers: `sanitizer: true` marks known
-    // sanitizers, and `sanitizes` lists which sink classes they
-    // actually neutralise (or `'all'` for numeric/boolean casts).
-    GlobalEncodeURIComponent: { call: { returnType: 'String', sanitizer: true, sanitizes: ['html', 'url', 'navigation'] } },
-    GlobalEncodeURI:          { call: { returnType: 'String', sanitizer: true, sanitizes: ['html'] } },
-    GlobalEscape:             { call: { returnType: 'String', sanitizer: true, sanitizes: ['html'] } },
-    GlobalBtoa:               { call: { returnType: 'String', sanitizer: true, sanitizes: ['html'] } },
+    // sanitizers, and `sanitizes` lists the FACTS their output carries
+    // (or `'all'` for numeric/boolean casts, whose result is not a
+    // string at all). An entry starting with '@' names a fact bundle of
+    // src/taint-facts.js — the encoder's exact output alphabet — from
+    // which the engine derives, per insertion context, whether the
+    // value is inert: `encodeURIComponent` output contains `'` `(` `)`
+    // (unsafe in a single-quoted attribute, as code, or after
+    // `javascript:`), `encodeURI` output additionally `: / & = ; #`.
+    GlobalEncodeURIComponent: { call: { returnType: 'String', sanitizer: true, sanitizes: ['@encodeURIComponent'] } },
+    GlobalEncodeURI:          { call: { returnType: 'String', sanitizer: true, sanitizes: ['@encodeURI'] } },
+    GlobalEscape:             { call: { returnType: 'String', sanitizer: true, sanitizes: ['@escape'] } },
+    GlobalBtoa:               { call: { returnType: 'String', sanitizer: true, sanitizes: ['@base64'] } },
     GlobalParseInt:           { call: { sanitizer: true, sanitizes: 'all' } },
     GlobalParseFloat:         { call: { sanitizer: true, sanitizes: 'all' } },
     GlobalIsNaN:              { call: { sanitizer: true, sanitizes: 'all' } },
@@ -1319,14 +1336,14 @@ const DEFAULT_TYPE_DB = {
       construct: { returnType: 'Object' },
       methods: {
         getPrototypeOf:           { returnType: 'Object' },
-        setPrototypeOf:           { returnType: 'Object' },
+        setPrototypeOf:           { returnType: 'Object', mutatesArgs: [0] },
         keys:                     { returnType: 'Array' },
         values:                   { returnType: 'Array' },
         entries:                  { returnType: 'Array' },
-        assign:                   { returnType: 'Object' },
+        assign:                   { returnType: 'Object', mutatesArgs: [0] },
         create:                   { returnType: 'Object' },
-        defineProperty:           { returnType: 'Object' },
-        defineProperties:         { returnType: 'Object' },
+        defineProperty:           { returnType: 'Object', mutatesArgs: [0] },
+        defineProperties:         { returnType: 'Object', mutatesArgs: [0] },
         freeze:                   { returnType: 'Object' },
         seal:                     { returnType: 'Object' },
         isFrozen:                 { returnType: 'Boolean' },
@@ -1425,15 +1442,15 @@ const DEFAULT_TYPE_DB = {
       builtinName: 'Reflect',
       methods: {
         get:            {},
-        set:            { returnType: 'Boolean' },
+        set:            { returnType: 'Boolean', mutatesArgs: [0] },
         has:            { returnType: 'Boolean' },
         deleteProperty: { returnType: 'Boolean' },
         apply:          {},
         construct:      { returnType: 'Object' },
         ownKeys:        { returnType: 'Array' },
         getPrototypeOf: { returnType: 'Object' },
-        setPrototypeOf: { returnType: 'Boolean' },
-        defineProperty: { returnType: 'Boolean' },
+        setPrototypeOf: { returnType: 'Boolean', mutatesArgs: [0] },
+        defineProperty: { returnType: 'Boolean', mutatesArgs: [0] },
         getOwnPropertyDescriptor: { returnType: 'Object' },
         isExtensible:   { returnType: 'Boolean' },
         preventExtensions: { returnType: 'Boolean' },
@@ -1519,7 +1536,7 @@ const DEFAULT_TYPE_DB = {
     // (but NOT for code/eval or navigation sinks).
     DOMPurify: {
       methods: {
-        sanitize: { returnType: 'String', sanitizer: true, sanitizes: ['html'] },
+        sanitize: { returnType: 'String', sanitizer: true, sanitizes: ['@markup'] },
       },
     },
     GlobalImageCtor: {
@@ -1621,17 +1638,17 @@ const DEFAULT_TYPE_DB = {
     },
     TrustedHTML: {
       methods: {
-        toString: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'identity' },
+        toString: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'identity', facts: 'identity' },
       },
     },
     TrustedScript: {
       methods: {
-        toString: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'identity' },
+        toString: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'identity', facts: 'identity' },
       },
     },
     TrustedScriptURL: {
       methods: {
-        toString: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'identity' },
+        toString: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'identity', facts: 'identity' },
       },
     },
   },
@@ -1772,6 +1789,47 @@ const DEFAULT_TYPE_DB = {
     audio:  'HTMLAudioElement',
     source: 'HTMLSourceElement',
     track:  'HTMLTrackElement',
+  },
+
+  // Sources an unknown callee may have rewritten: after a call whose
+  // target the engine cannot resolve, a read of these is not assumed to
+  // equal an earlier read in the same job. (`location.*` only changes
+  // through the TypeDB-declared mutators or a navigation.)
+  sourceInvalidation: {
+    byOpaqueCall: ['storage', 'cookie', 'window.name'],
+  },
+
+  // Cross-document message origin checks. `label` is the taint label of
+  // message data; `originDelivery` is the delivery code of the property
+  // holding the sender's origin; `selfOrigin` lists the reads that
+  // denote the page's own origin. The engine drops a flow of message
+  // data only when the path condition proves the sender origin EQUAL to
+  // the page's own origin.
+  //
+  // `trustConcreteOrigins`: also accept equality with a concrete origin
+  // literal or membership in a concrete allowlist of origins. Off by
+  // default: a message from a named third-party origin is still input
+  // from another party, so the flow is reported with the origin
+  // constraint in its path condition (the PoC consumer then states which
+  // origin the exploit page must be served from). A deployment that
+  // treats its allowlisted origins as trusted turns this on.
+  originChecks: {
+    label: 'postMessage',
+    originDelivery: 'postMessage:origin',
+    trustConcreteOrigins: false,
+    selfOrigin: [
+      { type: 'Location', prop: 'origin' },
+      { type: 'Window', prop: 'origin' },
+    ],
+  },
+
+  // What an `html`-class write means for elements whose content is not
+  // parsed as markup: `script.innerHTML = s` sets the script text,
+  // `style.innerHTML = s` the style sheet text. Maps the element type
+  // to the fact class a value needs to be inert there.
+  rawTextElementSinks: {
+    HTMLScriptElement: 'code',
+    HTMLStyleElement: 'css',
   },
 
   // Attribute-name sinks: writing these attributes (via

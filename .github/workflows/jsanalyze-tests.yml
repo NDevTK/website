@@ -13,14 +13,17 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - run: npm install
+      # jsanalyze and its tests have no npm dependencies; nothing to install.
       - name: Run jsanalyze test harness
         run: node jsanalyze/test/run.js
+      - name: Parse real-world bundles
+        run: node jsanalyze/scripts/check-corpus.js
       - name: Rebuild browser bundle (sanity check)
         run: node jsanalyze/scripts/build-bundle.js
       - name: Verify browser bundle is up to date

@@ -181,8 +181,11 @@ A `Value` carries an optional `labels: Set<Label>` where
 `Label` is a string like `url`, `cookie`, `network`,
 `persistent-state`. The label propagates through every
 operation (concat, binop, prop read, call result) via a
-simple union rule. Sinks consume labels; sanitizers clear
-them.
+simple union rule. Sinks consume labels; numeric / boolean
+casts clear them. String sanitizers and guards do NOT clear
+labels: they attach facts about the string, and a flow is
+dropped only when those facts prove the value inert in the
+context it reaches (D22).
 
 **Rationale.** Taint tracking is orthogonal to value
 tracking. A value can be simultaneously `Concrete("foo")` and
@@ -379,6 +382,13 @@ complexity classes, not hidden behind tuned constants.
 
 **Rationale.** Already committed. Same reason as D13.
 
+**Named bounds.** A few bounds are genuinely required to keep host time
+and memory finite (running a program regex natively, materialising a
+concrete string, expanding a finite regex language into an SMT
+disjunction). They are not hidden: each is a named constant in
+`src/bounds.js`, hitting one falls back to the conservative result and
+raises an assumption naming it. See D25.
+
 **How loop fixpoints terminate without a cap.** The lattice
 has finite height under the widening operator `widen()`
 defined in `src/domain.js`. Back-edge arrivals at loop
@@ -558,6 +568,277 @@ leaves the tree green.
 
 **Rationale.** Bisection works only on green trees. Breaking
 the build for a commit "to be fixed later" is forbidden.
+
+### D21. One regex front end; guard facts come from the AST
+
+Every piece of the engine that reasons about a regular expression taken
+from the analysed program goes through `src/regex.js`: a real parser for
+ECMAScript regex syntax (alternation, capturing / named / non-capturing
+groups, lookaround, classes with ranges, negation and `\d \w \s` /
+`\xHH` / `\uHHHH` / `\u{…}` / `\cX` / legacy-octal escapes, quantifiers
+incl. lazy, anchors, `\b`, backreferences, dot, flags `d g i m s u v y`)
+producing an AST, plus semantic queries over it. There are no string
+scanners over pattern text anywhere else (the two diverged copies that
+used to live in `worklist.js` and `transfer/selectors.js` are gone).
+
+**The parser fails closed.** A pattern it does not model (`v`-mode set
+operations, inline modifiers, duplicate group names, malformed input)
+parses to `{ ok: false }`; a `\p{…}` class is an *unknown* character
+set. Every client treats both as "no fact, do not evaluate".
+
+**What a successful `re.test(s)` / `s.match(re)` / `re.exec(s)` proves.**
+`guardSummary` decomposes the pattern into its top-level alternatives and
+asks, for each, whether it is anchored at the start and at the end of
+input. `/^a|b$/` is `(^a)|(b$)`: one alternative is only start-anchored,
+the other only end-anchored, so nothing is known about the whole string.
+Only when EVERY alternative is anchored at both ends — and the regex is
+not multiline, where `^`/`$` match at line breaks — is the subject as a
+whole in the pattern's language. The facts are then derived
+semantically: the *alphabet* (a superset of the characters any match can
+contain, closed under `/i`) gives the character-absence facts, and an
+abstract run of the URL-prefix automaton over the pattern's NFA gives the
+URL facts (D22). A merely start-anchored regex yields no fact; its exact
+meaning is carried by the branch's SMT path condition, built from the
+same alternatives (equality / prefix / suffix / containment per
+alternative according to its anchoring). A `g`/`y` regex resumes at
+`lastIndex`: facts are only drawn from start-anchored patterns, and a
+non-multiline `^` can only match at index 0, so a successful match still
+covered the whole string; the SMT predicate is omitted for stateful
+regexes because `test` returning false no longer means "does not match".
+
+**Program regexes are only run natively when provably non-catastrophic.**
+The engine folds `"…".replace(/re/, …)`, `re.test("…")`, `match`,
+`matchAll`, `split` on concrete strings with the host RegExp engine,
+which backtracks. `executionProfile` gates that structurally: no
+backreferences; every repetition that can iterate more than once has a
+*deterministic* body (a fixed-length sequence of characters / known
+classes, or an alternation of such sequences with pairwise disjoint
+first sets) with no inner repetition and no optional part; lookarounds
+contain no repetition. That rejects `(a+)+$`, `(a|aa)+$`, `(.*a){20}`,
+`^(\w+\s?)*$`, `(x+x+)+y`. What remains is polynomial; the worst case is
+bounded by `branchFactor · n^costDegree` and compared against
+`NATIVE_REGEX_STEP_BUDGET`. When the gate says no, the operation's result
+is unknown (taint preserved) and an `unsolvable-math` assumption records
+why. The engine never calls `new RegExp` on a pattern its own parser
+rejected, so a host `SyntaxError` cannot escape.
+
+### D22. Sanitization is a set of facts about a string, checked against the context it lands in
+
+A tainted value may carry `sanitizedFor`: a set of FACT TOKENS. Each
+token is a true statement about the value; the lattice joins token sets
+by intersection and never interprets them. `src/taint-facts.js` is the
+only module that gives them meaning.
+
+* **Content facts** hold for every attacker-derived character: `!<`,
+  `!>`, `!"`, `!'`, `!&`, `` !` ``, `!=`, `!:`, `!/`, `!\`, `!ws` (the
+  character does not occur), `num` (inert number / boolean text), `&ent`
+  (every `&` starts a reference an escaper wrote).
+* **Shape facts**: `atom` (one uninterrupted attacker-derived string),
+  `markup` (sanitizer-produced safe markup), `U:st:<s>` (state of the
+  URL-prefix automaton after the whole value), `H:end:<s>` (HTML
+  tokenizer state after the whole value).
+* **Sink-class facts**: `html`, `url` / `navigation`, `url-origin`,
+  `code`, `css`, `exploit:<shape>` — "the whole value is inert at a sink
+  of this class". The sink check (`isInertAtSink`) looks only at these.
+
+*Producers state what they prove, not which sinks they are "safe for".*
+A five-character escaper yields `!< !> !" !' &ent`; `encodeURIComponent`
+yields its output alphabet (which contains `'`, `(`, `)`); a fully
+anchored regex yields its alphabet; `startsWith('https://')` yields the
+URL state "scheme decided, origin attacker-chosen"; DOMPurify yields
+`markup`. `closeAtom` derives the class facts an atom has on its own.
+
+*Every string-building path re-derives the class facts.* `+`, `+=`,
+template literals, `String.prototype.concat`, `Array.prototype.join`,
+`String.raw` and the padding methods all go through `concatFacts`, which
+runs a WHATWG-style HTML tokenizer and the URL-prefix automaton over the
+trusted literal text and checks each tainted atom against the context it
+lands in:
+
+| context | requirement on the atom |
+|---|---|
+| element text, RCDATA | `!<` `!>` `!"` (see below), or `markup` in the data state |
+| double- / single-quoted plain attribute value | `!"` / `!'` |
+| unquoted attribute value | no whitespace, `>`, quotes, `=`, `<`, `` ` `` |
+| URL attribute value (per the TypeDB sink of that element property) | the quoting requirement AND a safe result from the URL automaton *after* character-reference decoding (`!:` only counts together with `!&` or `&ent`) |
+| event-handler / `style` / `srcdoc` attribute, script or style body, attribute name, tag name, comment, unknown | only `num` |
+
+The verdict is stored as the `html` / `url` / … facts plus the two end
+states, so it survives joins and loop widening (`out += '<li>' + esc(x)
++ '</li>'` converges on `html` + `H:end:data`); an unknown-length `join`
+keeps a fact only if every piece and the separator satisfy it. Checking
+at build time rather than at the sink is deliberate: at the sink the
+structure of a loop-built string is gone, while the summary is not.
+
+*Untainted pieces are never skipped.* An untainted string is not a
+finding, but the text in front of a tainted piece decides where that
+piece lands, so the walk accounts for every piece:
+
+* A literal is tokenized.
+* An untainted string the engine BUILT but no longer knows the text of
+  (`'<a title="' + cfg.t`, a loop accumulator, a prefix returned by a
+  helper) carries a summary of itself in `sanitizedFor` — the tokenizer
+  and URL end states it has when it starts a string (`H:end:` / `U:st:`)
+  and which of `<` `>` `"` `'` and whitespace its known text is free of.
+  This is the one case where an untainted value has `sanitizedFor`. The
+  domain cannot interpret tokens, so `taint-facts.js` registers the merge
+  and the order of these summaries with it
+  (`D.registerPositionalFacts`): summaries that agree are kept, ones that
+  disagree merge to the UNKNOWN state (never to "no information"), and a
+  literal is compared through the summary of its text. A tainted value
+  merged with untainted text keeps an end state only if that text shares
+  it.
+* An untainted value with unknown content and no summary
+  (`document.title`, a config value, a call result) is ASSUMED
+  WELL-FORMED FOR ITS SLOT: element text or a complete fragment in the
+  data state; a value that does not close the attribute it is put in; inert
+  text in a raw-text element or comment. The tokenizer continues in the
+  same state, so `'<a title="' + t + '" href="' + esc(h)` is still an
+  `href` (reported) and `'<p>' + t + '</p><p>' + esc(h)` is still text
+  (dropped). No assumption is raised for this: it is the same trust the
+  engine places in untainted values everywhere.
+* Where the slot does not determine what follows — tag-open, tag name,
+  attribute name, between attributes, after a closing quote, a half-read
+  token — or where a built string with markup of its own is appended
+  anywhere but the plain data state, the state becomes UNKNOWN. In the
+  unknown state no sanitizer is sufficient: every later tainted piece is
+  reported (only inert number / boolean text is not).
+
+*Two different URL risks.* The URL automaton distinguishes "the scheme is
+safe" (`S`: `https://` + anything, `/` + anything — which may be
+`//evil.example`) from "the origin is not attacker-chosen" (`O`:
+`https://cdn.example/` + anything, `/app/` + anything, `?…`, `#…`). A
+script-scheme sink (`location`, `a.href`, `iframe.src`, `window.open`, …;
+TypeDB exploit `url-javascript-scheme`) needs `url`; a remote-code-load
+sink (`script.src`, `import()`, `importScripts`, `Worker`; TypeDB exploit
+`url-script`) needs `url-origin`. A scheme fact never satisfies an origin
+requirement. A fact proven by PARSING the value (`new URL(h).protocol
+=== 'https:'`) holds for that whole value only (`W` / `Wo`) and is lost
+as soon as text is appended.
+
+*Default drop.* A string operation keeps facts only if it is allowlisted
+as preserving them: TypeDB method descriptors declare `facts: 'identity'
+| 'case' | 'substring'` (`propagate`); `replace` / `replaceAll` /
+`split().join()` go through `replaceFacts`, which removes every content
+fact the replacement text violates (so `.replace(/&lt;/g, '<')` loses
+`!<`) and adds one only for characters a GLOBAL, non-sticky pattern
+provably removes; a replacement callback is invoked with an unknown
+offset and the subject, so an offset-dependent callback is not an
+escaper. Everything else — `normalize`, decoders, `fromCharCode`, DOM
+read-backs, unknown calls — drops all facts.
+
+*Text-context threshold.* Markup needs a `<`, so "no `<`" alone makes
+text inert. The engine nevertheless drops a flow in element text only
+for a value that also lacks `>` and `"`: anything less is a partial
+escaper — inert here, exploitable once reused in an attribute — and
+stays a reported flow, which the taint-report consumer's HTML-context
+oracle classifies (`unsolvable` in text context). This keeps the
+long-standing contract of the consumer tests.
+
+### D23. Message-origin trust is a path fact
+
+There is no "trusted event" flag. `ev.origin` is a symbolic string; a
+comparison constrains it on the branch edges like any other string
+equality; and at the sink, message data is dropped only if the path
+condition ENTAILS that the origin of the very event the data came from
+equals the page's own origin (`location.origin` / `window.origin`).
+Entailment is structural over the path AST: a conjunction entails it if
+some conjunct does, a disjunction only if every disjunct does. So
+`if (ev.origin !== location.origin) { log(); }` without `return`,
+`ev.origin === location.origin || ev.data.debug`, a ternary or `switch`
+whose result does not guard the sink all keep the flow, and
+`indexOf` / `includes` / `startsWith` / `endsWith` / unanchored-regex
+tests never produce the required equality. Data is linked to its event
+through symbols: per-invocation sources are keyed by the identity of the
+event object (the callback-argument assumption), so `ev.data` read in the
+handler, in a helper it passes `ev` to, or in a continuation that
+captured `ev` is the same event, while a value stored by an earlier
+message is a *previous instance* (D24) and never trusted.
+
+Membership in a concrete allowlist is recorded in the path condition as
+a disjunction of equalities, so it is visible to the same check.
+`originChecks.trustConcreteOrigins` in the TypeDB decides whether
+equality with a concrete origin literal / allowlist member counts as
+trusted. It is OFF by default: a message from a named third-party origin
+is still input from another party, and the flow is reported with the
+origin constraint in its path condition (the PoC consumer states which
+origin the exploit must be served from).
+
+### D24. A source read denotes "the value now"; stored values are earlier values
+
+`src/generations.js`. The whole-program fixpoint walks each registered
+callback as a JOB. A per-invocation SMT symbol appears in two roles: the
+read happening in the job being walked, and a value an earlier
+invocation computed from its read and left in a global, a closure cell
+or the heap. Identifying the two made `if (location.hash !== last)` and
+`if (prev !== e.data)` unsatisfiable.
+
+* **Symbol keys.** A page-scoped source read (`location.*`, a storage
+  key, the cookie jar, `window.name`) is keyed by the job it happens in
+  (module top level, or the root callback of the walk); a per-invocation
+  event source (`e.data`, `e.origin`) by the event object's identity.
+  Two reads in one job are the same symbol only while the job has not
+  possibly mutated the source in between — an assignment to the source
+  property, a TypeDB-declared mutator (`history.pushState`,
+  `localStorage.setItem`, `invalidatesSource`), or, for the labels listed
+  in `sourceInvalidation.byOpaqueCall`, a call the engine cannot resolve.
+  After that each read site gets its own symbol.
+* **Instances.** When a callback job starts, every per-invocation symbol
+  `X` found in a heap cell that some callback has written is renamed to
+  `X@prev:<cell>.<field>` — "the value an earlier invocation stored
+  there". The job's fresh reads keep the name `X`; values stored in
+  different locations are independent of each other (they may stem from
+  different invocations); two reads of one location in one job agree.
+  When the job ends, instances are renamed back to their base name in
+  its exit state, so the persisted state only ever holds base names and
+  the fixpoint converges on a finite name set.
+* **Cross-handler prerequisites keep working.** A constraint handler A
+  establishes on stored state is still carried into handler B's path
+  condition — over the stored value's instance symbol, which has a
+  `symbolTable` entry copied from its base (`generation: 'previous'`,
+  `instanceOf`) with parent/child links mirrored, so a consumer maps a
+  witness to deliveries exactly as before.
+* **Summaries.** A function whose walk read a mutable source (or
+  invalidated one) has its call-summary cache cleared when the next job
+  starts: a summary computed in one job would otherwise hand that job's
+  symbol to another.
+
+The same module versions the fields of opaque objects (G7): `d.k` for
+`d = JSON.parse(…)` is a child symbol meaning "the field's value". Once
+the object may have been mutated — a property write or delete through
+it, passing it to an unresolvable callee, a TypeDB `mutatesArgs` builtin
+— every later field read gets a fresh symbol per read site, and the
+state is stamped so loop bodies are re-walked with the new versions.
+Two reads of `d.a` made after `d` was written are two symbols that may
+still denote one object, so field symbols are grouped by access path
+from the root symbol (read-site versions ignored) and marking one member
+of a group marks all of them. Value-level refinements (`refinedProps`,
+"on this branch `d.k` is `'a'`") are tied to a mutation counter: a write
+through an object that carries a refinement, or whose alias group does,
+advances it, and a refinement made before the last advance is dead
+wherever the value carrying it has travelled (a register, a callee
+parameter, a heap cell). Writes to unrelated objects (`el.textContent =
+…`) do not advance it. What is NOT modelled: an unresolvable callee that
+was not handed the object (it could reach it through a global); that
+case is covered by the existing `opaque-call` soundness assumption.
+
+### D25. Named bounds
+
+D14 stands: no hidden thresholds. The bounds that are genuinely needed
+to keep host time and memory finite live in `src/bounds.js`, each with
+the same contract — hitting it falls back to the conservative result
+(unknown value, flow kept) and is visible:
+
+| constant | bounds | on hit |
+|---|---|---|
+| `NATIVE_REGEX_STEP_BUDGET` | estimated backtracking steps for natively running a (structurally safe) program regex on a concrete string | result unknown; `unsolvable-math` assumption naming it |
+| `REGEX_FINITE_LANGUAGE_LIMIT` | strings a finite regex language is expanded into (SMT disjunction, capture value set, excluded-character list) | no formula / no value set; assumption naming it for path predicates |
+| `CONCRETE_STRING_FOLD_LIMIT` | length of a string materialised by concrete `repeat` / `padStart` / `padEnd` | symbolic result; assumption naming it |
+| `SPLIT_SYMBOLIC_PIECES` | leading `split` pieces that get their own SMT symbol | later pieces are tainted elements without a symbol |
+| `WITNESS_DECODER_NESTING_LIMIT` | decoder / virtual-root nesting peeled by the PoC witness solver | witness status `unknown`; never affects which flows are reported |
+
+Branch refinement of `&&` / `||` chains has no nesting cap any more: it
+is driven by an explicit stack.
 
 ## What's explicitly out of scope
 

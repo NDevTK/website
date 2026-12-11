@@ -393,6 +393,12 @@ class AssumptionTracker {
     return record;
   }
 
+  // A previously raised assumption by id, or null.
+  recordOf(id) {
+    const a = (typeof id === 'number' && id >= 1) ? this._assumptions[id - 1] : null;
+    return (a && a.id === id) ? a : null;
+  }
+
   // Snapshot: returns a frozen array of all assumptions raised
   // so far, in the order they were raised.
   snapshot() {

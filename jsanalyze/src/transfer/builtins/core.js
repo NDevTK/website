@@ -24,7 +24,140 @@ function createCoreBuiltins(deps) {
     expandSpreadArgs, applyConstructCore, siteObjId,
     coerceObjectToPrimitive, emitTaintFlow,
     hexNibble, decodeBase64Strict, encodeBase64Latin1, decodeUriSafe,
+    promiseBoxFor, promiseResolverValues, withPromiseBox,
+    derivedPromiseBox, linkPromisePassThrough, enumerableOwnEntries, promiseResolvedWith,
   } = deps;
+
+  // --- User code run by JSON ---------------------------------------------------
+  //
+  // `JSON.parse(text, reviver)` calls `reviver(key, value)` for every
+  // value it produced and uses what it returns; `JSON.stringify(value,
+  // replacer)` calls `value.toJSON(key)` and `replacer(key, value)` and
+  // serialises what they return. All three are user functions: their
+  // bodies are walked (sinks fire, captured variables are written, a
+  // `throw` propagates to the caller) and their results are part of
+  // the output.
+
+  function callableOrNull(ctx, v) {
+    const u = unwrapPromiseValue(v);
+    return (u && u.kind !== D.V.BOTTOM && (u.kind === D.V.CLOSURE || u.boundCall || isCallableValue(ctx, u))) ? u : null;
+  }
+
+  // Runs the reviver over the parsed value. A concrete structure is
+  // not replayed entry by entry: the reviver is walked once with a key
+  // and a value that stand for any of them (carrying the text's
+  // labels), and the result is `parsed` joined with what it returned.
+  async function applyJsonReviver(ctx, state, instr, reviver, parsed, textArg, loc) {
+    const reached = collectReachableHeapTaint(state, textArg ? [textArg] : []);
+    const key = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+    let anyValue = D.opaque(reached.chainIds, null, loc, reached.labels);
+    if (parsed && parsed.jsonDecoded) anyValue = Object.freeze(Object.assign({}, anyValue, { jsonDecoded: true }));
+    const holder = D.opaque(reached.chainIds, 'Object', loc, reached.labels);
+    const r = await invokeCalleeValue(ctx, state, instr, reviver, holder, [key, anyValue], loc);
+    const got = collectReachableHeapTaint(r.state, r.value ? [r.value] : []);
+    const labels = mergeLabelSets(reached.labels, got.labels);
+    const ids = reached.chainIds.concat(got.chainIds.filter(id => reached.chainIds.indexOf(id) < 0));
+    // What the caller receives is whatever the reviver built: the
+    // parsed shape is no longer known, its taint and the reviver's are.
+    return { state: r.state, value: D.opaque(ids, null, loc, labels) };
+  }
+
+  // Runs `toJSON` and the replacer for `value` and its own properties.
+  // Returns `{ state, ran, labels, chainIds }` — `ran` false when
+  // neither exists, in which case the ordinary model applies.
+  async function applyJsonStringifyHooks(ctx, state, instr, value, replacer, loc) {
+    let ran = false;
+    let labels = D.EMPTY_LABELS;
+    const chainIds = [];
+    const absorb = (st, v) => {
+      const got = collectReachableHeapTaint(st, v ? [v] : []);
+      labels = mergeLabelSets(labels, got.labels);
+      for (const id of got.chainIds) if (chainIds.indexOf(id) < 0) chainIds.push(id);
+    };
+    // `isRoot`: the root's own properties are visited one by one below,
+    // so the root object itself contributes nothing; a property value
+    // contributes everything reachable from what the hooks returned.
+    const visit = async (holder, keyVal, v, isRoot) => {
+      let cur = v;
+      if (cur && cur.kind === D.V.OBJECT && cur.objId) {
+        const toJson = callableOrNull(ctx, propLookupForVariant(ctx, state, cur, { propName: 'toJSON' }, loc));
+        if (toJson) {
+          ran = true;
+          const r = await invokeCalleeValue(ctx, state, instr, toJson, cur, [keyVal], loc);
+          state = r.state;
+          cur = r.value || D.concrete(undefined, undefined, loc);
+        }
+      }
+      if (replacer) {
+        ran = true;
+        const r = await invokeCalleeValue(ctx, state, instr, replacer, holder, [keyVal, cur], loc);
+        state = r.state;
+        cur = r.value || D.concrete(undefined, undefined, loc);
+      }
+      const walkable = isRoot && cur && cur.kind === D.V.OBJECT && cur.objId &&
+        D.overlayGet(state.heap, cur.objId);
+      if (!walkable) absorb(state, cur);
+      return cur;
+    };
+    const top = await visit(D.opaque([], 'Object', loc), D.concrete('', 'string', loc), value, true);
+    for (const tv of D.disjunctVariants(top)) {
+      if (!tv || tv.kind !== D.V.OBJECT || !tv.objId) continue;
+      const cell = D.overlayGet(state.heap, tv.objId);
+      if (!cell || !cell.fields) continue;
+      const own = await enumerableOwnEntries(ctx, state, tv, cell, loc);
+      state = own.state;
+      for (const ent of own.entries) {
+        await visit(tv, D.concrete(ent.key, 'string', loc), ent.value, false);
+      }
+      const dyn = cell.fields.__opaqueSource__ || cell.fields.__any__ || null;
+      if (dyn) absorb(state, dyn);
+    }
+    return { state, ran, labels, chainIds };
+  }
+
+  // Queue a reaction on a promise box, once per (call site, callback).
+  function addBoxWaiter(list, cb, loc, instr) {
+    const key = (instr && instr._id != null ? instr._id : '?') + '|' + D.valueFingerprint(cb);
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].key === key) { list[i].cb = cb; return; }
+    }
+    list.push({ key, cb, loc, instr });
+  }
+
+  // The promise that `then` / `catch` on a boxed promise returns:
+  // `known` (what the synchronous evaluation already produced, if
+  // anything) plus a box of its own that later reactions settle.
+  // `passFulfil` / `passReject`: the parent's outcome of that kind
+  // has no handler here and becomes this promise's outcome.
+  function derivedPromise(ctx, parentBox, instr, known, loc, passFulfil, passReject) {
+    const dbox = derivedPromiseBox(ctx, parentBox, instr);
+    const adopt = (slot, val) => {
+      if (!val) return;
+      const prev = dbox[slot];
+      const next = prev ? D.join(prev, val) : val;
+      if (!prev || D.valueFingerprint(next) !== D.valueFingerprint(prev)) {
+        dbox[slot] = next;
+        ctx._promiseEpoch = (ctx._promiseEpoch || 0) + 1;
+      }
+    };
+    if (passFulfil) {
+      linkPromisePassThrough(ctx, parentBox, dbox, 'fulfil');
+      adopt('value', parentBox.value);
+    }
+    if (passReject) {
+      linkPromisePassThrough(ctx, parentBox, dbox, 'reject');
+      adopt('rejected', parentBox.rejected);
+    }
+    return withPromiseBox(known, dbox, loc);
+  }
+
+  // A value `then` / `catch` / `finally` can call: a user
+  // function, a bound function, a native method, or a promise
+  // resolver (`p.then(resolve)`).
+  function isReactionCallable(v) {
+    return !!(v && (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall ||
+      v._promiseResolveToken || v._promiseRejectToken));
+  }
   const {
     isArrayCell, isMapCell, isSetCell, isGeneratorCell,
     mapKeyForValue, collectSetElements, collectMapEntries,
@@ -35,6 +168,7 @@ function createCoreBuiltins(deps) {
 function isCallableValue(ctx, v) {
     if (!v || v.kind === D.V.BOTTOM) return false;
     if (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall) return true;
+    if (v._promiseResolveToken || v._promiseRejectToken) return true;
     if (v.typeName && ctx.typeDB) {
       const td = dbType(ctx.typeDB, v.typeName);
       if (td && (td.call || td.construct)) return true;
@@ -651,7 +785,8 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
       const isComponent = (callee && callee.typeName === 'GlobalEncodeURIComponent') ||
         effectiveName === 'encodeURIComponent';
       const opName = isComponent ? 'encodeURIComponent' : 'encodeURI';
-      const sanList = isComponent ? ['html', 'url', 'navigation'] : ['html'];
+      // Fact bundles of the encoders' output alphabets (src/taint-facts.js).
+      const sanList = isComponent ? ['@encodeURIComponent'] : ['@encodeURI'];
       const arg = unwrapPromiseValue(effectiveArgs[0]);
       if (!arg || arg.kind === D.V.BOTTOM) {
         return { state, value: D.opaque([], 'String', loc) };
@@ -671,9 +806,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
       const reached = collectReachableHeapTaint(state, [arg]);
       let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
       if (reached.labels && reached.labels.size > 0) {
-        const mergedSan = new Set(arg.sanitizedFor || []);
-        for (let i = 0; i < sanList.length; i++) mergedSan.add(sanList[i]);
-        out = D.withSanitizedFor(out, mergedSan);
+        out = D.withSanitizedFor(out, sanList);
       }
       const argF = formulaForValue(ctx, arg, loc);
       if (argF && argF.stringResult) {
@@ -691,7 +824,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
           if (arg.assumptionIds && arg.assumptionIds.length > 0) {
             out = D.withAssumptionIds(out, arg.assumptionIds);
           }
-          out = D.withSanitizedFor(out, ['html']);
+          out = D.withSanitizedFor(out, ['@base64']);
           return { state, value: out };
         }
       }
@@ -737,6 +870,9 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
           D.opaque(tv.assumptionIds || [], 'Function', loc, tv.labels),
           {
             fnCell,
+            // One specific function object: never blended with another
+            // bound function when values are joined (see domain.join).
+            entityId: 'bfn:' + fnCell,
             boundCall: Object.freeze({
               target: tv,
               thisArg: boundThis,
@@ -793,7 +929,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
         const onFinally = effectiveArgs[0];
         if (onFinally && !(onFinally.kind === D.V.CONCRETE && onFinally.value == null)) {
           const hasFinCb = D.disjunctVariants(onFinally).some(v =>
-            v && (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall));
+            isReactionCallable(v));
           if (hasFinCb) {
             const prevT = D.getReg(state, '__pendingThrown__');
             const prevD = D.getReg(state, '__definiteThrow__');
@@ -831,17 +967,13 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
           return { state, value: tv };
         }
         if (box) {
-          if (hasFulfillArg && !box.onFulfilled.some(w => w.cb === onFulfilled)) {
-            box.onFulfilled.push({ cb: onFulfilled, loc, instr });
-          }
-          if (hasRejectArg && !box.onRejected.some(w => w.cb === onRejected)) {
-            box.onRejected.push({ cb: onRejected, loc, instr });
-          }
+          if (hasFulfillArg) addBoxWaiter(box.onFulfilled, onFulfilled, loc, instr);
+          if (hasRejectArg) addBoxWaiter(box.onRejected, onRejected, loc, instr);
         }
         let outVal = null;
         if (hasFulfillArg && resolvedParam) {
           const hasUserCb = D.disjunctVariants(onFulfilled).some(v =>
-            v && (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall));
+            isReactionCallable(v));
           if (hasUserCb) {
             const prevT = D.getReg(state, '__pendingThrown__');
             const prevD = D.getReg(state, '__definiteThrow__');
@@ -880,7 +1012,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
         const canReject = !!(curRej || !curRes || box);
         if (hasRejectArg && canReject) {
           const hasRejCb = D.disjunctVariants(onRejected).some(v =>
-            v && (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall));
+            isReactionCallable(v));
           if (hasRejCb) {
             const prevT = D.getReg(state, '__pendingThrown__');
             const prevD = D.getReg(state, '__definiteThrow__');
@@ -909,14 +1041,21 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
             outVal = outVal ? D.join(outVal, w) : w;
           }
         }
+        if (box) {
+          // The promise `.then()` returns has its own box: the reactions
+          // settle it when they run (now, or later from the fixpoint),
+          // and an outcome with no handler passes through unchanged.
+          return {
+            state,
+            value: derivedPromise(ctx, box, instr, outVal, loc, !hasFulfillArg, !hasRejectArg),
+          };
+        }
         return { state, value: outVal || tv };
       }
       if (m === 'catch') {
         const onRejected = effectiveArgs[0];
-        if (box && onRejected && !(onRejected.kind === D.V.CONCRETE && onRejected.value == null) &&
-            !box.onRejected.some(w => w.cb === onRejected)) {
-          box.onRejected.push({ cb: onRejected, loc, instr });
-        }
+        const hasCatchArg = !!(onRejected && !(onRejected.kind === D.V.CONCRETE && onRejected.value == null));
+        if (box && hasCatchArg) addBoxWaiter(box.onRejected, onRejected, loc, instr);
         const canReject = !!(curRej || !curRes || box);
         const hasUserCb = canReject && onRejected && D.disjunctVariants(onRejected).some(v =>
           v && (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall));
@@ -941,10 +1080,17 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
           const hasThrown = !!(thrown && thrown.kind !== D.V.BOTTOM);
           const caughtVal = wrapPromiseValue(defThrew ? null : res.value, loc, hasThrown ? thrown : null);
           const nextSt = D.setReg(D.setReg(D.setReg(res.state, '__pendingThrown__', prevT), '__definiteThrow__', prevD), '__mayThrow__', prevM);
-          if (curRes) {
-            return { state: nextSt, value: D.join(wrapPromiseValue(curRes, loc), caughtVal) };
+          const caughtOut = curRes ? D.join(wrapPromiseValue(curRes, loc), caughtVal) : caughtVal;
+          if (box) {
+            return { state: nextSt, value: derivedPromise(ctx, box, instr, caughtOut, loc, true, false) };
           }
-          return { state: nextSt, value: caughtVal };
+          return { state: nextSt, value: caughtOut };
+        }
+        if (box && hasCatchArg) {
+          return {
+            state,
+            value: derivedPromise(ctx, box, instr, curRes ? wrapPromiseValue(curRes, loc) : null, loc, true, false),
+          };
         }
         return { state, value: tv };
       }
@@ -964,6 +1110,15 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
           (replacerArg.value === null || replacerArg.value === undefined)));
         const hasSpace = !!(spaceArg && !(spaceArg.kind === D.V.CONCRETE &&
           (spaceArg.value === null || spaceArg.value === undefined)));
+        // `toJSON` methods and a replacer function are user code: run
+        // them; the text is built from what they return.
+        if (arg && arg.kind !== D.V.BOTTOM) {
+          const hooks = await applyJsonStringifyHooks(ctx, state, instr, arg, callableOrNull(ctx, replacerArg), loc);
+          state = hooks.state;
+          if (hooks.ran) {
+            return { state, value: D.opaque(hooks.chainIds, 'String', loc, hooks.labels) };
+          }
+        }
         const reached = collectReachableHeapTaint(state, arg ? [arg] : []);
         if (!hasCustomReplacer && !hasSpace && arg && arg.kind === D.V.CONCRETE &&
             (typeof arg.value === 'string' || typeof arg.value === 'number' ||
@@ -1003,6 +1158,14 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
       }
       if (m === 'parse') {
         const arg = unwrapPromiseValue(effectiveArgs[0]);
+        const reviver = effectiveArgs.length >= 2 ? callableOrNull(ctx, effectiveArgs[1]) : null;
+        if (reviver) {
+          // Parse as usual, then let the reviver see (and replace) the values.
+          const plain = await handleStatics(ctx, state, instr, tv, [effectiveArgs[0]], loc, weak, m);
+          if (!plain || plain.threw) return plain;
+          const revived = await applyJsonReviver(ctx, plain.state, instr, reviver, plain.value, arg, loc);
+          return { state: revived.state, value: revived.value, mayThrow: !!plain.mayThrow };
+        }
         const reached = collectReachableHeapTaint(state, arg ? [arg] : []);
         if (arg && arg.kind === D.V.CONCRETE && typeof arg.value === 'string') {
           const parsed = parseJsonSafe(arg.value);
@@ -1147,6 +1310,8 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
     // --- 7. Promise static methods ---
     if (tvBuiltin === 'Promise') {
       if (m === 'resolve') {
+        const adopted = await promiseResolvedWith(ctx, state, instr, effectiveArgs[0], loc, 'prthn');
+        if (adopted) return adopted;
         return { state, value: wrapPromiseValue(effectiveArgs[0], loc) };
       }
       if (m === 'reject') {
@@ -1195,29 +1360,10 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
         };
       }
       if (m === 'withResolvers') {
-        if (!ctx._promiseResolveBoxes) ctx._promiseResolveBoxes = new Map();
-        const token = 'pwr_' + instr._id + '_' + ctx._promiseResolveBoxes.size;
-        const box = {
-          value: null,
-          rejected: null,
-          onFulfilled: [],
-          onRejected: [],
-          fired: new Set(),
-        };
-        ctx._promiseResolveBoxes.set(token, box);
-        const resolveFn = Object.freeze(Object.assign({},
-          D.opaque([], 'Function', loc),
-          { _promiseResolveToken: token }
-        ));
-        const rejectFn = Object.freeze(Object.assign({},
-          D.opaque([], 'Function', loc),
-          { _promiseRejectToken: token }
-        ));
-        const promVal = Object.freeze(Object.assign({},
-          D.opaque([], 'Promise', loc),
-          { _promiseBox: box }
-        ));
         const resId = siteObjId(ctx, state, instr, 'pwr');
+        const box = promiseBoxFor(ctx, resId);
+        const { resolveFn, rejectFn } = promiseResolverValues(box, loc);
+        const promVal = withPromiseBox(D.opaque([], 'Promise', loc), box, loc);
         const resCell = Object.freeze({
           kind: 'Object',
           fields: Object.freeze({
@@ -1293,6 +1439,102 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
     return null;
   }
 
+  // --- Primitive wrapper prototypes: Number / Boolean / BigInt / String ---
+  //
+  // Exact folding for pure, locale-independent methods on concrete
+  // primitives. Anything this does not decide falls through to the
+  // TypeDB descriptor (a typed Opaque that keeps the receiver's
+  // labels), so declining here is always sound. Arguments are
+  // range-checked up front because these natives throw RangeError
+  // and the engine is catch-free.
+  const HTML_WRAPPER_METHODS = new Set([
+    'anchor', 'big', 'blink', 'bold', 'fixed', 'fontcolor', 'fontsize',
+    'italics', 'link', 'small', 'strike', 'sub', 'sup',
+  ]);
+
+  function handlePrimitives(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    if (!tv) return null;
+    const derive = (val, typeTag, extra) => {
+      let labels = tv.labels;
+      const ids = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+      let mixed = false;
+      if (extra) {
+        for (let i = 0; i < extra.length; i++) {
+          const e = extra[i];
+          if (!e) continue;
+          if (e.labels && e.labels.size > 0) { labels = mergeLabelSets(labels, e.labels); mixed = true; }
+          if (e.assumptionIds) for (const id of e.assumptionIds) ids.push(id);
+        }
+      }
+      let out = D.concrete(val, typeTag, loc, labels);
+      if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+        out = D.withFormula(out, SMT.mkConst(val));
+      }
+      if (ids.length > 0) out = D.withAssumptionIds(out, ids);
+      if (!mixed && tv.sanitizedFor && labels && labels.size > 0) out = D.withSanitizedFor(out, tv.sanitizedFor);
+      return { state, value: out };
+    };
+    const args = effectiveArgs.map(a => unwrapPromiseValue(a));
+    const isAbsent = (a) => !a || (a.kind === D.V.CONCRETE && a.value === undefined);
+    const intIn = (a, lo, hi) => !!(a && a.kind === D.V.CONCRETE && typeof a.value === 'number' &&
+      Number.isInteger(a.value) && a.value >= lo && a.value <= hi);
+
+    // `valueOf` of any primitive-valued abstract value is the value itself.
+    if (m === 'valueOf' && (tv.kind === D.V.INTERVAL || tv.kind === D.V.STR_PATTERN || tv.kind === D.V.ONE_OF)) {
+      return { state, value: tv };
+    }
+    if (tv.kind !== D.V.CONCRETE) return null;
+    const v = tv.value;
+
+    if (typeof v === 'number') {
+      if (m === 'valueOf') return { state, value: tv };
+      if (m === 'toString' && (isAbsent(args[0]) || intIn(args[0], 2, 36))) {
+        return derive(isAbsent(args[0]) ? v.toString() : v.toString(args[0].value), 'string');
+      }
+      if (m === 'toFixed' && (isAbsent(args[0]) || intIn(args[0], 0, 100))) {
+        return derive(isAbsent(args[0]) ? v.toFixed() : v.toFixed(args[0].value), 'string');
+      }
+      if (m === 'toExponential' && (isAbsent(args[0]) || intIn(args[0], 0, 100))) {
+        return derive(isAbsent(args[0]) ? v.toExponential() : v.toExponential(args[0].value), 'string');
+      }
+      if (m === 'toPrecision' && (isAbsent(args[0]) || intIn(args[0], 1, 100))) {
+        return derive(isAbsent(args[0]) ? v.toPrecision() : v.toPrecision(args[0].value), 'string');
+      }
+      return null;
+    }
+    if (typeof v === 'boolean') {
+      if (m === 'valueOf') return { state, value: tv };
+      if (m === 'toString') return derive(String(v), 'string');
+      return null;
+    }
+    if (typeof v === 'bigint') {
+      if (m === 'valueOf') return { state, value: tv };
+      if (m === 'toString' && (isAbsent(args[0]) || intIn(args[0], 2, 36))) {
+        return derive(isAbsent(args[0]) ? v.toString() : v.toString(args[0].value), 'string');
+      }
+      return null;
+    }
+    if (typeof v === 'string') {
+      if (m === 'valueOf' || m === 'toString') return { state, value: tv };
+      if (m === 'isWellFormed' && typeof v.isWellFormed === 'function') {
+        return derive(v.isWellFormed(), 'boolean');
+      }
+      if (m === 'toWellFormed' && typeof v.toWellFormed === 'function') {
+        return derive(v.toWellFormed(), 'string');
+      }
+      if (HTML_WRAPPER_METHODS.has(m) && typeof v[m] === 'function') {
+        const allConc = args.every(a => a && a.kind === D.V.CONCRETE &&
+          (typeof a.value === 'string' || typeof a.value === 'number' || a.value === undefined));
+        if (allConc && args.length <= 1) {
+          const res = args.length === 1 && args[0].value !== undefined ? v[m](args[0].value) : v[m]();
+          return derive(res, 'string', args);
+        }
+      }
+      return null;
+    }
+    return null;
+  }
+
   return {
     isCallableValue,
     deepCloneValue,
@@ -1300,6 +1542,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
     applyBuiltinGlobalCall,
     handleFunctionAndPromise,
     handleStatics,
+    handlePrimitives,
   };
 }
 

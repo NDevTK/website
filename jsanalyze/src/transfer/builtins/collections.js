@@ -10,6 +10,7 @@ const TDB = require('../../typedb.js');
 
 function createCollectionBuiltins(deps) {
   const {
+    DEFAULT_ITERATOR_METHOD,
     ERROR_CTORS, GETTER_PREFIX, SETTER_PREFIX, ACCESSOR_SUFFIX, PROMISE_METHODS,
     hasOwn, dbType, mergeLabelSets, unwrapPromiseValue, wrapPromiseValue,
     collectReachableHeapTaint, allocSourceSym, allocChildSym, recordSourceDelivery,
@@ -18,7 +19,7 @@ function createCollectionBuiltins(deps) {
     parseSimpleCaptureRegex, classifyBlobMime, buildConcreteRegExpValue,
     evalObjectHasKey, deletePropFromObjectCell, propLookupForVariant,
     writePropCore, writeHeapField, replaceHeapCell, writeHeapCell,
-    mergeOpaqueSourceIntoFields, collectWebPairEntries,
+    mergeOpaqueSourceIntoFields, collectWebPairEntries, raiseGeneratorThrow,
     invokeCalleeValue, resolveCallReturnViaDB, applyCallWrites,
     expandSpreadArgs, applyConstructCore, siteObjId,
     invokeUserFunction, materializeCustomIterable,
@@ -110,11 +111,10 @@ function collectMapEntries(cell, loc) {
     return { entries, joinedVals, joinedKeys, hasDynamic: !!fields.__any__ };
   }
 
-  async function handleGroupBy(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
-    // --- 4a2. Map.groupBy (ES2024) & Iterator.from (ES2025) ---
-    const colBuiltin = TDB.builtinNameOf(ctx.typeDB, tv);
-    if (colBuiltin === 'Iterator' && m === 'from') {
-      const srcArg = unwrapPromiseValue(effectiveArgs[0]);
+  // The sequence an iterable yields, as far as the heap shows it:
+  // `{ state, items, exact }`. `exact` is false when the elements are
+  // only known as a join (widened array, opaque source).
+  async function collectIterableItems(ctx, state, instr, srcArg, loc) {
       const items = [];
       let exact = true;
       if (srcArg && srcArg.kind === D.V.CONCRETE && typeof srcArg.value === 'string') {
@@ -123,7 +123,7 @@ function collectMapEntries(cell, loc) {
         const sc = D.overlayGet(state.heap, srcArg.objId);
         if (sc && isArrayCell(srcArg, sc)) {
           const info = inspectArrayCell(sc);
-          if (info.exactLen !== null) {
+          if (info.exactLen !== null && !info.fields.__widened__) {
             for (let i = 0; i < info.exactLen; i++) {
               items.push(hasOwn(info.fields, String(i)) ? info.fields[String(i)] : D.concrete(undefined, undefined, loc));
             }
@@ -158,9 +158,13 @@ function collectMapEntries(cell, loc) {
       } else if (srcArg && srcArg.kind !== D.V.BOTTOM) {
         exact = false;
         const reached = collectReachableHeapTaint(state, [srcArg]);
-        items.push(D.opaque(reached.chainIds, null, loc, reached.labels));
+        items.push(D.opaque(reached.chainIds, srcArg.typeName === 'String' ? 'String' : null, loc, reached.labels));
       }
-      const itId = siteObjId(ctx, state, instr, 'itf');
+      return { state, items, exact };
+  }
+
+  function allocIteratorCell(ctx, state, instr, tag, items, exact, loc) {
+      const itId = siteObjId(ctx, state, instr, tag);
       const itFields = Object.create(null);
       for (let i = 0; i < items.length; i++) itFields[String(i)] = items[i];
       itFields.__genCursor__ = D.concrete(0, 'number', loc);
@@ -169,6 +173,43 @@ function collectMapEntries(cell, loc) {
         kind: 'Iterator', fields: Object.freeze(itFields), typeName: 'Iterator', origin: loc,
       }));
       return { state, value: D.objectRef(itId, 'Iterator', loc) };
+  }
+
+  // --- 4a1. Default iterators ---
+  // `x[Symbol.iterator]()` of a built-in iterable, and the Array
+  // iterator factories `values()` / `keys()` / `entries()`: an Iterator
+  // over the elements the heap shows, stepped by `next()` like a
+  // generator object.
+  async function handleDefaultIterators(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    const isDefault = m === DEFAULT_ITERATOR_METHOD;
+    if (!isDefault && m !== 'values' && m !== 'keys' && m !== 'entries') return null;
+    const cell = (tv.kind === D.V.OBJECT && tv.objId) ? D.overlayGet(state.heap, tv.objId) : null;
+    if (isDefault && cell && isGeneratorCell(tv, cell)) return { state, value: tv };
+    const isArr = !!(cell && isArrayCell(tv, cell));
+    if (!isDefault && !isArr) return null;
+    const col = await collectIterableItems(ctx, state, instr, tv, loc);
+    state = col.state;
+    let items = col.items;
+    if (isArr && (m === 'keys' || m === 'entries')) {
+      const out = [];
+      for (let i = 0; i < items.length; i++) {
+        const idx = col.exact ? D.concrete(i, 'number', loc) : D.interval(0, Infinity, loc, undefined, true);
+        if (m === 'keys') { out.push(idx); continue; }
+        const pair = allocArrayFromValues(ctx, state, instr, 'aie' + i, [idx, items[i]], 2, loc);
+        state = pair.state;
+        out.push(pair.ref);
+      }
+      items = out;
+    }
+    return allocIteratorCell(ctx, state, instr, 'dit', items, col.exact, loc);
+  }
+
+  async function handleGroupBy(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    // --- 4a2. Map.groupBy (ES2024) & Iterator.from (ES2025) ---
+    const colBuiltin = TDB.builtinNameOf(ctx.typeDB, tv);
+    if (colBuiltin === 'Iterator' && m === 'from') {
+      const col = await collectIterableItems(ctx, state, instr, unwrapPromiseValue(effectiveArgs[0]), loc);
+      return allocIteratorCell(ctx, col.state, instr, 'itf', col.items, col.exact, loc);
     }
     if (colBuiltin === 'Map' && m === 'groupBy') {
       const itemsArg = unwrapPromiseValue(effectiveArgs[0]);
@@ -636,6 +677,14 @@ if (isMapCell(tv, mCell)) {
           return { state, value: D.objectRef(resId, null, loc) };
         }
         const cursorVal = curFields.__genCursor__;
+        // A step may run the part of the body that throws — any step up
+        // to the one that finishes the generator (where in the body the
+        // throw sits relative to the yields is not tracked).
+        if (m === 'next' && curFields.__genThrown__ &&
+            !(se.exact && cursorVal && cursorVal.kind === D.V.CONCRETE &&
+              typeof cursorVal.value === 'number' && cursorVal.value > se.items.length)) {
+          state = raiseGeneratorThrow(state, mCell);
+        }
         const resId = siteObjId(ctx, state, instr, 'gn');
         if (se.exact && cursorVal && cursorVal.kind === D.V.CONCRETE &&
             typeof cursorVal.value === 'number' && Number.isInteger(cursorVal.value)) {
@@ -825,6 +874,7 @@ if (isMapCell(tv, mCell)) {
     mapKeyForValue,
     collectSetElements,
     collectMapEntries,
+    handleDefaultIterators,
     handleGroupBy,
     handleInstances,
   };

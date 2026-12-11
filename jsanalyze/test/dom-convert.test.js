@@ -317,7 +317,10 @@ const tests = [
       const out = await convertJs(
         'document.body.innerHTML = "<p>Hello</p>";');
       assert(!/innerHTML/.test(out), 'innerHTML removed');
-      assert(/replaceChildren\(\)/.test(out), 'replaceChildren before DOM calls');
+      // The new nodes are built detached and swapped in with one mutation
+      // (the old output cleared the element first, see dom-convert-semantics).
+      assert(/document\.body\.replaceChildren\(__f\)/.test(out), 'fragment committed with replaceChildren');
+      assert(!/replaceChildren\(\)/.test(out), 'no clear-before-build');
       assert(/createElement\("p"\)/.test(out), 'createElement("p")');
       assert(/createTextNode\("Hello"\)/.test(out), 'createTextNode for "Hello"');
     },
@@ -335,13 +338,15 @@ const tests = [
     },
   },
   {
-    name: 'dom-convert js: non-concrete innerHTML is left alone',
+    name: 'dom-convert js: untrusted whole-value innerHTML becomes a text node',
     fn: async () => {
       const src = 'var x = location.hash; document.body.innerHTML = x;';
-      const out = await convertJs(src);
-      // innerHTML is still present — the MVP JS-side doesn't
-      // synthesize runtime sanitizers for tainted values.
-      assert(/innerHTML/.test(out), 'innerHTML preserved for non-concrete');
+      const res = dc.convertJsFileDetailed(src, await analyze({ '<input>.js': src }, { typeDB: TDB }), '<input>.js');
+      // An unsafe sink is never left in place silently: the untrusted value
+      // is inserted as text and the change is reported.
+      assert(!/innerHTML/.test(res.code), 'sink removed: ' + res.code);
+      assert(/createTextNode\(/.test(res.code), 'value inserted as text: ' + res.code);
+      assert(res.diagnostics.some(d => d.kind === 'text-coerced'), 'text coercion reported');
     },
   },
 
@@ -416,9 +421,9 @@ const tests = [
         'document.body.innerHTML = html;',
       ].join('\n');
       const out = await convertJs(src);
-      // The rewritten source has replaceChildren + createElement
-      // for nav + a for loop that creates anchors.
-      assert(/replaceChildren\(\)/.test(out), 'replaceChildren emitted');
+      // The rewritten source builds a detached fragment (createElement
+      // for nav + a for loop that creates anchors) and commits it once.
+      assert(/document\.body\.replaceChildren\(__f\)/.test(out), 'replaceChildren(fragment) emitted');
       assert(/createElement\("nav"\)/.test(out), 'nav created');
       assert(/for \(var i = 0; i < items\.length; i\+\+\)/.test(out),
         'loop preserved');
@@ -537,14 +542,15 @@ const tests = [
         'document.body.innerHTML = html;',
       ].join('\n');
       const out = await convertJs(src);
-      assert(/createElement\("table"\)/.test(out), 'table wrapper created');
+      // `<table><td>…` is not the tree the HTML parser builds: it implies a
+      // <tbody> and a <tr>. The converter must not emit <td> as a direct
+      // child of <table>; the string is parsed at run time instead.
+      assert(!/createElement\("td"\)/.test(out), 'no <td> directly under <table>: ' + out);
       assert(/for \(var i = 0; i < rows\.length; i\+\+\)/.test(out),
         'outer for preserved');
       assert(/for \(var j = 0; j < rows\[i\]\.length; j\+\+\)/.test(out),
         'inner for preserved');
-      assert(/createElement\("td"\)/.test(out), 'td created');
-      assert(/createTextNode\(rows\[i\]\[j\]\)/.test(out),
-        'text expression from inner loop');
+      assert(/__jsaHtml\(/.test(out), 'run-time fragment parser used: ' + out);
       assert(!/innerHTML =/.test(out),
         'original innerHTML removed');
     },
@@ -700,7 +706,7 @@ const tests = [
     },
   },
   {
-    name: 'dom-convert js: document.write(literal) inside handler is lowered',
+    name: 'dom-convert js: document.write inside a handler is left alone and reported',
     fn: async () => {
       const src = [
         'var h = function() {',
@@ -708,9 +714,12 @@ const tests = [
         '};',
         "window.addEventListener('click', h, false);",
       ].join('\n');
-      const out = await convertJs(src);
-      assert(/createTextNode\("Hello"\)/.test(out),
-        'document.write literal inside handler lowered: ' + out);
+      // After parsing has finished document.write replaces the whole
+      // document; appending a text node to <body> is not that.
+      const res = dc.convertJsFileDetailed(src, await analyze({ '<input>.js': src }, { typeDB: TDB }), '<input>.js');
+      assert(res.code === src, 'call left unchanged: ' + res.code);
+      assert(res.diagnostics.some(d => d.kind === 'unconverted' && d.code === 'write-after-parsing'),
+        'reported as unconverted: ' + JSON.stringify(res.diagnostics));
     },
   },
   {
@@ -1003,8 +1012,8 @@ const tests = [
       const out = await convertJs(src);
       assert(/createElement\("li"\)/.test(out),
         'li created: ' + out);
-      assert(/el\.replaceChildren\(\)/.test(out),
-        'replaceChildren emitted (= operator): ' + out);
+      assert(/el\.replaceChildren\(__f\)/.test(out),
+        'replaceChildren(fragment) emitted (= operator): ' + out);
       assert(/createTextNode\(x\)/.test(out),
         'expression preserved as text: ' + out);
       assert(!/innerHTML =/.test(out),
@@ -1138,7 +1147,8 @@ const tests = [
     fn: async () => {
       const src = 'document.writeln("Hello");';
       const out = await convertJs(src);
-      assert(/createTextNode\("Hello"\)/.test(out),
+      // writeln writes the text followed by a line feed.
+      assert(/createTextNode\("Hello\\n"\)/.test(out),
         'createTextNode emitted: ' + out);
       assert(!/document\.writeln\(/.test(out),
         'original writeln removed: ' + out);

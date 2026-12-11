@@ -210,8 +210,16 @@ const tests = [
       const t2 = await analyze('out += location.hash; count++; document.body.innerHTML = out;', { typeDB: TDB });
       assertEqual(t2.partial, false);
       assertEqual(t2.taintFlows.length, 1);
-      assert(t2.assumptions.some(a => /implicit global creation/.test(a.details || '')),
-        'expected IR implicit global assumption');
+      // `out += …` / `count++` READ the undeclared name first (a
+      // ReferenceError unless the environment supplies the global);
+      // they never create one. The recorded assumption is therefore the
+      // unknown-global read, not an "implicit global creation".
+      assert(t2.assumptions.some(a => /global identifier `out` is not in the TypeDB/.test(a.details || '')),
+        'expected unknown-global read assumption for `out`');
+      assert(t2.assumptions.some(a => /global identifier `count` is not in the TypeDB/.test(a.details || '')),
+        'expected unknown-global read assumption for `count`');
+      assert(!t2.assumptions.some(a => /implicit global creation/.test(a.details || '')),
+        'compound assignment must not be reported as creating a global');
     },
   },
   {

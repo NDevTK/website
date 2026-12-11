@@ -275,8 +275,8 @@ const tests = [
         'innerHTML static style attr preserves custom property case via setProperty: ' + appOut);
       assert(appOut.includes('style.setProperty("font-weight", "bold", "important")'),
         'innerHTML static style attr preserves !important: ' + appOut);
-      assert(appOut.includes('style.cssText ='),
-        'dynamic style attr in template uses style.cssText: ' + appOut);
+      assert(/__jsaStyle\(__n\d+, /.test(appOut),
+        'dynamic style attr in template is applied declaration by declaration (style.setProperty helper): ' + appOut);
       assert(appOut.includes('fake.setAttribute("style", "keep-non-dom")'),
         'plain non-DOM object setAttribute must stay untouched: ' + appOut);
 

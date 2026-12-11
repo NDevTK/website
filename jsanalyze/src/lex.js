@@ -3,6 +3,24 @@
 // Produces an ESTree/Pratt-friendly token stream with exact byte offsets and
 // 1-based line / 0-based column locations for `src/parse.js`.
 // Strictly iterative and catch-free per engine invariants (`no-caps.test.js`).
+//
+// The ECMAScript lexical grammar has several goal symbols and only the
+// syntactic grammar knows which one applies at a given point: a `/` is a
+// division operator after an operand and the start of a RegExp literal
+// where an operand is expected, and a `}` either closes a block / object or
+// resumes the enclosing template literal. This lexer therefore makes NO
+// guess from the preceding token. `next()` always reads `/`, `/=`, `}` and
+// `` ` `` as plain punctuators, and the parser — which knows exactly where it
+// is — asks for the other reading explicitly:
+//
+//   rescanRegExp(tok)       re-read the `/` or `/=` token `tok` as a RegExp
+//   readTemplateSpan(tok)   read template characters after `tok` (the opening
+//                           `` ` `` or the `}` closing a `${…}` substitution)
+//
+// Lexical errors are values, not exceptions: a malformed token comes back
+// with type `invalid` and `value: { msg, pos }`, and `errorAt` turns such
+// a description into the SyntaxError the parser finally reports. Nothing
+// in here throws on bad input.
 
 'use strict';
 
@@ -13,16 +31,6 @@ const KEYWORDS = new Set([
   'export', 'import', 'null', 'true', 'false', 'in', 'instanceof', 'typeof',
   'void', 'delete',
 ]);
-
-// Keywords after which a leading `/` starts a RegExp literal rather than division.
-const EXPR_BEFORE_KEYWORDS = new Set([
-  'return', 'throw', 'case', 'in', 'instanceof', 'typeof', 'void', 'delete',
-  'new', 'do', 'else', 'export', 'default', 'extends',
-]);
-
-// Keywords whose parenthesized header `(cond)` is followed by a statement,
-// so `/` immediately after `)` begins a RegExp literal (e.g. `if (x) /re/.test(y)`).
-const PAREN_STMT_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 
 // Cached TokenType descriptors `{ label, keyword }`.
 const TOK_TYPES = Object.create(null);
@@ -35,14 +43,13 @@ function mkTokType(label, keyword) {
 }
 
 const T_EOF       = mkTokType('eof');
+const T_INVALID   = mkTokType('invalid');
 const T_NAME      = mkTokType('name');
 const T_PRIVATE   = mkTokType('privateId');
 const T_NUM       = mkTokType('num');
 const T_STRING    = mkTokType('string');
 const T_REGEXP    = mkTokType('regexp');
 const T_TEMPLATE  = mkTokType('template');
-const T_BACKTICK  = mkTokType('`');
-const T_DOLLAR_L  = mkTokType('${');
 const T_INCDEC    = mkTokType('++/--');
 
 const KEYWORD_TYPES = Object.create(null);
@@ -52,7 +59,7 @@ for (const kw of KEYWORDS) {
 
 const PUNCT_TYPES = Object.create(null);
 for (const p of [
-  '(', ')', '[', ']', '{', '}', ',', ';', ':', '?', '?.', '...', '.', '=>',
+  '(', ')', '[', ']', '{', '}', ',', ';', ':', '?', '?.', '...', '.', '=>', '`', '${',
   '~', '!', '+', '-', '*', '/', '%', '**', '&', '|', '^', '&&', '||', '??',
   '==', '!=', '===', '!==', '<', '<=', '>', '>=', '<<', '>>', '>>>',
   '=', '+=', '-=', '*=', '/=', '%=', '**=', '<<=', '>>=', '>>>=',
@@ -60,6 +67,9 @@ for (const p of [
 ]) {
   PUNCT_TYPES[p] = mkTokType(p);
 }
+
+// RegExp flags defined by ECMAScript (through ES2024 `v`).
+const REGEXP_FLAGS = 'dgimsuvy';
 
 function isLineTerminator(cc) {
   return cc === 10 || cc === 13 || cc === 0x2028 || cc === 0x2029;
@@ -82,227 +92,317 @@ function hexVal(cc) {
   return -1;
 }
 
-function isIdStart(cc) {
-  if ((cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || cc === 95 || cc === 36) return true;
-  if (cc < 128) return false;
-  return !isWhitespace(cc) && !isLineTerminator(cc);
+// IdentifierStart / IdentifierPart per ECMAScript: `$`, `_`, and the
+// Unicode ID_Start / ID_Continue properties (plus ZWNJ / ZWJ in parts).
+// ASCII is decided by range checks; everything else by the host's
+// Unicode property tables on the full code point.
+const NON_ASCII_ID_START = /\p{ID_Start}/u;
+const NON_ASCII_ID_PART = /[\p{ID_Continue}\u200c\u200d]/u;
+
+function isAsciiIdStart(cc) {
+  return (cc >= 97 && cc <= 122) || (cc >= 65 && cc <= 90) || cc === 95 || cc === 36;
 }
 
-function isIdPart(cc) {
-  if ((cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) ||
-      (cc >= 48 && cc <= 57) || cc === 95 || cc === 36) return true;
-  if (cc < 128) return false;
-  return !isWhitespace(cc) && !isLineTerminator(cc);
+function isAsciiIdPart(cc) {
+  return (cc >= 97 && cc <= 122) || (cc >= 65 && cc <= 90) ||
+    (cc >= 48 && cc <= 57) || cc === 95 || cc === 36;
 }
 
-function createTokenizer(source, filename) {
-  const src = String(source || '');
+function isIdStartCodePoint(cp) {
+  if (cp < 128) return isAsciiIdStart(cp);
+  return NON_ASCII_ID_START.test(String.fromCodePoint(cp));
+}
+
+function isIdPartCodePoint(cp) {
+  if (cp < 128) return isAsciiIdPart(cp);
+  return NON_ASCII_ID_PART.test(String.fromCodePoint(cp));
+}
+
+function isHexDigit(cc) { return hexVal(cc) >= 0; }
+function isBinDigit(cc) { return cc === 48 || cc === 49; }
+function isOctDigit(cc) { return cc >= 48 && cc <= 55; }
+
+// options.module         lex for the Module goal: the Annex B HTML-like
+//                        comments (`<!--`, `-->`) are Script-only, so
+//                        `a<!--b` is an expression.
+// options.compileRegExp  (default true) build the host RegExp object for
+//                        each RegExp literal. This is the one operation
+//                        that can throw — see rescanRegExp.
+function createTokenizer(source, filename, options) {
+  const src = String(source == null ? '' : source);
   const len = src.length;
   const fname = filename || '<input>.js';
+  const htmlComments = !(options && options.module);
+  const compileRegExp = !(options && options.compileRegExp === false);
 
-  // Template / brace nesting stack:
-  //   { kind: 'template', expectQuasi: boolean }
-  //   { kind: 'brace',    braceDepth: number }
-  const ctxStack = [];
-  // Paren stack tracking whether a `(` belongs to `if`/`while`/`for`/`with`.
-  const parenStack = [];
-  let lastKeyword = null;
-  let sawLineBreakBefore = true;
+  let pos = 0;
+  let curLine = 1;
+  let lineStart = 0;
+  // True until the first token has been produced: `-->` is a comment at
+  // the very start of the input as well as after a line break.
+  let atInputStart = true;
+  // Set by skipSpaceAndComments(): a LineTerminator (possibly inside a
+  // comment) separates the token about to be read from its predecessor.
+  let lineBreakBefore = false;
+  // First problem found while reading the current token, `{ msg, pos }`.
+  let lexError = null;
+  // Out-parameter of readEscape(): `{ msg, pos }` describing the escape
+  // it just rejected, or null when it ran off the end of the input.
+  let escapeError = null;
 
-  const iter = {
-    pos: 0,
-    curLine: 1,
-    lineStart: 0,
-    exprAllowed: true,
-    getToken,
-  };
+  // Line / column of an arbitrary offset. Only used on error paths, so
+  // a scan from the start of the input is fine.
+  function locOf(p) {
+    let line = 1;
+    let start = 0;
+    let i = 0;
+    while (i < p && i < len) {
+      const cc = src.charCodeAt(i);
+      if (cc === 13) {
+        if (i + 1 < len && src.charCodeAt(i + 1) === 10) i++;
+        if (i >= p) break;
+        line++;
+        start = i + 1;
+      } else if (cc === 10 || cc === 0x2028 || cc === 0x2029) {
+        line++;
+        start = i + 1;
+      }
+      i++;
+    }
+    return { line, column: p - start };
+  }
 
-  function lexError(msg, pos) {
-    const p = pos != null ? pos : iter.pos;
-    const col = p - iter.lineStart;
-    const err = new SyntaxError(fname + ': ' + msg + ' (' + iter.curLine + ':' + col + ')');
+  // Every lexical and syntactic error is built here so that all of them
+  // carry the same shape: `file: message (line:col)`, plus `pos`, `loc`.
+  function errorAt(msg, p) {
+    const loc = locOf(p);
+    const err = new SyntaxError(fname + ': ' + msg + ' (' + loc.line + ':' + loc.column + ')');
     err.pos = p;
-    err.loc = { line: iter.curLine, column: col };
+    err.loc = loc;
+    err.file = fname;
     return err;
   }
 
-  function curLoc() {
-    return { line: iter.curLine, column: iter.pos - iter.lineStart };
+  // Record a lexical error at offset `p`. Only the first one per token
+  // is kept; the reader carries on to a harmless stopping point.
+  function bad(msg, p) {
+    if (lexError === null) lexError = { msg, pos: p };
   }
 
+  function curLoc() {
+    return { line: curLine, column: pos - lineStart };
+  }
+
+  // Consume one LineTerminatorSequence at `pos`.
   function advanceNewline() {
-    const cc = src.charCodeAt(iter.pos);
-    if (cc === 13 && iter.pos + 1 < len && src.charCodeAt(iter.pos + 1) === 10) {
-      iter.pos += 2;
+    if (src.charCodeAt(pos) === 13 && pos + 1 < len && src.charCodeAt(pos + 1) === 10) {
+      pos += 2;
     } else {
-      iter.pos += 1;
+      pos += 1;
     }
-    iter.curLine++;
-    iter.lineStart = iter.pos;
+    curLine++;
+    lineStart = pos;
   }
 
   function mkToken(type, value, startPos, startLoc) {
-    const endPos = iter.pos;
-    const endLoc = curLoc();
     return {
       type,
       value,
       start: startPos,
-      end: endPos,
-      loc: { start: startLoc, end: endLoc },
+      end: pos,
+      loc: { start: startLoc, end: curLoc() },
+      nl: lineBreakBefore,
     };
   }
 
+  // The token just read, or — if reading it hit a lexical error — an
+  // `invalid` token describing the error.
+  function finish(tok) {
+    if (lexError === null) return tok;
+    tok.type = T_INVALID;
+    tok.value = lexError;
+    return tok;
+  }
+
+  function skipLineComment() {
+    while (pos < len && !isLineTerminator(src.charCodeAt(pos))) pos++;
+  }
+
   function skipSpaceAndComments() {
-    sawLineBreakBefore = false;
+    lineBreakBefore = false;
     // Hashbang at byte 0 (`#!...`).
-    if (iter.pos === 0 && len >= 2 && src.charCodeAt(0) === 35 && src.charCodeAt(1) === 33) {
-      iter.pos = 2;
-      while (iter.pos < len && !isLineTerminator(src.charCodeAt(iter.pos))) iter.pos++;
-      sawLineBreakBefore = true;
+    if (pos === 0 && len >= 2 && src.charCodeAt(0) === 35 && src.charCodeAt(1) === 33) {
+      pos = 2;
+      skipLineComment();
     }
-    while (iter.pos < len) {
-      const cc = src.charCodeAt(iter.pos);
-      if (isWhitespace(cc)) {
-        iter.pos++;
+    while (pos < len) {
+      const cc = src.charCodeAt(pos);
+      if (cc === 32 || cc === 9) {
+        pos++;
         continue;
       }
       if (isLineTerminator(cc)) {
         advanceNewline();
-        sawLineBreakBefore = true;
+        lineBreakBefore = true;
         continue;
       }
-      if (cc === 47 && iter.pos + 1 < len) { // '/'
-        const nx = src.charCodeAt(iter.pos + 1);
+      if (cc === 47) { // '/'
+        const nx = pos + 1 < len ? src.charCodeAt(pos + 1) : -1;
         if (nx === 47) { // '//'
-          iter.pos += 2;
-          while (iter.pos < len && !isLineTerminator(src.charCodeAt(iter.pos))) iter.pos++;
+          pos += 2;
+          skipLineComment();
           continue;
         }
         if (nx === 42) { // '/*'
-          const startPos = iter.pos;
-          iter.pos += 2;
+          const startPos = pos;
+          pos += 2;
           let closed = false;
-          while (iter.pos < len) {
-            const c = src.charCodeAt(iter.pos);
-            if (c === 42 && iter.pos + 1 < len && src.charCodeAt(iter.pos + 1) === 47) {
-              iter.pos += 2;
+          while (pos < len) {
+            const c = src.charCodeAt(pos);
+            if (c === 42 && pos + 1 < len && src.charCodeAt(pos + 1) === 47) {
+              pos += 2;
               closed = true;
               break;
             }
             if (isLineTerminator(c)) {
               advanceNewline();
-              sawLineBreakBefore = true;
+              lineBreakBefore = true;
             } else {
-              iter.pos++;
+              pos++;
             }
           }
-          if (!closed) throw lexError('Unterminated comment', startPos);
+          if (!closed) bad('Unterminated comment', startPos);
+          continue;
+        }
+        break;
+      }
+      if (htmlComments) {
+        // Annex B HTML open comment `<!--`
+        if (cc === 60 && pos + 3 < len &&
+            src.charCodeAt(pos + 1) === 33 &&
+            src.charCodeAt(pos + 2) === 45 &&
+            src.charCodeAt(pos + 3) === 45) {
+          pos += 4;
+          skipLineComment();
+          continue;
+        }
+        // Annex B HTML close comment `-->`: only where nothing but
+        // whitespace and comments precedes it on its line (or in the input).
+        if (cc === 45 && (lineBreakBefore || atInputStart) && pos + 2 < len &&
+            src.charCodeAt(pos + 1) === 45 &&
+            src.charCodeAt(pos + 2) === 62) {
+          pos += 3;
+          skipLineComment();
           continue;
         }
       }
-      // Annex B HTML open comment `<!--`
-      if (cc === 60 && iter.pos + 3 < len &&
-          src.charCodeAt(iter.pos + 1) === 33 &&
-          src.charCodeAt(iter.pos + 2) === 45 &&
-          src.charCodeAt(iter.pos + 3) === 45) {
-        iter.pos += 4;
-        while (iter.pos < len && !isLineTerminator(src.charCodeAt(iter.pos))) iter.pos++;
-        continue;
-      }
-      // Annex B HTML close comment `-->` at start of line
-      if (sawLineBreakBefore && cc === 45 && iter.pos + 2 < len &&
-          src.charCodeAt(iter.pos + 1) === 45 &&
-          src.charCodeAt(iter.pos + 2) === 62) {
-        iter.pos += 3;
-        while (iter.pos < len && !isLineTerminator(src.charCodeAt(iter.pos))) iter.pos++;
+      if ((cc > 127 || cc === 11 || cc === 12) && isWhitespace(cc)) {
+        pos++;
         continue;
       }
       break;
     }
   }
 
-  function readUnicodeEscape() {
-    // Assumes `\` already consumed and next char is `u`.
-    iter.pos++; // consume 'u'
-    if (iter.pos < len && src.charCodeAt(iter.pos) === 123) { // '{'
-      iter.pos++;
+  // Reads the code point of a `\uXXXX` / `\u{…}` escape. `pos` is at the
+  // `u`. Returns -1 (with `pos` just past the malformed prefix) when the
+  // escape is not well formed; callers decide whether that is an error.
+  function readUnicodeEscapeCodePoint() {
+    pos++; // 'u'
+    if (pos < len && src.charCodeAt(pos) === 123) { // '{'
+      pos++;
       let cp = 0;
       let digits = 0;
-      while (iter.pos < len && src.charCodeAt(iter.pos) !== 125) {
-        const hv = hexVal(src.charCodeAt(iter.pos));
-        if (hv < 0) throw lexError('Invalid Unicode escape sequence');
-        cp = (cp << 4) | hv;
-        if (cp > 0x10FFFF) throw lexError('Code point out of bounds');
+      while (pos < len) {
+        const hv = hexVal(src.charCodeAt(pos));
+        if (hv < 0) break;
+        cp = cp * 16 + hv;
+        if (cp > 0x10FFFF) return -1;
         digits++;
-        iter.pos++;
+        pos++;
       }
-      if (digits === 0 || iter.pos >= len || src.charCodeAt(iter.pos) !== 125) {
-        throw lexError('Invalid Unicode escape sequence');
-      }
-      iter.pos++; // consume '}'
-      return String.fromCodePoint(cp);
+      if (digits === 0 || pos >= len || src.charCodeAt(pos) !== 125) return -1;
+      pos++; // '}'
+      return cp;
     }
-    if (iter.pos + 4 > len) throw lexError('Invalid Unicode escape sequence');
     let code = 0;
     for (let k = 0; k < 4; k++) {
-      const hv = hexVal(src.charCodeAt(iter.pos + k));
-      if (hv < 0) throw lexError('Invalid Unicode escape sequence');
-      code = (code << 4) | hv;
+      const hv = pos < len ? hexVal(src.charCodeAt(pos)) : -1;
+      if (hv < 0) return -1;
+      code = code * 16 + hv;
+      pos++;
     }
-    iter.pos += 4;
-    return String.fromCharCode(code);
+    return code;
   }
 
-  function readEscapeChar(inTemplate) {
-    // Assumes leading `\` already consumed.
-    if (iter.pos >= len) throw lexError('Unterminated escape sequence');
-    const cc = src.charCodeAt(iter.pos);
-    if (isLineTerminator(cc)) {
+  // Reads one escape sequence; the leading `\` is already consumed.
+  // Returns the cooked text, or null when the escape is not valid in
+  // this context (described by `escapeError`). The caller reports it —
+  // a string literal always, a template only when it is not tagged.
+  function readEscape(inTemplate) {
+    const escStart = pos - 1;
+    escapeError = null;
+    if (pos >= len) return null;
+    const cc = src.charCodeAt(pos);
+    if (isLineTerminator(cc)) { // line continuation
       advanceNewline();
       return '';
     }
-    iter.pos++;
     switch (cc) {
-      case 110: return '\n'; // n
-      case 114: return '\r'; // r
-      case 116: return '\t'; // t
-      case 98:  return '\b'; // b
-      case 102: return '\f'; // f
-      case 118: return '\v'; // v
+      case 110: pos++; return '\n'; // n
+      case 114: pos++; return '\r'; // r
+      case 116: pos++; return '\t'; // t
+      case 98:  pos++; return '\b'; // b
+      case 102: pos++; return '\f'; // f
+      case 118: pos++; return '\v'; // v
       case 120: { // xHH
-        if (iter.pos + 2 > len) throw lexError('Invalid hexadecimal escape sequence');
-        const h1 = hexVal(src.charCodeAt(iter.pos));
-        const h2 = hexVal(src.charCodeAt(iter.pos + 1));
-        if (h1 < 0 || h2 < 0) throw lexError('Invalid hexadecimal escape sequence');
-        iter.pos += 2;
+        pos++;
+        const h1 = pos < len ? hexVal(src.charCodeAt(pos)) : -1;
+        const h2 = pos + 1 < len ? hexVal(src.charCodeAt(pos + 1)) : -1;
+        if (h1 < 0 || h2 < 0) {
+          escapeError = { msg: 'Invalid hexadecimal escape sequence', pos: escStart };
+          return null;
+        }
+        pos += 2;
         return String.fromCharCode((h1 << 4) | h2);
       }
       case 117: { // uXXXX or u{...}
-        iter.pos--; // rewind so readUnicodeEscape sees 'u'
-        return readUnicodeEscape();
+        const cp = readUnicodeEscapeCodePoint();
+        if (cp < 0) {
+          escapeError = { msg: 'Invalid Unicode escape sequence', pos: escStart };
+          return null;
+        }
+        return String.fromCodePoint(cp);
       }
       default: {
-        if (!inTemplate && cc >= 48 && cc <= 55) { // octal 0-7
+        if (cc >= 48 && cc <= 57) {
+          const nextIsDigit = pos + 1 < len && isDigit(src.charCodeAt(pos + 1));
+          if (cc === 48 && !nextIsDigit) { pos++; return '\0'; }
+          if (inTemplate) {
+            pos++;
+            escapeError = { msg: 'Octal escape sequence in template literal', pos: escStart };
+            return null;
+          }
+          if (cc >= 56) { pos++; return String.fromCharCode(cc); } // `\8`, `\9`
+          // Legacy octal escape (sloppy-mode string literals).
           let oct = cc - 48;
-          if (iter.pos < len) {
-            const c2 = src.charCodeAt(iter.pos);
-            if (c2 >= 48 && c2 <= 55) {
-              oct = (oct << 3) | (c2 - 48);
-              iter.pos++;
-              if (oct < 32 && iter.pos < len) {
-                const c3 = src.charCodeAt(iter.pos);
-                if (c3 >= 48 && c3 <= 55) {
-                  oct = (oct << 3) | (c3 - 48);
-                  iter.pos++;
-                }
-              }
+          pos++;
+          const c2 = pos < len ? src.charCodeAt(pos) : -1;
+          if (c2 >= 48 && c2 <= 55) {
+            oct = (oct << 3) | (c2 - 48);
+            pos++;
+            const c3 = pos < len ? src.charCodeAt(pos) : -1;
+            if (oct < 32 && c3 >= 48 && c3 <= 55) {
+              oct = (oct << 3) | (c3 - 48);
+              pos++;
             }
           }
           return String.fromCharCode(oct);
         }
-        if (cc === 48) return '\0';
-        return String.fromCharCode(cc);
+        // Any other character stands for itself (keep astral pairs whole).
+        const cp = src.codePointAt(pos);
+        pos += cp > 0xFFFF ? 2 : 1;
+        return String.fromCodePoint(cp);
       }
     }
   }
@@ -310,595 +410,431 @@ function createTokenizer(source, filename) {
   function readWord(startPos, startLoc, isPrivate) {
     let word = '';
     let hasEscape = false;
-    let chunkStart = iter.pos;
-    while (iter.pos < len) {
-      const cc = src.charCodeAt(iter.pos);
-      if (cc === 92) { // '\'
-        if (iter.pos + 1 < len && src.charCodeAt(iter.pos + 1) === 117) {
-          word += src.slice(chunkStart, iter.pos);
-          iter.pos++; // consume '\'
-          word += readUnicodeEscape();
+    let chunkStart = pos;
+    let first = true;
+    while (pos < len) {
+      const cc = src.charCodeAt(pos);
+      if (cc < 128) {
+        if (first ? isAsciiIdStart(cc) : isAsciiIdPart(cc)) {
+          pos++;
+          first = false;
+          continue;
+        }
+        if (cc === 92) { // '\'
+          const escStart = pos;
+          word += src.slice(chunkStart, pos);
+          pos++;
+          const cp = (pos < len && src.charCodeAt(pos) === 117) ? readUnicodeEscapeCodePoint() : -1;
+          chunkStart = pos;
+          if (cp < 0 || !(first ? isIdStartCodePoint(cp) : isIdPartCodePoint(cp))) {
+            bad('Invalid Unicode escape sequence', escStart);
+            break;
+          }
+          word += String.fromCodePoint(cp);
           hasEscape = true;
-          chunkStart = iter.pos;
+          first = false;
           continue;
         }
         break;
       }
-      if (iter.pos === startPos + (isPrivate ? 1 : 0)) {
-        if (!isIdStart(cc)) break;
-      } else {
-        if (!isIdPart(cc)) break;
-      }
-      iter.pos++;
+      const cp = src.codePointAt(pos);
+      if (!(first ? isIdStartCodePoint(cp) : isIdPartCodePoint(cp))) break;
+      pos += cp > 0xFFFF ? 2 : 1;
+      first = false;
     }
-    word += src.slice(chunkStart, iter.pos);
+    word += src.slice(chunkStart, pos);
     if (isPrivate) {
-      if (word.length === 0) throw lexError('Invalid private identifier', startPos);
-      iter.exprAllowed = false;
-      lastKeyword = null;
+      if (word.length === 0) bad('Unexpected character `#`', startPos);
       return mkToken(T_PRIVATE, word, startPos, startLoc);
     }
-    if (!hasEscape && KEYWORDS.has(word)) {
-      const kwType = KEYWORD_TYPES[word];
-      iter.exprAllowed = EXPR_BEFORE_KEYWORDS.has(word);
-      lastKeyword = word;
-      return mkToken(kwType, word, startPos, startLoc);
+    if (word.length === 0) {
+      bad('Unexpected character `' + String.fromCodePoint(src.codePointAt(startPos)) + '`', startPos);
+      if (pos === startPos) pos += src.codePointAt(startPos) > 0xFFFF ? 2 : 1;
     }
-    iter.exprAllowed = false;
-    lastKeyword = null;
+    if (!hasEscape && KEYWORDS.has(word)) {
+      return mkToken(KEYWORD_TYPES[word], word, startPos, startLoc);
+    }
     return mkToken(T_NAME, word, startPos, startLoc);
   }
 
-  function readNumber(startPos, startLoc, startsWithDot) {
-    let raw = '';
-    if (startsWithDot) {
-      raw = '.';
-      iter.pos++;
-      while (iter.pos < len) {
-        const cc = src.charCodeAt(iter.pos);
-        if (isDigit(cc)) { raw += src[iter.pos++]; }
-        else if (cc === 95) { iter.pos++; }
-        else break;
+  // Reads a run of digits accepted by `isDigitOk`, with numeric
+  // separators allowed only BETWEEN two digits. Returns the digits
+  // without the separators.
+  function readDigits(isDigitOk) {
+    let digits = '';
+    let chunkStart = pos;
+    let lastWasSep = false;
+    while (pos < len) {
+      const cc = src.charCodeAt(pos);
+      if (isDigitOk(cc)) {
+        lastWasSep = false;
+        pos++;
+        continue;
       }
-    } else if (src.charCodeAt(iter.pos) === 48 && iter.pos + 1 < len) { // leading '0'
-      const nx = src.charCodeAt(iter.pos + 1);
-      if (nx === 120 || nx === 88) { // 0x
-        iter.pos += 2;
-        let digits = '';
-        while (iter.pos < len) {
-          const cc = src.charCodeAt(iter.pos);
-          if (hexVal(cc) >= 0) digits += src[iter.pos++];
-          else if (cc === 95) iter.pos++;
-          else break;
+      if (cc === 95) { // '_'
+        if (pos === chunkStart && digits.length === 0) {
+          bad('Numeric separator is not allowed here', pos);
+        } else if (lastWasSep) {
+          bad('Only one underscore is allowed as numeric separator', pos);
         }
-        if (digits.length === 0) throw lexError('Expected hex digits after 0x', startPos);
-        if (iter.pos < len && src.charCodeAt(iter.pos) === 110) {
-          iter.pos++;
-          iter.exprAllowed = false;
-          lastKeyword = null;
-          return mkToken(T_NUM, BigInt('0x' + digits), startPos, startLoc);
-        }
-        iter.exprAllowed = false;
-        lastKeyword = null;
-        return mkToken(T_NUM, parseInt(digits, 16), startPos, startLoc);
+        digits += src.slice(chunkStart, pos);
+        pos++;
+        chunkStart = pos;
+        lastWasSep = true;
+        continue;
       }
-      if (nx === 98 || nx === 66) { // 0b
-        iter.pos += 2;
-        let digits = '';
-        while (iter.pos < len) {
-          const cc = src.charCodeAt(iter.pos);
-          if (cc === 48 || cc === 49) digits += src[iter.pos++];
-          else if (cc === 95) iter.pos++;
-          else break;
-        }
-        if (digits.length === 0) throw lexError('Expected binary digits after 0b', startPos);
-        if (iter.pos < len && src.charCodeAt(iter.pos) === 110) {
-          iter.pos++;
-          iter.exprAllowed = false;
-          lastKeyword = null;
-          return mkToken(T_NUM, BigInt('0b' + digits), startPos, startLoc);
-        }
-        iter.exprAllowed = false;
-        lastKeyword = null;
-        return mkToken(T_NUM, parseInt(digits, 2), startPos, startLoc);
-      }
-      if (nx === 111 || nx === 79) { // 0o
-        iter.pos += 2;
-        let digits = '';
-        while (iter.pos < len) {
-          const cc = src.charCodeAt(iter.pos);
-          if (cc >= 48 && cc <= 55) digits += src[iter.pos++];
-          else if (cc === 95) iter.pos++;
-          else break;
-        }
-        if (digits.length === 0) throw lexError('Expected octal digits after 0o', startPos);
-        if (iter.pos < len && src.charCodeAt(iter.pos) === 110) {
-          iter.pos++;
-          iter.exprAllowed = false;
-          lastKeyword = null;
-          return mkToken(T_NUM, BigInt('0o' + digits), startPos, startLoc);
-        }
-        iter.exprAllowed = false;
-        lastKeyword = null;
-        return mkToken(T_NUM, parseInt(digits, 8), startPos, startLoc);
-      }
-      // Decimal or legacy octal
-      let digits = '';
-      let allOctal = true;
-      while (iter.pos < len) {
-        const cc = src.charCodeAt(iter.pos);
-        if (isDigit(cc)) {
-          if (cc > 55) allOctal = false;
-          digits += src[iter.pos++];
-        } else if (cc === 95) {
-          allOctal = false;
-          iter.pos++;
-        } else {
-          break;
-        }
-      }
-      if (digits.length > 1 && allOctal &&
-          (iter.pos >= len || (src.charCodeAt(iter.pos) !== 46 &&
-                               src.charCodeAt(iter.pos) !== 101 &&
-                               src.charCodeAt(iter.pos) !== 69 &&
-                               src.charCodeAt(iter.pos) !== 110))) {
-        iter.exprAllowed = false;
-        lastKeyword = null;
-        return mkToken(T_NUM, parseInt(digits, 8), startPos, startLoc);
-      }
-      raw = digits;
-    } else {
-      while (iter.pos < len) {
-        const cc = src.charCodeAt(iter.pos);
-        if (isDigit(cc)) raw += src[iter.pos++];
-        else if (cc === 95) iter.pos++;
-        else break;
+      break;
+    }
+    if (lastWasSep) bad('Numeric separator is not allowed at the end of a number', pos - 1);
+    return digits + src.slice(chunkStart, pos);
+  }
+
+  // "The SourceCharacter immediately following a NumericLiteral must
+  // not be an IdentifierStart or DecimalDigit": `3in x`, `1.toString()`.
+  function numberToken(text, isBigInt, startPos, startLoc) {
+    if (pos < len) {
+      const cc = src.charCodeAt(pos);
+      if (cc === 92 || isDigit(cc) || isIdStartCodePoint(src.codePointAt(pos))) {
+        bad('Identifier directly after number', pos);
       }
     }
+    // `text` is only guaranteed to be a well-formed literal when no
+    // error was recorded (BigInt() throws on anything else).
+    if (lexError !== null) return mkToken(T_NUM, NaN, startPos, startLoc);
+    return mkToken(T_NUM, isBigInt ? BigInt(text) : Number(text), startPos, startLoc);
+  }
 
-    // Optional BigInt suffix on integer literal
-    if (!startsWithDot && iter.pos < len && src.charCodeAt(iter.pos) === 110) {
-      iter.pos++;
-      iter.exprAllowed = false;
-      lastKeyword = null;
-      return mkToken(T_NUM, BigInt(raw), startPos, startLoc);
-    }
+  function readRadixNumber(prefix, isDigitOk, what, startPos, startLoc) {
+    pos += 2;
+    const digits = readDigits(isDigitOk);
+    if (digits.length === 0) bad('Expected ' + what + ' digits after 0' + prefix, startPos);
+    const isBigInt = pos < len && src.charCodeAt(pos) === 110; // 'n'
+    if (isBigInt) pos++;
+    return numberToken('0' + prefix + digits, isBigInt, startPos, startLoc);
+  }
 
-    // Optional fractional part
-    if (!startsWithDot && iter.pos < len && src.charCodeAt(iter.pos) === 46) {
-      raw += '.';
-      iter.pos++;
-      while (iter.pos < len) {
-        const cc = src.charCodeAt(iter.pos);
-        if (isDigit(cc)) raw += src[iter.pos++];
-        else if (cc === 95) iter.pos++;
-        else break;
+  function readNumber(startPos, startLoc) {
+    const first = src.charCodeAt(pos);
+    let intPart = '';
+    let leadingZero = false;
+    if (first === 48) { // '0'
+      const nx = pos + 1 < len ? src.charCodeAt(pos + 1) : -1;
+      if (nx === 120 || nx === 88) return readRadixNumber('x', isHexDigit, 'hex', startPos, startLoc);
+      if (nx === 98 || nx === 66) return readRadixNumber('b', isBinDigit, 'binary', startPos, startLoc);
+      if (nx === 111 || nx === 79) return readRadixNumber('o', isOctDigit, 'octal', startPos, startLoc);
+      if (isDigit(nx) || nx === 95) {
+        // Legacy forms: `017` (octal) and `089` (decimal). No separators.
+        let allOctal = true;
+        const digStart = pos;
+        while (pos < len && isDigit(src.charCodeAt(pos))) {
+          if (src.charCodeAt(pos) > 55) allOctal = false;
+          pos++;
+        }
+        if (pos < len && src.charCodeAt(pos) === 95) {
+          bad('Numeric separator is not allowed in a legacy octal literal', pos);
+        }
+        intPart = src.slice(digStart, pos);
+        if (allOctal) return numberToken('0o' + intPart, false, startPos, startLoc);
+        leadingZero = true;
       }
     }
-
-    // Optional exponent
-    if (iter.pos < len) {
-      const e = src.charCodeAt(iter.pos);
-      if (e === 101 || e === 69) {
-        raw += src[iter.pos++];
-        if (iter.pos < len) {
-          const s = src.charCodeAt(iter.pos);
-          if (s === 43 || s === 45) raw += src[iter.pos++];
-        }
-        let expDigits = 0;
-        while (iter.pos < len) {
-          const cc = src.charCodeAt(iter.pos);
-          if (isDigit(cc)) { raw += src[iter.pos++]; expDigits++; }
-          else if (cc === 95) iter.pos++;
-          else break;
-        }
-        if (expDigits === 0) throw lexError('Invalid exponent in number literal', startPos);
+    if (first !== 46 && !leadingZero) { // not a leading '.'
+      intPart = readDigits(isDigit);
+      if (pos < len && src.charCodeAt(pos) === 110) { // BigInt suffix
+        pos++;
+        return numberToken(intPart, true, startPos, startLoc);
       }
     }
-
-    iter.exprAllowed = false;
-    lastKeyword = null;
-    return mkToken(T_NUM, Number(raw), startPos, startLoc);
+    let text = intPart;
+    if (pos < len && src.charCodeAt(pos) === 46) { // fraction
+      pos++;
+      text += '.';
+      if (pos < len && (isDigit(src.charCodeAt(pos)) || src.charCodeAt(pos) === 95)) {
+        text += readDigits(isDigit);
+      }
+    }
+    if (pos < len && (src.charCodeAt(pos) === 101 || src.charCodeAt(pos) === 69)) { // exponent
+      pos++;
+      text += 'e';
+      if (pos < len && (src.charCodeAt(pos) === 43 || src.charCodeAt(pos) === 45)) {
+        text += src[pos++];
+      }
+      const exp = pos < len && (isDigit(src.charCodeAt(pos)) || src.charCodeAt(pos) === 95)
+        ? readDigits(isDigit) : '';
+      if (exp.length === 0) bad('Invalid exponent in number literal', startPos);
+      text += exp;
+    }
+    return numberToken(text, false, startPos, startLoc);
   }
 
   function readString(quote, startPos, startLoc) {
-    iter.pos++; // consume opening quote
+    pos++; // opening quote
     let out = '';
-    let chunkStart = iter.pos;
-    while (iter.pos < len) {
-      const cc = src.charCodeAt(iter.pos);
+    let chunkStart = pos;
+    while (pos < len) {
+      const cc = src.charCodeAt(pos);
       if (cc === quote) {
-        out += src.slice(chunkStart, iter.pos);
-        iter.pos++;
-        iter.exprAllowed = false;
-        lastKeyword = null;
+        out += src.slice(chunkStart, pos);
+        pos++;
         return mkToken(T_STRING, out, startPos, startLoc);
       }
       if (cc === 92) { // '\'
-        out += src.slice(chunkStart, iter.pos);
-        iter.pos++;
-        out += readEscapeChar(false);
-        chunkStart = iter.pos;
+        out += src.slice(chunkStart, pos);
+        pos++;
+        const cooked = readEscape(false);
+        chunkStart = pos;
+        if (cooked === null) {
+          if (escapeError === null) break; // `\` at end of input
+          bad(escapeError.msg, escapeError.pos);
+        } else {
+          out += cooked;
+        }
         continue;
       }
-      if (cc === 10 || cc === 13) {
-        throw lexError('Unterminated string constant', startPos);
+      if (cc === 10 || cc === 13) break;
+      if (cc === 0x2028 || cc === 0x2029) {
+        // Allowed unescaped in string literals since ES2019, and they
+        // still count as line terminators for position tracking.
+        advanceNewline();
+        continue;
       }
-      iter.pos++;
+      pos++;
     }
-    throw lexError('Unterminated string constant', startPos);
+    bad('Unterminated string constant', startPos);
+    return mkToken(T_STRING, out, startPos, startLoc);
   }
 
-  function readTemplateChunk() {
-    const startPos = iter.pos;
+  // Read template characters following `afterTok` (the opening `` ` `` or
+  // the `}` that closes a substitution) up to the next `${` or the
+  // closing `` ` ``, which is consumed as well.
+  //
+  // The token spans only the characters. `value` is the cooked string,
+  // or null when the span contains an escape that is not valid —
+  // legal in a tagged template (ES2018), so reporting it is left to the
+  // parser, which is told what and where via `invalidEscape`. `raw` has
+  // CR and CRLF normalised to LF as the specification requires. `tail`
+  // says which terminator was found and `closeEnd` / `closeEndLoc` give
+  // the position just past it.
+  function readTemplateSpan(afterTok) {
+    lexError = null;
+    pos = afterTok.end;
+    curLine = afterTok.loc.end.line;
+    lineStart = afterTok.end - afterTok.loc.end.column;
+    lineBreakBefore = false;
+    const startPos = pos;
     const startLoc = curLoc();
-    let out = '';
-    let rawOut = '';
-    let chunkStart = iter.pos;
-    let rawChunkStart = iter.pos;
-    while (iter.pos < len) {
-      const cc = src.charCodeAt(iter.pos);
-      if (cc === 96 || (cc === 36 && iter.pos + 1 < len && src.charCodeAt(iter.pos + 1) === 123)) {
-        out += src.slice(chunkStart, iter.pos);
-        rawOut += src.slice(rawChunkStart, iter.pos);
-        const tok = mkToken(T_TEMPLATE, out, startPos, startLoc);
-        tok.raw = rawOut;
+    let cooked = '';
+    let invalid = null;
+    let chunkStart = pos;
+    while (pos < len) {
+      const cc = src.charCodeAt(pos);
+      const isTail = cc === 96;
+      if (isTail || (cc === 36 && pos + 1 < len && src.charCodeAt(pos + 1) === 123)) {
+        cooked += src.slice(chunkStart, pos);
+        const tok = mkToken(T_TEMPLATE, invalid ? null : cooked, startPos, startLoc);
+        tok.raw = src.slice(startPos, pos).replace(/\r\n?/g, '\n');
+        tok.tail = isTail;
+        tok.invalidEscape = invalid;
+        pos += isTail ? 1 : 2;
+        tok.closeEnd = pos;
+        tok.closeEndLoc = curLoc();
         return tok;
       }
       if (cc === 92) { // '\'
-        out += src.slice(chunkStart, iter.pos);
-        iter.pos++;
-        out += readEscapeChar(true);
-        chunkStart = iter.pos;
+        cooked += src.slice(chunkStart, pos);
+        pos++;
+        const piece = readEscape(true);
+        chunkStart = pos;
+        if (piece === null) {
+          if (escapeError === null) break; // `\` at end of input
+          if (invalid === null) invalid = escapeError;
+        } else {
+          cooked += piece;
+        }
         continue;
       }
-      if (cc === 13) { // normalize CR and CRLF to LF in template cooked & raw values
-        out += src.slice(chunkStart, iter.pos) + '\n';
-        rawOut += src.slice(rawChunkStart, iter.pos) + '\n';
+      if (cc === 13) { // CR and CRLF cook to LF
+        cooked += src.slice(chunkStart, pos) + '\n';
         advanceNewline();
-        chunkStart = iter.pos;
-        rawChunkStart = iter.pos;
+        chunkStart = pos;
         continue;
       }
       if (cc === 10 || cc === 0x2028 || cc === 0x2029) {
-        out += src.slice(chunkStart, iter.pos) + src[iter.pos];
-        rawOut += src.slice(rawChunkStart, iter.pos) + src[iter.pos];
         advanceNewline();
-        chunkStart = iter.pos;
-        rawChunkStart = iter.pos;
         continue;
       }
-      iter.pos++;
+      pos++;
     }
-    throw lexError('Unterminated template literal', startPos);
+    bad('Unterminated template literal', afterTok.start);
+    return finish(mkToken(T_TEMPLATE, null, startPos, startLoc));
   }
 
-  function readRegExp(startPos, startLoc) {
-    iter.pos++; // consume opening '/'
-    const patStart = iter.pos;
-    let inClass = false;
-    let escaped = false;
-    while (iter.pos < len) {
-      const cc = src.charCodeAt(iter.pos);
-      if (isLineTerminator(cc)) {
-        throw lexError('Unterminated regular expression', startPos);
-      }
-      if (escaped) {
-        escaped = false;
-        iter.pos++;
-        continue;
-      }
-      if (cc === 92) { // '\'
-        escaped = true;
-        iter.pos++;
-        continue;
-      }
-      if (cc === 91) { // '['
-        inClass = true;
-        iter.pos++;
-        continue;
-      }
-      if (cc === 93) { // ']'
-        inClass = false;
-        iter.pos++;
-        continue;
-      }
-      if (cc === 47 && !inClass) { // closing '/'
-        const pattern = src.slice(patStart, iter.pos);
-        iter.pos++; // consume closing '/'
-        const flagsStart = iter.pos;
-        while (iter.pos < len) {
-          const fc = src.charCodeAt(iter.pos);
-          if ((fc >= 97 && fc <= 122) || (fc >= 65 && fc <= 90)) iter.pos++;
-          else break;
-        }
-        const flags = src.slice(flagsStart, iter.pos);
-        const reObj = new RegExp(pattern, flags);
-        iter.exprAllowed = false;
-        lastKeyword = null;
-        return mkToken(T_REGEXP, { pattern, flags, value: reObj }, startPos, startLoc);
-      }
-      iter.pos++;
-    }
-    throw lexError('Unterminated regular expression', startPos);
-  }
-
-  function getToken() {
-    // Template literal continuation mode
-    if (ctxStack.length > 0 && ctxStack[ctxStack.length - 1].kind === 'template') {
-      const top = ctxStack[ctxStack.length - 1];
-      if (top.expectQuasi) {
-        top.expectQuasi = false;
-        return readTemplateChunk();
-      }
-      if (iter.pos >= len) {
-        throw lexError('Unterminated template literal');
-      }
-      const startPos = iter.pos;
-      const startLoc = curLoc();
-      const cc = src.charCodeAt(iter.pos);
-      if (cc === 96) { // closing '`'
-        iter.pos++;
-        ctxStack.pop();
-        iter.exprAllowed = false;
-        lastKeyword = null;
-        return mkToken(T_BACKTICK, '`', startPos, startLoc);
-      }
-      if (cc === 36 && iter.pos + 1 < len && src.charCodeAt(iter.pos + 1) === 123) { // '${'
-        iter.pos += 2;
-        ctxStack.push({ kind: 'brace', braceDepth: 0 });
-        iter.exprAllowed = true;
-        lastKeyword = null;
-        return mkToken(T_DOLLAR_L, '${', startPos, startLoc);
-      }
-      throw lexError('Unexpected token in template literal', startPos);
-    }
-
-    skipSpaceAndComments();
-    const startPos = iter.pos;
+  // Re-read `tok` — a `/` or `/=` punctuator — as a RegExp literal.
+  //
+  // Flags are validated structurally. The pattern is handed to the host
+  // RegExp engine because the analysis evaluates literal regexes
+  // concretely and needs the compiled object.
+  function rescanRegExp(tok) {
+    lexError = null;
+    pos = tok.start;
+    curLine = tok.loc.start.line;
+    lineStart = tok.start - tok.loc.start.column;
+    lineBreakBefore = tok.nl;
+    const startPos = pos;
     const startLoc = curLoc();
-    if (iter.pos >= len) {
-      return mkToken(T_EOF, undefined, startPos, startLoc);
+    pos++; // opening '/'
+    const patStart = pos;
+    let inClass = false;
+    let closed = false;
+    while (pos < len) {
+      const cc = src.charCodeAt(pos);
+      if (isLineTerminator(cc)) break;
+      if (cc === 92) { // '\' escapes the next character, whatever it is
+        pos++;
+        if (pos >= len || isLineTerminator(src.charCodeAt(pos))) break;
+        pos++;
+        continue;
+      }
+      if (cc === 91) inClass = true;        // '['
+      else if (cc === 93) inClass = false;  // ']'
+      else if (cc === 47 && !inClass) { closed = true; break; }
+      pos++;
     }
+    if (!closed) {
+      bad('Unterminated regular expression', startPos);
+      return finish(mkToken(T_REGEXP, null, startPos, startLoc));
+    }
+    const pattern = src.slice(patStart, pos);
+    pos++; // closing '/'
+    const flagsStart = pos;
+    while (pos < len) {
+      const cc = src.charCodeAt(pos);
+      if (cc === 92) { // an escape is never a valid flag
+        bad('Invalid regular expression flag', pos);
+        break;
+      }
+      const cp = src.codePointAt(pos);
+      if (!isIdPartCodePoint(cp)) break;
+      pos += cp > 0xFFFF ? 2 : 1;
+    }
+    const flags = src.slice(flagsStart, pos);
+    for (let i = 0; i < flags.length; i++) {
+      if (REGEXP_FLAGS.indexOf(flags[i]) < 0) {
+        bad('Invalid regular expression flag `' + flags[i] + '`', flagsStart + i);
+      } else if (flags.indexOf(flags[i]) !== i) {
+        bad('Duplicate regular expression flag `' + flags[i] + '`', flagsStart + i);
+      }
+    }
+    if (flags.indexOf('u') >= 0 && flags.indexOf('v') >= 0) {
+      bad('Regular expression flags `u` and `v` cannot be combined', flagsStart);
+    }
+    let compiled = null;
+    if (compileRegExp && lexError === null) {
+      // The pattern grammar is the host engine's business. If it rejects
+      // the pattern, its SyntaxError (which names neither file nor
+      // position) is replaced, while still propagating, by one that does.
+      let ok = false;
+      try {
+        compiled = new RegExp(pattern, flags);
+        ok = true;
+      } finally {
+        if (!ok) throw errorAt('Invalid regular expression: /' + pattern + '/' + flags, startPos);
+      }
+    }
+    return finish(mkToken(T_REGEXP, { pattern, flags, value: compiled }, startPos, startLoc));
+  }
 
-    const cc = src.charCodeAt(iter.pos);
+  function punct(n, startPos, startLoc) {
+    pos += n;
+    const text = n === 1 ? src[startPos] : src.slice(startPos, pos);
+    return mkToken(PUNCT_TYPES[text], text, startPos, startLoc);
+  }
+
+  function readToken() {
+    skipSpaceAndComments();
+    atInputStart = false;
+    const startPos = pos;
+    const startLoc = curLoc();
+    if (pos >= len) return mkToken(T_EOF, undefined, startPos, startLoc);
+
+    const cc = src.charCodeAt(pos);
 
     // Identifiers & keywords (including `\uXXXX` starts)
-    if (isIdStart(cc) || (cc === 92 && iter.pos + 1 < len && src.charCodeAt(iter.pos + 1) === 117)) {
+    if (isAsciiIdStart(cc) || cc === 92 || cc > 127) {
       return readWord(startPos, startLoc, false);
     }
+    if (isDigit(cc)) return readNumber(startPos, startLoc);
 
-    // Private identifiers `#name`
-    if (cc === 35) {
-      iter.pos++;
-      return readWord(startPos, startLoc, true);
-    }
+    const c2 = pos + 1 < len ? src.charCodeAt(pos + 1) : -1;
+    const c3 = pos + 2 < len ? src.charCodeAt(pos + 2) : -1;
 
-    // String literals
-    if (cc === 34 || cc === 39) {
-      return readString(cc, startPos, startLoc);
-    }
-
-    // Template literal start `` ` ``
-    if (cc === 96) {
-      iter.pos++;
-      ctxStack.push({ kind: 'template', expectQuasi: true });
-      iter.exprAllowed = true;
-      lastKeyword = null;
-      return mkToken(T_BACKTICK, '`', startPos, startLoc);
-    }
-
-    // Numeric literals
-    if (isDigit(cc)) {
-      return readNumber(startPos, startLoc, false);
-    }
-
-    // `.` / `...` / `.5`
-    if (cc === 46) {
-      const nx = iter.pos + 1 < len ? src.charCodeAt(iter.pos + 1) : -1;
-      if (isDigit(nx)) return readNumber(startPos, startLoc, true);
-      if (nx === 46 && iter.pos + 2 < len && src.charCodeAt(iter.pos + 2) === 46) {
-        iter.pos += 3;
-        iter.exprAllowed = true;
-        lastKeyword = null;
-        return mkToken(PUNCT_TYPES['...'], '...', startPos, startLoc);
-      }
-      iter.pos++;
-      iter.exprAllowed = false;
-      lastKeyword = null;
-      return mkToken(PUNCT_TYPES['.'], '.', startPos, startLoc);
-    }
-
-    // `/` (RegExp literal vs `/` vs `/=`)
-    if (cc === 47) {
-      if (iter.exprAllowed) {
-        return readRegExp(startPos, startLoc);
-      }
-      if (iter.pos + 1 < len && src.charCodeAt(iter.pos + 1) === 61) {
-        iter.pos += 2;
-        iter.exprAllowed = true;
-        lastKeyword = null;
-        return mkToken(PUNCT_TYPES['/='], '/=', startPos, startLoc);
-      }
-      iter.pos++;
-      iter.exprAllowed = true;
-      lastKeyword = null;
-      return mkToken(PUNCT_TYPES['/'], '/', startPos, startLoc);
-    }
-
-    // Braces (tracking template `${ ... }` depth)
-    if (cc === 123) { // '{'
-      iter.pos++;
-      if (ctxStack.length > 0 && ctxStack[ctxStack.length - 1].kind === 'brace') {
-        ctxStack[ctxStack.length - 1].braceDepth++;
-      }
-      iter.exprAllowed = true;
-      lastKeyword = null;
-      return mkToken(PUNCT_TYPES['{'], '{', startPos, startLoc);
-    }
-    if (cc === 125) { // '}'
-      iter.pos++;
-      if (ctxStack.length > 0 && ctxStack[ctxStack.length - 1].kind === 'brace') {
-        const top = ctxStack[ctxStack.length - 1];
-        if (top.braceDepth === 0) {
-          ctxStack.pop();
-          if (ctxStack.length > 0 && ctxStack[ctxStack.length - 1].kind === 'template') {
-            ctxStack[ctxStack.length - 1].expectQuasi = true;
+    switch (cc) {
+      case 40: case 41: case 91: case 93: case 123: case 125: // ( ) [ ] { }
+      case 44: case 59: case 58: case 126: case 96:           // , ; : ~ `
+        return punct(1, startPos, startLoc);
+      case 34: case 39: // " '
+        return readString(cc, startPos, startLoc);
+      case 35: // '#'
+        pos++;
+        return readWord(startPos, startLoc, true);
+      case 46: // . ... .5
+        if (isDigit(c2)) return readNumber(startPos, startLoc);
+        if (c2 === 46 && c3 === 46) return punct(3, startPos, startLoc);
+        return punct(1, startPos, startLoc);
+      case 47: // / /=   (a RegExp only via rescanRegExp)
+        return punct(c2 === 61 ? 2 : 1, startPos, startLoc);
+      case 63: // ? ?. ?? ??=
+        if (c2 === 63) return punct(c3 === 61 ? 3 : 2, startPos, startLoc);
+        if (c2 === 46 && !isDigit(c3)) return punct(2, startPos, startLoc);
+        return punct(1, startPos, startLoc);
+      case 61: // = == === =>
+        if (c2 === 62) return punct(2, startPos, startLoc);
+        if (c2 === 61) return punct(c3 === 61 ? 3 : 2, startPos, startLoc);
+        return punct(1, startPos, startLoc);
+      case 33: // ! != !==
+        if (c2 === 61) return punct(c3 === 61 ? 3 : 2, startPos, startLoc);
+        return punct(1, startPos, startLoc);
+      case 43: case 45: // + ++ +=   - -- -=
+        if (c2 === cc) {
+          pos += 2;
+          return mkToken(T_INCDEC, cc === 43 ? '++' : '--', startPos, startLoc);
+        }
+        return punct(c2 === 61 ? 2 : 1, startPos, startLoc);
+      case 42: // * ** *= **=
+        if (c2 === 42) return punct(c3 === 61 ? 3 : 2, startPos, startLoc);
+        return punct(c2 === 61 ? 2 : 1, startPos, startLoc);
+      case 37: case 94: // % %=   ^ ^=
+        return punct(c2 === 61 ? 2 : 1, startPos, startLoc);
+      case 38: case 124: // & && &= &&=   | || |= ||=
+        if (c2 === cc) return punct(c3 === 61 ? 3 : 2, startPos, startLoc);
+        return punct(c2 === 61 ? 2 : 1, startPos, startLoc);
+      case 60: // < <= << <<=
+        if (c2 === 60) return punct(c3 === 61 ? 3 : 2, startPos, startLoc);
+        return punct(c2 === 61 ? 2 : 1, startPos, startLoc);
+      case 62: { // > >= >> >>= >>> >>>=
+        if (c2 === 62) {
+          if (c3 === 62) {
+            const c4 = pos + 3 < len ? src.charCodeAt(pos + 3) : -1;
+            return punct(c4 === 61 ? 4 : 3, startPos, startLoc);
           }
-          iter.exprAllowed = false;
-          lastKeyword = null;
-          return mkToken(PUNCT_TYPES['}'], '}', startPos, startLoc);
+          return punct(c3 === 61 ? 3 : 2, startPos, startLoc);
         }
-        top.braceDepth--;
+        return punct(c2 === 61 ? 2 : 1, startPos, startLoc);
       }
-      iter.exprAllowed = true;
-      lastKeyword = null;
-      return mkToken(PUNCT_TYPES['}'], '}', startPos, startLoc);
+      default:
+        bad('Unexpected character `' + String.fromCodePoint(src.codePointAt(pos)) + '`', startPos);
+        pos += src.codePointAt(pos) > 0xFFFF ? 2 : 1;
+        return mkToken(T_INVALID, null, startPos, startLoc);
     }
-
-    // Parentheses (tracking `if`/`while`/`for`/`with` headers for RegExp disambiguation)
-    if (cc === 40) { // '('
-      iter.pos++;
-      parenStack.push(lastKeyword !== null && PAREN_STMT_KEYWORDS.has(lastKeyword));
-      iter.exprAllowed = true;
-      lastKeyword = null;
-      return mkToken(PUNCT_TYPES['('], '(', startPos, startLoc);
-    }
-    if (cc === 41) { // ')'
-      iter.pos++;
-      const isStmtHeader = parenStack.length > 0 ? parenStack.pop() : false;
-      iter.exprAllowed = isStmtHeader;
-      lastKeyword = null;
-      return mkToken(PUNCT_TYPES[')'], ')', startPos, startLoc);
-    }
-
-    // Brackets & simple punctuators
-    if (cc === 91) { iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['['], '[', startPos, startLoc); }
-    if (cc === 93) { iter.pos++; iter.exprAllowed = false; lastKeyword = null; return mkToken(PUNCT_TYPES[']'], ']', startPos, startLoc); }
-    if (cc === 44) { iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES[','], ',', startPos, startLoc); }
-    if (cc === 59) { iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES[';'], ';', startPos, startLoc); }
-    if (cc === 58) { iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES[':'], ':', startPos, startLoc); }
-    if (cc === 126) { iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['~'], '~', startPos, startLoc); }
-
-    const c2 = iter.pos + 1 < len ? src.charCodeAt(iter.pos + 1) : -1;
-    const c3 = iter.pos + 2 < len ? src.charCodeAt(iter.pos + 2) : -1;
-    const c4 = iter.pos + 3 < len ? src.charCodeAt(iter.pos + 3) : -1;
-
-    // `?`, `?.`, `??`, `??=`
-    if (cc === 63) {
-      if (c2 === 63) {
-        if (c3 === 61) { iter.pos += 3; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['??='], '??=', startPos, startLoc); }
-        iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['??'], '??', startPos, startLoc);
-      }
-      if (c2 === 46 && !(c3 >= 48 && c3 <= 57)) {
-        iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['?.'], '?.', startPos, startLoc);
-      }
-      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['?'], '?', startPos, startLoc);
-    }
-
-    // `=`, `==`, `===`, `=>`
-    if (cc === 61) {
-      if (c2 === 62) { iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['=>'], '=>', startPos, startLoc); }
-      if (c2 === 61) {
-        if (c3 === 61) { iter.pos += 3; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['==='], '===', startPos, startLoc); }
-        iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['=='], '==', startPos, startLoc);
-      }
-      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['='], '=', startPos, startLoc);
-    }
-
-    // `!`, `!=`, `!==`
-    if (cc === 33) {
-      if (c2 === 61) {
-        if (c3 === 61) { iter.pos += 3; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['!=='], '!==', startPos, startLoc); }
-        iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['!='], '!=', startPos, startLoc);
-      }
-      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['!'], '!', startPos, startLoc);
-    }
-
-    // `+`, `++`, `+=`
-    if (cc === 43) {
-      if (c2 === 43) { iter.pos += 2; lastKeyword = null; return mkToken(T_INCDEC, '++', startPos, startLoc); }
-      if (c2 === 61) { iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['+='], '+=', startPos, startLoc); }
-      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['+'], '+', startPos, startLoc);
-    }
-
-    // `-`, `--`, `-=`
-    if (cc === 45) {
-      if (c2 === 45) { iter.pos += 2; lastKeyword = null; return mkToken(T_INCDEC, '--', startPos, startLoc); }
-      if (c2 === 61) { iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['-='], '-=', startPos, startLoc); }
-      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['-'], '-', startPos, startLoc);
-    }
-
-    // `*`, `**`, `*=`, `**=`
-    if (cc === 42) {
-      if (c2 === 42) {
-        if (c3 === 61) { iter.pos += 3; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['**='], '**=', startPos, startLoc); }
-        iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['**'], '**', startPos, startLoc);
-      }
-      if (c2 === 61) { iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['*='], '*=', startPos, startLoc); }
-      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['*'], '*', startPos, startLoc);
-    }
-
-    // `%`, `%=`
-    if (cc === 37) {
-      if (c2 === 61) { iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['%='], '%=', startPos, startLoc); }
-      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['%'], '%', startPos, startLoc);
-    }
-
-    // `&`, `&&`, `&=`, `&&=`
-    if (cc === 38) {
-      if (c2 === 38) {
-        if (c3 === 61) { iter.pos += 3; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['&&='], '&&=', startPos, startLoc); }
-        iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['&&'], '&&', startPos, startLoc);
-      }
-      if (c2 === 61) { iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['&='], '&=', startPos, startLoc); }
-      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['&'], '&', startPos, startLoc);
-    }
-
-    // `|`, `||`, `|=`, `||=`
-    if (cc === 124) {
-      if (c2 === 124) {
-        if (c3 === 61) { iter.pos += 3; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['||='], '||=', startPos, startLoc); }
-        iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['||'], '||', startPos, startLoc);
-      }
-      if (c2 === 61) { iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['|='], '|=', startPos, startLoc); }
-      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['|'], '|', startPos, startLoc);
-    }
-
-    // `^`, `^=`
-    if (cc === 94) {
-      if (c2 === 61) { iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['^='], '^=', startPos, startLoc); }
-      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['^'], '^', startPos, startLoc);
-    }
-
-    // `<`, `<=`, `<<`, `<<=`
-    if (cc === 60) {
-      if (c2 === 60) {
-        if (c3 === 61) { iter.pos += 3; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['<<='], '<<=', startPos, startLoc); }
-        iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['<<'], '<<', startPos, startLoc);
-      }
-      if (c2 === 61) { iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['<='], '<=', startPos, startLoc); }
-      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['<'], '<', startPos, startLoc);
-    }
-
-    // `>`, `>=`, `>>`, `>>=`, `>>>`, `>>>=`
-    if (cc === 62) {
-      if (c2 === 62) {
-        if (c3 === 62) {
-          if (c4 === 61) { iter.pos += 4; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['>>>='], '>>>=', startPos, startLoc); }
-          iter.pos += 3; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['>>>'], '>>>', startPos, startLoc);
-        }
-        if (c3 === 61) { iter.pos += 3; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['>>='], '>>=', startPos, startLoc); }
-        iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['>>'], '>>', startPos, startLoc);
-      }
-      if (c2 === 61) { iter.pos += 2; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['>='], '>=', startPos, startLoc); }
-      iter.pos++; iter.exprAllowed = true; lastKeyword = null; return mkToken(PUNCT_TYPES['>'], '>', startPos, startLoc);
-    }
-
-    throw lexError('Unexpected character `' + src[iter.pos] + '`', startPos);
   }
 
-  return iter;
+  // Read the next token in the default lexical mode.
+  function next() {
+    lexError = null;
+    return finish(readToken());
+  }
+
+  return { next, rescanRegExp, readTemplateSpan, errorAt };
 }
 
-module.exports = { createTokenizer };
+module.exports = { createTokenizer, PUNCT_TYPES };

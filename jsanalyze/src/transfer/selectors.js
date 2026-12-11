@@ -5,242 +5,187 @@
 'use strict';
 
 const D = require('../domain.js');
+const RX = require('../regex.js');
+const TF = require('../taint-facts.js');
 
 function createSelectors(deps) {
   const { dbType, unwrapPromiseValue } = deps;
 
-  // Parse simple linear capture-group regexes (e.g. `/user=([a-z0-9_]+)&bio=(.+)/`,
-  // `/[?&]q=([^&]+)/`, `/(?<role>admin|guest):(?<msg>.+)/`) into alternating
-  // literal / noncap / capture segments without using `new RegExp` or `try/catch`.
-  // Returns `null` conservatively for lookarounds, backreferences, nested groups,
-  // or top-level alternations.
+  // Summarise a linear capture-group regex (e.g. `/user=([a-z0-9_]+)&bio=(.+)/`,
+  // `/[?&]q=([^&]+)/`, `/(?<role>admin|guest):(?<msg>.+)/`) as alternating
+  // literal / noncap / capture segments, from the AST produced by the
+  // engine's regex front end (src/regex.js). Returns `null` conservatively
+  // for anything that is not a top-level sequence of simple pieces
+  // (top-level alternation, lookaround, backreferences, nested or
+  // quantified capture groups, patterns the front end does not parse).
+  //
+  // Each capture segment carries `facts`: the sanitizer facts every
+  // string the group can match satisfies (src/taint-facts.js).
   function parseSimpleCaptureRegex(pattern, flags) {
     if (typeof pattern !== 'string' || pattern.length === 0) return null;
     flags = typeof flags === 'string' ? flags : '';
-    const dotAll = flags.indexOf('s') !== -1;
-    let start = 0;
-    let end = pattern.length;
+    const parsed = RX.parseRegex(pattern, flags);
+    if (!parsed.ok || parsed.groupCount === 0) return null;
+    const fl = parsed.flags;
+    if (parsed.ast.type === 'alt') return null;
+    const items = parsed.ast.type === 'seq' ? parsed.ast.items.slice()
+      : (parsed.ast.type === 'empty' ? [] : [parsed.ast]);
     let anchoredStart = false;
     let anchoredEnd = false;
-    if (pattern[0] === '^') { anchoredStart = true; start = 1; }
-    // Check trailing unescaped `$`.
-    if (end > start && pattern[end - 1] === '$') {
-      let bs = 0;
-      for (let k = end - 2; k >= start && pattern[k] === '\\'; k--) bs++;
-      if (bs % 2 === 0) { anchoredEnd = true; end--; }
+    if (items.length > 0 && items[0].type === 'assert' && items[0].kind === 'start') {
+      anchoredStart = true;
+      items.shift();
     }
-    const HTML_META = ['<', '>', '"', "'"];
-    const URL_META = [':', '/', '\\', '\t', '\n', '\r'];
-  
-    const decodeEsc = (ch) => {
-      if (ch === 'n') return '\n';
-      if (ch === 'r') return '\r';
-      if (ch === 't') return '\t';
-      if (ch === 'f') return '\f';
-      if (ch === 'v') return '\v';
-      return ch;
+    if (items.length > 0 && items[items.length - 1].type === 'assert' &&
+        items[items.length - 1].kind === 'end') {
+      anchoredEnd = true;
+      items.pop();
+    }
+
+    // A representative character of a set.
+    const sampleCharOf = (set) => {
+      if (set === null) return 'a';
+      const candidates = ['a', 'x', '1', '_', 'z', ' '];
+      for (let c = 0; c < candidates.length; c++) {
+        if (RX.csHas(set, candidates[c].charCodeAt(0))) return candidates[c];
+      }
+      for (let code = 33; code <= 126; code++) {
+        if (RX.csHas(set, code)) return String.fromCharCode(code);
+      }
+      return set.length > 0 ? String.fromCodePoint(set[0][0]) : null;
     };
-  
-    // Parse a quantifier at `pos` inside `src` (up to `limit`), returning
-    // `{ minLen, maxLen, nextPos }`.
-    const readQuant = (src, pos, limit) => {
-      if (pos >= limit) return { minLen: 1, maxLen: 1, nextPos: pos, hasQuant: false };
-      const ch = src[pos];
-      if (ch === '*' || ch === '+' || ch === '?') {
-        let next = pos + 1;
-        if (next < limit && src[next] === '?') next++; // lazy modifier
-        return {
-          minLen: ch === '+' ? 1 : 0,
-          maxLen: ch === '?' ? 1 : null,
-          nextPos: next,
-          hasQuant: true,
-        };
-      }
-      if (ch === '{') {
-        const m = src.slice(pos, limit).match(/^\{(\d+)(?:,(\d*))?\}\??/);
-        if (m) {
-          const minLen = parseInt(m[1], 10);
-          const maxLen = m[2] === undefined ? minLen : (m[2] === '' ? null : parseInt(m[2], 10));
-          if (maxLen !== null && maxLen < minLen) return null;
-          return { minLen, maxLen, nextPos: pos + m[0].length, hasQuant: true };
-        }
-      }
-      return { minLen: 1, maxLen: 1, nextPos: pos, hasQuant: false };
-    };
-  
-    // Parse a bracketed character class `[...]` (inner text without `[` and `]`).
-    const parseCharClass = (inner) => {
-      if (!inner) return null;
-      if (inner === '\\s\\S' || inner === '\\S\\s') {
-        return { negated: false, forbidChars: [], sampleChar: 'a', sanitizedFor: null };
-      }
-      if (inner[0] === '^') {
-        const excluded = new Set();
-        for (let k = 1; k < inner.length; k++) {
-          let ch = inner[k];
-          if (ch === '\\') {
-            if (k + 1 >= inner.length) return null;
-            const nx = inner[++k];
-            if (nx === 's') { excluded.add(' '); excluded.add('\t'); excluded.add('\n'); excluded.add('\r'); continue; }
-            if ('dDwWSbBpPk0123456789cu'.indexOf(nx) !== -1) return null;
-            ch = decodeEsc(nx);
-          } else if (ch === '[' || ch === ']') {
-            return null;
-          } else if (ch === '-' && k > 1 && k < inner.length - 1) {
-            return null;
-          }
-          excluded.add(ch);
-        }
-        const candidates = ['a', 'x', '1', '_', 'z'];
-        let sampleChar = null;
-        for (let c = 0; c < candidates.length; c++) {
-          if (!excluded.has(candidates[c])) { sampleChar = candidates[c]; break; }
-        }
-        if (!sampleChar) {
-          for (let code = 33; code <= 126; code++) {
-            const ch = String.fromCharCode(code);
-            if (!excluded.has(ch)) { sampleChar = ch; break; }
-          }
-        }
-        if (!sampleChar) return null;
-        const san = HTML_META.every(mc => excluded.has(mc)) ? ['html'] : null;
-        return { negated: true, forbidChars: Array.from(excluded), sampleChar, sanitizedFor: san };
-      }
-      // Positive character class `[...]`.
-      let hasHtmlMeta = false;
-      let hasUrlMeta = false;
-      let nonDigit = false;
-      let sampleChar = null;
-      const markChar = (ch) => {
-        if (HTML_META.indexOf(ch) !== -1) hasHtmlMeta = true;
-        if (URL_META.indexOf(ch) !== -1) hasUrlMeta = true;
-        if (ch < '0' || ch > '9') nonDigit = true;
-        if (sampleChar === null) sampleChar = ch;
-      };
-      let k = 0;
-      while (k < inner.length) {
-        let ch = inner[k];
-        if (ch === '\\') {
-          if (k + 1 >= inner.length) return null;
-          const nx = inner[++k];
-          if (nx === 'd') { markChar('1'); k++; continue; }
-          if (nx === 'w') { nonDigit = true; markChar('a'); k++; continue; }
-          if (nx === 's') { hasUrlMeta = true; nonDigit = true; markChar(' '); k++; continue; }
-          if ('DWSbBpPk0123456789cu'.indexOf(nx) !== -1) return null;
-          ch = decodeEsc(nx);
-        } else if (ch === '[' || ch === ']') {
-          return null;
-        }
-        if (k + 2 < inner.length && inner[k + 1] === '-') {
-          let endCh = inner[k + 2];
-          let step = 3;
-          if (endCh === '\\') {
-            if (k + 3 >= inner.length) return null;
-            endCh = decodeEsc(inner[k + 3]);
-            step = 4;
-          }
-          const lo = ch.charCodeAt(0);
-          const hi = endCh.charCodeAt(0);
-          if (hi < lo || hi > 127) return null;
-          for (let code = lo; code <= hi; code++) markChar(String.fromCharCode(code));
-          k += step;
+
+    // A short string in the language of a capture-free sub-pattern, or
+    // null. Explicit stack: each frame evaluates one node into `out`.
+    const sampleOf = (root) => {
+      const results = new Map();
+      const stack = [{ node: root, visited: false }];
+      while (stack.length > 0) {
+        const top = stack[stack.length - 1];
+        const cur = top.node;
+        if (!top.visited) {
+          top.visited = true;
+          if (cur.type === 'seq') for (const it of cur.items) stack.push({ node: it, visited: false });
+          else if (cur.type === 'alt') for (const it of cur.alts) stack.push({ node: it, visited: false });
+          else if (cur.type === 'group' || cur.type === 'quant') stack.push({ node: cur.body, visited: false });
           continue;
         }
-        markChar(ch);
-        k++;
-      }
-      if (sampleChar === null) return null;
-      const san = [];
-      if (!hasHtmlMeta) san.push('html');
-      if (!hasUrlMeta) { san.push('url'); san.push('navigation'); }
-      if (!nonDigit) san.push('code');
-      return { negated: false, forbidChars: [], sampleChar, sanitizedFor: san.length > 0 ? san : null };
-    };
-  
-    // Parse a pure literal string or literal alternation `a|b|c` (used for capture
-    // groups like `(admin|guest)` or non-capturing `(?:^|&)`).
-    const parseLiteralAlts = (src) => {
-      const parts = [];
-      let cur = '';
-      for (let k = 0; k < src.length; k++) {
-        const ch = src[k];
-        if (ch === '|') { parts.push(cur); cur = ''; continue; }
-        if (ch === '\\') {
-          if (k + 1 >= src.length) return null;
-          const nx = src[++k];
-          if ('dDwWsSbBpPk0123456789cux'.indexOf(nx) !== -1) return null;
-          cur += decodeEsc(nx);
-          continue;
+        stack.pop();
+        let r = null;
+        switch (cur.type) {
+          case 'empty': r = ''; break;
+          case 'char': r = String.fromCodePoint(cur.cp); break;
+          case 'class': r = sampleCharOf(RX.atomSet(cur, fl)); break;
+          case 'assert': r = cur.kind === 'nwordb' ? null : ''; break;
+          case 'group': r = cur.capture ? null : results.get(cur.body); break;
+          case 'quant': {
+            const b = results.get(cur.body);
+            r = cur.min === 0 ? '' : (b === null || b === undefined ? null : b.repeat(cur.min));
+            break;
+          }
+          case 'seq': {
+            r = '';
+            for (const it of cur.items) {
+              const b = results.get(it);
+              if (b === null || b === undefined) { r = null; break; }
+              r += b;
+            }
+            break;
+          }
+          case 'alt': {
+            // `(?:^|&)`: at the start of input the empty alternative holds.
+            for (const it of cur.alts) {
+              if (it.type === 'assert' && it.kind === 'start') { r = ''; break; }
+            }
+            if (r === null) {
+              for (const it of cur.alts) {
+                const b = results.get(it);
+                if (b !== null && b !== undefined) { r = b; break; }
+              }
+            }
+            break;
+          }
+          default: r = null; break;      // look / backref
         }
-        if ('^$.*+?()[]{}'.indexOf(ch) !== -1) return null;
-        cur += ch;
+        results.set(cur, r);
       }
-      parts.push(cur);
-      return parts.length > 0 ? parts : null;
+      const res = results.get(root);
+      return res === undefined ? null : res;
     };
-  
-    // Analyze the interior of a single capturing group `(...)`.
+
+    const isLiteralish = (node) => {
+      const stack = [node];
+      while (stack.length > 0) {
+        const cur = stack.pop();
+        if (cur.type === 'class') {
+          const s = RX.atomSet(cur, { i: false });
+          if (s === null || RX.csSize(s) !== 1) return false;
+        } else if (cur.type === 'seq') { for (const it of cur.items) stack.push(it); }
+        else if (cur.type === 'alt') { for (const it of cur.alts) stack.push(it); }
+        else if (cur.type === 'group' || cur.type === 'quant') stack.push(cur.body);
+        else if (cur.type !== 'char' && cur.type !== 'empty') return false;
+      }
+      return true;
+    };
+
+    // Analyze the body of a capturing group.
     const analyzeCaptureBody = (body) => {
-      if (!body) return null;
-      // Check finite literal / literal alternation `(admin|guest)`.
-      const lits = parseLiteralAlts(body);
-      if (lits && lits.length >= 1) {
-        const hasHtml = lits.some(s => /[<>"']/.test(s));
-        const hasUrl = lits.some(s => /[:/\\\t\n\r]/.test(s));
-        const allDigits = lits.every(s => /^\d+$/.test(s));
-        const san = [];
-        if (!hasHtml) san.push('html');
-        if (!hasUrl) { san.push('url'); san.push('navigation'); }
-        if (allDigits) san.push('code');
-        return {
-          minLen: 0,
-          maxLen: null,
-          forbidChars: [],
-          defaultSample: lits[0],
-          allowedLits: lits,
-          sanitizedFor: san.length > 0 ? san : null,
-        };
+      if (RX.containsKind(body, { group: 1, look: 1, backref: 1, assert: 1 })) {
+        // Nested groups are only tolerated when non-capturing.
+        const stack = [body];
+        while (stack.length > 0) {
+          const cur = stack.pop();
+          if (cur.type === 'look' || cur.type === 'backref' || cur.type === 'assert') return null;
+          if (cur.type === 'group' && cur.capture) return null;
+          if (cur.type === 'seq') for (const it of cur.items) stack.push(it);
+          else if (cur.type === 'alt') for (const it of cur.alts) stack.push(it);
+          else if (cur.type === 'group' || cur.type === 'quant') stack.push(cur.body);
+        }
+      }
+      const facts = TF.factsFromRegexNode(body, fl);
+      // Finite literal language `(admin|guest)`.
+      if (isLiteralish(body) && !fl.i) {
+        const lits = RX.enumerateLanguage(body, RX.REGEX_FINITE_LANGUAGE_LIMIT);
+        if (lits && lits.length >= 1) {
+          return {
+            minLen: 0, maxLen: null, forbidChars: [],
+            defaultSample: lits[0], allowedLits: lits, facts,
+          };
+        }
       }
       // Single atom + optional quantifier.
-      let atomEnd = 0;
-      let atomInfo = null;
-      if (body[0] === '.') {
-        atomEnd = 1;
-        atomInfo = { forbidChars: dotAll ? [] : ['\n', '\r'], sampleChar: 'a', sanitizedFor: null };
-      } else if (body[0] === '\\' && body.length >= 2) {
-        const nx = body[1];
-        atomEnd = 2;
-        if (nx === 'd') atomInfo = { forbidChars: [], sampleChar: '1', sanitizedFor: ['html', 'url', 'navigation', 'code'] };
-        else if (nx === 'w') atomInfo = { forbidChars: [], sampleChar: 'a', sanitizedFor: ['html', 'url', 'navigation'] };
-        else if (nx === 'S') atomInfo = { forbidChars: [' ', '\t', '\n', '\r'], sampleChar: 'a', sanitizedFor: null };
-        else if (nx === 's') atomInfo = { forbidChars: [], sampleChar: ' ', sanitizedFor: ['html'] };
-        else return null;
-      } else if (body[0] === '[') {
-        let close = -1;
-        for (let k = 1; k < body.length; k++) {
-          if (body[k] === '\\') { k++; continue; }
-          if (body[k] === ']') { close = k; break; }
-        }
-        if (close < 0) return null;
-        atomInfo = parseCharClass(body.slice(1, close));
-        if (!atomInfo) return null;
-        atomEnd = close + 1;
-      } else {
-        return null;
+      let node = body;
+      while (node.type === 'group') node = node.body;
+      let minLen = 1;
+      let maxLen = 1;
+      if (node.type === 'quant') {
+        minLen = node.min;
+        maxLen = node.max === Infinity ? null : node.max;
+        node = node.body;
+        while (node.type === 'group') node = node.body;
       }
-      const q = readQuant(body, atomEnd, body.length);
-      if (!q || q.nextPos !== body.length) return null;
-      const rep = Math.max(1, q.minLen);
+      if (node.type !== 'char' && node.type !== 'class') return null;
+      const set = RX.atomSet(node, fl);
+      const sampleChar = sampleCharOf(set);
+      if (sampleChar === null) return null;
+      // Characters the capture can never contain, when that set is small
+      // enough to state as SMT `not contains` guards for PoC synthesis.
+      const forbidChars = [];
+      if (set !== null) {
+        const excluded = RX.csNegate(set);
+        if (RX.csSize(excluded) <= RX.REGEX_FINITE_LANGUAGE_LIMIT) {
+          for (let i = 0; i < excluded.length; i++) {
+            for (let cp = excluded[i][0]; cp <= excluded[i][1]; cp++) forbidChars.push(String.fromCodePoint(cp));
+          }
+        }
+      }
       return {
-        minLen: q.minLen,
-        maxLen: q.maxLen,
-        forbidChars: atomInfo.forbidChars,
-        defaultSample: q.maxLen === 0 ? '' : atomInfo.sampleChar.repeat(rep),
-        allowedLits: null,
-        sanitizedFor: atomInfo.sanitizedFor,
+        minLen, maxLen, forbidChars,
+        defaultSample: maxLen === 0 ? '' : sampleChar.repeat(Math.max(1, minLen)),
+        allowedLits: null, facts,
       };
     };
-  
+
     const segments = [];
     const pushLit = (s) => {
       if (!s) return;
@@ -250,149 +195,41 @@ function createSelectors(deps) {
         segments.push({ kind: 'lit', value: s });
       }
     };
-  
-    let capIndex = 0;
-    let i = start;
-    while (i < end) {
-      const ch = pattern[i];
-      if (ch === '|' || ch === '^' || ch === '$' || ch === ')') return null;
-  
-      if (ch === '(') {
-        // Find matching `)` (disallowing nested groups).
-        let isNonCap = false;
-        let groupName = null;
-        let bodyStart = i + 1;
-        if (pattern.startsWith('(?:', i)) {
-          isNonCap = true;
-          bodyStart = i + 3;
-        } else if (pattern.startsWith('(?<', i) && !pattern.startsWith('(?<=', i) && !pattern.startsWith('(?<!', i)) {
-          const gt = pattern.indexOf('>', i + 3);
-          if (gt < 0 || gt >= end) return null;
-          const nm = pattern.slice(i + 3, gt);
-          if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(nm)) return null;
-          groupName = nm;
-          bodyStart = gt + 1;
-        } else if (i + 1 < end && pattern[i + 1] === '?') {
-          return null; // lookahead / inline flags
-        }
-        let inClass = false;
-        let close = -1;
-        for (let k = bodyStart; k < end; k++) {
-          const c = pattern[k];
-          if (c === '\\') { k++; continue; }
-          if (inClass) { if (c === ']') inClass = false; continue; }
-          if (c === '[') { inClass = true; continue; }
-          if (c === '(') return null; // nested group
-          if (c === ')') { close = k; break; }
-        }
-        if (close < 0) return null;
-        const body = pattern.slice(bodyStart, close);
-        const q = readQuant(pattern, close + 1, end);
-        if (!q) return null;
-  
-        if (isNonCap) {
-          if (q.minLen === 0) {
-            segments.push({ kind: 'noncap', sample: '' });
-            i = q.nextPos;
-            continue;
-          }
-          // Check alternatives like `(?:^|&)` or `(?:^|;\s*)` or `(?:foo|bar)`.
-          const alts = body.split('|');
-          let sample = null;
-          if (alts.indexOf('^') !== -1) {
-            sample = '';
-          } else {
-            const parsedAlts = parseLiteralAlts(body);
-            if (parsedAlts && parsedAlts.length > 0) sample = parsedAlts[0].repeat(Math.max(1, q.minLen));
-          }
-          if (sample === null) return null;
-          segments.push({ kind: 'noncap', sample });
-          i = q.nextPos;
-          continue;
-        }
-  
-        // Capturing group cannot have a quantifier after `)`.
-        if (q.hasQuant) return null;
-        const spec = analyzeCaptureBody(body);
+    let capCount = 0;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.type === 'char') { pushLit(String.fromCodePoint(it.cp)); continue; }
+      if (it.type === 'assert') {
+        if (it.kind === 'wordb') continue;
+        return null;
+      }
+      if (it.type === 'group' && it.capture) {
+        const spec = analyzeCaptureBody(it.body);
         if (!spec) return null;
-        capIndex++;
+        capCount++;
         segments.push({
           kind: 'cap',
-          index: capIndex,
-          name: groupName,
+          index: it.index,
+          name: it.name || null,
           minLen: spec.minLen,
           maxLen: spec.maxLen,
           forbidChars: spec.forbidChars,
           defaultSample: spec.defaultSample,
           allowedLits: spec.allowedLits,
-          sanitizedFor: spec.sanitizedFor,
+          facts: spec.facts,
         });
-        i = close + 1;
         continue;
       }
-  
-      if (ch === '[') {
-        let close = -1;
-        for (let k = i + 1; k < end; k++) {
-          if (pattern[k] === '\\') { k++; continue; }
-          if (pattern[k] === ']') { close = k; break; }
-        }
-        if (close < 0) return null;
-        const cc = parseCharClass(pattern.slice(i + 1, close));
-        if (!cc) return null;
-        const q = readQuant(pattern, close + 1, end);
-        if (!q) return null;
-        const sample = q.minLen === 0 ? '' : cc.sampleChar.repeat(q.minLen);
-        segments.push({ kind: 'noncap', sample });
-        i = q.nextPos;
-        continue;
-      }
-  
-      if (ch === '\\') {
-        if (i + 1 >= end) return null;
-        const nx = pattern[i + 1];
-        if (nx === 'b') { i += 2; continue; }
-        const q = readQuant(pattern, i + 2, end);
-        if (!q) return null;
-        if (nx === 's' || nx === 'd' || nx === 'w' || nx === 'S') {
-          const sc = nx === 'd' ? '1' : (nx === 's' ? ' ' : 'a');
-          segments.push({ kind: 'noncap', sample: q.minLen === 0 ? '' : sc.repeat(q.minLen) });
-          i = q.nextPos;
-          continue;
-        }
-        if ('DWBpPk0123456789cux'.indexOf(nx) !== -1) return null;
-        const litCh = decodeEsc(nx);
-        if (q.hasQuant) {
-          segments.push({ kind: 'noncap', sample: q.minLen === 0 ? '' : litCh.repeat(q.minLen) });
-        } else {
-          pushLit(litCh);
-        }
-        i = q.nextPos;
-        continue;
-      }
-  
-      if (ch === '.') {
-        const q = readQuant(pattern, i + 1, end);
-        if (!q) return null;
-        segments.push({ kind: 'noncap', sample: q.minLen === 0 ? '' : 'a'.repeat(q.minLen) });
-        i = q.nextPos;
-        continue;
-      }
-  
-      if (ch === '*' || ch === '+' || ch === '?' || ch === '{') return null;
-  
-      const q = readQuant(pattern, i + 1, end);
-      if (!q) return null;
-      if (q.hasQuant) {
-        segments.push({ kind: 'noncap', sample: q.minLen === 0 ? '' : ch.repeat(q.minLen) });
-      } else {
-        pushLit(ch);
-      }
-      i = q.nextPos;
+      if (it.type === 'look' || it.type === 'backref') return null;
+      // Anything else must be capture-free.
+      if (RX.containsKind(it, { backref: 1, look: 1 })) return null;
+      if (RX.captureGroups(it).length > 0) return null;
+      const sample = sampleOf(it);
+      if (sample === null) return null;
+      segments.push({ kind: 'noncap', sample });
     }
-  
-    if (capIndex === 0) return null;
-    return { segments, captureCount: capIndex, anchoredStart, anchoredEnd, pattern, flags };
+    if (capCount === 0 || capCount !== parsed.groupCount) return null;
+    return { segments, captureCount: capCount, anchoredStart, anchoredEnd, pattern, flags };
   }
 
   function classifyBlobMime(rawMime) {
